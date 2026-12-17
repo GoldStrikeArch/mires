@@ -1003,12 +1003,12 @@ fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte
         debug: false,
     };
     assert_eq!(
-        cx.scale_value_escapes(ValueId(2), 2, t_u16, Some(u16_orig)),
+        cx.scale_value_escapes(ValueId(2), 2, t_u16, Some(u16_orig), None),
         None,
         "same-origin aligned copy_nonoverlapping + exact unscale cast must not escape"
     );
     assert_eq!(
-        cx.scale_value_escapes(ValueId(3), 2, t_u16, Some(u16_orig)),
+        cx.scale_value_escapes(ValueId(3), 2, t_u16, Some(u16_orig), None),
         None
     );
 

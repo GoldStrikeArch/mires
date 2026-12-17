@@ -710,4 +710,354 @@ globalThis.__rt.u16_key = (buf, off, len) => {
   return out;
 };
 
+// Tier-1 Flat TypedArray Open-Addressed Hash Tables (7-bit Swiss ctrl tags, 75% max load,
+// per-table randomized mix32 hash). `kKind`: 0=Uint32Array, 1=Int32Array, 2=Float64Array (48-bit).
+// `vKind`: -1=none (Set/ZST), 0..7=TypedArray (u8,i8,u16,i16,u32,i32,f32,f64), 8=JS Array.
+globalThis.__rt._t1_alloc = (kKind, vKind, cap) => {
+  if (cap === 0) {
+    const k = kKind === 0 ? _t1_eu32 : kKind === 1 ? _t1_ei32 : _t1_ef64;
+    const v = vKind < 0 ? null : vKind === 8 ? _t1_earr : globalThis.__rt._nv_et(vKind);
+    return { c: _t1_ec, k, v };
+  }
+  const c = new Uint8Array(cap);
+  const k = kKind === 0 ? new Uint32Array(cap) : kKind === 1 ? new Int32Array(cap) : new Float64Array(cap);
+  let v = null;
+  if (vKind >= 0) {
+    if (vKind === 8) v = new Array(cap);
+    else {
+      switch (vKind) {
+        case 0: v = new Uint8Array(cap); break;
+        case 1: v = new Int8Array(cap); break;
+        case 2: v = new Uint16Array(cap); break;
+        case 3: v = new Int16Array(cap); break;
+        case 4: v = new Uint32Array(cap); break;
+        case 5: v = new Int32Array(cap); break;
+        case 6: v = new Float32Array(cap); break;
+        default: v = new Float64Array(cap); break;
+      }
+    }
+  }
+  return { c, k, v };
+};
+const _t1_ec = new Uint8Array(0);
+const _t1_eu32 = new Uint32Array(0);
+const _t1_ei32 = new Int32Array(0);
+const _t1_ef64 = new Float64Array(0);
+const _t1_earr = [];
+let _t1_seed = ((Math.random() * 0x100000000) >>> 0) || 0x9e3779b9;
+
+globalThis.__rt._t1_grow = (m, kKind, vKind, minCap) => {
+  if (minCap > 0x3fffffff) globalThis.__rt._cap_overflow();
+  let newCap = 8;
+  while (newCap < minCap) newCap <<= 1;
+  const oldC = m.c;
+  const oldK = m.k;
+  const oldV = m.v;
+  const oldCap = oldC.length;
+  const next = globalThis.__rt._t1_alloc(kKind, vKind, newCap);
+  const c = next.c;
+  const k = next.k;
+  const v = next.v;
+  const mask = newCap - 1;
+  const s = m.s;
+  if (kKind === 2) {
+    for (let i = 0; i < oldCap; i++) {
+      if (oldC[i] < 128) continue;
+      const key = oldK[i];
+      const lo = key >>> 0;
+      const hi = ((key - lo) * 2.3283064365386963e-10) | 0;
+      let h = (lo ^ Math.imul((hi ^ s) | 0, 0x9e3779b1)) | 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      let dst = h & mask;
+      while (c[dst] !== 0) dst = (dst + 1) & mask;
+      c[dst] = 0x80 | (h >>> 25);
+      k[dst] = key;
+      if (v !== null) v[dst] = oldV[i];
+    }
+  } else {
+    for (let i = 0; i < oldCap; i++) {
+      if (oldC[i] < 128) continue;
+      const key = oldK[i];
+      let h = (key ^ s) | 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      let dst = h & mask;
+      while (c[dst] !== 0) dst = (dst + 1) & mask;
+      c[dst] = 0x80 | (h >>> 25);
+      k[dst] = key;
+      if (v !== null) v[dst] = oldV[i];
+    }
+  }
+  m.c = c;
+  m.k = k;
+  m.v = v;
+  m.m = mask;
+  m.tomb = 0;
+};
+
+globalThis.__rt.t1_new = (kKind, vKind, cap) => {
+  if (cap > 0x2fffffff) globalThis.__rt._cap_overflow();
+  _t1_seed = (Math.imul(_t1_seed, 1664525) + 1013904223) | 0;
+  const s = _t1_seed;
+  if (cap === 0) {
+    const a = globalThis.__rt._t1_alloc(kKind, vKind, 0);
+    return { c: a.c, k: a.k, v: a.v, m: -1, size: 0, tomb: 0, s };
+  }
+  const need = Math.ceil((cap * 4) / 3) + 1;
+  let n = 8;
+  while (n < need) n <<= 1;
+  const a = globalThis.__rt._t1_alloc(kKind, vKind, n);
+  return { c: a.c, k: a.k, v: a.v, m: n - 1, size: 0, tomb: 0, s };
+};
+
+globalThis.__rt.t1_find_u32 = (m, key) => {
+  const mask = m.m;
+  if (mask < 0 || m.size === 0) return -1;
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) return -1;
+    if (b === tag && k[idx] === key) return idx;
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_find_i32 = (m, key) => {
+  const mask = m.m;
+  if (mask < 0 || m.size === 0) return -1;
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) return -1;
+    if (b === tag && k[idx] === key) return idx;
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_find_f64 = (m, key) => {
+  const mask = m.m;
+  if (mask < 0 || m.size === 0) return -1;
+  const lo = key >>> 0;
+  const hi = ((key - lo) * 2.3283064365386963e-10) | 0;
+  let h = (lo ^ Math.imul((hi ^ m.s) | 0, 0x9e3779b1)) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) return -1;
+    if (b === tag && k[idx] === key) return idx;
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_put_u32 = (m, key, vKind) => {
+  let mask = m.m;
+  if ((m.size + m.tomb) * 4 >= (mask + 1) * 3) {
+    const cap = mask + 1;
+    const target = cap === 0 ? 8 : m.size * 2 < cap ? cap : cap * 2;
+    globalThis.__rt._t1_grow(m, 0, vKind, target);
+    mask = m.m;
+  }
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  let firstTomb = -1;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) {
+      const dst = firstTomb >= 0 ? firstTomb : idx;
+      if (firstTomb >= 0) m.tomb--;
+      c[dst] = tag;
+      k[dst] = key;
+      m.size++;
+      return ~dst;
+    }
+    if (b === 1) {
+      if (firstTomb < 0) firstTomb = idx;
+    } else if (b === tag && k[idx] === key) {
+      return idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_put_i32 = (m, key, vKind) => {
+  let mask = m.m;
+  if ((m.size + m.tomb) * 4 >= (mask + 1) * 3) {
+    const cap = mask + 1;
+    const target = cap === 0 ? 8 : m.size * 2 < cap ? cap : cap * 2;
+    globalThis.__rt._t1_grow(m, 1, vKind, target);
+    mask = m.m;
+  }
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  let firstTomb = -1;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) {
+      const dst = firstTomb >= 0 ? firstTomb : idx;
+      if (firstTomb >= 0) m.tomb--;
+      c[dst] = tag;
+      k[dst] = key;
+      m.size++;
+      return ~dst;
+    }
+    if (b === 1) {
+      if (firstTomb < 0) firstTomb = idx;
+    } else if (b === tag && k[idx] === key) {
+      return idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_put_f64 = (m, key, vKind) => {
+  let mask = m.m;
+  if ((m.size + m.tomb) * 4 >= (mask + 1) * 3) {
+    const cap = mask + 1;
+    const target = cap === 0 ? 8 : m.size * 2 < cap ? cap : cap * 2;
+    globalThis.__rt._t1_grow(m, 2, vKind, target);
+    mask = m.m;
+  }
+  const lo = key >>> 0;
+  const hi = ((key - lo) * 2.3283064365386963e-10) | 0;
+  let h = (lo ^ Math.imul((hi ^ m.s) | 0, 0x9e3779b1)) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  let firstTomb = -1;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) {
+      const dst = firstTomb >= 0 ? firstTomb : idx;
+      if (firstTomb >= 0) m.tomb--;
+      c[dst] = tag;
+      k[dst] = key;
+      m.size++;
+      return ~dst;
+    }
+    if (b === 1) {
+      if (firstTomb < 0) firstTomb = idx;
+    } else if (b === tag && k[idx] === key) {
+      return idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_del_u32 = (m, key) => {
+  const idx = globalThis.__rt.t1_find_u32(m, key);
+  if (idx < 0) return -1;
+  m.c[idx] = 1;
+  m.size--;
+  m.tomb++;
+  return idx;
+};
+
+globalThis.__rt.t1_del_i32 = (m, key) => {
+  const idx = globalThis.__rt.t1_find_i32(m, key);
+  if (idx < 0) return -1;
+  m.c[idx] = 1;
+  m.size--;
+  m.tomb++;
+  return idx;
+};
+
+globalThis.__rt.t1_del_f64 = (m, key) => {
+  const idx = globalThis.__rt.t1_find_f64(m, key);
+  if (idx < 0) return -1;
+  m.c[idx] = 1;
+  m.size--;
+  m.tomb++;
+  return idx;
+};
+
+globalThis.__rt.t1_clear = (m, isJsArr) => {
+  if (m.size === 0 && m.tomb === 0) return;
+  m.c.fill(0);
+  if (isJsArr && m.v !== null) m.v.fill(undefined);
+  m.size = 0;
+  m.tomb = 0;
+};
+
+globalThis.__rt.t1_reserve = (m, kKind, vKind, add) => {
+  if (m.size + add > 0x2fffffff) globalThis.__rt._cap_overflow();
+  const cap = m.m + 1;
+  const need = Math.ceil(((m.size + add) * 4) / 3) + 1;
+  if (need > cap || (m.size + m.tomb + add) * 4 >= cap * 3) {
+    globalThis.__rt._t1_grow(m, kKind, vKind, need > cap ? need : cap);
+  }
+};
+
+globalThis.__rt.t1_clone = (m, kKind, vKind, valCloneFn) => {
+  if (m.m < 0) return globalThis.__rt.t1_new(kKind, vKind, 0);
+  const c = m.c.slice();
+  const k = m.k.slice();
+  let v = null;
+  if (m.v !== null) {
+    if (vKind === 8) {
+      const ov = m.v;
+      const len = ov.length;
+      v = new Array(len);
+      if (valCloneFn) {
+        for (let i = 0; i < len; i++) {
+          if (c[i] >= 128) v[i] = valCloneFn(ov[i]);
+        }
+      } else {
+        for (let i = 0; i < len; i++) {
+          if (c[i] >= 128) v[i] = ov[i];
+        }
+      }
+    } else {
+      v = m.v.slice();
+    }
+  }
+  return { c, k, v, m: m.m, size: m.size, tomb: m.tomb, s: m.s };
+};
+
+globalThis.__rt.t1_next_slot = (m, i) => {
+  const c = m.c;
+  const n = c.length;
+  while (i < n && c[i] < 128) i++;
+  return i < n ? i : -1;
+};
+
+
 

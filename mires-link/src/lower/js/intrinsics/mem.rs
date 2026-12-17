@@ -92,7 +92,12 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 | RepresentationCandidate::Arc
                 | RepresentationCandidate::RefCell
                 | RepresentationCandidate::RefCellRef
-                | RepresentationCandidate::RefCellRefMut => {
+                | RepresentationCandidate::RefCellRefMut
+                | RepresentationCandidate::Mutex
+                | RepresentationCandidate::MutexGuard
+                | RepresentationCandidate::RwLock
+                | RepresentationCandidate::RwLockReadGuard
+                | RepresentationCandidate::RwLockWriteGuard => {
                     !cx.nested_clone.rc_cell && cx.all_baseline_carriers()
                 }
             };

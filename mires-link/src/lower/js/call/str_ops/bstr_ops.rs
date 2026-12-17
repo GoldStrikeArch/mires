@@ -50,27 +50,31 @@ impl JsCx<'_> {
         let Some(result) = op.result else {
             return Ok(None);
         };
+        let is_bstr = self.bstr_enabled();
         let mut prelude = Vec::new();
         match operation {
             StandardOperation::StrLen
-            | StandardOperation::StrByteAt
-            | StandardOperation::StrSliceUnchecked
             | StandardOperation::StrEq
             | StandardOperation::StrTrim
             | StandardOperation::StrTrimStart
             | StandardOperation::StrTrimEnd => {
                 self.lower_str_basic_call(operation, args, &mut prelude)
             }
-            StandardOperation::StrIsAscii
-            | StandardOperation::SliceIsAscii
-            | StandardOperation::StrIsCharBoundary => {
+            StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked if is_bstr => {
+                self.lower_str_basic_call(operation, args, &mut prelude)
+            }
+            StandardOperation::StrIsAscii | StandardOperation::SliceIsAscii => {
+                self.lower_str_ascii_call(operation, args, &mut prelude)
+            }
+            StandardOperation::StrIsCharBoundary if is_bstr => {
                 self.lower_str_ascii_call(operation, args, &mut prelude)
             }
             StandardOperation::StrStartsWith
             | StandardOperation::StrEndsWith
-            | StandardOperation::StrContains
-            | StandardOperation::StrFind
-            | StandardOperation::StrRFind => {
+            | StandardOperation::StrContains => {
+                self.lower_str_search_call(operation, args, result, &mut prelude)
+            }
+            StandardOperation::StrFind | StandardOperation::StrRFind if is_bstr => {
                 self.lower_str_search_call(operation, args, result, &mut prelude)
             }
             StandardOperation::StrCmp | StandardOperation::StrPartialCmp => {
@@ -79,8 +83,10 @@ impl JsCx<'_> {
             StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix => {
                 self.lower_str_strip_call(operation, args, result, &mut prelude)
             }
-            StandardOperation::StrGet => self.lower_str_get_call(args, result, &mut prelude),
-            StandardOperation::StrIndex => self.lower_str_index_call(
+            StandardOperation::StrGet if is_bstr => {
+                self.lower_str_get_call(args, result, &mut prelude)
+            }
+            StandardOperation::StrIndex if is_bstr => self.lower_str_index_call(
                 callee,
                 *item,
                 *link_name,
@@ -130,10 +136,18 @@ impl JsCx<'_> {
                 | StandardOperation::StrTrimEnd,
                 [s],
             ) if self.is_str_val(*s)? => {
-                let helper = match operation {
-                    StandardOperation::StrTrim => ShimHelper::BstrTrim,
-                    StandardOperation::StrTrimStart => ShimHelper::BstrTrimStart,
-                    _ => ShimHelper::BstrTrimEnd,
+                let helper = if self.is_host_utf16() {
+                    match operation {
+                        StandardOperation::StrTrim => ShimHelper::HstrTrim,
+                        StandardOperation::StrTrimStart => ShimHelper::HstrTrimStart,
+                        _ => ShimHelper::HstrTrimEnd,
+                    }
+                } else {
+                    match operation {
+                        StandardOperation::StrTrim => ShimHelper::BstrTrim,
+                        StandardOperation::StrTrimStart => ShimHelper::BstrTrimStart,
+                        _ => ShimHelper::BstrTrimEnd,
+                    }
                 };
                 shim_call(helper, vec![self.hold_str_val(*s, prelude)?])
             }
@@ -428,7 +442,7 @@ impl JsCx<'_> {
                 let ordering_ty = self.ty_of(result)?;
                 let a = self.hold_str_val(*a, prelude)?;
                 let b = self.hold_str_val(*b, prelude)?;
-                let Some(cmp) = self.str_cmp_expr(ordering_ty, a, b) else {
+                let Some(cmp) = self.str_cmp_expr(ordering_ty, a, b, prelude) else {
                     return Ok(None);
                 };
                 cmp
@@ -443,7 +457,7 @@ impl JsCx<'_> {
                 };
                 let a = self.hold_str_val(*a, prelude)?;
                 let b = self.hold_str_val(*b, prelude)?;
-                let Some(cmp) = self.str_cmp_expr(ordering_field.ty, a, b) else {
+                let Some(cmp) = self.str_cmp_expr(ordering_field.ty, a, b, prelude) else {
                     return Ok(None);
                 };
                 let Some(wrapped) = value::enum_value(

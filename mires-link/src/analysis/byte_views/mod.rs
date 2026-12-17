@@ -40,8 +40,8 @@ mod tests;
 use classify::analyze_func_with_raw_alloc;
 pub(crate) use classify::find_local_scalar_byte_copies;
 pub(crate) use raw_alloc::{
-    solve_raw_alloc_initialized, CallSiteHandling, RawAllocCallSite, RawAllocCarrier,
-    RawAllocFnSummary,
+    solve_catch_unwind_trampolines, solve_raw_alloc_initialized, CallSiteHandling,
+    RawAllocCallSite, RawAllocCarrier, RawAllocFnSummary,
 };
 pub(crate) use reach::{
     build_vtable_ref_map, collect_reachable_items, collect_std_crate_ids,
@@ -273,6 +273,7 @@ pub(crate) struct ByteViewHazard {
     pub(crate) raw_byte_derefs: bool,
     pub(crate) scalar_byte_views: bool,
     pub(crate) raw_alloc_candidate: bool,
+    pub(crate) has_catch_unwind_checks: bool,
 }
 
 impl ByteViewHazard {
@@ -280,6 +281,7 @@ impl ByteViewHazard {
         self.raw_byte_derefs |= other.raw_byte_derefs;
         self.scalar_byte_views |= other.scalar_byte_views;
         self.raw_alloc_candidate |= other.raw_alloc_candidate;
+        self.has_catch_unwind_checks |= other.has_catch_unwind_checks;
     }
 
     pub(super) fn record_cast(&mut self, kind: CastHazardKind) {
@@ -407,6 +409,14 @@ fn finalize_byte_view_plan(
     debug: bool,
 ) -> ByteViewPlan {
     if hazards.raw_byte_derefs {
+        return ByteViewPlan::RawByteDerefs;
+    }
+    if hazards.has_catch_unwind_checks
+        && !solve_catch_unwind_trampolines(summaries.iter().map(|(n, s)| (*n, s)))
+    {
+        if debug {
+            eprintln!("[bv] catch_unwind trampoline unscale proof: FAILED_CLOSED -> RawByteDerefs");
+        }
         return ByteViewPlan::RawByteDerefs;
     }
     if hazards.raw_alloc_candidate {
@@ -553,7 +563,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    if !hazards.raw_alloc_candidate {
+    if !hazards.raw_alloc_candidate && !hazards.has_catch_unwind_checks {
         return hazards.into_plan();
     }
     let blocked = collect_roots_and_non_jir_targets(

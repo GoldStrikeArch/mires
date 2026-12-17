@@ -134,11 +134,25 @@ impl LicmState {
     }
 }
 
+/// Proven-immutable slice descriptors and read-only flat `(buf, off)` parameter pairs.
+#[derive(Default)]
+pub(in crate::lower::js) struct ImmutableSliceFacts {
+    /// Non-flat slice descriptors (`&[T]` and `&mut [T]`) whose `$b`/`$o`/`$l` descriptor fields
+    /// are immutable throughout the function.
+    pub descriptors: HashSet<String>,
+    /// Subset of `descriptors` whose element storage is strictly read-only (`&[FreezeScalar]`).
+    pub readonly_descriptors: HashSet<String>,
+    /// Flat-ABI read-only scalar slice `(buf_ident, off_ident)` parameter pairs (`&[FreezeScalar]`).
+    pub readonly_flat_pairs: Vec<(String, String)>,
+}
+
 pub(super) struct HoistPropsCx<'a> {
     pub(super) local_names: &'a mut HashSet<String>,
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     escaped_locals: &'a mut HashSet<String>,
     pub(super) immutable_slices: &'a HashSet<String>,
+    pub(super) readonly_slice_descriptors: &'a HashSet<String>,
+    pub(super) readonly_flat_pairs: &'a [(String, String)],
     readonly_callees: Option<&'a BTreeSet<JsName>>,
     fn_ident_reads: HashMap<String, usize>,
     pub(super) fn_has_raw: bool,
@@ -156,11 +170,51 @@ pub(super) struct LoopHoistAnalysis {
     pub(super) loop_non_null: HashSet<String>,
 }
 
+#[cfg(test)]
 pub(in crate::lower::js) fn hoist_loop_invariant_props(
     stmts: &mut Vec<Stmt>,
     local_names: &mut HashSet<String>,
     extra_decls: &mut Vec<(String, Option<Expr>)>,
     immutable_slices: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) -> bool {
+    let empty_ro = HashSet::new();
+    hoist_loop_invariant_props_inner(
+        stmts,
+        local_names,
+        extra_decls,
+        immutable_slices,
+        &empty_ro,
+        &[],
+        readonly_callees,
+    )
+}
+
+pub(in crate::lower::js) fn hoist_loop_invariant_props_with_facts(
+    stmts: &mut Vec<Stmt>,
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+    slice_facts: &ImmutableSliceFacts,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) -> bool {
+    hoist_loop_invariant_props_inner(
+        stmts,
+        local_names,
+        extra_decls,
+        &slice_facts.descriptors,
+        &slice_facts.readonly_descriptors,
+        &slice_facts.readonly_flat_pairs,
+        readonly_callees,
+    )
+}
+
+fn hoist_loop_invariant_props_inner(
+    stmts: &mut Vec<Stmt>,
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+    immutable_slices: &HashSet<String>,
+    readonly_slice_descriptors: &HashSet<String>,
+    readonly_flat_pairs: &[(String, String)],
     readonly_callees: Option<&BTreeSet<JsName>>,
 ) -> bool {
     if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
@@ -177,6 +231,8 @@ pub(in crate::lower::js) fn hoist_loop_invariant_props(
         extra_decls,
         escaped_locals: &mut escaped_locals,
         immutable_slices,
+        readonly_slice_descriptors,
+        readonly_flat_pairs,
         readonly_callees,
         fn_ident_reads,
         fn_has_raw,

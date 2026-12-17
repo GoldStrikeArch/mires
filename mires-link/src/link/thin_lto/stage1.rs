@@ -247,7 +247,9 @@ pub(crate) struct ThinLtoPlan {
     pub(crate) whole_program_b1_active: bool,
     pub(crate) may_run_native_types: bool,
     pub(crate) may_run_fat_region: bool,
+    pub(crate) may_run_host_str_region: bool,
     pub(crate) may_run_soa: bool,
+    pub(crate) host_str_mode: crate::link::compile::LaneHostStrMode,
     /// Unique live vtable per principal trait (empty if open-world / disqualified).
     #[cfg_attr(
         not(test),
@@ -472,6 +474,7 @@ fn solve_stage1_summary_only_with_str_prov_mode_and_cgu(
         whole_program_b1_active: false,
         may_run_native_types: false,
         may_run_fat_region: false,
+        may_run_host_str_region: false,
         may_run_soa: false,
         program_b1_key: None,
         has_missing_table_item,
@@ -880,6 +883,8 @@ fn solve_stage1_full_with_mode(
             .as_deref()
             .is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
     let may_run_fat_region = globals.fat_str && passes.bstr_opt();
+    let may_run_host_str_region =
+        !globals.fat_str && passes.bstr_opt() && crate::analysis::host_str_region::env_enabled();
     let may_run_soa = globals.heap.native_vec_enabled
         && passes.soa_vec()
         && part_heap_facts
@@ -927,6 +932,7 @@ fn solve_stage1_full_with_mode(
         whole_program_b1_active,
         may_run_native_types,
         may_run_fat_region,
+        may_run_host_str_region,
         may_run_soa,
         program_b1_key,
         has_missing_table_item,
@@ -959,6 +965,7 @@ struct Stage1FinalizeInput<'a> {
     whole_program_b1_active: bool,
     may_run_native_types: bool,
     may_run_fat_region: bool,
+    may_run_host_str_region: bool,
     may_run_soa: bool,
     program_b1_key: Option<Hash128>,
     has_missing_table_item: bool,
@@ -991,6 +998,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         whole_program_b1_active,
         may_run_native_types,
         may_run_fat_region,
+        may_run_host_str_region,
         may_run_soa,
         program_b1_key,
         has_missing_table_item,
@@ -1203,7 +1211,9 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         whole_program_b1_active,
         may_run_native_types,
         may_run_fat_region,
+        may_run_host_str_region,
         may_run_soa,
+        host_str_mode: crate::link::compile::LaneHostStrMode::Off,
         cha_unique_vtables: globals.cha_unique_vtables,
         vtables_from_summary: scan.vtables_from_summary,
         drop_glue_from_summary: scan.drop_glue_from_summary,
@@ -1217,8 +1227,10 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
 /// Deterministic digest of all link/optimizer options that affect Stage 2 ThinLTO lowering.
 pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v3\0");
+    hasher.write(b"mires.thin_lto.opts.v4\0");
     hasher.write(&partition::compute_opts_hash(opts).to_bytes());
+    let host_str_tag = u8::from(crate::analysis::host_str_region::env_enabled());
+    hasher.write(&[host_str_tag]);
     let ecma_tag = match opts.ecma_target {
         EcmaTarget::Es2018 => 0u8,
         EcmaTarget::Es2020 => 1u8,

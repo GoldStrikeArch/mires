@@ -884,7 +884,7 @@ impl<'a> JsCx<'a> {
                 .unwrap_or(0);
             let parent_slot = if parent_size > 0 {
                 match &state.current {
-                    JsPlace::Slot { pointer, .. } => Some(pointer.clone()),
+                    JsPlace::Slot { pointer, .. } if preserve_zst_addr => Some(pointer.clone()),
                     JsPlace::Array { pointer, .. } if preserve_zst_addr => Some(pointer.clone()),
                     JsPlace::SoaElem { buf, off, .. } if preserve_zst_addr => {
                         Some(ptr::slot(buf.clone(), off.clone()))

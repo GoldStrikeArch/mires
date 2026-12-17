@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::analysis::byte_views::{ByteViewMode, ByteViewPlan};
 use crate::analysis::heap::HeapPlan;
+use crate::analysis::host_str_region::{HostBridgeKind, HostStrRegion, HostToBytesAdapter};
 use crate::analysis::str_provenance::{ActiveFatStrRegion, FatStrRegion};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -20,11 +21,13 @@ use crate::lower::bstr::{
 };
 use crate::lower::js::host::ItemIndex;
 use crate::lower::js::unsize::VtableIndex;
+use crate::lower::StrWireRepr;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::native_types::NativeBody;
 
 use super::driver::TableUndoLog;
+use super::report::LaneHostStrMode;
 
 /// Synthetic `DefinitionId::crate_id` namespace reserved for fat-region clones and adapters.
 const FAT_CLONE_CRATE_ID: u64 = u64::MAX - 2;
@@ -42,45 +45,109 @@ pub(crate) struct ActiveFatRegion {
     pub(crate) abi_excluded_ids: BTreeSet<ItemId>,
 }
 
-/// Installed region-scoped `fat_str` partition: either disabled (whole-program uniform `fat_str`)
-/// or active with its partitioned item sets, retarget maps, and remapped vtables.
+/// State owned by an active partitioned `HostUtf16` string region (`host_items` lowered with
+/// `StrWireRepr::HostUtf16`, remaining items lowered with `StrWireRepr::Bytes`, and direct
+/// `H -> B` string-carrying edges routed through `$h2b` adapters).
+#[derive(Default)]
+pub(crate) struct ActiveHostRegionInstalled {
+    pub(crate) host_items: BTreeSet<JsName>,
+    pub(crate) added_items: BTreeSet<JsName>,
+    pub(crate) host_call_retargets: crate::lower::CallRetargets,
+    pub(crate) abi_excluded_ids: BTreeSet<ItemId>,
+}
+
+/// Installed region-scoped string representation partition: uniform default (`Bytes` or
+/// `FatSlice`), partitioned `FatSlice` vs `Bytes`, whole-program `HostUtf16`, or partitioned
+/// `HostUtf16` vs `Bytes`.
 #[derive(Default)]
 pub(crate) enum InstalledFatRegion {
     #[default]
     Disabled,
     Active(Box<ActiveFatRegion>),
+    HostUtf16Whole,
+    HostUtf16Partition(Box<ActiveHostRegionInstalled>),
 }
 
 impl InstalledFatRegion {
     pub(crate) fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn is_fat_partition(&self) -> bool {
         matches!(self, Self::Active(_))
     }
 
+    pub(crate) fn host_str_mode(&self) -> LaneHostStrMode {
+        match self {
+            Self::HostUtf16Whole => LaneHostStrMode::WholeProgram,
+            Self::HostUtf16Partition(active) => {
+                LaneHostStrMode::Partitioned(active.host_items.clone())
+            }
+            Self::Disabled | Self::Active(_) => LaneHostStrMode::Off,
+        }
+    }
+
     pub(crate) fn has_added_items(&self) -> bool {
-        matches!(self, Self::Active(active) if !active.added_items.is_empty())
+        match self {
+            Self::Active(active) => !active.added_items.is_empty(),
+            Self::HostUtf16Partition(active) => !active.added_items.is_empty(),
+            Self::Disabled | Self::HostUtf16Whole => false,
+        }
     }
 
     pub(crate) fn added_items(&self) -> impl Iterator<Item = &JsName> {
         let items = match self {
-            Self::Disabled => None,
             Self::Active(active) => Some(&active.added_items),
+            Self::HostUtf16Partition(active) => Some(&active.added_items),
+            Self::Disabled | Self::HostUtf16Whole => None,
         };
         items.into_iter().flat_map(|set| set.iter())
     }
 
     pub(crate) fn added_item_ids(&self) -> &[ItemId] {
         match self {
-            Self::Disabled => &[],
             Self::Active(active) => &active.added_item_ids,
+            Self::Disabled | Self::HostUtf16Whole | Self::HostUtf16Partition(_) => &[],
         }
     }
 
     pub(crate) fn abi_excluded_ids(&self) -> impl Iterator<Item = ItemId> + '_ {
         let ids = match self {
-            Self::Disabled => None,
             Self::Active(active) => Some(&active.abi_excluded_ids),
+            Self::HostUtf16Partition(active) => Some(&active.abi_excluded_ids),
+            Self::Disabled | Self::HostUtf16Whole => None,
         };
         ids.into_iter().flat_map(|set| set.iter().copied())
+    }
+
+    pub(crate) fn str_repr_for(
+        &self,
+        name: &JsName,
+        default_fat_str: bool,
+        plan: Option<&AbiPlan>,
+    ) -> StrWireRepr {
+        match self {
+            Self::Disabled => StrWireRepr::from_fat(default_fat_str),
+            Self::Active(active) => {
+                let is_fat = active.fat_items.contains(name)
+                    || plan
+                        .and_then(|p| p.clones().get(name))
+                        .is_some_and(|src| active.fat_items.contains(src));
+                StrWireRepr::from_fat(is_fat)
+            }
+            Self::HostUtf16Whole => StrWireRepr::HostUtf16,
+            Self::HostUtf16Partition(active) => {
+                let is_host = active.host_items.contains(name)
+                    || plan
+                        .and_then(|p| p.clones().get(name))
+                        .is_some_and(|src| active.host_items.contains(src));
+                if is_host {
+                    StrWireRepr::HostUtf16
+                } else {
+                    StrWireRepr::Bytes
+                }
+            }
+        }
     }
 
     pub(crate) fn is_fat(
@@ -89,14 +156,7 @@ impl InstalledFatRegion {
         default_fat_str: bool,
         plan: Option<&AbiPlan>,
     ) -> bool {
-        let Self::Active(active) = self else {
-            return default_fat_str;
-        };
-        if active.fat_items.contains(name) {
-            return true;
-        }
-        plan.and_then(|p| p.clones().get(name))
-            .is_some_and(|src| active.fat_items.contains(src))
+        self.str_repr_for(name, default_fat_str, plan).is_fat()
     }
 
     pub(crate) fn vtables_for<'a>(
@@ -112,18 +172,21 @@ impl InstalledFatRegion {
         default_vtables
     }
 
-    pub(crate) fn merged_retargets(
+    pub(crate) fn merged_retargets_for(
         &self,
-        is_fat: bool,
+        repr: StrWireRepr,
         plan_retargets: &crate::lower::CallRetargets,
     ) -> Option<crate::lower::CallRetargets> {
-        let Self::Active(active) = self else {
-            return None;
-        };
-        let base = if is_fat {
-            &active.fat_call_retargets
-        } else {
-            &active.bstr_call_retargets
+        let base = match self {
+            Self::Active(active) => {
+                if repr.is_fat() {
+                    &active.fat_call_retargets
+                } else {
+                    &active.bstr_call_retargets
+                }
+            }
+            Self::HostUtf16Partition(active) if repr.is_host_utf16() => &active.host_call_retargets,
+            Self::Disabled | Self::HostUtf16Whole | Self::HostUtf16Partition(_) => return None,
         };
         if base.is_empty() {
             return None;
@@ -969,6 +1032,115 @@ fn install_nstr_bridges<S>(
                 *semantic = CallSemantic::Ordinary;
             }
         });
+    }
+}
+
+/// Builds a thin `$h2b` boundary adapter `NativeBody` converting bare `&str`/`String`/`&String`
+/// arguments from `HostUtf16` to `Bytes` (via `__rt.bstr_in`) before invoking `target_name`, and
+/// converting any bare `&str`/`String` return value back to `HostUtf16` (via `__rt.bstr_out`).
+fn build_host_to_bytes_adapter_body(target_name: &JsName, spec: &HostToBytesAdapter) -> NativeBody {
+    let mut parameters: Vec<String> = (0..spec.params.len()).map(|i| format!("$p{i}")).collect();
+    let mut statements = Vec::new();
+    let mut call_args = Vec::with_capacity(spec.params.len() + usize::from(spec.caller_location));
+    for (i, &kind) in spec.params.iter().enumerate() {
+        let p = jsast::id(format!("$p{i}"));
+        match kind {
+            HostBridgeKind::Pass => call_args.push(p),
+            HostBridgeKind::StrRef => {
+                call_args.push(jsast::rt_call("bstr_in", vec![p]));
+            }
+            HostBridgeKind::OwnedString | HostBridgeKind::SharedStringRef => {
+                let s_name = format!("$hs{i}");
+                let s_id = jsast::id(s_name.clone());
+                statements.push(jsast::const_(
+                    s_name,
+                    jsast::rt_call("bstr_in", vec![jsast::member(p, "s")]),
+                ));
+                call_args.push(jsast::object_of(vec![
+                    ("s", s_id.clone()),
+                    ("cap", jsast::member(s_id, "length")),
+                ]));
+            }
+        }
+    }
+    if spec.caller_location {
+        parameters.push("$loc".to_owned());
+        call_args.push(jsast::id("$loc"));
+    }
+    let call = jsast::call(jsast::id(target_name.as_str()), call_args);
+    match spec.result {
+        HostBridgeKind::Pass => {
+            statements.push(jsast::ret(call));
+        }
+        HostBridgeKind::StrRef => {
+            statements.push(jsast::ret(jsast::rt_call("bstr_out", vec![call])));
+        }
+        HostBridgeKind::OwnedString | HostBridgeKind::SharedStringRef => {
+            let r_name = "$hr".to_owned();
+            let r_id = jsast::id(r_name.clone());
+            let s_name = "$hrs".to_owned();
+            let s_id = jsast::id(s_name.clone());
+            statements.push(jsast::const_(r_name, call));
+            statements.push(jsast::const_(
+                s_name,
+                jsast::rt_call("bstr_out", vec![jsast::member(r_id, "s")]),
+            ));
+            statements.push(jsast::ret(jsast::object_of(vec![
+                ("s", s_id.clone()),
+                ("cap", jsast::member(s_id, "length")),
+            ])));
+        }
+    }
+    NativeBody {
+        parameters,
+        statements,
+    }
+}
+
+/// Installs a whole-program or partitioned `HostUtf16` region plan, synthesizing `$h2b` boundary
+/// adapters for direct `HostUtf16 -> Bytes` calls.
+pub(crate) fn install_host_region_and_bodies(
+    env: &mut FatRegionEnv<'_>,
+    repr_bodies: &mut BTreeMap<JsName, NativeBody>,
+    plan: &HostStrRegion,
+) -> InstalledFatRegion {
+    match plan {
+        HostStrRegion::Disabled => InstalledFatRegion::Disabled,
+        HostStrRegion::WholeProgram => InstalledFatRegion::HostUtf16Whole,
+        HostStrRegion::Partitioned(active_plan) => {
+            let mut installed = Box::new(ActiveHostRegionInstalled {
+                host_items: active_plan.host_items.clone(),
+                ..ActiveHostRegionInstalled::default()
+            });
+            let mut counter = 1u64;
+            for (callee_name, spec) in &active_plan.h2b_adapters {
+                let Some(callee_item) = env.table.get(callee_name).cloned() else {
+                    continue;
+                };
+                let Some(callee_id) = callee_item.jir.body_item_id() else {
+                    return InstalledFatRegion::Disabled;
+                };
+                let mut adapter_name = JsName::new(format!("{}$h2b", callee_name.as_str()));
+                while env.table.contains_key(&adapter_name) || env.defined.contains(&adapter_name) {
+                    counter += 1;
+                    adapter_name = JsName::new(format!("{}$h2b{}", callee_name.as_str(), counter));
+                }
+                let adapter_item =
+                    crate::plan::native_types::clone_link_item(callee_item, &adapter_name);
+                let adapter_body = build_host_to_bytes_adapter_body(callee_name, spec);
+                env.table.insert(adapter_name.clone(), adapter_item);
+                env.defined.insert(adapter_name.clone());
+                env.live.insert(adapter_name.clone());
+                env.names.push(adapter_name.clone());
+                repr_bodies.insert(adapter_name.clone(), adapter_body);
+                installed.added_items.insert(adapter_name.clone());
+                installed
+                    .host_call_retargets
+                    .insert(callee_id, adapter_name);
+                installed.abi_excluded_ids.insert(callee_id);
+            }
+            InstalledFatRegion::HostUtf16Partition(installed)
+        }
     }
 }
 

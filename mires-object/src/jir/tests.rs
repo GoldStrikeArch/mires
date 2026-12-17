@@ -779,7 +779,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 35);
+    assert_eq!(super::JIR_SCHEMA, 36);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(
@@ -1454,7 +1454,7 @@ fn wave_c2_wire_invariants_and_roundtrips() {
 
 #[test]
 fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 35);
+    assert_eq!(super::JIR_SCHEMA, 36);
 
     let mut interns = build_interns();
     let drop_name = interns.intern_str("drop_glue$h1");
@@ -1726,7 +1726,7 @@ fn standard_operation_iter_all_decodes_beyond_single_byte_varint() {
     assert!(all_ops.contains(&StandardOperation::RcNew));
     assert_eq!(
         all_ops.last(),
-        Some(&StandardOperation::RefCellRefMutDerefMut)
+        Some(&StandardOperation::RwLockWriteGuardDerefMut)
     );
 }
 

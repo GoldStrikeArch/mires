@@ -91,6 +91,13 @@ mod unsigned {
             Self { lo: 0, hi: self.hi }
         }
 
+        pub fn widen_lo(self, new_lo: u128) -> Self {
+            Self {
+                lo: self.lo.min(new_lo),
+                hi: self.hi,
+            }
+        }
+
         pub fn exclude_endpoint(self, c: u128) -> (Self, bool) {
             let mut lo = self.lo;
             let mut hi = self.hi;

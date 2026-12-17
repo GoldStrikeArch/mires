@@ -5,7 +5,7 @@ use crate::opt::dynamic_witness::{self, WitnessPass};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_object::jir::types::{
-    AdtKind, EnumRepr, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, EnumRepr, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -166,6 +166,12 @@ impl<'a> JsCx<'a> {
             }
         }
         if is_slot_pointee(table, pointee) {
+            if self.world2_inline_active() {
+                if let Some(inlined) = self.try_emit_world2_scalar_read(pointee, pointer.as_expr())
+                {
+                    return inlined;
+                }
+            }
             if self.opts.is_optimized() {
                 if let Some(inlined) =
                     self.try_inline_unscale_scalar_read(pointee, pointer.as_expr())
@@ -332,6 +338,13 @@ impl<'a> JsCx<'a> {
                     .write_array(value, indirect, direct_plain),
             )]);
         }
+        if self.world2_inline_active() && !table.is_indirect(pointee) {
+            if let Some(stmts) =
+                self.try_emit_world2_scalar_write(pointee, pointer.as_expr(), &value)
+            {
+                return Ok(stmts);
+            }
+        }
         if self.byte_views.raw_byte_derefs()
             && matches!(
                 value::kind(table, table.peeled(pointee)),
@@ -380,6 +393,298 @@ impl<'a> JsCx<'a> {
         }
         stmts.push(jsast::assign_stmt(target, value));
         Ok(stmts)
+    }
+
+    #[inline]
+    fn world2_inline_active(&self) -> bool {
+        self.heap.is_some_and(|h| h.world2_mode.is_all_raw())
+    }
+
+    /// Guard `typeof p === "number" && (p | 0) < 0` identifying a World-2 linear-heap address
+    /// in `[0x80000000, 0xFFFFFFFF]`.
+    fn world2_ptr_guard(p: &Expr) -> Expr {
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, p.clone()),
+                jsast::string("number"),
+            ),
+            jsast::binary(
+                BinOp::Lt,
+                jsast::binary(BinOp::BitOr, p.clone(), jsast::num(0)),
+                jsast::num(0),
+            ),
+        )
+    }
+
+    /// Emits an inline World-2 aligned TypedArray load (with unaligned `DataView` fallback)
+    /// guarded by `typeof p === "number" && (p | 0) < 0` when `world2_mode.is_all_raw()` is
+    /// enabled, falling back to the normal World-1 dereference path for non-World-2 pointers.
+    fn try_emit_world2_scalar_read(&mut self, pointee: TypeId, raw_ptr: &Expr) -> Option<Expr> {
+        let peeled = self.table.peeled(pointee);
+        let kind = value::kind(self.table, peeled)?.clone();
+        match &kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+            | TypeKind::Integer {
+                width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                ..
+            } => {}
+            _ => return None,
+        }
+        let mut seq = Vec::new();
+        let p = if matches!(raw_ptr, Expr::Ident(_)) {
+            raw_ptr.clone()
+        } else {
+            let (bind_p, id_p) = self.temp(raw_ptr.clone());
+            if let Stmt::ExprStmt(e) = bind_p {
+                seq.push(e);
+            }
+            id_p
+        };
+        let w2 = || jsast::member(jsast::id("__rt"), ShimHelper::W2State.name());
+        let byte_off = || jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+        let idx_shift = |shift: u32| {
+            jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+                jsast::num(shift),
+            )
+        };
+        let aligned_or_dv = |align_mask: u32, view: &str, shift: u32, dv_get: &str| {
+            let fast = jsast::index(jsast::member(w2(), view), idx_shift(shift));
+            let slow = jsast::method_call(
+                jsast::member(w2(), "dv"),
+                dv_get,
+                vec![byte_off(), Expr::Bool(true)],
+            );
+            jsast::cond(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(align_mask)),
+                    jsast::num(0),
+                ),
+                fast,
+                slow,
+            )
+        };
+        let w2_load = match kind {
+            TypeKind::Bool => jsast::binary(
+                BinOp::StrictNe,
+                jsast::index(jsast::member(w2(), "u8"), byte_off()),
+                jsast::num(0),
+            ),
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            } => jsast::index(jsast::member(w2(), "u8"), byte_off()),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            } => jsast::index(jsast::member(w2(), "i8"), byte_off()),
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            } => aligned_or_dv(1, "u16", 2, "getUint16"),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W16,
+            } => aligned_or_dv(1, "i16", 2, "getInt16"),
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            }
+            | TypeKind::Char => aligned_or_dv(3, "u32", 3, "getUint32"),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            } => aligned_or_dv(3, "i32", 3, "getInt32"),
+            TypeKind::Float(FloatWidth::F32) => aligned_or_dv(3, "f32", 3, "getFloat32"),
+            TypeKind::Float(FloatWidth::F64) => aligned_or_dv(7, "f64", 4, "getFloat64"),
+            TypeKind::Integer {
+                signed,
+                width: IntWidth::W64,
+            } => {
+                let idx_var = self.alloc_temp();
+                let idx_id = jsast::id(idx_var.clone());
+                let lo_fast = jsast::index(jsast::member(w2(), "u32"), idx_id.clone());
+                let hi_fast = jsast::index(
+                    jsast::member(w2(), if signed { "i32" } else { "u32" }),
+                    jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+                );
+                let fast = sequenced_vec(
+                    vec![jsast::assign(
+                        jsast::AssignTarget::ident(idx_var),
+                        idx_shift(3),
+                    )],
+                    super::super::i64_pair::pack_bigint(signed, lo_fast, hi_fast),
+                );
+                let slow = shim_call(
+                    if signed {
+                        ShimHelper::W2LoadI64
+                    } else {
+                        ShimHelper::W2LoadU64
+                    },
+                    vec![p.clone()],
+                );
+                jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(3)),
+                        jsast::num(0),
+                    ),
+                    fast,
+                    slow,
+                )
+            }
+            _ => return None,
+        };
+        let world1_fallback = if self.byte_views.raw_byte_derefs() {
+            if let TypeKind::Integer {
+                signed,
+                width: IntWidth::W8,
+            } = kind
+            {
+                self.emit_read_byte(p.clone(), signed)
+            } else {
+                SlotExpr::from_expr(p.clone()).read(self)
+            }
+        } else {
+            SlotExpr::from_expr(p.clone()).read(self)
+        };
+        Some(sequenced_vec(
+            seq,
+            jsast::cond(Self::world2_ptr_guard(&p), w2_load, world1_fallback),
+        ))
+    }
+
+    /// Emits an inline World-2 aligned TypedArray store (with unaligned `DataView` fallback)
+    /// guarded by `typeof p === "number" && (p | 0) < 0` when `world2_mode.is_all_raw()` is
+    /// enabled, falling back to the normal World-1 store for non-World-2 pointers.
+    fn try_emit_world2_scalar_write(
+        &mut self,
+        pointee: TypeId,
+        raw_ptr: &Expr,
+        val: &Expr,
+    ) -> Option<Vec<Stmt>> {
+        let peeled = self.table.peeled(pointee);
+        let kind = value::kind(self.table, peeled)?.clone();
+        match &kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+            | TypeKind::Integer {
+                width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                ..
+            } => {}
+            _ => return None,
+        }
+        let mut stmts = Vec::new();
+        let p = if matches!(raw_ptr, Expr::Ident(_)) {
+            raw_ptr.clone()
+        } else {
+            let (bind_p, id_p) = self.temp(raw_ptr.clone());
+            stmts.push(bind_p);
+            id_p
+        };
+        let v = if matches!(val, Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_)) {
+            val.clone()
+        } else {
+            let (bind_v, id_v) = self.temp(val.clone());
+            stmts.push(bind_v);
+            id_v
+        };
+        let w2 = || jsast::member(jsast::id("__rt"), ShimHelper::W2State.name());
+        let byte_off = || jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+        let idx_shift = |shift: u32| {
+            jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+                jsast::num(shift),
+            )
+        };
+        let aligned_or_dv_store = |align_mask: u32, view: &str, shift: u32, dv_set: &str| {
+            let fast = jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::member(w2(), view), idx_shift(shift)),
+                v.clone(),
+            );
+            let slow = jsast::expr_stmt(jsast::method_call(
+                jsast::member(w2(), "dv"),
+                dv_set,
+                vec![byte_off(), v.clone(), Expr::Bool(true)],
+            ));
+            vec![jsast::if_else(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(align_mask)),
+                    jsast::num(0),
+                ),
+                vec![fast],
+                vec![slow],
+            )]
+        };
+        let w2_body = match kind {
+            TypeKind::Bool => vec![jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::member(w2(), "u8"), byte_off()),
+                jsast::cond(v.clone(), jsast::num(1), jsast::num(0)),
+            )],
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            } => vec![jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::member(w2(), "u8"), byte_off()),
+                v.clone(),
+            )],
+            TypeKind::Integer {
+                width: IntWidth::W16,
+                ..
+            } => aligned_or_dv_store(1, "u16", 2, "setUint16"),
+            TypeKind::Integer {
+                width: IntWidth::W32,
+                ..
+            }
+            | TypeKind::Char => aligned_or_dv_store(3, "u32", 3, "setUint32"),
+            TypeKind::Float(FloatWidth::F32) => aligned_or_dv_store(3, "f32", 3, "setFloat32"),
+            TypeKind::Float(FloatWidth::F64) => aligned_or_dv_store(7, "f64", 4, "setFloat64"),
+            TypeKind::Integer {
+                width: IntWidth::W64,
+                ..
+            } => vec![jsast::expr_stmt(shim_call(
+                ShimHelper::W2StoreI64,
+                vec![p.clone(), v.clone()],
+            ))],
+            _ => return None,
+        };
+        let world1_body = if self.byte_views.raw_byte_derefs()
+            && matches!(
+                kind,
+                TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }
+            ) {
+            vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByte,
+                vec![p.clone(), v.clone()],
+            ))]
+        } else {
+            let (mut w1_stmts, target) = SlotExpr::from_expr(p.clone()).element_target(self);
+            if let jsast::AssignTarget::Member(parent, _) = &target {
+                w1_stmts.extend(super::super::emit::places::raw_slot_parent_init_guards(
+                    parent.as_ref(),
+                ));
+            }
+            w1_stmts.push(jsast::assign_stmt(target, v.clone()));
+            w1_stmts
+        };
+        stmts.push(jsast::if_else(
+            Self::world2_ptr_guard(&p),
+            w2_body,
+            world1_body,
+        ));
+        Some(stmts)
     }
 
     /// Whether storing an element of type `pointee` into a slot container (`buf[off]`) can use
@@ -727,7 +1032,12 @@ impl<'a> JsCx<'a> {
                     | RepresentationCandidate::Arc
                     | RepresentationCandidate::RefCell
                     | RepresentationCandidate::RefCellRef
-                    | RepresentationCandidate::RefCellRefMut => {
+                    | RepresentationCandidate::RefCellRefMut
+                    | RepresentationCandidate::Mutex
+                    | RepresentationCandidate::MutexGuard
+                    | RepresentationCandidate::RwLock
+                    | RepresentationCandidate::RwLockReadGuard
+                    | RepresentationCandidate::RwLockWriteGuard => {
                         !self.nested_clone.rc_cell && self.all_baseline_carriers()
                     }
                 };

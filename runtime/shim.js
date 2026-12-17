@@ -4879,7 +4879,36 @@ globalThis.__rt._byte_view_of = {
   },
 };
 let _has_byte_views = false;
-globalThis.__rt._cl_of = new WeakMap();
+globalThis.__rt._cl_of = (() => {
+  const _sym = Symbol("mires.cl");
+  let _fb = null;
+  return {
+    get: (k) => {
+      if (k === null || typeof k !== "object") return undefined;
+      const v = k[_sym];
+      if (v !== undefined) return v;
+      return _fb !== null ? _fb.get(k) : undefined;
+    },
+    set(k, v) {
+      if (k !== null && typeof k === "object") {
+        if (k[_sym] === v && (_fb === null || !_fb.has(k))) return this;
+        if (v === false && k[_sym] === undefined && _fb === null) {
+          const blk = globalThis.__rt._blk_get(k);
+          if (blk !== undefined && blk.cl === undefined) return this;
+        }
+        try {
+          k[_sym] = v;
+          if (_fb !== null) _fb.delete(k);
+          return this;
+        } catch (_) {
+          if (_fb === null) _fb = new WeakMap();
+          _fb.set(k, v);
+        }
+      }
+      return this;
+    },
+  };
+})();
 globalThis.__rt._prefix_of = new WeakMap();
 let _has_prefix_views = false;
 
@@ -6526,7 +6555,10 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
     if (blk.svk === kind) {
       return { $b: blk.sv, $o: p.$o / size };
     }
-    if (blk.svk === undefined) {
+    if (blk.svk2 === kind) {
+      return { $b: blk.sv2, $o: p.$o / size };
+    }
+    if (blk.svk === undefined || blk.svk2 === undefined) {
       let view;
       if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
         const absOff = p.$b.byteOffset;
@@ -6541,8 +6573,13 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
       }
       if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
       globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase: 0 });
-      blk.svk = kind;
-      blk.sv = view;
+      if (blk.svk === undefined) {
+        blk.svk = kind;
+        blk.sv = view;
+      } else {
+        blk.svk2 = kind;
+        blk.sv2 = view;
+      }
       return { $b: view, $o: p.$o / size };
     }
   }
@@ -9166,23 +9203,23 @@ function _unscale_slow(p, size, mk, cl, tfp) {
 // minimal shim. Fresh heap blocks retain allocation retyping; initialized byte storage gets
 // an aliasing view, including when its capacity is not a multiple of the word size.
 globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
-  if (globalThis.__rt._bv !== null) return _unscale_scalar_slow(p, size, mk, kind, tfp);
   if (
     globalThis.__rt._blocks !== null &&
     p !== null && typeof p === "object" &&
-    p.$s === undefined && p.$fp === undefined &&
+    p.$s === undefined && p.$fp === undefined && p.$bo === undefined &&
     typeof p.$o === "number" && p.$o >= 0 &&
     p.$b !== null && typeof p.$b === "object"
   ) {
     const block = globalThis.__rt._heap_block(p.$b);
-    if (block !== undefined) {
+    if (block !== undefined && block.typed === undefined && block.hdr === undefined) {
       if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
         return _unscale_scalar_slow(p, size, mk, kind, tfp);
       }
-      if (block.es === 1 && !block.fresh && block.svk === kind && p.$o % size === 0) {
-        return { $b: block.sv, $o: p.$o / size };
+      if (block.es === 1 && !block.fresh && p.$o % size === 0) {
+        if (block.svk === kind) return { $b: block.sv, $o: p.$o / size };
+        if (block.svk2 === kind) return { $b: block.sv2, $o: p.$o / size };
       }
-      if (block.es === size && !block.fresh && block.typed === undefined && p.$o === 0) {
+      if (block.es === size && !block.fresh && p.$o === 0 && (globalThis.__rt._bv === null || block.sk === kind)) {
         return p;
       }
     }
@@ -9229,8 +9266,9 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         if (regSlot !== undefined) return regSlot;
       }
       if (block !== undefined && block.es === 1 && !block.fresh) {
-        if (block.svk === kind && typeof p.$o === "number" && p.$o >= 0 && p.$o % size === 0) {
-          return { $b: block.sv, $o: p.$o / size };
+        if (typeof p.$o === "number" && p.$o >= 0 && p.$o % size === 0) {
+          if (block.svk === kind) return { $b: block.sv, $o: p.$o / size };
+          if (block.svk2 === kind) return { $b: block.sv2, $o: p.$o / size };
         }
         return globalThis.__rt._scalar_view(p, size, kind);
       }
@@ -10054,10 +10092,18 @@ globalThis.__rt.bytes_is_ascii = (s) => {
 // TextDecoder C++ call), 49..=1024 reuse a shared scratch Uint8Array, and larger
 // strings allocate a fresh Uint8Array.
 globalThis.__rt.bstr_out = (s) => {
-  if (globalThis.__rt._bstr_is_ascii(s)) return s;
+  if (s === _bout_k0) return _bout_v0;
   const n = s.length;
+  if (globalThis.__rt._bstr_is_ascii(s)) {
+    if (n <= 256) {
+      _bout_k0 = s;
+      _bout_v0 = s;
+    }
+    return s;
+  }
+  let out;
   if (n <= 48) {
-    let out = "";
+    out = "";
     let i = 0;
     while (i < n) {
       const start = i;
@@ -10084,23 +10130,29 @@ globalThis.__rt.bstr_out = (s) => {
         i += 4;
       }
     }
-    return out;
+  } else if (_bstr_latin1_to_utf8 !== null) {
+    out = _bstr_latin1_to_utf8(s);
+  } else {
+    const bytes =
+      n <= 1024
+        ? (_bstr_out_buf || (_bstr_out_buf = new Uint8Array(1024))).subarray(0, n)
+        : new Uint8Array(n);
+    for (let j = 0; j < n; j++) bytes[j] = s.charCodeAt(j);
+    out = globalThis.__rt._decoder.decode(bytes);
   }
-  if (_bstr_latin1_to_utf8 !== null) {
-    return _bstr_latin1_to_utf8(s);
+  if (n <= 256) {
+    _bout_k0 = s;
+    _bout_v0 = out;
   }
-  const bytes =
-    n <= 1024
-      ? (_bstr_out_buf || (_bstr_out_buf = new Uint8Array(1024))).subarray(0, n)
-      : new Uint8Array(n);
-  for (let j = 0; j < n; j++) bytes[j] = s.charCodeAt(j);
-  return globalThis.__rt._decoder.decode(bytes);
+  return out;
 };
 const _bstr_latin1_to_utf8 =
   typeof Buffer === "function" && typeof Buffer.from === "function"
     ? (s) => Buffer.from(s, "latin1").toString("utf8")
     : null;
 let _bstr_out_buf;
+let _bout_k0 = "";
+let _bout_v0 = "";
 
 // bstr_char(point): the byte string of one Rust `char`, its UTF-8 bytes.
 globalThis.__rt.bstr_char = (c) => {
@@ -11242,6 +11294,222 @@ globalThis.__rt._bstr_wrap = (value, spec, out) => {
 
 globalThis.__rt.bstr_ref = (value, spec) => globalThis.__rt._bstr_wrap(value, spec, true);
 globalThis.__rt.bstr_ref_in = (value, spec) => globalThis.__rt._bstr_wrap(value, spec, false);
+
+// ---------------------------------------------------------------------------
+// Host UTF-16 string carrier (`StrWireRepr::HostUtf16`) & UTF-16 slice codecs
+// ---------------------------------------------------------------------------
+
+// hstr_in(s): ensures well-formed UTF-16 (lone surrogates -> U+FFFD, matching
+// WHATWG TextEncoder / bstr_in) while keeping native JS UTF-16 strings intact.
+globalThis.__rt.hstr_in = (s) => {
+  if (typeof s !== "string") return s;
+  if (_hstr_has_twf) return s.toWellFormed();
+  const n = s.length;
+  let out = null;
+  let start = 0;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdfff) {
+      if (c <= 0xdbff && i + 1 < n) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      if (out === null) out = "";
+      if (i > start) out += s.slice(start, i);
+      out += "\ufffd";
+      start = i + 1;
+    }
+  }
+  if (out === null) return s;
+  if (start < n) out += s.slice(start);
+  return out;
+};
+const _hstr_has_twf = typeof String.prototype.toWellFormed === "function";
+
+globalThis.__rt.hstr_trim_start = (s) => {
+  const n = s.length;
+  let i = 0;
+  while (i < n && _hstr_is_ws(s.charCodeAt(i))) i++;
+  return i === 0 ? s : s.slice(i);
+};
+function _hstr_is_ws(c) {
+  return (
+    c === 0x20 ||
+    (c >= 0x09 && c <= 0x0d) ||
+    c === 0x85 ||
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000
+  );
+}
+
+globalThis.__rt.hstr_trim_end = (s) => {
+  let j = s.length;
+  while (j > 0 && _hstr_is_ws(s.charCodeAt(j - 1))) j--;
+  return j === s.length ? s : s.slice(0, j);
+};
+
+globalThis.__rt.hstr_trim = (s) => {
+  const n = s.length;
+  let i = 0;
+  while (i < n && _hstr_is_ws(s.charCodeAt(i))) i++;
+  let j = n;
+  while (j > i && _hstr_is_ws(s.charCodeAt(j - 1))) j--;
+  return i === 0 && j === n ? s : s.slice(i, j);
+};
+
+// hstr_cmp(a, b): exact Rust UTF-8 / code-point `Ord` over well-formed UTF-16.
+globalThis.__rt.hstr_cmp = (a, b) => {
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  const n = la < lb ? la : lb;
+  for (let i = 0; i < n; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca !== cb) {
+      if ((ca | cb) < 0xd800) return ca < cb ? -1 : 1;
+      const ka = ca < 0xd800 ? ca : ca < 0xe000 ? ca + 0x2000 : ca - 0x0800;
+      const kb = cb < 0xd800 ? cb : cb < 0xe000 ? cb + 0x2000 : cb - 0x0800;
+      return ka < kb ? -1 : 1;
+    }
+  }
+  return la < lb ? -1 : la > lb ? 1 : 0;
+};
+
+// Validates a `&[u16]` slice (returns `null` on any lone surrogate) and yields a
+// well-formed UTF-16 host string.
+globalThis.__rt.hstr_from_utf16 = (buf, off, len) => {
+  if (len <= 0) return "";
+  if (_u16_validate_and_ascii(buf, off, len) < 0) return null;
+  return _u16_to_str(buf, off, len);
+};
+let _hstr_u16_chunk = null;
+function _u16_validate_and_ascii(buf, off, len) {
+  let o = 0;
+  for (let i = 0; i < len; i++) {
+    const u = buf[off + i] & 0xffff;
+    o |= u;
+    if (u >= 0xd800 && u <= 0xdfff) {
+      if (u <= 0xdbff && i + 1 < len) {
+        const next = buf[off + i + 1] & 0xffff;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      return -1;
+    }
+  }
+  return o < 128 ? 1 : 0;
+}
+function _u16_to_str_16(b, o, n) {
+  switch (n) {
+    case 1: return String.fromCharCode(b[o] & 0xffff);
+    case 2: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff);
+    case 3: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff);
+    case 4: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff);
+    case 5: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff);
+    case 6: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff);
+    case 7: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff);
+    case 8: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff);
+    case 9: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff);
+    case 10: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff);
+    case 11: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff);
+    case 12: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff);
+    case 13: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff);
+    case 14: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff, b[o + 13] & 0xffff);
+    case 15: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff, b[o + 13] & 0xffff, b[o + 14] & 0xffff);
+    default: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff, b[o + 13] & 0xffff, b[o + 14] & 0xffff, b[o + 15] & 0xffff);
+  }
+}
+function _u16_to_str(buf, off, len) {
+  if (len <= 0) return "";
+  if (len <= 16) return _u16_to_str_16(buf, off, len);
+  if (len <= 32) {
+    return _u16_to_str_16(buf, off, 16) + _u16_to_str_16(buf, off + 16, len - 16);
+  }
+  if (buf instanceof Uint16Array) {
+    let out = "";
+    for (let at = 0; at < len; at += 4096) {
+      const end = len < at + 4096 ? len : at + 4096;
+      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
+    }
+    return out;
+  }
+  if (_hstr_u16_chunk === null) _hstr_u16_chunk = new Uint16Array(4096);
+  const chunk = _hstr_u16_chunk;
+  let out = "";
+  for (let at = 0; at < len; at += 4096) {
+    const n = len - at < 4096 ? len - at : 4096;
+    for (let i = 0; i < n; i++) chunk[i] = buf[off + at + i] & 0xffff;
+    out += String.fromCharCode.apply(null, chunk.subarray(0, n));
+  }
+  return out;
+}
+
+// Validates a `&[u16]` slice (returns `null` on any lone surrogate) and yields a
+// Latin-1 UTF-8 byte string; pure ASCII slices skip UTF-8 re-encoding.
+globalThis.__rt.bstr_from_utf16 = (buf, off, len) => {
+  if (len <= 0) return "";
+  const kind = _u16_validate_and_ascii(buf, off, len);
+  if (kind < 0) return null;
+  const s = _u16_to_str(buf, off, len);
+  return kind === 1 ? s : globalThis.__rt.bstr_in(s);
+};
+
+globalThis.__rt.hstr_to_u16_vec = (s, start, end, extra) => {
+  const hasExtra = extra !== 0 ? 1 : 0;
+  const total = (end - start) + hasExtra;
+  if (total <= 0) return { buf: _hstr_empty_u16, len: 0 };
+  const buf = new Uint16Array(total);
+  let dst = 0;
+  if (hasExtra) buf[dst++] = extra;
+  for (let i = start; i < end; i++) buf[dst++] = s.charCodeAt(i);
+  return { buf, len: total };
+};
+const _hstr_empty_u16 = new Uint16Array(0);
+
+globalThis.__rt.bstr_to_u16_vec = (s, start, end, extra) => {
+  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
+  const host = globalThis.__rt.bstr_out(sub);
+  return globalThis.__rt.hstr_to_u16_vec(host, 0, host.length, extra);
+};
+
+globalThis.__rt.hstr_extend_u16_vec = (v, s, start, end, extra) => {
+  const hasExtra = extra !== 0 ? 1 : 0;
+  const add = (end - start) + hasExtra;
+  if (add <= 0) return;
+  const need = v.len + add;
+  if (need > 0x3fffffff) globalThis.__rt.alloc_error(need, 2);
+  let buf = v.buf;
+  if (need > buf.length) {
+    let cap = buf.length === 0 ? 8 : buf.length * 2;
+    if (cap < need) cap = need;
+    const next = new Uint16Array(cap);
+    if (v.len > 0) next.set(buf.subarray(0, v.len));
+    v.buf = next;
+    buf = next;
+  }
+  let dst = v.len;
+  if (hasExtra) buf[dst++] = extra;
+  for (let i = start; i < end; i++) buf[dst++] = s.charCodeAt(i);
+  v.len = need;
+};
+
+globalThis.__rt.bstr_extend_u16_vec = (v, s, start, end, extra) => {
+  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
+  const host = globalThis.__rt.bstr_out(sub);
+  globalThis.__rt.hstr_extend_u16_vec(v, host, 0, host.length, extra);
+};
 
 // ---------------------------------------------------------------------------
 // Native String and Vec primitives
@@ -12879,6 +13147,8 @@ globalThis.__rt.dealloc = (p, size, align) => {
   }
   block.sv = undefined;
   block.svk = undefined;
+  block.sv2 = undefined;
+  block.svk2 = undefined;
   if (block.typed !== undefined) block.typed[_blk] = undefined;
   if (_has_minted_addrs) globalThis.__rt._addr_release(active);
   if (Array.isArray(active)) active.length = 0;
@@ -13024,6 +13294,8 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     block.bytes = new_size;
     block.sv = undefined;
     block.svk = undefined;
+    block.sv2 = undefined;
+    block.svk2 = undefined;
     if (_has_minted_addrs) globalThis.__rt._addr_release(active);
     active[globalThis.__rt._freed] = true;
     _has_freed_ta = true;
@@ -14839,6 +15111,356 @@ globalThis.__rt.u16_key = (buf, off, len) => {
   return out;
 };
 
+// Tier-1 Flat TypedArray Open-Addressed Hash Tables (7-bit Swiss ctrl tags, 75% max load,
+// per-table randomized mix32 hash). `kKind`: 0=Uint32Array, 1=Int32Array, 2=Float64Array (48-bit).
+// `vKind`: -1=none (Set/ZST), 0..7=TypedArray (u8,i8,u16,i16,u32,i32,f32,f64), 8=JS Array.
+globalThis.__rt._t1_alloc = (kKind, vKind, cap) => {
+  if (cap === 0) {
+    const k = kKind === 0 ? _t1_eu32 : kKind === 1 ? _t1_ei32 : _t1_ef64;
+    const v = vKind < 0 ? null : vKind === 8 ? _t1_earr : globalThis.__rt._nv_et(vKind);
+    return { c: _t1_ec, k, v };
+  }
+  const c = new Uint8Array(cap);
+  const k = kKind === 0 ? new Uint32Array(cap) : kKind === 1 ? new Int32Array(cap) : new Float64Array(cap);
+  let v = null;
+  if (vKind >= 0) {
+    if (vKind === 8) v = new Array(cap);
+    else {
+      switch (vKind) {
+        case 0: v = new Uint8Array(cap); break;
+        case 1: v = new Int8Array(cap); break;
+        case 2: v = new Uint16Array(cap); break;
+        case 3: v = new Int16Array(cap); break;
+        case 4: v = new Uint32Array(cap); break;
+        case 5: v = new Int32Array(cap); break;
+        case 6: v = new Float32Array(cap); break;
+        default: v = new Float64Array(cap); break;
+      }
+    }
+  }
+  return { c, k, v };
+};
+const _t1_ec = new Uint8Array(0);
+const _t1_eu32 = new Uint32Array(0);
+const _t1_ei32 = new Int32Array(0);
+const _t1_ef64 = new Float64Array(0);
+const _t1_earr = [];
+let _t1_seed = ((Math.random() * 0x100000000) >>> 0) || 0x9e3779b9;
+
+globalThis.__rt._t1_grow = (m, kKind, vKind, minCap) => {
+  if (minCap > 0x3fffffff) globalThis.__rt._cap_overflow();
+  let newCap = 8;
+  while (newCap < minCap) newCap <<= 1;
+  const oldC = m.c;
+  const oldK = m.k;
+  const oldV = m.v;
+  const oldCap = oldC.length;
+  const next = globalThis.__rt._t1_alloc(kKind, vKind, newCap);
+  const c = next.c;
+  const k = next.k;
+  const v = next.v;
+  const mask = newCap - 1;
+  const s = m.s;
+  if (kKind === 2) {
+    for (let i = 0; i < oldCap; i++) {
+      if (oldC[i] < 128) continue;
+      const key = oldK[i];
+      const lo = key >>> 0;
+      const hi = ((key - lo) * 2.3283064365386963e-10) | 0;
+      let h = (lo ^ Math.imul((hi ^ s) | 0, 0x9e3779b1)) | 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      let dst = h & mask;
+      while (c[dst] !== 0) dst = (dst + 1) & mask;
+      c[dst] = 0x80 | (h >>> 25);
+      k[dst] = key;
+      if (v !== null) v[dst] = oldV[i];
+    }
+  } else {
+    for (let i = 0; i < oldCap; i++) {
+      if (oldC[i] < 128) continue;
+      const key = oldK[i];
+      let h = (key ^ s) | 0;
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      let dst = h & mask;
+      while (c[dst] !== 0) dst = (dst + 1) & mask;
+      c[dst] = 0x80 | (h >>> 25);
+      k[dst] = key;
+      if (v !== null) v[dst] = oldV[i];
+    }
+  }
+  m.c = c;
+  m.k = k;
+  m.v = v;
+  m.m = mask;
+  m.tomb = 0;
+};
+
+globalThis.__rt.t1_new = (kKind, vKind, cap) => {
+  if (cap > 0x2fffffff) globalThis.__rt._cap_overflow();
+  _t1_seed = (Math.imul(_t1_seed, 1664525) + 1013904223) | 0;
+  const s = _t1_seed;
+  if (cap === 0) {
+    const a = globalThis.__rt._t1_alloc(kKind, vKind, 0);
+    return { c: a.c, k: a.k, v: a.v, m: -1, size: 0, tomb: 0, s };
+  }
+  const need = Math.ceil((cap * 4) / 3) + 1;
+  let n = 8;
+  while (n < need) n <<= 1;
+  const a = globalThis.__rt._t1_alloc(kKind, vKind, n);
+  return { c: a.c, k: a.k, v: a.v, m: n - 1, size: 0, tomb: 0, s };
+};
+
+globalThis.__rt.t1_find_u32 = (m, key) => {
+  const mask = m.m;
+  if (mask < 0 || m.size === 0) return -1;
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) return -1;
+    if (b === tag && k[idx] === key) return idx;
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_find_i32 = (m, key) => {
+  const mask = m.m;
+  if (mask < 0 || m.size === 0) return -1;
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) return -1;
+    if (b === tag && k[idx] === key) return idx;
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_find_f64 = (m, key) => {
+  const mask = m.m;
+  if (mask < 0 || m.size === 0) return -1;
+  const lo = key >>> 0;
+  const hi = ((key - lo) * 2.3283064365386963e-10) | 0;
+  let h = (lo ^ Math.imul((hi ^ m.s) | 0, 0x9e3779b1)) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) return -1;
+    if (b === tag && k[idx] === key) return idx;
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_put_u32 = (m, key, vKind) => {
+  let mask = m.m;
+  if ((m.size + m.tomb) * 4 >= (mask + 1) * 3) {
+    const cap = mask + 1;
+    const target = cap === 0 ? 8 : m.size * 2 < cap ? cap : cap * 2;
+    globalThis.__rt._t1_grow(m, 0, vKind, target);
+    mask = m.m;
+  }
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  let firstTomb = -1;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) {
+      const dst = firstTomb >= 0 ? firstTomb : idx;
+      if (firstTomb >= 0) m.tomb--;
+      c[dst] = tag;
+      k[dst] = key;
+      m.size++;
+      return ~dst;
+    }
+    if (b === 1) {
+      if (firstTomb < 0) firstTomb = idx;
+    } else if (b === tag && k[idx] === key) {
+      return idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_put_i32 = (m, key, vKind) => {
+  let mask = m.m;
+  if ((m.size + m.tomb) * 4 >= (mask + 1) * 3) {
+    const cap = mask + 1;
+    const target = cap === 0 ? 8 : m.size * 2 < cap ? cap : cap * 2;
+    globalThis.__rt._t1_grow(m, 1, vKind, target);
+    mask = m.m;
+  }
+  let h = (key ^ m.s) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  let firstTomb = -1;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) {
+      const dst = firstTomb >= 0 ? firstTomb : idx;
+      if (firstTomb >= 0) m.tomb--;
+      c[dst] = tag;
+      k[dst] = key;
+      m.size++;
+      return ~dst;
+    }
+    if (b === 1) {
+      if (firstTomb < 0) firstTomb = idx;
+    } else if (b === tag && k[idx] === key) {
+      return idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_put_f64 = (m, key, vKind) => {
+  let mask = m.m;
+  if ((m.size + m.tomb) * 4 >= (mask + 1) * 3) {
+    const cap = mask + 1;
+    const target = cap === 0 ? 8 : m.size * 2 < cap ? cap : cap * 2;
+    globalThis.__rt._t1_grow(m, 2, vKind, target);
+    mask = m.m;
+  }
+  const lo = key >>> 0;
+  const hi = ((key - lo) * 2.3283064365386963e-10) | 0;
+  let h = (lo ^ Math.imul((hi ^ m.s) | 0, 0x9e3779b1)) | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  h = (h ^ (h >>> 16)) >>> 0;
+  const tag = 0x80 | (h >>> 25);
+  const c = m.c;
+  const k = m.k;
+  let idx = h & mask;
+  let firstTomb = -1;
+  while (true) {
+    const b = c[idx];
+    if (b === 0) {
+      const dst = firstTomb >= 0 ? firstTomb : idx;
+      if (firstTomb >= 0) m.tomb--;
+      c[dst] = tag;
+      k[dst] = key;
+      m.size++;
+      return ~dst;
+    }
+    if (b === 1) {
+      if (firstTomb < 0) firstTomb = idx;
+    } else if (b === tag && k[idx] === key) {
+      return idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+};
+
+globalThis.__rt.t1_del_u32 = (m, key) => {
+  const idx = globalThis.__rt.t1_find_u32(m, key);
+  if (idx < 0) return -1;
+  m.c[idx] = 1;
+  m.size--;
+  m.tomb++;
+  return idx;
+};
+
+globalThis.__rt.t1_del_i32 = (m, key) => {
+  const idx = globalThis.__rt.t1_find_i32(m, key);
+  if (idx < 0) return -1;
+  m.c[idx] = 1;
+  m.size--;
+  m.tomb++;
+  return idx;
+};
+
+globalThis.__rt.t1_del_f64 = (m, key) => {
+  const idx = globalThis.__rt.t1_find_f64(m, key);
+  if (idx < 0) return -1;
+  m.c[idx] = 1;
+  m.size--;
+  m.tomb++;
+  return idx;
+};
+
+globalThis.__rt.t1_clear = (m, isJsArr) => {
+  if (m.size === 0 && m.tomb === 0) return;
+  m.c.fill(0);
+  if (isJsArr && m.v !== null) m.v.fill(undefined);
+  m.size = 0;
+  m.tomb = 0;
+};
+
+globalThis.__rt.t1_reserve = (m, kKind, vKind, add) => {
+  if (m.size + add > 0x2fffffff) globalThis.__rt._cap_overflow();
+  const cap = m.m + 1;
+  const need = Math.ceil(((m.size + add) * 4) / 3) + 1;
+  if (need > cap || (m.size + m.tomb + add) * 4 >= cap * 3) {
+    globalThis.__rt._t1_grow(m, kKind, vKind, need > cap ? need : cap);
+  }
+};
+
+globalThis.__rt.t1_clone = (m, kKind, vKind, valCloneFn) => {
+  if (m.m < 0) return globalThis.__rt.t1_new(kKind, vKind, 0);
+  const c = m.c.slice();
+  const k = m.k.slice();
+  let v = null;
+  if (m.v !== null) {
+    if (vKind === 8) {
+      const ov = m.v;
+      const len = ov.length;
+      v = new Array(len);
+      if (valCloneFn) {
+        for (let i = 0; i < len; i++) {
+          if (c[i] >= 128) v[i] = valCloneFn(ov[i]);
+        }
+      } else {
+        for (let i = 0; i < len; i++) {
+          if (c[i] >= 128) v[i] = ov[i];
+        }
+      }
+    } else {
+      v = m.v.slice();
+    }
+  }
+  return { c, k, v, m: m.m, size: m.size, tomb: m.tomb, s: m.s };
+};
+
+globalThis.__rt.t1_next_slot = (m, i) => {
+  const c = m.c;
+  const n = c.length;
+  while (i < n && c[i] < 128) i++;
+  return i < n ? i : -1;
+};
+
+
 
 // Std-support helpers. Append below, do not reorder.
 globalThis.__rt._unwind_panic = true;
@@ -15681,8 +16303,13 @@ globalThis.__rt._w2_enable = (() => {
         );
       }
     }
-    const nextAb = new ArrayBuffer(next);
-    new Uint8Array(nextAb).set(u8);
+    let nextAb;
+    if (typeof ab.transfer === "function") {
+      nextAb = ab.transfer(next);
+    } else {
+      nextAb = new ArrayBuffer(next);
+      new Uint8Array(nextAb).set(u8);
+    }
     bindBuffer(nextAb);
   };
 

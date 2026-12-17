@@ -95,6 +95,9 @@ impl BoundaryCx<'_> {
             crate::lower::StrWireRepr::Bytes => {
                 HostStrExpr::from_host(expr).encode_to_bytes().into_expr()
             }
+            crate::lower::StrWireRepr::HostUtf16 => HostStrExpr::from_host(expr)
+                .sanitize_for_host_utf16()
+                .into_expr(),
         }
     }
 
@@ -107,6 +110,7 @@ impl BoundaryCx<'_> {
             crate::lower::StrWireRepr::Bytes => {
                 ByteStrExpr::from_bytes(expr).decode_to_host().into_expr()
             }
+            crate::lower::StrWireRepr::HostUtf16 => expr,
         }
     }
 }

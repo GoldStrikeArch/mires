@@ -98,6 +98,7 @@ pub(crate) struct ThinLtoRunResult {
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: HeapPlan,
     pub(crate) needs_box_sym_non_enum: bool,
+    pub(crate) host_str_mode: crate::link::compile::LaneHostStrMode,
 }
 
 /// Read-only lowering parameters shared across `build_funcs` and Phase C in [`ThinLtoLowerer`].
@@ -566,6 +567,7 @@ pub(crate) fn run_thin_lto_with_cgu(
         drop(miss_reachable);
         let byte_views = plan.byte_views;
         let heap = std::mem::take(&mut plan.heap);
+        let host_str_mode = std::mem::take(&mut plan.host_str_mode);
         drop(plan);
         ThinLtoRunResult {
             outcomes: spliced.outcomes,
@@ -581,6 +583,7 @@ pub(crate) fn run_thin_lto_with_cgu(
             byte_views,
             heap,
             needs_box_sym_non_enum: spliced.any_needs_box_sym_non_enum,
+            host_str_mode,
         }
     })
 }
@@ -1123,7 +1126,8 @@ fn run_thin_lto_misses(
         0
     };
 
-    // Whole-program B1 #2: `FatStrRegion` + post-O `fmt_kernel` + fast-str/nstr bridge bodies.
+    // Whole-program B1 #2: `FatStrRegion` + post-O `fmt_kernel` + fast-str/nstr bridge bodies,
+    // or `HostUtf16` string region when `fat_str` is off.
     let (fat_region, fat_str_opt) = if run_whole_program_b1 && plan.may_run_fat_region {
         run_whole_program_fat_region(
             table,
@@ -1141,6 +1145,26 @@ fn run_thin_lto_misses(
             opts,
             spliced,
             stats,
+        )
+    } else if run_whole_program_b1 && !plan.fat_str && plan.may_run_host_str_region {
+        (
+            run_whole_program_host_str_region(
+                table,
+                &mut defined,
+                &mut live,
+                &mut miss_offered,
+                &mut extra_miss_offered,
+                &mut item_index,
+                &vtable_index,
+                &part_pre_abi,
+                &extra_pre_abi,
+                &mut repr,
+                &mut eff_heap,
+                plan,
+                opts,
+                spliced,
+            ),
+            FatStrOptCtx::default(),
         )
     } else {
         (InstalledFatRegion::default(), FatStrOptCtx::default())
@@ -1501,9 +1525,10 @@ fn run_thin_lto_misses(
         }
     }
 
-    if fat_region.is_enabled() {
+    if fat_region.is_fat_partition() {
         eff_heap.heap.fat_str = false;
     }
+    plan.host_str_mode = fat_region.host_str_mode();
     plan.byte_views = eff_heap.byte_views;
     plan.heap = eff_heap.heap;
 
@@ -1896,6 +1921,67 @@ fn run_whole_program_fat_region(
     }
 
     (fat_region, fat_str_opt)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "installs bounded whole-program HostUtf16 string region and $h2b boundary adapters"
+)]
+fn run_whole_program_host_str_region(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    miss_offered: &mut Vec<JsName>,
+    extra_miss_offered: &mut Vec<JsName>,
+    item_index: &mut ItemIndex,
+    vtable_index: &VtableIndex,
+    part_pre_abi: &[PartitionPreAbi],
+    extra_pre_abi: &PreAbiFuncMap,
+    repr: &mut ReprOutcome,
+    eff_heap: &mut EffectiveHeapState,
+    plan: &ThinLtoPlan,
+    opts: &Opts,
+    spliced: &mut HitSpliceState,
+) -> InstalledFatRegion {
+    let host_plan = crate::profile::time("thin_lto.b1_host_str_region_plan", || {
+        let all_refs = collect_all_pre_abi_refs(part_pre_abi, extra_pre_abi);
+        crate::analysis::host_str_region::compute_host_str_region(
+            table,
+            &all_refs,
+            &repr.bodies,
+            item_index,
+            vtable_index,
+            &opts.roots,
+            eff_heap.heap.native_string_enabled,
+            eff_heap.heap.string_capacity_observed,
+        )
+    });
+    let mut fat_env = FatRegionEnv {
+        table,
+        defined,
+        live,
+        names: miss_offered,
+        items: item_index,
+        vtables: vtable_index,
+        byte_views: eff_heap.byte_views,
+        heap: &mut eff_heap.heap,
+        fat_str: plan.fat_str,
+        opts,
+    };
+    let installed = crate::profile::time("thin_lto.b1_install_host_str_region", || {
+        crate::link::compile::fat_region::install_host_region_and_bodies(
+            &mut fat_env,
+            &mut repr.bodies,
+            &host_plan,
+        )
+    });
+    if installed.has_added_items() {
+        spliced.added_items = true;
+        extra_miss_offered.extend(installed.added_items().cloned());
+        extra_miss_offered.sort();
+        extra_miss_offered.dedup();
+    }
+    installed
 }
 
 fn run_whole_program_tail_call_opt(
@@ -4107,11 +4193,11 @@ fn compute_whole_program_post_abi_windowed(
         .collect();
     let retargets_for = |caller: &JsName| -> Cow<'_, crate::lower::CallRetargets> {
         let abi_plan = item_to_group.get(caller).map(|&g| &miss_groups[g].abi_plan);
-        let is_fat = fat_region.is_fat(caller, fat_str, abi_plan);
+        let str_repr = fat_region.str_repr_for(caller, fat_str, abi_plan);
         let plan_retargets = abi_plan.map_or(crate::lower::EMPTY_CALL_RETARGETS, |abi| {
             abi.call_retargets(caller)
         });
-        match fat_region.merged_retargets(is_fat, plan_retargets) {
+        match fat_region.merged_retargets_for(str_repr, plan_retargets) {
             Some(merged) => Cow::Owned(merged),
             None => Cow::Borrowed(plan_retargets),
         }

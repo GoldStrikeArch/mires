@@ -43,7 +43,6 @@ use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
 use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::Mutability;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
@@ -84,7 +83,10 @@ static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let crate_sym = tcx.crate_name(def_id.krate);
     let crate_name = crate_sym.as_str();
-    if !matches!(crate_name, "core" | "alloc" | "mires_std" | "std") {
+    if !matches!(
+        crate_name,
+        "core" | "alloc" | "mires_std" | "std" | "mires" | "mires_js"
+    ) {
         return false;
     }
     if tcx.def_kind(def_id) != DefKind::AssocFn {
@@ -102,9 +104,12 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
     }
     let self_ty = tcx.type_of(parent).skip_binder();
     let owner_ty = match self_ty.kind() {
-        ty::Ref(_, inner, Mutability::Not) => inner,
+        ty::Ref(_, inner, _) => inner,
         _ => self_ty,
     };
+    if matches!(owner_ty.kind(), ty::Str) {
+        return crate_name == "core" && method == "encode_utf16";
+    }
     let ty::Adt(adt_def, _) = owner_ty.kind() else {
         return false;
     };
@@ -127,9 +132,20 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                     | "clear"
                     | "contains_key"
                     | "get"
+                    | "get_key_value"
                     | "get_mut"
                     | "insert"
                     | "remove"
+                    | "remove_entry"
+                    | "entry"
+                    | "iter"
+                    | "iter_mut"
+                    | "keys"
+                    | "values"
+                    | "values_mut"
+                    | "into_iter"
+                    | "into_keys"
+                    | "into_values"
                     | "reserve"
                     | "shrink_to_fit"
                     | "shrink_to"
@@ -149,6 +165,8 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                     | "contains"
                     | "insert"
                     | "remove"
+                    | "iter"
+                    | "into_iter"
                     | "reserve"
                     | "shrink_to_fit"
                     | "shrink_to"
@@ -184,11 +202,43 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
             ),
             jir::classify::KnownType::RefCellRef => method == "deref",
             jir::classify::KnownType::RefCellRefMut => matches!(method, "deref" | "deref_mut"),
+            jir::classify::KnownType::Mutex => matches!(
+                method,
+                "new"
+                    | "lock"
+                    | "try_lock"
+                    | "into_inner"
+                    | "get_mut"
+                    | "is_poisoned"
+                    | "clear_poison"
+            ),
+            jir::classify::KnownType::MutexGuard => {
+                matches!(method, "deref" | "deref_mut" | "drop")
+            }
+            jir::classify::KnownType::RwLock => matches!(
+                method,
+                "new"
+                    | "read"
+                    | "try_read"
+                    | "write"
+                    | "try_write"
+                    | "into_inner"
+                    | "get_mut"
+                    | "is_poisoned"
+                    | "clear_poison"
+            ),
+            jir::classify::KnownType::RwLockReadGuard => matches!(method, "deref" | "drop"),
+            jir::classify::KnownType::RwLockWriteGuard => {
+                matches!(method, "deref" | "deref_mut" | "drop")
+            }
             _ => false,
         };
     }
 
     if crate_name == "alloc" {
+        if tcx.lang_items().string() == Some(adt_did) && method == "from_utf16" {
+            return true;
+        }
         let item_sym = tcx.item_name(adt_did);
         if matches!(item_sym.as_str(), "Iter" | "Keys" | "Values" | "IntoIter")
             && tcx
@@ -202,6 +252,78 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                 method,
                 "default" | "next" | "size_hint" | "next_back" | "len" | "clone"
             );
+        }
+    }
+
+    if crate_name == "core"
+        && tcx.item_name(adt_did).as_str() == "EncodeUtf16"
+        && tcx
+            .opt_parent(adt_did)
+            .filter(|&m| tcx.opt_item_name(m).is_some_and(|s| s.as_str() == "iter"))
+            .and_then(|m| tcx.opt_parent(m))
+            .and_then(|gp| tcx.opt_item_name(gp))
+            .is_some_and(|s| s.as_str() == "str")
+    {
+        return matches!(method, "next" | "size_hint" | "count");
+    }
+
+    if matches!(crate_name, "mires_std" | "std") {
+        let item_sym = tcx.item_name(adt_did);
+        let parent_mod = tcx
+            .opt_parent(adt_did)
+            .and_then(|m| tcx.opt_item_name(m))
+            .map(|s| s.as_str().to_owned());
+        if parent_mod.as_deref() == Some("hash_map") {
+            return match item_sym.as_str() {
+                "OccupiedEntry" => matches!(
+                    method,
+                    "key" | "get" | "get_mut" | "into_mut" | "insert" | "remove" | "remove_entry"
+                ),
+                "VacantEntry" => matches!(method, "key" | "into_key" | "insert" | "insert_entry"),
+                "Iter" | "IterMut" | "Keys" | "Values" | "ValuesMut" | "IntoIter" | "IntoKeys"
+                | "IntoValues" => {
+                    matches!(method, "next" | "size_hint" | "len" | "clone" | "default")
+                }
+                _ => false,
+            };
+        }
+        if parent_mod.as_deref() == Some("hash_set") {
+            return match item_sym.as_str() {
+                "Iter" | "IntoIter" => {
+                    matches!(method, "next" | "size_hint" | "len" | "clone" | "default")
+                }
+                _ => false,
+            };
+        }
+    }
+
+    if matches!(crate_name, "mires" | "mires_js") {
+        let item_sym = tcx.item_name(adt_did);
+        let parent_mod = tcx
+            .opt_parent(adt_did)
+            .and_then(|m| tcx.opt_item_name(m))
+            .map(|s| s.as_str().to_owned());
+        if parent_mod.as_deref() == Some("map") {
+            return match item_sym.as_str() {
+                "HashMap" => matches!(
+                    method,
+                    "new"
+                        | "default"
+                        | "len"
+                        | "is_empty"
+                        | "clear"
+                        | "insert"
+                        | "get"
+                        | "get_mut"
+                        | "remove"
+                        | "contains_key"
+                        | "iter"
+                        | "into_iter"
+                        | "drop"
+                ),
+                "Iter" => matches!(method, "next" | "size_hint"),
+                _ => false,
+            };
         }
     }
 

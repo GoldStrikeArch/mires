@@ -12,7 +12,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 
 | Contract Domain | Canonical Source | Key Types / Constants / Checks |
 | --- | --- | --- |
-| Wire & object schemas | `mires-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 38`, `JIR_SCHEMA = 35`, `MANIFEST_VERSION = 15`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
+| Wire & object schemas | `mires-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 38`, `JIR_SCHEMA = 36`, `MANIFEST_VERSION = 15`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `Zombie` |
 | SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
 | Linker phase pipeline & proofs | `mires-link/src/link/compile/driver.rs`, `mires-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `mires-link/src/lower/bstr/mod.rs`, `mires-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops/mod.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |

@@ -299,7 +299,10 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
     if (blk.svk === kind) {
       return { $b: blk.sv, $o: p.$o / size };
     }
-    if (blk.svk === undefined) {
+    if (blk.svk2 === kind) {
+      return { $b: blk.sv2, $o: p.$o / size };
+    }
+    if (blk.svk === undefined || blk.svk2 === undefined) {
       let view;
       if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
         const absOff = p.$b.byteOffset;
@@ -314,8 +317,13 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
       }
       if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
       globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase: 0 });
-      blk.svk = kind;
-      blk.sv = view;
+      if (blk.svk === undefined) {
+        blk.svk = kind;
+        blk.sv = view;
+      } else {
+        blk.svk2 = kind;
+        blk.sv2 = view;
+      }
       return { $b: view, $o: p.$o / size };
     }
   }
@@ -2939,23 +2947,23 @@ function _unscale_slow(p, size, mk, cl, tfp) {
 // minimal shim. Fresh heap blocks retain allocation retyping; initialized byte storage gets
 // an aliasing view, including when its capacity is not a multiple of the word size.
 globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
-  if (globalThis.__rt._bv !== null) return _unscale_scalar_slow(p, size, mk, kind, tfp);
   if (
     globalThis.__rt._blocks !== null &&
     p !== null && typeof p === "object" &&
-    p.$s === undefined && p.$fp === undefined &&
+    p.$s === undefined && p.$fp === undefined && p.$bo === undefined &&
     typeof p.$o === "number" && p.$o >= 0 &&
     p.$b !== null && typeof p.$b === "object"
   ) {
     const block = globalThis.__rt._heap_block(p.$b);
-    if (block !== undefined) {
+    if (block !== undefined && block.typed === undefined && block.hdr === undefined) {
       if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
         return _unscale_scalar_slow(p, size, mk, kind, tfp);
       }
-      if (block.es === 1 && !block.fresh && block.svk === kind && p.$o % size === 0) {
-        return { $b: block.sv, $o: p.$o / size };
+      if (block.es === 1 && !block.fresh && p.$o % size === 0) {
+        if (block.svk === kind) return { $b: block.sv, $o: p.$o / size };
+        if (block.svk2 === kind) return { $b: block.sv2, $o: p.$o / size };
       }
-      if (block.es === size && !block.fresh && block.typed === undefined && p.$o === 0) {
+      if (block.es === size && !block.fresh && p.$o === 0 && (globalThis.__rt._bv === null || block.sk === kind)) {
         return p;
       }
     }
@@ -3002,8 +3010,9 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         if (regSlot !== undefined) return regSlot;
       }
       if (block !== undefined && block.es === 1 && !block.fresh) {
-        if (block.svk === kind && typeof p.$o === "number" && p.$o >= 0 && p.$o % size === 0) {
-          return { $b: block.sv, $o: p.$o / size };
+        if (typeof p.$o === "number" && p.$o >= 0 && p.$o % size === 0) {
+          if (block.svk === kind) return { $b: block.sv, $o: p.$o / size };
+          if (block.svk2 === kind) return { $b: block.sv2, $o: p.$o / size };
         }
         return globalThis.__rt._scalar_view(p, size, kind);
       }

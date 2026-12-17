@@ -34,18 +34,63 @@ use mires_jir_ssa::repr::{
 use mires_jsast::{jsast, ptr};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CastKind, ConstTree, DropGlue, StandardOperation, VtableMethod,
+    Body, BodySemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
+    VtableMethod,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId,
-    TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, EnumRepr, FieldKey, IntRepr, NominalAbi, PinnedBoundary,
+    RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
+use mires_object::object::ItemKind;
 
 use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::link::compile::ReprDecision;
 use crate::plan::native_types::{NativeBody, ReprCx, ReprOutcome};
+
+/// Exact JS encoding of `Result::Ok(val)` (variant 0) for a `Mutex`/`RwLock` method whose return
+/// type is `LockResult<T>` or `TryLockResult<T>`, matching `plan::enum_repr`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockOkRepr {
+    /// Unboxed `Ok(val)` (`ErrBox`, `NullNiche`, or `SentinelNiche` with `some_variant == 0`).
+    Bare,
+    /// `NullNiche` where variant 0 (`Ok(())`) is `none_variant` (`null`).
+    NullNone,
+    /// Fieldless integer discriminant `0` (`IntTag { fieldless: true }` or `Number` with discr 0).
+    IntTagZero,
+    /// Tagged object with integer discriminant `0` and ZST payload (`{ TAG: 0 }`).
+    IntTagEmptyObj,
+    /// Tagged object with integer discriminant `0` and payload at `"_0"` (`true`) or `"0"` (`false`).
+    IntTagField0 { key_is_underscore: bool },
+    /// Fieldless string discriminant `"Ok"` (`Tag { fieldless: true }`).
+    TagOkStr,
+    /// Tagged object with string discriminant `"Ok"` and ZST payload (`{ TAG: "Ok" }`).
+    TagOkEmptyObj,
+    /// Tagged object with string discriminant `"Ok"` and payload at `"_0"` (`true`) or `"0"` (`false`).
+    TagOkField0 { key_is_underscore: bool },
+}
+
+impl LockOkRepr {
+    pub(crate) fn wrap_ok(self, val: jsast::Expr) -> jsast::Expr {
+        match self {
+            Self::Bare => val,
+            Self::NullNone => jsast::null(),
+            Self::IntTagZero => jsast::num(0),
+            Self::IntTagEmptyObj => jsast::object_of(vec![("TAG", jsast::num(0))]),
+            Self::IntTagField0 { key_is_underscore } => jsast::object_of(vec![
+                ("TAG", jsast::num(0)),
+                (if key_is_underscore { "_0" } else { "0" }, val),
+            ]),
+            Self::TagOkStr => jsast::string("Ok"),
+            Self::TagOkEmptyObj => jsast::object_of(vec![("TAG", jsast::string("Ok"))]),
+            Self::TagOkField0 { key_is_underscore } => jsast::object_of(vec![
+                ("TAG", jsast::string("Ok")),
+                (if key_is_underscore { "_0" } else { "0" }, val),
+            ]),
+        }
+    }
+}
 
 /// Direct call-site inline lowering metadata for a committed `rcfree` or `cell_form` item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +102,12 @@ pub struct RcCellInlineOp {
     /// `enum_repr` (so `&Rc<T>` is a `{ $b, $o }` slot holding the target directly, with zero
     /// `{ ptr }` wrapper object).
     pub rc_direct: bool,
+    /// True when the dereferenced guard type (`RwLockReadGuard`, or `MutexGuard`/`RwLockWriteGuard`
+    /// under `panic=abort`) is direct (`!types.is_indirect(guard_ty)`), so `&guard`/`&mut guard`
+    /// arrives as a `{ $b, $o }` slot holding the cell `{ value }`.
+    pub guard_direct: bool,
+    /// `Result::Ok` wrapper encoding for `Mutex`/`RwLock` operations returning `LockResult`/`TryLockResult`.
+    pub lock_ok_repr: Option<LockOkRepr>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,36 +131,41 @@ impl RcOpKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CellKind {
+    RefCell,
+    Mutex,
+    RwLock,
+}
+
+impl CellKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::RefCell => "RefCell",
+            Self::Mutex => "Mutex",
+            Self::RwLock => "RwLock",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CellOpKind {
     New,
     Borrow,
     BorrowMut,
+    TryBorrow,
+    TryBorrowMut,
     IntoInner,
     GetMut,
     Replace,
+    IsPoisoned,
+    ClearPoison,
     RefDeref,
     RefMutDeref,
     RefMutDerefMut,
     DropGlue,
     GuardDropGlue,
-}
-
-impl CellOpKind {
-    fn as_std_op(self) -> Option<StandardOperation> {
-        match self {
-            Self::New => Some(StandardOperation::RefCellNew),
-            Self::Borrow => Some(StandardOperation::RefCellBorrow),
-            Self::BorrowMut => Some(StandardOperation::RefCellBorrowMut),
-            Self::IntoInner => Some(StandardOperation::RefCellIntoInner),
-            Self::GetMut => Some(StandardOperation::RefCellGetMut),
-            Self::Replace => Some(StandardOperation::RefCellReplace),
-            Self::RefDeref => Some(StandardOperation::RefCellRefDeref),
-            Self::RefMutDeref => Some(StandardOperation::RefCellRefMutDeref),
-            Self::RefMutDerefMut => Some(StandardOperation::RefCellRefMutDerefMut),
-            Self::DropGlue | Self::GuardDropGlue => None,
-        }
-    }
+    GuardResultDropGlue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,6 +178,9 @@ struct SupportedRcItem {
 struct SupportedCellItem {
     cell_ty: TypeId,
     op: CellOpKind,
+    std_op: Option<StandardOperation>,
+    guard_direct: bool,
+    lock_ok_repr: Option<LockOkRepr>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,6 +208,8 @@ struct RcCandidate {
 
 #[derive(Clone, Debug)]
 struct CellCandidate {
+    kind: CellKind,
+    can_poison: bool,
     payload_ty: TypeId,
     payload_indirect: bool,
     payload_zst: bool,
@@ -174,7 +235,7 @@ fn deref_peeled(table: &TypeTable, ty: TypeId) -> TypeId {
 }
 
 /// Unwraps a direct `Reference` or `RawPointer` layer WITHOUT peeling nominal ADTs such as
-/// newtype-erased `Rc<T>` / `Arc<T>` into their inner `NonNull<RcInner<T>>` raw pointer.
+/// newtype-erased `Rc<T>` / `Arc<T>` or `RwLockReadGuard<'_, T>` into their inner field.
 fn deref_unpeeled(table: &TypeTable, ty: TypeId) -> TypeId {
     match table.get(ty).map(|d| &d.kind) {
         Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
@@ -224,19 +285,195 @@ fn valid_rc_ty(table: &TypeTable, ty: TypeId) -> Option<(bool, bool, TypeId, boo
     Some((is_arc, rc_direct, payload_ty, indirect, zst))
 }
 
-fn valid_refcell_ty(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool, bool, bool)> {
+fn valid_cell_ty(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<(CellKind, bool, TypeId, bool, bool, bool)> {
     let desc = table.get(ty)?;
-    if desc.candidate() != RepresentationCandidate::RefCell
-        || desc.abi() != NominalAbi::Rust
+    let kind = match desc.candidate() {
+        RepresentationCandidate::RefCell => CellKind::RefCell,
+        RepresentationCandidate::Mutex => CellKind::Mutex,
+        RepresentationCandidate::RwLock => CellKind::RwLock,
+        _ => return None,
+    };
+    if desc.abi() != NominalAbi::Rust
         || desc.boundary() != PinnedBoundary::None
         || !desc.layout.is_sized()
         || desc.layout.is_zst()
+        || !table.is_indirect(ty)
     {
         return None;
     }
+    let can_poison = match kind {
+        CellKind::RefCell => false,
+        CellKind::Mutex | CellKind::RwLock => match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } if !fields.is_empty() => fields.iter().any(|f| match f.key {
+                FieldKey::Name(id) => interns.str(id) == Some("poisoned"),
+                _ => false,
+            }),
+            _ => true,
+        },
+    };
     let payload_ty = adt_first_arg(table, ty)?;
     let (indirect, zst, needs_drop) = payload_facts(table, payload_ty)?;
-    Some((payload_ty, indirect, zst, needs_drop))
+    Some((kind, can_poison, payload_ty, indirect, zst, needs_drop))
+}
+
+fn guard_cell_kind(candidate: RepresentationCandidate) -> Option<CellKind> {
+    match candidate {
+        RepresentationCandidate::RefCellRef | RepresentationCandidate::RefCellRefMut => {
+            Some(CellKind::RefCell)
+        }
+        RepresentationCandidate::MutexGuard => Some(CellKind::Mutex),
+        RepresentationCandidate::RwLockReadGuard | RepresentationCandidate::RwLockWriteGuard => {
+            Some(CellKind::RwLock)
+        }
+        _ => None,
+    }
+}
+
+fn classify_lock_ok_repr(
+    types: &TypeTable,
+    interns: &Interns,
+    result_ty: TypeId,
+) -> Option<LockOkRepr> {
+    let peeled = types.peeled(result_ty);
+    let desc = types.get(peeled)?;
+    if desc.tag_key().is_some() {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind:
+            AdtKind::Enum {
+                variants,
+                result_ok_variant,
+                ..
+            },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if *result_ok_variant != Some(0) || variants.len() != 2 {
+        return None;
+    }
+    let [ok_field] = variants[0].fields.as_slice() else {
+        return None;
+    };
+    let repr = types.enum_repr(peeled)?;
+    let key_is_underscore = |key: FieldKey| match key {
+        FieldKey::Name(id) => match interns.str(id) {
+            Some("_0") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        },
+        FieldKey::Index(0) => Some(false),
+        _ => None,
+    };
+    match repr {
+        EnumRepr::ErrBox {
+            ok_variant: 0,
+            ok_field: 0,
+            ..
+        }
+        | EnumRepr::NullNiche {
+            some_variant: 0,
+            none_variant: 1,
+        }
+        | EnumRepr::SentinelNiche {
+            some_variant: 0,
+            none_variant: 1,
+            some_field: 0,
+        } => Some(LockOkRepr::Bare),
+        EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        } => Some(LockOkRepr::NullNone),
+        EnumRepr::IntTag { fieldless: true } => Some(LockOkRepr::IntTagZero),
+        EnumRepr::IntTag { fieldless: false } => {
+            if types.is_zst(ok_field.ty) || matches!(ok_field.key, FieldKey::Transparent) {
+                Some(LockOkRepr::IntTagEmptyObj)
+            } else {
+                Some(LockOkRepr::IntTagField0 {
+                    key_is_underscore: key_is_underscore(ok_field.key)?,
+                })
+            }
+        }
+        EnumRepr::Tag { fieldless: true } => {
+            (interns.str(variants[0].name) == Some("Ok")).then_some(LockOkRepr::TagOkStr)
+        }
+        EnumRepr::Tag { fieldless: false } => {
+            if interns.str(variants[0].name) != Some("Ok") {
+                return None;
+            }
+            if types.is_zst(ok_field.ty) || matches!(ok_field.key, FieldKey::Transparent) {
+                Some(LockOkRepr::TagOkEmptyObj)
+            } else {
+                Some(LockOkRepr::TagOkField0 {
+                    key_is_underscore: key_is_underscore(ok_field.key)?,
+                })
+            }
+        }
+        EnumRepr::Number { width, .. }
+            if width.int_repr() == IntRepr::Number
+                && types.logical_discriminant(peeled, 0) == Some(0) =>
+        {
+            Some(LockOkRepr::IntTagZero)
+        }
+        _ => None,
+    }
+}
+
+fn lock_result_guard_and_err_tys(
+    types: &TypeTable,
+    result_ty: TypeId,
+    expected_kind: CellKind,
+) -> Option<(TypeId, TypeId, Option<TypeId>)> {
+    let desc = types.get(result_ty)?;
+    let TypeKind::Adt {
+        kind:
+            AdtKind::Enum {
+                variants,
+                result_ok_variant,
+                ..
+            },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if *result_ok_variant != Some(0) || variants.len() != 2 {
+        return None;
+    }
+    let [ok_field] = variants[0].fields.as_slice() else {
+        return None;
+    };
+    let [err_field] = variants[1].fields.as_slice() else {
+        return None;
+    };
+    let guard_ty = ok_field.ty;
+    let guard_kind = types
+        .get(guard_ty)
+        .and_then(|d| guard_cell_kind(d.candidate()))?;
+    if guard_kind != expected_kind {
+        return None;
+    }
+    let err_ty = err_field.ty;
+    let inner_poison_err = match types.get(err_ty).map(|d| &d.kind) {
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants: ev, .. },
+            ..
+        }) => ev.first().and_then(|v| match v.fields.as_slice() {
+            [f] => Some(f.ty),
+            _ => None,
+        }),
+        _ => None,
+    };
+    Some((guard_ty, err_ty, inner_poison_err))
 }
 
 struct Discovery {
@@ -244,12 +481,28 @@ struct Discovery {
     cell_candidates: BTreeMap<TypeId, CellCandidate>,
     supported_rc_items: BTreeMap<JsName, SupportedRcItem>,
     supported_cell_items: BTreeMap<JsName, SupportedCellItem>,
+    /// Maps UNPEELED guard `TypeId` (`Ref`/`RefMut`/`MutexGuard`/`RwLockReadGuard`/
+    /// `RwLockWriteGuard`) to its owning cell `TypeId`.
     guard_to_cell: BTreeMap<TypeId, TypeId>,
+    /// Maps UNPEELED `LockResult<Guard>` / `TryLockResult<Guard>` `TypeId` to its owning cell.
+    guard_result_to_cell: BTreeMap<TypeId, TypeId>,
+    /// Maps UNPEELED `PoisonError<Guard>` / `TryLockError<Guard>` `TypeId` to its owning cell.
+    guard_err_to_cell: BTreeMap<TypeId, TypeId>,
+}
+
+struct PendingGuardItem {
+    name: JsName,
+    guard_ty: TypeId,
+    op: CellOpKind,
+    std_op: Option<StandardOperation>,
+    cell_kind: CellKind,
+    peeled_payload: TypeId,
+    guard_direct: bool,
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass discovery registers Rc/Arc and RefCell ops, payloads, and guard relations together"
+    reason = "single-pass discovery registers Rc/Arc and RefCell/Mutex/RwLock ops, payloads, and guard relations together"
 )]
 fn discover_candidates(
     table: &BTreeMap<JsName, LinkItem>,
@@ -262,12 +515,15 @@ fn discover_candidates(
     let mut cell_candidates: BTreeMap<TypeId, CellCandidate> = BTreeMap::new();
     let mut supported_rc_items: BTreeMap<JsName, SupportedRcItem> = BTreeMap::new();
     let mut supported_cell_items: BTreeMap<JsName, SupportedCellItem> = BTreeMap::new();
-    let mut payload_to_cell: BTreeMap<TypeId, Option<TypeId>> = BTreeMap::new();
+    let mut payload_to_cell: BTreeMap<(CellKind, TypeId), Option<TypeId>> = BTreeMap::new();
     let mut guard_to_cell: BTreeMap<TypeId, TypeId> = BTreeMap::new();
-    let mut pending_guards: Vec<(JsName, TypeId, CellOpKind, TypeId)> = Vec::new();
+    let mut guard_result_to_cell: BTreeMap<TypeId, TypeId> = BTreeMap::new();
+    let mut guard_err_to_cell: BTreeMap<TypeId, TypeId> = BTreeMap::new();
+    let mut pending_guards: Vec<PendingGuardItem> = Vec::new();
+    let mut pending_other_drop_glues: Vec<(JsName, TypeId)> = Vec::new();
 
-    // Pass 1: discover `Rc`/`Arc` items and direct `RefCell` items, plus defer `Ref`/`RefMut`
-    // items until every `RefCell<T>` -> payload mapping is collected.
+    // Pass 1: discover `Rc`/`Arc` items and direct `RefCell`/`Mutex`/`RwLock` items, plus defer
+    // guard deref and drop-glue items until every `(CellKind, payload)` mapping is collected.
     for name in live {
         if existing_bodies.contains_key(name) {
             continue;
@@ -331,7 +587,23 @@ fn discover_candidates(
                 | StandardOperation::RefCellBorrowMut
                 | StandardOperation::RefCellIntoInner
                 | StandardOperation::RefCellGetMut
-                | StandardOperation::RefCellReplace => {
+                | StandardOperation::RefCellReplace
+                | StandardOperation::MutexNew
+                | StandardOperation::MutexLock
+                | StandardOperation::MutexTryLock
+                | StandardOperation::MutexIntoInner
+                | StandardOperation::MutexGetMut
+                | StandardOperation::MutexIsPoisoned
+                | StandardOperation::MutexClearPoison
+                | StandardOperation::RwLockNew
+                | StandardOperation::RwLockRead
+                | StandardOperation::RwLockTryRead
+                | StandardOperation::RwLockWrite
+                | StandardOperation::RwLockTryWrite
+                | StandardOperation::RwLockIntoInner
+                | StandardOperation::RwLockGetMut
+                | StandardOperation::RwLockIsPoisoned
+                | StandardOperation::RwLockClearPoison => {
                     let expected_args = usize::from(if op == StandardOperation::RefCellReplace {
                         2u8
                     } else {
@@ -343,31 +615,122 @@ fn discover_candidates(
                     {
                         continue;
                     }
-                    let (cell_ty, kind) = match op {
-                        StandardOperation::RefCellNew => {
-                            (types.peeled(sig.result), CellOpKind::New)
+                    let (cell_ty, kind, returns_lock_result, returns_guard_result) = match op {
+                        StandardOperation::RefCellNew
+                        | StandardOperation::MutexNew
+                        | StandardOperation::RwLockNew => {
+                            (types.peeled(sig.result), CellOpKind::New, false, false)
                         }
-                        StandardOperation::RefCellBorrow => {
-                            (deref_peeled(types, sig.arguments[0]), CellOpKind::Borrow)
-                        }
-                        StandardOperation::RefCellBorrowMut => {
-                            (deref_peeled(types, sig.arguments[0]), CellOpKind::BorrowMut)
-                        }
-                        StandardOperation::RefCellIntoInner => {
-                            (types.peeled(sig.arguments[0]), CellOpKind::IntoInner)
-                        }
-                        StandardOperation::RefCellGetMut => {
-                            (deref_peeled(types, sig.arguments[0]), CellOpKind::GetMut)
-                        }
-                        StandardOperation::RefCellReplace => {
-                            (deref_peeled(types, sig.arguments[0]), CellOpKind::Replace)
-                        }
+                        StandardOperation::RefCellBorrow => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::Borrow,
+                            false,
+                            false,
+                        ),
+                        StandardOperation::RefCellBorrowMut => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::BorrowMut,
+                            false,
+                            false,
+                        ),
+                        StandardOperation::RefCellIntoInner => (
+                            types.peeled(sig.arguments[0]),
+                            CellOpKind::IntoInner,
+                            false,
+                            false,
+                        ),
+                        StandardOperation::RefCellGetMut => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::GetMut,
+                            false,
+                            false,
+                        ),
+                        StandardOperation::RefCellReplace => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::Replace,
+                            false,
+                            false,
+                        ),
+                        StandardOperation::MutexLock | StandardOperation::RwLockWrite => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::BorrowMut,
+                            true,
+                            true,
+                        ),
+                        StandardOperation::MutexTryLock | StandardOperation::RwLockTryWrite => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::TryBorrowMut,
+                            true,
+                            true,
+                        ),
+                        StandardOperation::RwLockRead => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::Borrow,
+                            true,
+                            true,
+                        ),
+                        StandardOperation::RwLockTryRead => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::TryBorrow,
+                            true,
+                            true,
+                        ),
+                        StandardOperation::MutexIntoInner | StandardOperation::RwLockIntoInner => (
+                            types.peeled(sig.arguments[0]),
+                            CellOpKind::IntoInner,
+                            true,
+                            false,
+                        ),
+                        StandardOperation::MutexGetMut | StandardOperation::RwLockGetMut => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::GetMut,
+                            true,
+                            false,
+                        ),
+                        StandardOperation::MutexIsPoisoned
+                        | StandardOperation::RwLockIsPoisoned => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::IsPoisoned,
+                            false,
+                            false,
+                        ),
+                        StandardOperation::MutexClearPoison
+                        | StandardOperation::RwLockClearPoison => (
+                            deref_peeled(types, sig.arguments[0]),
+                            CellOpKind::ClearPoison,
+                            false,
+                            false,
+                        ),
                         _ => unreachable!(),
                     };
-                    let Some((payload_ty, payload_indirect, payload_zst, payload_needs_drop)) =
-                        valid_refcell_ty(types, cell_ty)
+                    let Some((
+                        cell_kind,
+                        can_poison,
+                        payload_ty,
+                        payload_indirect,
+                        payload_zst,
+                        payload_needs_drop,
+                    )) = valid_cell_ty(types, interns, cell_ty)
                     else {
                         continue;
+                    };
+                    let lock_ok_repr = if returns_lock_result {
+                        let Some(repr) = classify_lock_ok_repr(types, interns, sig.result) else {
+                            continue;
+                        };
+                        Some(repr)
+                    } else {
+                        None
+                    };
+                    let guard_res_info = if returns_guard_result {
+                        let Some(info) =
+                            lock_result_guard_and_err_tys(types, sig.result, cell_kind)
+                        else {
+                            continue;
+                        };
+                        Some(info)
+                    } else {
+                        None
                     };
                     let peeled_payload = types.peeled(payload_ty);
                     let elem_drop_glue = if payload_needs_drop {
@@ -381,6 +744,8 @@ fn discover_candidates(
                     let entry = cell_candidates
                         .entry(cell_ty)
                         .or_insert_with(|| CellCandidate {
+                            kind: cell_kind,
+                            can_poison,
                             payload_ty,
                             payload_indirect,
                             payload_zst,
@@ -390,15 +755,17 @@ fn discover_candidates(
                             state: PlanState::Active,
                         });
                     payload_to_cell
-                        .entry(peeled_payload)
+                        .entry((cell_kind, peeled_payload))
                         .and_modify(|slot| {
                             if *slot != Some(cell_ty) {
                                 *slot = None;
                             }
                         })
                         .or_insert(Some(cell_ty));
-                    if matches!(kind, CellOpKind::Borrow | CellOpKind::BorrowMut) {
-                        let guard_ty = types.peeled(sig.result);
+                    if cell_kind == CellKind::RefCell
+                        && matches!(kind, CellOpKind::Borrow | CellOpKind::BorrowMut)
+                    {
+                        let guard_ty = sig.result;
                         if matches!(
                             types.get(guard_ty).map(|d| d.candidate()),
                             Some(
@@ -409,30 +776,73 @@ fn discover_candidates(
                             entry.guard_tys.insert(guard_ty);
                             guard_to_cell.insert(guard_ty, cell_ty);
                         }
+                    } else if let Some((guard_ty, err_ty, inner_poison_err)) = guard_res_info {
+                        entry.guard_tys.insert(guard_ty);
+                        guard_to_cell.insert(guard_ty, cell_ty);
+                        guard_result_to_cell.insert(sig.result, cell_ty);
+                        guard_err_to_cell.insert(err_ty, cell_ty);
+                        if let Some(poison_ty) = inner_poison_err {
+                            guard_err_to_cell.insert(poison_ty, cell_ty);
+                        }
                     }
-                    supported_cell_items
-                        .insert(name.clone(), SupportedCellItem { cell_ty, op: kind });
+                    supported_cell_items.insert(
+                        name.clone(),
+                        SupportedCellItem {
+                            cell_ty,
+                            op: kind,
+                            std_op: Some(op),
+                            guard_direct: false,
+                            lock_ok_repr,
+                        },
+                    );
                 }
                 StandardOperation::RefCellRefDeref
                 | StandardOperation::RefCellRefMutDeref
-                | StandardOperation::RefCellRefMutDerefMut => {
+                | StandardOperation::RefCellRefMutDerefMut
+                | StandardOperation::MutexGuardDeref
+                | StandardOperation::MutexGuardDerefMut
+                | StandardOperation::RwLockReadGuardDeref
+                | StandardOperation::RwLockWriteGuardDeref
+                | StandardOperation::RwLockWriteGuardDerefMut => {
                     if sig.abi.caller_location
                         || sig.arguments.len() != 1
                         || sig.abi.parameters != 1
                     {
                         continue;
                     }
-                    let guard_ty = deref_peeled(types, sig.arguments[0]);
+                    // Keep guard_ty UNPEELED: `RwLockReadGuard` (and `MutexGuard`/`RwLockWriteGuard`
+                    // under `panic=abort`) peel to `&Lock<T>`.
+                    let guard_ty = deref_unpeeled(types, sig.arguments[0]);
+                    let Some(cell_kind) = types
+                        .get(guard_ty)
+                        .and_then(|d| guard_cell_kind(d.candidate()))
+                    else {
+                        continue;
+                    };
                     let Some(payload_ty) = adt_first_arg(types, guard_ty) else {
                         continue;
                     };
                     let kind = match op {
-                        StandardOperation::RefCellRefDeref => CellOpKind::RefDeref,
-                        StandardOperation::RefCellRefMutDeref => CellOpKind::RefMutDeref,
-                        StandardOperation::RefCellRefMutDerefMut => CellOpKind::RefMutDerefMut,
+                        StandardOperation::RefCellRefDeref
+                        | StandardOperation::RwLockReadGuardDeref => CellOpKind::RefDeref,
+                        StandardOperation::RefCellRefMutDeref
+                        | StandardOperation::MutexGuardDeref
+                        | StandardOperation::RwLockWriteGuardDeref => CellOpKind::RefMutDeref,
+                        StandardOperation::RefCellRefMutDerefMut
+                        | StandardOperation::MutexGuardDerefMut
+                        | StandardOperation::RwLockWriteGuardDerefMut => CellOpKind::RefMutDerefMut,
                         _ => unreachable!(),
                     };
-                    pending_guards.push((name.clone(), guard_ty, kind, types.peeled(payload_ty)));
+                    let guard_direct = !types.is_indirect(guard_ty);
+                    pending_guards.push(PendingGuardItem {
+                        name: name.clone(),
+                        guard_ty,
+                        op: kind,
+                        std_op: Some(op),
+                        cell_kind,
+                        peeled_payload: types.peeled(payload_ty),
+                        guard_direct,
+                    });
                 }
                 _ => {}
             },
@@ -475,13 +885,17 @@ fn discover_candidates(
                             );
                         }
                     }
-                    RepresentationCandidate::RefCell => {
+                    RepresentationCandidate::RefCell
+                    | RepresentationCandidate::Mutex
+                    | RepresentationCandidate::RwLock => {
                         if let Some((
+                            cell_kind,
+                            can_poison,
                             payload_ty,
                             payload_indirect,
                             payload_zst,
                             payload_needs_drop,
-                        )) = valid_refcell_ty(types, ty)
+                        )) = valid_cell_ty(types, interns, ty)
                         {
                             let peeled_payload = types.peeled(payload_ty);
                             let elem_drop_glue = if payload_needs_drop {
@@ -493,6 +907,8 @@ fn discover_candidates(
                                 None
                             };
                             cell_candidates.entry(ty).or_insert_with(|| CellCandidate {
+                                kind: cell_kind,
+                                can_poison,
                                 payload_ty,
                                 payload_indirect,
                                 payload_zst,
@@ -502,7 +918,7 @@ fn discover_candidates(
                                 state: PlanState::Active,
                             });
                             payload_to_cell
-                                .entry(peeled_payload)
+                                .entry((cell_kind, peeled_payload))
                                 .and_modify(|slot| {
                                     if *slot != Some(ty) {
                                         *slot = None;
@@ -514,72 +930,110 @@ fn discover_candidates(
                                 SupportedCellItem {
                                     cell_ty: ty,
                                     op: CellOpKind::DropGlue,
+                                    std_op: None,
+                                    guard_direct: false,
+                                    lock_ok_repr: None,
                                 },
                             );
                         }
                     }
-                    RepresentationCandidate::RefCellRef
-                    | RepresentationCandidate::RefCellRefMut => {
+                    cand if guard_cell_kind(cand).is_some() => {
+                        let cell_kind = guard_cell_kind(cand).expect("checked");
                         if let Some(payload_ty) = adt_first_arg(types, ty) {
-                            pending_guards.push((
-                                name.clone(),
-                                ty,
-                                CellOpKind::GuardDropGlue,
-                                types.peeled(payload_ty),
-                            ));
+                            pending_guards.push(PendingGuardItem {
+                                name: name.clone(),
+                                guard_ty: ty,
+                                op: CellOpKind::GuardDropGlue,
+                                std_op: None,
+                                cell_kind,
+                                peeled_payload: types.peeled(payload_ty),
+                                guard_direct: !types.is_indirect(ty),
+                            });
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if matches!(desc.kind, TypeKind::Adt { .. }) {
+                            pending_other_drop_glues.push((name.clone(), ty));
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    // Pass 2: attach `Ref`/`RefMut` deref and drop-glue items to their unique owning `RefCell<T>`.
-    for (name, guard_ty, kind, peeled_payload) in pending_guards {
-        let cell_ty = guard_to_cell
-            .get(&guard_ty)
-            .copied()
-            .or_else(|| payload_to_cell.get(&peeled_payload).and_then(|opt| *opt));
+    // Pass 2: attach guard deref and drop-glue items to their unique owning cell.
+    for pg in pending_guards {
+        let cell_ty = guard_to_cell.get(&pg.guard_ty).copied().or_else(|| {
+            payload_to_cell
+                .get(&(pg.cell_kind, pg.peeled_payload))
+                .and_then(|opt| *opt)
+        });
         let Some(cell_ty) = cell_ty else {
             continue;
         };
         if let Some(cand) = cell_candidates.get_mut(&cell_ty) {
-            cand.guard_tys.insert(guard_ty);
-            guard_to_cell.insert(guard_ty, cell_ty);
-            supported_cell_items.insert(name, SupportedCellItem { cell_ty, op: kind });
+            cand.guard_tys.insert(pg.guard_ty);
+            guard_to_cell.insert(pg.guard_ty, cell_ty);
+            supported_cell_items.insert(
+                pg.name,
+                SupportedCellItem {
+                    cell_ty,
+                    op: pg.op,
+                    std_op: pg.std_op,
+                    guard_direct: pg.guard_direct,
+                    lock_ok_repr: None,
+                },
+            );
         }
     }
 
-    // Also associate any `Ref`/`RefMut` `TypeId` appearing in any live item's `TypeTable` whose
-    // payload matches a candidate `RefCell<T>` (catches guards produced by unsupported methods
-    // like `try_borrow`, `Ref::map`, etc.).
+    // Also associate any unpeeled guard `TypeId` appearing in any live item's `TypeTable` whose
+    // `(CellKind, payload)` matches a candidate cell (catches guards produced by unsupported
+    // methods like `RefCell::try_borrow`, `Ref::map`, etc.).
     for name in live {
         let Some(interns) = table.get(name).and_then(|i| i.jir.interns()) else {
             continue;
         };
         let types = &interns.types;
         for desc in types.iter() {
-            if !matches!(
-                desc.candidate(),
-                RepresentationCandidate::RefCellRef | RepresentationCandidate::RefCellRefMut
-            ) {
+            let Some(cell_kind) = guard_cell_kind(desc.candidate()) else {
                 continue;
-            }
-            let guard_ty = types.peeled(desc.id);
+            };
+            let guard_ty = desc.id;
             if guard_to_cell.contains_key(&guard_ty) {
                 continue;
             }
             let Some(payload_ty) = adt_first_arg(types, guard_ty) else {
                 continue;
             };
-            if let Some(Some(cell_ty)) = payload_to_cell.get(&types.peeled(payload_ty)) {
+            if let Some(Some(cell_ty)) = payload_to_cell.get(&(cell_kind, types.peeled(payload_ty)))
+            {
                 if let Some(cand) = cell_candidates.get_mut(cell_ty) {
                     cand.guard_tys.insert(guard_ty);
                     guard_to_cell.insert(guard_ty, *cell_ty);
                 }
             }
+        }
+    }
+
+    // Attach `DropGlue(LockResult<Guard> | TryLockResult<Guard> | PoisonError<Guard> | TryLockError<Guard>)`.
+    for (name, ty) in pending_other_drop_glues {
+        let cell_ty = guard_result_to_cell
+            .get(&ty)
+            .copied()
+            .or_else(|| guard_err_to_cell.get(&ty).copied());
+        if let Some(cell_ty) = cell_ty {
+            supported_cell_items.insert(
+                name,
+                SupportedCellItem {
+                    cell_ty,
+                    op: CellOpKind::GuardResultDropGlue,
+                    std_op: None,
+                    guard_direct: false,
+                    lock_ok_repr: None,
+                },
+            );
         }
     }
 
@@ -589,6 +1043,8 @@ fn discover_candidates(
         supported_rc_items,
         supported_cell_items,
         guard_to_cell,
+        guard_result_to_cell,
+        guard_err_to_cell,
     }
 }
 
@@ -966,18 +1422,18 @@ struct RcCellTypeMemo {
 
 impl RcCellTypeMemo {
     /// Walks every type reachable from `root_ty` (including references, pointers, ADTs, and ADT
-    /// type args) and records any active `Rc`/`Arc`, `RefCell`, or guard `TypeId` encountered.
+    /// type args) and records any active `Rc`/`Arc`, cell, or guard `TypeId` encountered.
     #[expect(
         clippy::too_many_arguments,
-        reason = "monotone type walk checks active Rc/RefCell/guard sets into caller disqualification sets"
+        reason = "monotone type walk checks active Rc/cell/guard sets into caller disqualification sets"
     )]
     fn collect_mentioned_targets(
         &mut self,
         types: &TypeTable,
         root_ty: TypeId,
+        discovery: &Discovery,
         active_rc: &BTreeSet<TypeId>,
         active_cell: &BTreeSet<TypeId>,
-        guard_to_cell: &BTreeMap<TypeId, TypeId>,
         disq_rc: &mut BTreeSet<TypeId>,
         disq_cell: &mut BTreeSet<TypeId>,
     ) {
@@ -997,9 +1453,17 @@ impl RcCellTypeMemo {
             if active_cell.contains(&peeled) {
                 disq_cell.insert(peeled);
             }
-            if let Some(&owner) = guard_to_cell.get(&peeled) {
-                if active_cell.contains(&owner) {
-                    disq_cell.insert(owner);
+            // Check UNPEELED `ty` for guards/results/errors so `&RwLock<T>` (the peeled type of
+            // `RwLockReadGuard`) is never confused with a guard.
+            for map in [
+                &discovery.guard_to_cell,
+                &discovery.guard_result_to_cell,
+                &discovery.guard_err_to_cell,
+            ] {
+                if let Some(&owner) = map.get(&ty) {
+                    if active_cell.contains(&owner) {
+                        disq_cell.insert(owner);
+                    }
                 }
             }
             let Some(desc) = types.get(ty) else {
@@ -1082,12 +1546,28 @@ impl RcCellTypeMemo {
         &mut self,
         types: &TypeTable,
         root_ty: TypeId,
+        discovery: &Discovery,
         active_cell: &BTreeSet<TypeId>,
-        guard_to_cell: &BTreeMap<TypeId, TypeId>,
+        allow_top_guard_err_ref: bool,
         disq_cell: &mut BTreeSet<TypeId>,
     ) {
-        if active_cell.is_empty() || guard_to_cell.is_empty() {
+        if active_cell.is_empty() || discovery.guard_to_cell.is_empty() {
             return;
+        }
+        // Allow `PoisonError<G>` / `TryLockError<G>` (and `&` references to them) as top-level
+        // function parameters (e.g. `core::result::unwrap_failed` and `<PoisonError<G> as
+        // Debug>::fmt` in the dead `Err` arm of `Result::unwrap`); under `cell_form` no `Err`
+        // value is ever constructed at runtime, and the callee body is still audited to ensure it
+        // never extracts or returns a live guard.
+        if allow_top_guard_err_ref {
+            if discovery.guard_err_to_cell.contains_key(&root_ty) {
+                return;
+            }
+            if let Some(TypeKind::Reference { pointee, .. }) = types.get(root_ty).map(|d| &d.kind) {
+                if discovery.guard_err_to_cell.contains_key(pointee) {
+                    return;
+                }
+            }
         }
         let visited = self.sig_guards.entry(TypeTableKey::of(types)).or_default();
         if !visited.insert(root_ty) {
@@ -1095,10 +1575,15 @@ impl RcCellTypeMemo {
         }
         let mut stack = vec![root_ty];
         while let Some(ty) = stack.pop() {
-            let peeled = types.peeled(ty);
-            if let Some(&owner) = guard_to_cell.get(&peeled) {
-                if active_cell.contains(&owner) {
-                    disq_cell.insert(owner);
+            for map in [
+                &discovery.guard_to_cell,
+                &discovery.guard_result_to_cell,
+                &discovery.guard_err_to_cell,
+            ] {
+                if let Some(&owner) = map.get(&ty) {
+                    if active_cell.contains(&owner) {
+                        disq_cell.insert(owner);
+                    }
                 }
             }
             let Some(desc) = types.get(ty) else {
@@ -1127,11 +1612,30 @@ impl RcCellTypeMemo {
                         }
                     }
                 }
-                TypeKind::Adt { args, .. } => {
+                TypeKind::Adt { args, kind, .. } => {
                     for &a in args {
                         if visited.insert(a) {
                             stack.push(a);
                         }
+                    }
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            for f in fields {
+                                if visited.insert(f.ty) {
+                                    stack.push(f.ty);
+                                }
+                            }
+                        }
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                for f in &v.fields {
+                                    if visited.insert(f.ty) {
+                                        stack.push(f.ty);
+                                    }
+                                }
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
                 }
                 _ => {}
@@ -1140,22 +1644,704 @@ impl RcCellTypeMemo {
     }
 }
 
-/// True iff `tree` has NO runtime aggregate/slot/global payload that could hold a materialized
-/// `Rc`/`Arc`/`RefCell`/`Ref`/`RefMut` value (e.g. `Option::<Rc<T>>::None`, `Unit`, `Scalar`).
-fn const_tree_is_rc_cell_free(tree: &ConstTree) -> bool {
-    let mut stack: Vec<&ConstTree> = vec![tree];
-    while let Some(node) = stack.pop() {
+/// Type-directed audit of a materialized `ConstTree`: only disqualifies active `Rc`/cell/guard
+/// types that are actually populated in `tree` (so uninitialized `MaybeUninit<RwLock<T>>` /
+/// `OnceLock::new()` with `ConstTree::Unit` or `Option::<Rc<T>>::None` with empty variant fields
+/// do not falsely disqualify the wrapped type).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "type-directed const-tree walk checks active Rc/cell/guard sets into caller disqualification sets"
+)]
+fn audit_const_tree(
+    tree: &ConstTree,
+    root_ty: TypeId,
+    types: &TypeTable,
+    interns: &Interns,
+    reachable: &BTreeSet<JsName>,
+    discovery: &Discovery,
+    active_rc: &BTreeSet<TypeId>,
+    active_cell: &BTreeSet<TypeId>,
+    type_memo: &mut RcCellTypeMemo,
+    disq_rc: &mut BTreeSet<TypeId>,
+    disq_cell: &mut BTreeSet<TypeId>,
+) {
+    let mut stack: Vec<(&ConstTree, TypeId)> = vec![(tree, root_ty)];
+    while let Some((node, ty)) = stack.pop() {
         match node {
-            ConstTree::Unit
-            | ConstTree::Scalar { .. }
+            ConstTree::Unit => {
+                // ZST or uninitialized `MaybeUninit<T>` slot — no runtime object materialized.
+                continue;
+            }
+            ConstTree::Scalar { .. }
             | ConstTree::Str(_)
             | ConstTree::Address(_)
-            | ConstTree::SliceAddress { .. } => {}
-            ConstTree::Variant { fields, .. } if fields.is_empty() => {}
-            _ => return false,
+            | ConstTree::SliceAddress { .. } => {
+                let peeled = types.peeled(ty);
+                if active_rc.contains(&ty) {
+                    disq_rc.insert(ty);
+                }
+                if active_rc.contains(&peeled) {
+                    disq_rc.insert(peeled);
+                }
+                if active_cell.contains(&peeled) {
+                    disq_cell.insert(peeled);
+                }
+                for map in [
+                    &discovery.guard_to_cell,
+                    &discovery.guard_result_to_cell,
+                    &discovery.guard_err_to_cell,
+                ] {
+                    if let Some(&owner) = map.get(&ty) {
+                        if active_cell.contains(&owner) {
+                            disq_cell.insert(owner);
+                        }
+                    }
+                }
+                continue;
+            }
+            ConstTree::Global { target, .. } => {
+                // Function pointers (`LocalKey<RefCell<T>>` init fns, `FnDef` items) and
+                // references to already-audited statics do not materialize a cell/Rc here;
+                // the referenced function or static item is audited independently.
+                let audited = match target {
+                    mires_object::jir::semantic::GlobalReference::Function(r) => interns
+                        .str(r.link_name)
+                        .is_some_and(|s| reachable.contains(s)),
+                    mires_object::jir::semantic::GlobalReference::Static(r) => interns
+                        .str(r.link_name)
+                        .is_some_and(|s| reachable.contains(s)),
+                    mires_object::jir::semantic::GlobalReference::Type(_) => true,
+                };
+                if audited {
+                    continue;
+                }
+            }
+            ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
+                if interns
+                    .str(target.link_name)
+                    .is_some_and(|s| reachable.contains(s))
+                {
+                    continue;
+                }
+            }
+            ConstTree::Slice(elems) => {
+                if elems.is_empty() {
+                    continue;
+                }
+                let peeled = types.peeled(ty);
+                if let Some(
+                    TypeKind::Slice(elem_ty)
+                    | TypeKind::Array {
+                        element: elem_ty, ..
+                    },
+                ) = types.get(peeled).map(|d| &d.kind)
+                {
+                    for elem in elems {
+                        stack.push((elem, *elem_ty));
+                    }
+                    continue;
+                }
+            }
+            ConstTree::ConstSlot { elements, .. } => {
+                if elements.is_empty() {
+                    continue;
+                }
+                let peeled = types.peeled(ty);
+                if let Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) = types.get(peeled).map(|d| &d.kind)
+                {
+                    let elem_ty = match types.get(types.peeled(*pointee)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                        _ => *pointee,
+                    };
+                    for elem in elements {
+                        stack.push((elem, elem_ty));
+                    }
+                    continue;
+                }
+            }
+            ConstTree::Variant { variant, fields } => {
+                if fields.is_empty() {
+                    continue;
+                }
+                let peeled = types.peeled(ty);
+                if active_rc.contains(&ty) || active_rc.contains(&peeled) {
+                    disq_rc.insert(ty);
+                    disq_rc.insert(peeled);
+                }
+                if active_cell.contains(&peeled) {
+                    disq_cell.insert(peeled);
+                }
+                for map in [
+                    &discovery.guard_to_cell,
+                    &discovery.guard_result_to_cell,
+                    &discovery.guard_err_to_cell,
+                ] {
+                    if let Some(&owner) = map.get(&ty) {
+                        if active_cell.contains(&owner) {
+                            disq_cell.insert(owner);
+                        }
+                    }
+                }
+                if let Some(TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                }) = types.get(peeled).map(|d| &d.kind)
+                {
+                    if let Some(v) = variants.get(*variant as usize) {
+                        if v.fields.len() == fields.len() {
+                            for (f_node, f_desc) in fields.iter().zip(&v.fields) {
+                                stack.push((f_node, f_desc.ty));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            ConstTree::Aggregate(fields) => {
+                let peeled = types.peeled(ty);
+                if active_rc.contains(&ty) || active_rc.contains(&peeled) {
+                    disq_rc.insert(ty);
+                    disq_rc.insert(peeled);
+                }
+                if active_cell.contains(&peeled) {
+                    disq_cell.insert(peeled);
+                }
+                for map in [
+                    &discovery.guard_to_cell,
+                    &discovery.guard_result_to_cell,
+                    &discovery.guard_err_to_cell,
+                ] {
+                    if let Some(&owner) = map.get(&ty) {
+                        if active_cell.contains(&owner) {
+                            disq_cell.insert(owner);
+                        }
+                    }
+                }
+                // Check unpeeled `ty` first so transparent single-field structs (e.g.
+                // `LocalKey<RefCell<T>> { inner: fn() }`) match their struct fields rather than
+                // their peeled inner type.
+                let mut matched = false;
+                for check_ty in [ty, peeled] {
+                    let Some(desc) = types.get(check_ty) else {
+                        continue;
+                    };
+                    match &desc.kind {
+                        TypeKind::Adt {
+                            kind:
+                                AdtKind::Struct {
+                                    fields: sfields, ..
+                                },
+                            ..
+                        } if sfields.len() == fields.len() => {
+                            for (f_node, f_desc) in fields.iter().zip(sfields) {
+                                stack.push((f_node, f_desc.ty));
+                            }
+                            matched = true;
+                            break;
+                        }
+                        TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        } if fields.iter().all(|f| matches!(f, ConstTree::Unit)) => {
+                            matched = true;
+                            break;
+                        }
+                        TypeKind::Tuple(elems) if elems.len() == fields.len() => {
+                            for (f_node, &e_ty) in fields.iter().zip(elems) {
+                                stack.push((f_node, e_ty));
+                            }
+                            matched = true;
+                            break;
+                        }
+                        TypeKind::Array { element, .. } => {
+                            for f_node in fields {
+                                stack.push((f_node, *element));
+                            }
+                            matched = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if matched {
+                    continue;
+                }
+            }
+            ConstTree::Reference(inner) => {
+                if let Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) = types.get(types.peeled(ty)).map(|d| &d.kind)
+                {
+                    stack.push((inner, *pointee));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        // Fallback for unrecognized/union/slot/dyn/global const trees: fail closed on `ty`.
+        type_memo.collect_mentioned_targets(
+            types,
+            ty,
+            discovery,
+            active_rc,
+            active_cell,
+            disq_rc,
+            disq_cell,
+        );
+    }
+}
+
+fn unwrap_maybe_uninit(types: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..4 {
+        ty = types.peeled(ty);
+        match types.get(ty).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { fields, .. },
+                ..
+            }) => {
+                let mut non_zst = fields.iter().filter(|f| !types.is_zst(f.ty));
+                let Some(first) = non_zst.next() else {
+                    break;
+                };
+                if non_zst.next().is_some() {
+                    break;
+                }
+                ty = first.ty;
+            }
+            _ => break,
         }
     }
-    true
+    types.peeled(ty)
+}
+
+fn unwrap_seq_and_maybe_uninit(types: &TypeTable, mut ty: TypeId) -> TypeId {
+    for _ in 0..4 {
+        ty = unwrap_maybe_uninit(types, ty);
+        match types.get(ty).map(|d| &d.kind) {
+            Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
+                ty = *e;
+            }
+            _ => break,
+        }
+    }
+    unwrap_maybe_uninit(types, ty)
+}
+
+/// Extracts `(unwrapped_pointee_elem, is_raw_ptr)` for a pointer, reference, transparent pointer
+/// wrapper (`NonNull<T>`, `Unique<T>`, `Box<T>`), or niche `Option<NonNull<T>>` / `Option<&T>`.
+fn ptr_or_niche_option_elem(types: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
+    let p = types.peeled(ty);
+    match types.get(p).map(|d| &d.kind)? {
+        TypeKind::RawPointer { pointee, .. } => {
+            Some((unwrap_seq_and_maybe_uninit(types, *pointee), true))
+        }
+        TypeKind::Reference { pointee, .. } => {
+            Some((unwrap_seq_and_maybe_uninit(types, *pointee), false))
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } if variants.len() == 2 => {
+            let mut ptr_field: Option<(TypeId, bool)> = None;
+            let mut empty_variant = false;
+            for v in variants {
+                let mut non_zst = v.fields.iter().filter(|f| !types.is_zst(f.ty));
+                match (non_zst.next(), non_zst.next()) {
+                    (None, _) => empty_variant = true,
+                    (Some(f), None) => match types.get(types.peeled(f.ty)).map(|d| &d.kind) {
+                        Some(TypeKind::RawPointer { pointee, .. }) => {
+                            ptr_field = Some((unwrap_seq_and_maybe_uninit(types, *pointee), true));
+                        }
+                        Some(TypeKind::Reference { pointee, .. }) => {
+                            ptr_field = Some((unwrap_seq_and_maybe_uninit(types, *pointee), false));
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            empty_variant.then_some(ptr_field).flatten()
+        }
+        _ => None,
+    }
+}
+
+fn func_calls_zeroed_alloc(func: &Func, interns: &Interns) -> bool {
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } => {
+                    if let Some(s) = interns.str(*link_name) {
+                        if s.contains("zeroed") {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Foreign { symbol, .. },
+                    ..
+                } => {
+                    if let Some(s) = interns.str(*symbol) {
+                        if s.contains("zeroed") {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, .. } if interns.str(*name) == Some("zeroed") => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// True when `a` and `b` are instantiations of the same struct ADT whose fields all match
+/// pairwise after unwrapping transparent wrappers and `MaybeUninit<T>` (e.g.
+/// `ArcInner<MaybeUninit<T>>` vs `ArcInner<T>` in `Arc::new_cyclic_in`).
+fn same_struct_up_to_maybe_uninit(types: &TypeTable, a: TypeId, b: TypeId) -> bool {
+    let (Some(da), Some(db)) = (types.get(a), types.get(b)) else {
+        return false;
+    };
+    let (
+        TypeKind::Adt {
+            def: def_a,
+            kind: AdtKind::Struct { fields: fa, .. },
+            ..
+        },
+        TypeKind::Adt {
+            def: def_b,
+            kind: AdtKind::Struct { fields: fb, .. },
+            ..
+        },
+    ) = (&da.kind, &db.kind)
+    else {
+        return false;
+    };
+    def_a == def_b
+        && fa.len() == fb.len()
+        && fa
+            .iter()
+            .zip(fb)
+            .all(|(x, y)| unwrap_maybe_uninit(types, x.ty) == unwrap_maybe_uninit(types, y.ty))
+}
+
+/// True when `root_val` (the result of a `*const T -> *const u8` / `*mut T -> *mut u8` cast)
+/// only flows through pointer copies/casts/wrappers into deallocation or address/null checks
+/// without ever being dereferenced or read as raw bytes.
+fn u8_ptr_only_flows_to_dealloc(func: &Func, interns: &Interns, root_val: Option<ValueId>) -> bool {
+    let Some(root) = root_val else {
+        return false;
+    };
+    let types = &interns.types;
+    let mut tracked: BTreeSet<ValueId> = BTreeSet::new();
+    tracked.insert(root);
+    let mut changed = true;
+    while changed && tracked.len() < 32 {
+        changed = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let uses_tracked = match &op.kind {
+                    OpKind::Copy(v) | OpKind::Move(v) => tracked.contains(v),
+                    OpKind::Cast {
+                        kind:
+                            CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype
+                            | CastKind::Transmute,
+                        v,
+                        ..
+                    } => tracked.contains(v),
+                    OpKind::Aggregate { fields, .. } => fields.iter().any(|f| tracked.contains(f)),
+                    OpKind::Field { base, .. } => tracked.contains(base),
+                    OpKind::Binary { l, r, .. } => tracked.contains(l) || tracked.contains(r),
+                    OpKind::Unary { v, .. }
+                    | OpKind::Deref(v)
+                    | OpKind::SpillWrite { v, .. }
+                    | OpKind::Repeat { v, .. }
+                    | OpKind::CellStore { v, .. } => tracked.contains(v),
+                    OpKind::StoreThrough { ptr, v } => tracked.contains(ptr) || tracked.contains(v),
+                    OpKind::SliceView { ptr, len } => {
+                        tracked.contains(ptr) || tracked.contains(len)
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(v),
+                        ..
+                    } => tracked.contains(v),
+                    OpKind::Call { args, .. }
+                    | OpKind::Intrinsic { args, .. }
+                    | OpKind::Host { args, .. } => args.iter().any(|a| tracked.contains(a)),
+                    OpKind::Assert { cond, .. } => tracked.contains(cond),
+                    _ => false,
+                };
+                if !uses_tracked {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        if let Some(res) = op.result {
+                            if tracked.insert(res) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    OpKind::Cast {
+                        kind:
+                            CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype
+                            | CastKind::Transmute,
+                        to,
+                        ..
+                    } => {
+                        if matches!(
+                            types.get(types.peeled(*to)).map(|d| &d.kind),
+                            Some(TypeKind::Integer { signed: false, .. })
+                        ) {
+                            // Null check / `ptr.addr()`.
+                            continue;
+                        }
+                        if ptr_or_niche_option_elem(types, *to)
+                            .is_some_and(|(e, raw)| raw && types.byte_element(e))
+                        {
+                            if let Some(res) = op.result {
+                                if tracked.insert(res) {
+                                    changed = true;
+                                }
+                            }
+                            continue;
+                        }
+                        return false;
+                    }
+                    OpKind::Aggregate { ty, .. }
+                        if ptr_or_niche_option_elem(types, *ty)
+                            .is_some_and(|(e, raw)| raw && types.byte_element(e)) =>
+                    {
+                        if let Some(res) = op.result {
+                            if tracked.insert(res) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    OpKind::Field { base, .. }
+                        if func
+                            .ty(*base)
+                            .and_then(|t| ptr_or_niche_option_elem(types, t))
+                            .is_some_and(|(e, raw)| raw && types.byte_element(e)) =>
+                    {
+                        if let Some(res) = op.result {
+                            if tracked.insert(res) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    OpKind::Call { callee, .. } => {
+                        let is_dealloc = match callee {
+                            RCallee::Foreign { symbol, .. } => matches!(
+                                interns.str(*symbol),
+                                Some("__rust_dealloc" | "__rust_realloc")
+                            ),
+                            RCallee::Direct { link_name, .. } => {
+                                interns.str(*link_name).is_some_and(|s| {
+                                    s.contains("dealloc")
+                                        || s.contains("deallocate")
+                                        || s.contains("realloc")
+                                })
+                            }
+                            _ => false,
+                        };
+                        if !is_dealloc {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            match &block.term {
+                RTerm::Switch { scrut, .. } if tracked.contains(scrut) => return false,
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) if tracked.contains(v) => {
+                    return false;
+                }
+                _ => {}
+            }
+            let mut follow_target = |t: &BlockTarget| {
+                for (&param, &arg) in func.blocks[t.block].params.iter().zip(&t.args) {
+                    if tracked.contains(&arg) && tracked.insert(param) {
+                        changed = true;
+                    }
+                }
+            };
+            match &block.term {
+                RTerm::Goto(t) => follow_target(t),
+                RTerm::Switch { cases, default, .. } => {
+                    for c in cases {
+                        follow_target(&c.target);
+                    }
+                    follow_target(default);
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    follow_target(normal);
+                    follow_target(unwind);
+                }
+                _ => {}
+            }
+        }
+    }
+    tracked.len() < 32
+}
+
+/// True when `CastKind::Transmute` or `CastKind::PtrToPtr` from `from` to `to` cannot observe or
+/// reinterpret the internal representation of any active `Rc`/`Arc`/cell/guard.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks non-punning pointer/MaybeUninit/alloc casts against active Rc/cell/guard sets"
+)]
+fn is_harmless_rc_cell_cast(
+    func: &Func,
+    interns: &Interns,
+    op_result: Option<ValueId>,
+    kind: &CastKind,
+    from: TypeId,
+    to: TypeId,
+    alloc_non_zeroed: bool,
+    discovery: &Discovery,
+    active_rc: &BTreeSet<TypeId>,
+    active_cell: &BTreeSet<TypeId>,
+) -> bool {
+    let types = &interns.types;
+    if !matches!(kind, CastKind::Transmute | CastKind::PtrToPtr) {
+        return false;
+    }
+    for ty in [from, to] {
+        if classify_guard_ty(types, ty, active_cell, discovery) != GuardValClass::None {
+            return false;
+        }
+        if active_rc.contains(&ty) || active_rc.contains(&types.peeled(ty)) {
+            return false;
+        }
+    }
+    // 1. Same-element pointer / `Option<NonNull<T>>` / `MaybeUninit<T>` / `[T]` cast
+    //    (e.g. `NonNull::new`, `Box::assume_init`, `*mut MaybeUninit<T> <-> *mut T`,
+    //    `NonNull<ArcInner<MaybeUninit<T>>> -> *const ArcInner<T>`).
+    if let (Some((ea, a_raw)), Some((eb, b_raw))) = (
+        ptr_or_niche_option_elem(types, from),
+        ptr_or_niche_option_elem(types, to),
+    ) {
+        if ea == eb || (a_raw && b_raw && same_struct_up_to_maybe_uninit(types, ea, eb)) {
+            if active_rc.contains(&ea)
+                || active_rc.contains(&eb)
+                || discovery.guard_to_cell.contains_key(&ea)
+                || discovery.guard_result_to_cell.contains_key(&ea)
+                || discovery.guard_err_to_cell.contains_key(&ea)
+            {
+                return false;
+            }
+            // Reject `&Cell<T> -> *const Cell<T>` reference-to-raw transmute; allow
+            // raw-pointer / `NonNull` / `Box` / `Option<NonNull>` casts on the same type.
+            if active_cell.contains(&ea) && (!a_raw || !b_raw) {
+                return false;
+            }
+            return true;
+        }
+        // 2. Casting any raw pointer to `*const ()` / `*mut ()` (e.g. `Weak::is_dangling`:
+        //    `(ptr as *const ()).addr() == usize::MAX` in `Rc::drop`, `Weak::upgrade`, `Arc::drop`)
+        //    cannot read or observe any bytes/fields of `ea` because `()` is zero-sized; any
+        //    subsequent cast from `*const ()` back to a concrete type still fails closed.
+        if a_raw
+            && b_raw
+            && types.is_zst(eb)
+            && !types.is_zst(ea)
+            && !active_rc.contains(&ea)
+            && !discovery.guard_to_cell.contains_key(&ea)
+            && !discovery.guard_result_to_cell.contains_key(&ea)
+            && !discovery.guard_err_to_cell.contains_key(&ea)
+        {
+            return true;
+        }
+        // 3. Allocator backing-storage casts (`*mut u8 <-> *mut T` / `*mut MaybeUninit<T>`)
+        //    inside non-zeroed `alloc` functions (`mires_box_new`, `Box::new_uninit_in`,
+        //    `Arc::new`, `RawVec`), OR `*const T -> *const u8` whose result only flows to
+        //    deallocation (`Arc::drop`, `Rc::drop`, `RawVec::deallocate`).
+        if a_raw && b_raw {
+            if types.byte_element(eb)
+                && !types.byte_element(ea)
+                && !active_rc.contains(&ea)
+                && !discovery.guard_to_cell.contains_key(&ea)
+                && !discovery.guard_result_to_cell.contains_key(&ea)
+                && !discovery.guard_err_to_cell.contains_key(&ea)
+                && (alloc_non_zeroed || u8_ptr_only_flows_to_dealloc(func, interns, op_result))
+            {
+                return true;
+            }
+            if alloc_non_zeroed
+                && types.byte_element(ea)
+                && !types.byte_element(eb)
+                && !active_rc.contains(&eb)
+                && !discovery.guard_to_cell.contains_key(&eb)
+                && !discovery.guard_result_to_cell.contains_key(&eb)
+                && !discovery.guard_err_to_cell.contains_key(&eb)
+            {
+                return true;
+            }
+        }
+    }
+    // 3. Pointer-to-address / null check (`ptr.is_null()` / `ptr.addr()`):
+    //    `transmute::<*mut T, usize>` only queries the pointer's address/nullness and never
+    //    reads or observes any internal fields of `T`.
+    if *kind == CastKind::Transmute
+        && matches!(
+            types.get(types.peeled(to)).map(|d| &d.kind),
+            Some(TypeKind::Integer { signed: false, .. })
+        )
+        && ptr_or_niche_option_elem(types, from).is_some_and(|(ea, is_raw)| {
+            is_raw
+                && !active_rc.contains(&ea)
+                && !discovery.guard_to_cell.contains_key(&ea)
+                && !discovery.guard_result_to_cell.contains_key(&ea)
+                && !discovery.guard_err_to_cell.contains_key(&ea)
+        })
+    {
+        return true;
+    }
+    // 4. Dangling alignment pointer (`NonNull::dangling::<Container>()`:
+    //    `transmute::<NonZero<usize> | Alignment, NonNull<Container>>` for empty `Vec`/`RawVec`).
+    //    Never allowed directly on an active `Rc`/cell/guard type.
+    if *kind == CastKind::Transmute
+        && types.get(types.peeled(from)).is_some_and(|d| {
+            matches!(d.kind, TypeKind::Integer { signed: false, .. })
+                || matches!(
+                    d.js.enum_repr,
+                    Some(mires_object::jir::WireEnumRepr::Number { .. })
+                )
+        })
+        && ptr_or_niche_option_elem(types, to).is_some_and(|(eb, is_raw)| {
+            is_raw
+                && !active_rc.contains(&eb)
+                && !active_cell.contains(&eb)
+                && !discovery.guard_to_cell.contains_key(&eb)
+                && !discovery.guard_result_to_cell.contains_key(&eb)
+                && !discovery.guard_err_to_cell.contains_key(&eb)
+        })
+    {
+        return true;
+    }
+    // 5. By-value `MaybeUninit<T> <-> T` / `ManuallyDrop<T> <-> T` transmute (`assume_init`).
+    if *kind == CastKind::Transmute
+        && unwrap_maybe_uninit(types, from) == unwrap_maybe_uninit(types, to)
+    {
+        return true;
+    }
+    false
 }
 
 fn is_array_to_slice_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
@@ -1189,33 +2375,102 @@ fn is_array_to_slice_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bo
     )
 }
 
+/// True when `from -> to` is a mutability-only coercion (`&mut T -> &T` or `*mut T -> *const T`)
+/// preserving the exact pointee type without unsizing or reference-to-raw conversion.
+fn is_same_pointee_mut_to_const_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    match (
+        types.get(types.peeled(from)).map(|d| &d.kind),
+        types.get(types.peeled(to)).map(|d| &d.kind),
+    ) {
+        (
+            Some(TypeKind::Reference { pointee: a, .. }),
+            Some(TypeKind::Reference { pointee: b, .. }),
+        )
+        | (
+            Some(TypeKind::RawPointer { pointee: a, .. }),
+            Some(TypeKind::RawPointer { pointee: b, .. }),
+        ) => types.peeled(*a) == types.peeled(*b),
+        _ => false,
+    }
+}
+
+/// True when `from -> to` reifies a zero-sized `FnDef` or captureless `Closure` into a `FnPtr`.
+fn is_fn_item_to_fn_ptr_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    matches!(
+        (
+            types.get(types.peeled(from)).map(|d| &d.kind),
+            types.get(types.peeled(to)).map(|d| &d.kind),
+        ),
+        (
+            Some(TypeKind::FnDef { .. } | TypeKind::Closure { .. }),
+            Some(TypeKind::FnPtr { .. }),
+        )
+    )
+}
+
+/// True when `from -> to` is a safe reference-to-`&dyn Trait` unsizing coercion (`&T -> &dyn Trait`
+/// or `&mut T -> &mut dyn Trait`, never a raw pointer).
+fn is_safe_ref_to_dyn_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    matches!(
+        (
+            types.get(types.peeled(from)).map(|d| &d.kind),
+            types.get(types.peeled(to)).map(|d| &d.kind),
+        ),
+        (
+            Some(TypeKind::Reference { .. }),
+            Some(TypeKind::Reference { pointee: to_p, .. }),
+        ) if matches!(
+            types.get(types.peeled(*to_p)).map(|d| &d.kind),
+            Some(TypeKind::Dynamic { .. })
+        )
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GuardValClass {
     None,
     Guard(TypeId),
     GuardRef(TypeId),
+    GuardResult(TypeId),
+    GuardErr(TypeId),
+    GuardErrRef(TypeId),
 }
 
 fn classify_guard_ty(
     types: &TypeTable,
     ty: TypeId,
     active_cell: &BTreeSet<TypeId>,
-    guard_to_cell: &BTreeMap<TypeId, TypeId>,
+    discovery: &Discovery,
 ) -> GuardValClass {
-    if active_cell.is_empty() || guard_to_cell.is_empty() {
+    if active_cell.is_empty() || discovery.guard_to_cell.is_empty() {
         return GuardValClass::None;
     }
-    let peeled = types.peeled(ty);
-    if let Some(&owner) = guard_to_cell.get(&peeled) {
+    // Check UNPEELED `ty` first so `&RwLock<T>` (the peeled form of `RwLockReadGuard`) never
+    // aliases with a guard or `PoisonError<Guard>`.
+    if let Some(&owner) = discovery.guard_to_cell.get(&ty) {
         if active_cell.contains(&owner) {
             return GuardValClass::Guard(owner);
         }
     }
-    if let Some(TypeKind::Reference { pointee, .. }) = types.get(peeled).map(|d| &d.kind) {
-        let p = types.peeled(*pointee);
-        if let Some(&owner) = guard_to_cell.get(&p) {
+    if let Some(&owner) = discovery.guard_result_to_cell.get(&ty) {
+        if active_cell.contains(&owner) {
+            return GuardValClass::GuardResult(owner);
+        }
+    }
+    if let Some(&owner) = discovery.guard_err_to_cell.get(&ty) {
+        if active_cell.contains(&owner) {
+            return GuardValClass::GuardErr(owner);
+        }
+    }
+    if let Some(TypeKind::Reference { pointee, .. }) = types.get(ty).map(|d| &d.kind) {
+        if let Some(&owner) = discovery.guard_to_cell.get(pointee) {
             if active_cell.contains(&owner) {
                 return GuardValClass::GuardRef(owner);
+            }
+        }
+        if let Some(&owner) = discovery.guard_err_to_cell.get(pointee) {
+            if active_cell.contains(&owner) {
+                return GuardValClass::GuardErrRef(owner);
             }
         }
     }
@@ -1246,15 +2501,15 @@ fn step_proj_ty(types: &TypeTable, cur_ty: TypeId, proj: &Proj) -> Option<TypeId
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "place-path audit checks active Rc/RefCell/guard sets against projections"
+    reason = "place-path audit checks active Rc/cell/guard sets against projections"
 )]
 fn audit_place_path(
     types: &TypeTable,
     root_ty: TypeId,
     path: &[Proj],
+    discovery: &Discovery,
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
-    guard_to_cell: &BTreeMap<TypeId, TypeId>,
     disq_rc: &mut BTreeSet<TypeId>,
     disq_cell: &mut BTreeSet<TypeId>,
 ) -> Option<TypeId> {
@@ -1269,7 +2524,7 @@ fn audit_place_path(
             if active_cell.contains(&cur) {
                 disq_cell.insert(cur);
             }
-            if let Some(&owner) = guard_to_cell.get(&cur) {
+            if let Some(&owner) = discovery.guard_to_cell.get(&cur) {
                 if active_cell.contains(&owner) {
                     disq_cell.insert(owner);
                 }
@@ -1358,6 +2613,245 @@ impl GuardFlowState {
     }
 }
 
+/// Reachable vtable index for resolving `RCallee::Virtual { slot, receiver }` during `cell_form`
+/// interprocedural effect propagation and borrow-overlap checking. Fails closed to `None`
+/// (opaque) whenever the closed-world vtable set for a principal cannot be proven complete.
+#[derive(Default)]
+struct CellVtableIndex {
+    world_opaque: bool,
+    by_principal: BTreeMap<DefinitionId, Vec<JsName>>,
+    /// Primary-supertrait upcast edges (`super_principal -> { sub_principals }`) for
+    /// `CastKind::DynUpcast { slot: None }`, where the subtrait vtable stays live at runtime.
+    primary_subtraits: BTreeMap<DefinitionId, BTreeSet<DefinitionId>>,
+    opaque_principals: BTreeSet<DefinitionId>,
+}
+
+fn collect_dyn_principals_in_ty(
+    types: &TypeTable,
+    root_ty: TypeId,
+    out: &mut BTreeSet<DefinitionId>,
+) {
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = types.get(ty) else {
+            continue;
+        };
+        if let Some(inner) = desc.js.transparent {
+            stack.push(inner.ty);
+        }
+        match &desc.kind {
+            TypeKind::Dynamic {
+                principal: Some(p), ..
+            } => {
+                out.insert(*p);
+            }
+            TypeKind::Reference { pointee, .. }
+            | TypeKind::RawPointer { pointee, .. }
+            | TypeKind::Array {
+                element: pointee, ..
+            }
+            | TypeKind::Slice(pointee) => stack.push(*pointee),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt { args, kind, .. } => {
+                stack.extend(args.iter().copied());
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        stack.extend(fields.iter().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            stack.extend(v.fields.iter().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_sole_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
+    let mut set = BTreeSet::new();
+    collect_dyn_principals_in_ty(types, ty, &mut set);
+    if set.len() == 1 {
+        set.into_iter().next()
+    } else {
+        None
+    }
+}
+
+impl CellVtableIndex {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "builds reachable closed-world vtable index across active candidate sets"
+    )]
+    fn build<F: Borrow<Func>>(
+        table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        reachable: &BTreeSet<JsName>,
+        heap: &crate::analysis::heap::HeapPlan,
+        existing_bodies: &BTreeMap<JsName, NativeBody>,
+        discovery: &Discovery,
+        active_rc: &BTreeSet<TypeId>,
+        active_cell: &BTreeSet<TypeId>,
+    ) -> Self {
+        let mut idx = Self::default();
+        for name in reachable {
+            let Some(item) = table.get(name) else {
+                idx.world_opaque = true;
+                return idx;
+            };
+            if item.kind == ItemKind::Vtable {
+                let (Some(vt), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_vtable),
+                    item.jir.interns(),
+                ) else {
+                    idx.world_opaque = true;
+                    return idx;
+                };
+                if let Some(principal) = vt.trait_ref {
+                    idx.by_principal
+                        .entry(principal)
+                        .or_default()
+                        .push(name.clone());
+                }
+                for m in &vt.methods {
+                    if let VtableMethod::TraitVPtr(super_s) = m {
+                        if interns.str(*super_s).is_none_or(|s| !reachable.contains(s)) {
+                            idx.world_opaque = true;
+                            return idx;
+                        }
+                    }
+                }
+                continue;
+            }
+            if existing_bodies.contains_key(name)
+                || crate::analysis::heap::is_dead_native_hook_item(heap, item)
+                || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
+                || discovery
+                    .supported_rc_items
+                    .get(name)
+                    .is_some_and(|i| active_rc.contains(&i.rc_ty))
+                || discovery
+                    .supported_cell_items
+                    .get(name)
+                    .is_some_and(|i| active_cell.contains(&i.cell_ty))
+            {
+                continue;
+            }
+            if item.kind != ItemKind::Fn {
+                continue;
+            }
+            let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
+                idx.world_opaque = true;
+                return idx;
+            };
+            let types = &interns.types;
+            let func: &Func = func.borrow();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let OpKind::Cast { kind, from, to, .. } = &op.kind {
+                        match kind {
+                            CastKind::DynUpcast { slot: None } => {
+                                match (
+                                    extract_sole_dyn_principal(types, *from),
+                                    extract_sole_dyn_principal(types, *to),
+                                ) {
+                                    (Some(from_p), Some(to_p)) if from_p != to_p => {
+                                        idx.primary_subtraits
+                                            .entry(to_p)
+                                            .or_default()
+                                            .insert(from_p);
+                                    }
+                                    (Some(_), Some(_)) => {}
+                                    _ => {
+                                        collect_dyn_principals_in_ty(
+                                            types,
+                                            *to,
+                                            &mut idx.opaque_principals,
+                                        );
+                                    }
+                                }
+                            }
+                            CastKind::Transmute | CastKind::PtrToPtr => {
+                                collect_dyn_principals_in_ty(
+                                    types,
+                                    *to,
+                                    &mut idx.opaque_principals,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    /// Resolves `RCallee::Virtual { slot, receiver }` to the complete set of reachable target
+    /// method link names across all live vtables implementing `receiver`'s principal trait (and
+    /// any transitive primary-supertrait upcast subtraits). Returns `None` if opaque.
+    fn resolve_targets<'a>(
+        &self,
+        table: &'a BTreeMap<JsName, LinkItem>,
+        caller_types: &TypeTable,
+        slot: u32,
+        receiver: TypeId,
+    ) -> Option<Vec<&'a str>> {
+        if self.world_opaque {
+            return None;
+        }
+        let TypeKind::Dynamic {
+            principal: Some(principal),
+            ..
+        } = caller_types.get(receiver)?.kind
+        else {
+            return None;
+        };
+        let mut principals = BTreeSet::new();
+        let mut work = vec![principal];
+        while let Some(p) = work.pop() {
+            if !principals.insert(p) {
+                continue;
+            }
+            if self.opaque_principals.contains(&p) {
+                return None;
+            }
+            if let Some(subs) = self.primary_subtraits.get(&p) {
+                for &sub in subs {
+                    work.push(sub);
+                }
+            }
+        }
+        let mut targets: Vec<&'a str> = Vec::new();
+        for p in principals {
+            let Some(vt_names) = self.by_principal.get(&p) else {
+                continue;
+            };
+            for vt_name in vt_names {
+                let vt_item = table.get(vt_name)?;
+                let vt_body = vt_item.jir.body()?.as_vtable()?;
+                let vt_interns = vt_item.jir.interns()?;
+                match vt_body.method_at_slot(slot)? {
+                    VtableMethod::Method(m) => {
+                        let link = vt_interns.str(m.link_name)?;
+                        targets.push(link);
+                    }
+                    VtableMethod::Vacant => {}
+                    VtableMethod::TraitVPtr(_) => return None,
+                }
+            }
+        }
+        Some(targets)
+    }
+}
+
 #[derive(Default)]
 struct CallEffects {
     shared: BTreeMap<JsName, BTreeSet<TypeId>>,
@@ -1367,11 +2861,16 @@ struct CallEffects {
 
 fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
     mires_object::jir::semantic::intrinsic_never_uses_fallback(name)
+        || name.starts_with("atomic_")
         || matches!(
             name,
             "size_of"
+                | "size_of_val"
                 | "min_align_of"
+                | "min_align_of_val"
                 | "align_of"
+                | "align_of_val"
+                | "pref_align_of"
                 | "needs_drop"
                 | "discriminant_value"
                 | "type_id"
@@ -1384,6 +2883,21 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
                 | "black_box"
                 | "forget"
                 | "caller_location"
+                | "assert_inhabited"
+                | "assert_zero_valid"
+                | "assert_mem_uninitialized_valid"
+                | "copy"
+                | "copy_nonoverlapping"
+                | "write_bytes"
+                | "compare_bytes"
+                | "raw_eq"
+                | "offset"
+                | "arith_offset"
+                | "ptr_offset_from"
+                | "ptr_offset_from_unsigned"
+                | "write_via_move"
+                | "read_via_copy"
+                | "typed_swap_nonoverlapping"
                 | "ctpop"
                 | "ctlz"
                 | "ctlz_nonzero"
@@ -1457,8 +2971,17 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
         )
 }
 
+fn is_default_alloc_foreign_symbol(default_allocator: bool, symbol: Option<&str>) -> bool {
+    default_allocator
+        && matches!(
+            symbol,
+            Some("__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc" | "__rust_dealloc")
+        )
+}
+
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "interprocedural effect summary merges reachable call edges across candidate sets"
 )]
 fn compute_call_effects<F: Borrow<Func>>(
@@ -1466,11 +2989,13 @@ fn compute_call_effects<F: Borrow<Func>>(
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     reachable: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
+    default_allocator: bool,
     existing_bodies: &BTreeMap<JsName, NativeBody>,
     discovery: &Discovery,
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
     cell_drop_is_noop: &BTreeSet<TypeId>,
+    vtable_idx: &CellVtableIndex,
 ) -> CallEffects {
     let names: Vec<&JsName> = reachable.iter().collect();
     let n = names.len();
@@ -1509,11 +3034,11 @@ fn compute_call_effects<F: Borrow<Func>>(
         if let Some(info) = discovery.supported_cell_items.get(name) {
             if active_cell.contains(&info.cell_ty) {
                 match info.op {
-                    CellOpKind::Borrow => {
+                    CellOpKind::Borrow | CellOpKind::TryBorrow => {
                         shared[idx].insert(info.cell_ty);
                         enqueue(idx, &mut queue, &mut in_queue);
                     }
-                    CellOpKind::BorrowMut | CellOpKind::Replace => {
+                    CellOpKind::BorrowMut | CellOpKind::TryBorrowMut | CellOpKind::Replace => {
                         exclusive[idx].insert(info.cell_ty);
                         enqueue(idx, &mut queue, &mut in_queue);
                     }
@@ -1596,10 +3121,33 @@ fn compute_call_effects<F: Borrow<Func>>(
                                 is_opaque = true;
                             }
                         }
+                        RCallee::Virtual { slot, receiver } => {
+                            if let Some(targets) =
+                                vtable_idx.resolve_targets(table, &interns.types, *slot, *receiver)
+                            {
+                                for s in targets {
+                                    if let Some(&target_idx) = name_to_idx.get(s) {
+                                        add_rev_edge(target_idx, idx, &mut rev_callers);
+                                    } else if !table.get(s).is_some_and(|callee_item| {
+                                        crate::analysis::heap::is_dead_native_hook_item(
+                                            heap,
+                                            callee_item,
+                                        )
+                                    }) {
+                                        is_opaque = true;
+                                    }
+                                }
+                            } else {
+                                is_opaque = true;
+                            }
+                        }
                         RCallee::Runtime { .. } | RCallee::Nop => {}
-                        RCallee::Indirect { .. }
-                        | RCallee::Virtual { .. }
-                        | RCallee::Foreign { .. } => {
+                        RCallee::Foreign { symbol, .. }
+                            if is_default_alloc_foreign_symbol(
+                                default_allocator,
+                                interns.str(*symbol),
+                            ) => {}
+                        RCallee::Indirect { .. } | RCallee::Foreign { .. } => {
                             is_opaque = true;
                         }
                     },
@@ -1718,6 +3266,9 @@ fn compute_call_effects<F: Borrow<Func>>(
     reason = "per-function audit checks structural ops, guard escape, and CFG borrow overlap"
 )]
 fn audit_function(
+    func_name: &str,
+    alloc_non_zeroed: bool,
+    default_allocator: bool,
     func: &Func,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
@@ -1727,33 +3278,58 @@ fn audit_function(
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
     effects: &CallEffects,
+    vtable_idx: &CellVtableIndex,
     type_memo: &mut RcCellTypeMemo,
     disq_rc: &mut BTreeSet<TypeId>,
     disq_cell: &mut BTreeSet<TypeId>,
+    explain: bool,
 ) {
     let types = &interns.types;
-    let guard_to_cell = &discovery.guard_to_cell;
+    let trace_new =
+        |before: usize, disq: &BTreeSet<TypeId>, prev: &mut BTreeSet<TypeId>, tag: &str| {
+            if explain && disq.len() > before {
+                for &c in disq {
+                    if prev.insert(c) {
+                        eprintln!(
+                            "[rc_cell.disq] cell#{:016x} in {func_name}: {tag}",
+                            c.0 as u64
+                        );
+                    }
+                }
+            }
+        };
+    let mut prev_disq: BTreeSet<TypeId> = if explain {
+        disq_cell.clone()
+    } else {
+        BTreeSet::new()
+    };
 
-    // 1. Signature guard non-escape: guards (`Ref`/`RefMut`) and references to guards may never
-    //    cross ordinary function boundaries.
-    if !active_cell.is_empty() && !guard_to_cell.is_empty() {
-        for &arg_ty in func
-            .sig
-            .arguments
-            .iter()
-            .chain(std::iter::once(&func.sig.result))
-        {
-            type_memo.collect_sig_guards(types, arg_ty, active_cell, guard_to_cell, disq_cell);
+    // 1. Signature guard non-escape: guards (`Ref`/`RefMut`/`MutexGuard`/`RwLock*Guard`) and
+    //    `LockResult`/`TryLockResult` wrappers may never cross ordinary function boundaries
+    //    (except `&PoisonError<G>`/`&TryLockError<G>` parameters such as `Debug::fmt`).
+    if !active_cell.is_empty() && !discovery.guard_to_cell.is_empty() {
+        let b = disq_cell.len();
+        for &arg_ty in &func.sig.arguments {
+            type_memo.collect_sig_guards(types, arg_ty, discovery, active_cell, true, disq_cell);
         }
+        type_memo.collect_sig_guards(
+            types,
+            func.sig.result,
+            discovery,
+            active_cell,
+            false,
+            disq_cell,
+        );
+        trace_new(b, disq_cell, &mut prev_disq, "sig_guards");
     }
 
-    let check_guards = !active_cell.is_empty() && !guard_to_cell.is_empty();
+    let check_guards = !active_cell.is_empty() && !discovery.guard_to_cell.is_empty();
     let val_guard = |v: ValueId| -> GuardValClass {
         if !check_guards {
             return GuardValClass::None;
         }
         func.ty(v).map_or(GuardValClass::None, |ty| {
-            classify_guard_ty(types, ty, active_cell, guard_to_cell)
+            classify_guard_ty(types, ty, active_cell, discovery)
         })
     };
     let cell_guard = |c: CellId| -> GuardValClass {
@@ -1761,8 +3337,18 @@ fn audit_function(
             return GuardValClass::None;
         }
         func.cells.get(c).map_or(GuardValClass::None, |cell| {
-            classify_guard_ty(types, cell.ty, active_cell, guard_to_cell)
+            classify_guard_ty(types, cell.ty, active_cell, discovery)
         })
+    };
+    let disq_any_guard = |g: GuardValClass, disq_cell: &mut BTreeSet<TypeId>| match g {
+        GuardValClass::Guard(c)
+        | GuardValClass::GuardRef(c)
+        | GuardValClass::GuardResult(c)
+        | GuardValClass::GuardErr(c)
+        | GuardValClass::GuardErrRef(c) => {
+            disq_cell.insert(c);
+        }
+        GuardValClass::None => {}
     };
 
     let mut has_active_cell_borrow = false;
@@ -1770,28 +3356,33 @@ fn audit_function(
     // 2. Structural & guard-escape audit over every op and terminator.
     for block in &func.blocks {
         for op in block.all_ops() {
+            let b_op = disq_cell.len();
             match &op.kind {
                 OpKind::Const(tree) => {
                     if let Some(res) = op.result {
                         if let Some(res_ty) = func.ty(res) {
-                            if !const_tree_is_rc_cell_free(tree) {
-                                type_memo.collect_mentioned_targets(
-                                    types,
-                                    res_ty,
-                                    active_rc,
-                                    active_cell,
-                                    guard_to_cell,
-                                    disq_rc,
-                                    disq_cell,
-                                );
-                            }
+                            audit_const_tree(
+                                tree,
+                                res_ty,
+                                types,
+                                interns,
+                                reachable,
+                                discovery,
+                                active_rc,
+                                active_cell,
+                                type_memo,
+                                disq_rc,
+                                disq_cell,
+                            );
                         }
                     }
                 }
                 OpKind::Copy(_) | OpKind::Move(_) => {}
-                OpKind::Field { base, .. }
-                | OpKind::Discriminant(base)
-                | OpKind::SetDiscriminant { base, .. } => {
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } => {
                     if let Some(b_ty) = func.ty(*base) {
                         if active_rc.contains(&b_ty) {
                             disq_rc.insert(b_ty);
@@ -1799,18 +3390,64 @@ fn audit_function(
                         if active_cell.contains(&b_ty) {
                             disq_cell.insert(b_ty);
                         }
-                        if let Some(&owner) = guard_to_cell.get(&b_ty) {
+                        if let Some(&owner) = discovery.guard_to_cell.get(&b_ty) {
                             if active_cell.contains(&owner) {
                                 disq_cell.insert(owner);
                             }
                         }
                     }
                     match val_guard(*base) {
-                        GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                            disq_cell.insert(c);
+                        GuardValClass::GuardResult(c) => {
+                            let ok = matches!((*variant, *field), (Some(0 | 1), 0));
+                            if !ok {
+                                disq_cell.insert(c);
+                            }
                         }
-                        GuardValClass::None => {}
+                        GuardValClass::GuardErr(c) => {
+                            // Unwrapping `TryLockError::Poisoned(PoisonError)` or
+                            // `PoisonError::into_inner` in a dead `Err` arm.
+                            let ok = matches!((*variant, *field), (Some(0) | None, 0));
+                            if !ok {
+                                disq_cell.insert(c);
+                            }
+                        }
+                        other => disq_any_guard(other, disq_cell),
                     }
+                }
+                OpKind::Discriminant(base) => {
+                    if let Some(b_ty) = func.ty(*base) {
+                        if active_rc.contains(&b_ty) {
+                            disq_rc.insert(b_ty);
+                        }
+                        if active_cell.contains(&b_ty) {
+                            disq_cell.insert(b_ty);
+                        }
+                        if let Some(&owner) = discovery.guard_to_cell.get(&b_ty) {
+                            if active_cell.contains(&owner) {
+                                disq_cell.insert(owner);
+                            }
+                        }
+                    }
+                    match val_guard(*base) {
+                        GuardValClass::GuardResult(_) | GuardValClass::GuardErr(_) => {}
+                        other => disq_any_guard(other, disq_cell),
+                    }
+                }
+                OpKind::SetDiscriminant { base, .. } => {
+                    if let Some(b_ty) = func.ty(*base) {
+                        if active_rc.contains(&b_ty) {
+                            disq_rc.insert(b_ty);
+                        }
+                        if active_cell.contains(&b_ty) {
+                            disq_cell.insert(b_ty);
+                        }
+                        if let Some(&owner) = discovery.guard_to_cell.get(&b_ty) {
+                            if active_cell.contains(&owner) {
+                                disq_cell.insert(owner);
+                            }
+                        }
+                    }
+                    disq_any_guard(val_guard(*base), disq_cell);
                 }
                 OpKind::SetField { base, v, .. } => {
                     if let Some(b_ty) = func.ty(*base) {
@@ -1820,94 +3457,77 @@ fn audit_function(
                         if active_cell.contains(&b_ty) {
                             disq_cell.insert(b_ty);
                         }
-                        if let Some(&owner) = guard_to_cell.get(&b_ty) {
+                        if let Some(&owner) = discovery.guard_to_cell.get(&b_ty) {
                             if active_cell.contains(&owner) {
                                 disq_cell.insert(owner);
                             }
                         }
                     }
                     for val in [*base, *v] {
-                        match val_guard(val) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(val_guard(val), disq_cell);
                     }
                 }
                 OpKind::Aggregate { ty, fields, .. } => {
-                    // Constructing `Rc`/`Arc`/`RefCell`/`Ref`/`RefMut` directly via an `Aggregate`
-                    // outside supported ops (e.g. `Arc::from(Box<T>)`, `UniqueArc::into_arc`,
-                    // `Ref::map`) produces a baseline representation and must disqualify it.
+                    // Constructing `Rc`/`Arc`/cell/guard/lock-result/lock-err directly via an
+                    // `Aggregate` outside supported ops produces a baseline representation and
+                    // must disqualify it.
                     if active_rc.contains(ty) {
                         disq_rc.insert(*ty);
                     }
                     if active_cell.contains(ty) {
                         disq_cell.insert(*ty);
                     }
-                    if let Some(&owner) = guard_to_cell.get(ty) {
-                        if active_cell.contains(&owner) {
-                            disq_cell.insert(owner);
+                    for map in [
+                        &discovery.guard_to_cell,
+                        &discovery.guard_result_to_cell,
+                        &discovery.guard_err_to_cell,
+                    ] {
+                        if let Some(&owner) = map.get(ty) {
+                            if active_cell.contains(&owner) {
+                                disq_cell.insert(owner);
+                            }
                         }
                     }
                     for &f in fields {
-                        match val_guard(f) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(val_guard(f), disq_cell);
                     }
                 }
-                OpKind::Repeat { v, .. }
-                | OpKind::Deref(v)
-                | OpKind::Unary { v, .. }
-                | OpKind::SpillWrite { v, .. } => match val_guard(*v) {
-                    GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                        disq_cell.insert(c);
-                    }
-                    GuardValClass::None => {}
+                OpKind::Deref(v) => match val_guard(*v) {
+                    // `<TryLockError<G> as Debug>::fmt` derefs `&TryLockError<G>` to read its
+                    // discriminant.
+                    GuardValClass::GuardErrRef(_) => {}
+                    other => disq_any_guard(other, disq_cell),
                 },
+                OpKind::Repeat { v, .. }
+                | OpKind::Unary { v, .. }
+                | OpKind::SpillWrite { v, .. } => {
+                    disq_any_guard(val_guard(*v), disq_cell);
+                }
                 OpKind::StoreThrough { ptr, v } => {
                     for val in [*ptr, *v] {
-                        match val_guard(val) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(val_guard(val), disq_cell);
                     }
                 }
                 OpKind::Binary { l, r, .. } => {
                     for val in [*l, *r] {
-                        match val_guard(val) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(val_guard(val), disq_cell);
                     }
                 }
                 OpKind::SliceView { ptr, len } => {
                     for val in [*ptr, *len] {
-                        match val_guard(val) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(val_guard(val), disq_cell);
                     }
                 }
                 OpKind::CellAlloc(_) | OpKind::CellLoad(_) | OpKind::SpillRead(_) => {}
                 OpKind::CellStore { cell, v } => match (cell_guard(*cell), val_guard(*v)) {
                     (GuardValClass::Guard(c1), GuardValClass::Guard(c2)) if c1 == c2 => {}
+                    (GuardValClass::GuardResult(c1), GuardValClass::GuardResult(c2))
+                        if c1 == c2 => {}
+                    (GuardValClass::GuardErr(c1), GuardValClass::GuardErr(c2)) if c1 == c2 => {}
                     (GuardValClass::None, GuardValClass::None) => {}
                     (g1, g2) => {
-                        for g in [g1, g2] {
-                            if let GuardValClass::Guard(c) | GuardValClass::GuardRef(c) = g {
-                                disq_cell.insert(c);
-                            }
-                        }
+                        disq_any_guard(g1, disq_cell);
+                        disq_any_guard(g2, disq_cell);
                     }
                 },
                 OpKind::BorrowView { root, path, .. } => {
@@ -1916,19 +3536,51 @@ fn audit_function(
                             types,
                             rty,
                             path,
+                            discovery,
                             active_rc,
                             active_cell,
-                            guard_to_cell,
                             disq_rc,
                             disq_cell,
                         );
-                        match classify_guard_ty(types, rty, active_cell, guard_to_cell) {
+                        match classify_guard_ty(types, rty, active_cell, discovery) {
                             GuardValClass::Guard(c) => {
                                 if !path.is_empty() {
                                     disq_cell.insert(c);
                                 }
                             }
                             GuardValClass::GuardRef(c) => {
+                                let ok =
+                                    path.is_empty() || matches!(path.as_slice(), [Proj::Deref]);
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
+                            GuardValClass::GuardResult(c) => {
+                                let ok = matches!(
+                                    path.as_slice(),
+                                    [
+                                        Proj::Downcast { variant: 0 | 1 },
+                                        Proj::Field { field: 0, .. }
+                                    ]
+                                );
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
+                            GuardValClass::GuardErr(c) => {
+                                let ok = path.is_empty()
+                                    || matches!(
+                                        path.as_slice(),
+                                        [
+                                            Proj::Downcast { variant: 0 },
+                                            Proj::Field { field: 0, .. }
+                                        ]
+                                    );
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
+                            GuardValClass::GuardErrRef(c) => {
                                 let ok =
                                     path.is_empty() || matches!(path.as_slice(), [Proj::Deref]);
                                 if !ok {
@@ -1945,27 +3597,31 @@ fn audit_function(
                             types,
                             rty,
                             path,
+                            discovery,
                             active_rc,
                             active_cell,
-                            guard_to_cell,
                             disq_rc,
                             disq_cell,
                         );
-                        match classify_guard_ty(types, rty, active_cell, guard_to_cell) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(
+                            classify_guard_ty(types, rty, active_cell, discovery),
+                            disq_cell,
+                        );
                         if let Some(ft) = final_ty {
-                            let fp = types.peeled(ft);
-                            if let Some(&owner) = guard_to_cell.get(&fp) {
-                                if active_cell.contains(&owner) {
-                                    disq_cell.insert(owner);
+                            for map in [
+                                &discovery.guard_to_cell,
+                                &discovery.guard_result_to_cell,
+                                &discovery.guard_err_to_cell,
+                            ] {
+                                if let Some(&owner) = map.get(&ft) {
+                                    if active_cell.contains(&owner) {
+                                        disq_cell.insert(owner);
+                                    }
                                 }
                             }
-                            // Taking a raw pointer directly to `RefCell<T>` (e.g. `as_ptr` or
-                            // layout-offset observation) disqualifies `RefCell<T>`.
+                            // Taking a raw pointer directly to a cell (e.g. `as_ptr` or
+                            // layout-offset observation) disqualifies it.
+                            let fp = types.peeled(ft);
                             if active_cell.contains(&fp) {
                                 disq_cell.insert(fp);
                             }
@@ -1973,11 +3629,11 @@ fn audit_function(
                     }
                 }
                 OpKind::Cast { kind, v, from, to } => {
-                    match val_guard(*v) {
-                        GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                            disq_cell.insert(c);
-                        }
-                        GuardValClass::None => {}
+                    let allow_guard_err_unsize = *kind == CastKind::PointerCoercion
+                        && matches!(val_guard(*v), GuardValClass::GuardErrRef(_))
+                        && is_safe_ref_to_dyn_coercion(types, *from, *to);
+                    if !allow_guard_err_unsize {
+                        disq_any_guard(val_guard(*v), disq_cell);
                     }
                     match kind {
                         CastKind::Subtype
@@ -1986,7 +3642,14 @@ fn audit_function(
                         | CastKind::FloatToFloat
                         | CastKind::IntToFloat => {}
                         CastKind::PointerCoercion => {
-                            if !is_array_to_slice_coercion(types, *from, *to) {
+                            let safe_ref_dyn = is_safe_ref_to_dyn_coercion(types, *from, *to);
+                            if is_array_to_slice_coercion(types, *from, *to)
+                                || is_same_pointee_mut_to_const_coercion(types, *from, *to)
+                                || is_fn_item_to_fn_ptr_coercion(types, *from, *to)
+                            {
+                                // Preserves element/pointee types identically (no `CoerceUnsized`
+                                // type change on any nested `RefCell`/`Mutex`/`RwLock`).
+                            } else if safe_ref_dyn {
                                 for ty in [*from, *to] {
                                     if active_rc.contains(&ty) {
                                         disq_rc.insert(ty);
@@ -1999,15 +3662,55 @@ fn audit_function(
                                     if active_rc.contains(&p) {
                                         disq_rc.insert(p);
                                     }
-                                    if active_cell.contains(&p) {
-                                        disq_cell.insert(p);
-                                    }
-                                    if let Some(&owner) = guard_to_cell.get(&p) {
-                                        if active_cell.contains(&owner) {
-                                            disq_cell.insert(owner);
+                                    for check_ty in [ty, raw_p] {
+                                        if let Some(&owner) = discovery.guard_to_cell.get(&check_ty)
+                                        {
+                                            if active_cell.contains(&owner) {
+                                                disq_cell.insert(owner);
+                                            }
+                                        }
+                                        if let Some(&owner) =
+                                            discovery.guard_result_to_cell.get(&check_ty)
+                                        {
+                                            if active_cell.contains(&owner) {
+                                                disq_cell.insert(owner);
+                                            }
+                                        }
+                                        if !allow_guard_err_unsize {
+                                            if let Some(&owner) =
+                                                discovery.guard_err_to_cell.get(&check_ty)
+                                            {
+                                                if active_cell.contains(&owner) {
+                                                    disq_cell.insert(owner);
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                            } else {
+                                // Structural `CoerceUnsized` (e.g. `Rc<RefCell<[T; N]>> ->
+                                // Rc<RefCell<[T]>>`, `Box<Mutex<Concrete>> -> Box<Mutex<dyn Tr>>`)
+                                // or `&T -> *const T` can change a nested cell's monomorphic
+                                // `TypeId` into an unsized baseline cell: fail closed on every
+                                // active `Rc`/cell/guard mentioned in `from` or `to`.
+                                type_memo.collect_mentioned_targets(
+                                    types,
+                                    *from,
+                                    discovery,
+                                    active_rc,
+                                    active_cell,
+                                    disq_rc,
+                                    disq_cell,
+                                );
+                                type_memo.collect_mentioned_targets(
+                                    types,
+                                    *to,
+                                    discovery,
+                                    active_rc,
+                                    active_cell,
+                                    disq_rc,
+                                    disq_cell,
+                                );
                             }
                         }
                         CastKind::DynUpcast { .. } => {
@@ -2023,9 +3726,6 @@ fn audit_function(
                                 if active_rc.contains(&p) {
                                     disq_rc.insert(p);
                                 }
-                                if active_cell.contains(&p) {
-                                    disq_cell.insert(p);
-                                }
                             }
                         }
                         CastKind::Transmute
@@ -2033,24 +3733,37 @@ fn audit_function(
                         | CastKind::PointerExposeProvenance
                         | CastKind::PointerWithExposedProvenance
                         | CastKind::FnPtrToPtr => {
-                            type_memo.collect_mentioned_targets(
-                                types,
+                            if !is_harmless_rc_cell_cast(
+                                func,
+                                interns,
+                                op.result,
+                                kind,
                                 *from,
-                                active_rc,
-                                active_cell,
-                                guard_to_cell,
-                                disq_rc,
-                                disq_cell,
-                            );
-                            type_memo.collect_mentioned_targets(
-                                types,
                                 *to,
+                                alloc_non_zeroed,
+                                discovery,
                                 active_rc,
                                 active_cell,
-                                guard_to_cell,
-                                disq_rc,
-                                disq_cell,
-                            );
+                            ) {
+                                type_memo.collect_mentioned_targets(
+                                    types,
+                                    *from,
+                                    discovery,
+                                    active_rc,
+                                    active_cell,
+                                    disq_rc,
+                                    disq_cell,
+                                );
+                                type_memo.collect_mentioned_targets(
+                                    types,
+                                    *to,
+                                    discovery,
+                                    active_rc,
+                                    active_cell,
+                                    disq_rc,
+                                    disq_cell,
+                                );
+                            }
                         }
                     }
                 }
@@ -2065,7 +3778,11 @@ fn audit_function(
                     if let Some(info) = cell_info {
                         if matches!(
                             info.op,
-                            CellOpKind::Borrow | CellOpKind::BorrowMut | CellOpKind::Replace
+                            CellOpKind::Borrow
+                                | CellOpKind::BorrowMut
+                                | CellOpKind::TryBorrow
+                                | CellOpKind::TryBorrowMut
+                                | CellOpKind::Replace
                         ) {
                             has_active_cell_borrow = true;
                         }
@@ -2073,7 +3790,7 @@ fn audit_function(
                     // Verify guard values/refs only flow into supported guard ops.
                     for (idx, &arg) in args.iter().enumerate() {
                         match val_guard(arg) {
-                            GuardValClass::Guard(c) => {
+                            GuardValClass::Guard(c) | GuardValClass::GuardResult(c) => {
                                 disq_cell.insert(c);
                             }
                             GuardValClass::GuardRef(c) => {
@@ -2092,10 +3809,26 @@ fn audit_function(
                                     disq_cell.insert(c);
                                 }
                             }
+                            GuardValClass::GuardErr(c) | GuardValClass::GuardErrRef(c) => {
+                                // Only allowed when passing `PoisonError<G>` / `TryLockError<G>`
+                                // (by value or `&`) to a direct reachable function (whose body is
+                                // audited, e.g. `core::result::unwrap_failed` or `Debug::fmt` in
+                                // the unreachable `Err` arm).
+                                let ok = match callee {
+                                    RCallee::Direct { link_name, .. } => interns
+                                        .str(*link_name)
+                                        .is_some_and(|s| reachable.contains(s)),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
                             GuardValClass::None => {}
                         }
                     }
-                    // Verify any call producing a guard is an active `RefCell::borrow{,_mut}`.
+                    // Verify any call producing a guard or `LockResult`/`TryLockResult` is an
+                    // active supported cell borrow op.
                     if let Some(res) = op.result {
                         match val_guard(res) {
                             GuardValClass::Guard(c) => {
@@ -2110,7 +3843,24 @@ fn audit_function(
                                     disq_cell.insert(c);
                                 }
                             }
-                            GuardValClass::GuardRef(c) => {
+                            GuardValClass::GuardResult(c) => {
+                                let ok = cell_info.is_some_and(|info| {
+                                    info.cell_ty == c
+                                        && matches!(
+                                            info.op,
+                                            CellOpKind::Borrow
+                                                | CellOpKind::BorrowMut
+                                                | CellOpKind::TryBorrow
+                                                | CellOpKind::TryBorrowMut
+                                        )
+                                });
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
+                            GuardValClass::GuardRef(c)
+                            | GuardValClass::GuardErr(c)
+                            | GuardValClass::GuardErrRef(c) => {
                                 disq_cell.insert(c);
                             }
                             GuardValClass::None => {}
@@ -2124,12 +3874,7 @@ fn audit_function(
                     ..
                 } => {
                     for &arg in args {
-                        match val_guard(arg) {
-                            GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                                disq_cell.insert(c);
-                            }
-                            GuardValClass::None => {}
-                        }
+                        disq_any_guard(val_guard(arg), disq_cell);
                     }
                     let iname_str = interns.str(*iname).unwrap_or("");
                     let safe_value_intrinsic = matches!(
@@ -2137,9 +3882,21 @@ fn audit_function(
                         "read_via_copy"
                             | "write_via_move"
                             | "typed_swap_nonoverlapping"
+                            | "copy"
+                            | "copy_nonoverlapping"
+                            | "offset"
+                            | "arith_offset"
+                            | "ptr_offset_from"
+                            | "ptr_offset_from_unsigned"
+                            | "assert_inhabited"
+                            | "assert_mem_uninitialized_valid"
                             | "size_of"
+                            | "size_of_val"
                             | "min_align_of"
+                            | "min_align_of_val"
                             | "align_of"
+                            | "align_of_val"
+                            | "pref_align_of"
                             | "needs_drop"
                             | "type_id"
                             | "type_name"
@@ -2151,9 +3908,9 @@ fn audit_function(
                             type_memo.collect_mentioned_targets(
                                 types,
                                 t,
+                                discovery,
                                 active_rc,
                                 active_cell,
-                                guard_to_cell,
                                 disq_rc,
                                 disq_cell,
                             );
@@ -2163,9 +3920,9 @@ fn audit_function(
                                 type_memo.collect_mentioned_targets(
                                     types,
                                     at,
+                                    discovery,
                                     active_rc,
                                     active_cell,
-                                    guard_to_cell,
                                     disq_rc,
                                     disq_cell,
                                 );
@@ -2175,9 +3932,9 @@ fn audit_function(
                             type_memo.collect_mentioned_targets(
                                 types,
                                 rt,
+                                discovery,
                                 active_rc,
                                 active_cell,
-                                guard_to_cell,
                                 disq_rc,
                                 disq_cell,
                             );
@@ -2190,9 +3947,9 @@ fn audit_function(
                             type_memo.collect_mentioned_targets(
                                 types,
                                 at,
+                                discovery,
                                 active_rc,
                                 active_cell,
-                                guard_to_cell,
                                 disq_rc,
                                 disq_cell,
                             );
@@ -2202,9 +3959,9 @@ fn audit_function(
                         type_memo.collect_mentioned_targets(
                             types,
                             rt,
+                            discovery,
                             active_rc,
                             active_cell,
-                            guard_to_cell,
                             disq_rc,
                             disq_cell,
                         );
@@ -2216,58 +3973,118 @@ fn audit_function(
                             types,
                             rty,
                             path,
+                            discovery,
                             active_rc,
                             active_cell,
-                            guard_to_cell,
                             disq_rc,
                             disq_cell,
                         );
-                        match classify_guard_ty(types, rty, active_cell, guard_to_cell) {
+                        let is_cell_drop = |cell_ty: TypeId, expected: CellOpKind| {
+                            matches!(glue, DropGlue::Direct(d) if interns
+                                .str(d.link_name)
+                                .and_then(|s| discovery.supported_cell_items.get(s))
+                                .is_some_and(|info| info.cell_ty == cell_ty && info.op == expected))
+                        };
+                        match classify_guard_ty(types, rty, active_cell, discovery) {
                             GuardValClass::Guard(c) => {
-                                let ok = path.is_empty()
-                                    && matches!(glue, DropGlue::Direct(d) if interns
-                                    .str(d.link_name)
-                                    .and_then(|s| discovery.supported_cell_items.get(s))
-                                    .is_some_and(|info| {
-                                        info.cell_ty == c
-                                            && info.op == CellOpKind::GuardDropGlue
-                                    }));
+                                let ok =
+                                    path.is_empty() && is_cell_drop(c, CellOpKind::GuardDropGlue);
                                 if !ok {
                                     disq_cell.insert(c);
                                 }
                             }
-                            GuardValClass::GuardRef(c) => {
+                            GuardValClass::GuardResult(c) => {
+                                let ok = (path.is_empty()
+                                    && is_cell_drop(c, CellOpKind::GuardResultDropGlue))
+                                    || (matches!(
+                                        path.as_slice(),
+                                        [
+                                            Proj::Downcast { variant: 0 },
+                                            Proj::Field { field: 0, .. }
+                                        ]
+                                    ) && is_cell_drop(c, CellOpKind::GuardDropGlue))
+                                    || (matches!(
+                                        path.as_slice(),
+                                        [
+                                            Proj::Downcast { variant: 1 },
+                                            Proj::Field { field: 0, .. }
+                                        ]
+                                    ) && is_cell_drop(c, CellOpKind::GuardResultDropGlue));
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
+                            GuardValClass::GuardErr(c) => {
+                                let ok = (path.is_empty()
+                                    && is_cell_drop(c, CellOpKind::GuardResultDropGlue))
+                                    || (matches!(
+                                        path.as_slice(),
+                                        [
+                                            Proj::Downcast { variant: 0 },
+                                            Proj::Field { field: 0, .. }
+                                        ]
+                                    ) && is_cell_drop(c, CellOpKind::GuardResultDropGlue))
+                                    || (matches!(path.as_slice(), [Proj::Field { field: 0, .. }])
+                                        && is_cell_drop(c, CellOpKind::GuardDropGlue));
+                                if !ok {
+                                    disq_cell.insert(c);
+                                }
+                            }
+                            GuardValClass::GuardRef(c) | GuardValClass::GuardErrRef(c) => {
                                 disq_cell.insert(c);
                             }
                             GuardValClass::None => {}
                         }
                     }
                 }
-                OpKind::Assert { cond, .. } => match val_guard(*cond) {
-                    GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                        disq_cell.insert(c);
+                OpKind::Assert { cond, .. } => {
+                    disq_any_guard(val_guard(*cond), disq_cell);
+                }
+            }
+            if explain && disq_cell.len() > b_op {
+                let tag = match &op.kind {
+                    OpKind::Const(_) => "op:Const".to_owned(),
+                    OpKind::Field { .. } => "op:Field".to_owned(),
+                    OpKind::Aggregate { ty, fields, .. } => {
+                        let f_cls: Vec<_> = fields.iter().map(|&f| val_guard(f)).collect();
+                        format!("op:Aggregate(ty={ty:?} f_cls={f_cls:?})")
                     }
-                    GuardValClass::None => {}
-                },
+                    OpKind::BorrowView { path, .. } => format!("op:BorrowView(len={})", path.len()),
+                    OpKind::RawView { path, .. } => format!("op:RawView(len={})", path.len()),
+                    OpKind::Cast { kind, .. } => format!("op:Cast({kind:?})"),
+                    OpKind::Call { callee, .. } => match callee {
+                        RCallee::Direct { link_name, .. } => {
+                            format!("op:Call(Direct:{})", interns.str(*link_name).unwrap_or("?"))
+                        }
+                        RCallee::Virtual { slot, .. } => format!("op:Call(Virtual:{slot})"),
+                        other => format!("op:Call({other:?})"),
+                    },
+                    OpKind::Intrinsic { name, .. } => {
+                        format!("op:Intrinsic({})", interns.str(*name).unwrap_or("?"))
+                    }
+                    OpKind::Drop { path, .. } => format!("op:Drop(len={})", path.len()),
+                    other => format!("op:{:?}", std::mem::discriminant(other)),
+                };
+                trace_new(b_op, disq_cell, &mut prev_disq, &tag);
             }
         }
+        let b_term = disq_cell.len();
         match &block.term {
             RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) | RTerm::Switch { scrut: v, .. } => {
-                match val_guard(*v) {
-                    GuardValClass::Guard(c) | GuardValClass::GuardRef(c) => {
-                        disq_cell.insert(c);
-                    }
-                    GuardValClass::None => {}
-                }
+                disq_any_guard(val_guard(*v), disq_cell);
             }
             _ => {}
         }
+        trace_new(b_term, disq_cell, &mut prev_disq, "term:guard");
     }
 
-    // 3. Forward CFG worklist for guard-overlap / re-entrancy checking (only when this function
-    //    actually borrows an active `RefCell<T>`).
+    // 3. Forward CFG worklist for guard-overlap / re-entrancy / unwind-poisoning checking (only
+    //    when this function actually borrows an active cell).
     if has_active_cell_borrow {
+        let b_ov = disq_cell.len();
         check_func_guard_overlap(
+            func_name,
+            default_allocator,
             func,
             interns,
             table,
@@ -2277,17 +4094,22 @@ fn audit_function(
             active_rc,
             active_cell,
             effects,
+            vtable_idx,
             disq_cell,
+            explain,
         );
+        trace_new(b_ov, disq_cell, &mut prev_disq, "guard_overlap");
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "CFG dataflow checks borrow overlap against interprocedural effect summaries"
+    reason = "CFG dataflow checks borrow overlap and unwind poisoning against interprocedural effect summaries"
 )]
 fn check_func_guard_overlap(
+    func_name: &str,
+    default_allocator: bool,
     func: &Func,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
@@ -2297,12 +4119,41 @@ fn check_func_guard_overlap(
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
     effects: &CallEffects,
+    vtable_idx: &CellVtableIndex,
     disq_cell: &mut BTreeSet<TypeId>,
+    explain: bool,
 ) {
     let n_blocks = func.blocks.len();
     if n_blocks == 0 {
         return;
     }
+    let types = &interns.types;
+    // Map `Discriminant(res)` values (and copies/moves thereof) back to `(res, cell_ty)` when
+    // `res` is a `GuardResult` (`LockResult<G>` / `TryLockResult<G>`), so `Switch` only propagates
+    // into the live `Ok` (variant 0) arm and ignores the unreachable `Err` arm.
+    let mut discr_of_guard_result: HashMap<ValueId, (ValueId, TypeId)> = HashMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Discriminant(base) => {
+                    if let (Some(res), Some(base_ty)) = (op.result, func.ty(*base)) {
+                        if let GuardValClass::GuardResult(cell_ty) =
+                            classify_guard_ty(types, base_ty, active_cell, discovery)
+                        {
+                            discr_of_guard_result.insert(res, (*base, cell_ty));
+                        }
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    if let (Some(res), Some(&info)) = (op.result, discr_of_guard_result.get(src)) {
+                        discr_of_guard_result.insert(res, info);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut entry_states: Vec<Option<GuardFlowState>> = vec![None; n_blocks];
     entry_states[0] = Some(GuardFlowState::default());
     let mut queue: VecDeque<usize> = VecDeque::from([0usize]);
@@ -2334,6 +4185,90 @@ fn check_func_guard_overlap(
         }
     };
 
+    let check_direct_callee_conflict =
+        |bi: usize,
+         oi: usize,
+         s: &str,
+         state: &GuardFlowState,
+         disq_cell: &mut BTreeSet<TypeId>| {
+            if let Some(info) = discovery.supported_rc_items.get(s) {
+                if active_rc.contains(&info.rc_ty) {
+                    return;
+                }
+            }
+            if let Some(info) = discovery.supported_cell_items.get(s) {
+                if active_cell.contains(&info.cell_ty) {
+                    match info.op {
+                        CellOpKind::Borrow | CellOpKind::TryBorrow => {
+                            let this_tok = GuardToken {
+                                block: bi as u32,
+                                op_idx: oi as u32,
+                                cell_ty: info.cell_ty,
+                                is_mut: false,
+                            };
+                            if state.active.contains(&this_tok)
+                                || state
+                                    .active
+                                    .iter()
+                                    .any(|t| t.cell_ty == info.cell_ty && t.is_mut)
+                            {
+                                disq_cell.insert(info.cell_ty);
+                            }
+                        }
+                        CellOpKind::BorrowMut | CellOpKind::TryBorrowMut | CellOpKind::Replace => {
+                            if state.active.iter().any(|t| t.cell_ty == info.cell_ty) {
+                                disq_cell.insert(info.cell_ty);
+                            }
+                        }
+                        CellOpKind::New
+                        | CellOpKind::IntoInner
+                        | CellOpKind::GetMut
+                        | CellOpKind::IsPoisoned
+                        | CellOpKind::ClearPoison
+                        | CellOpKind::RefDeref
+                        | CellOpKind::RefMutDeref
+                        | CellOpKind::RefMutDerefMut
+                        | CellOpKind::GuardDropGlue
+                        | CellOpKind::GuardResultDropGlue => {}
+                        CellOpKind::DropGlue => {
+                            let c_shared = effects.shared.get(s);
+                            let c_excl = effects.exclusive.get(s);
+                            let c_opaque = effects.opaque.contains(s);
+                            check_call_conflict(state, c_shared, c_excl, c_opaque, disq_cell);
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(target) = reachable.get(s) {
+                check_call_conflict(
+                    state,
+                    effects.shared.get(target),
+                    effects.exclusive.get(target),
+                    effects.opaque.contains(target),
+                    disq_cell,
+                );
+            } else if !table.get(s).is_some_and(|callee_item| {
+                crate::analysis::heap::is_dead_native_hook_item(heap, callee_item)
+            }) {
+                check_call_conflict(state, None, None, true, disq_cell);
+            }
+        };
+
+    let check_poison_on_possible_panic =
+        |state: &GuardFlowState, disq_cell: &mut BTreeSet<TypeId>| {
+            for tok in &state.active {
+                if tok.is_mut
+                    && discovery
+                        .cell_candidates
+                        .get(&tok.cell_ty)
+                        .is_some_and(|c| c.can_poison)
+                {
+                    disq_cell.insert(tok.cell_ty);
+                }
+            }
+        };
+
     let check_op_conflicts = |bi: usize,
                               oi: usize,
                               op: &Op,
@@ -2346,70 +4281,24 @@ fn check_func_guard_overlap(
                         check_call_conflict(state, None, None, true, disq_cell);
                         return;
                     };
-                    if let Some(info) = discovery.supported_rc_items.get(s) {
-                        if active_rc.contains(&info.rc_ty) {
-                            return;
+                    check_direct_callee_conflict(bi, oi, s, state, disq_cell);
+                }
+                RCallee::Virtual { slot, receiver } => {
+                    if let Some(targets) =
+                        vtable_idx.resolve_targets(table, types, *slot, *receiver)
+                    {
+                        for s in targets {
+                            check_direct_callee_conflict(bi, oi, s, state, disq_cell);
                         }
-                    }
-                    if let Some(info) = discovery.supported_cell_items.get(s) {
-                        if active_cell.contains(&info.cell_ty) {
-                            match info.op {
-                                CellOpKind::Borrow => {
-                                    let this_tok = GuardToken {
-                                        block: bi as u32,
-                                        op_idx: oi as u32,
-                                        cell_ty: info.cell_ty,
-                                        is_mut: false,
-                                    };
-                                    if state.active.contains(&this_tok)
-                                        || state
-                                            .active
-                                            .iter()
-                                            .any(|t| t.cell_ty == info.cell_ty && t.is_mut)
-                                    {
-                                        disq_cell.insert(info.cell_ty);
-                                    }
-                                }
-                                CellOpKind::BorrowMut | CellOpKind::Replace => {
-                                    if state.active.iter().any(|t| t.cell_ty == info.cell_ty) {
-                                        disq_cell.insert(info.cell_ty);
-                                    }
-                                }
-                                CellOpKind::New
-                                | CellOpKind::IntoInner
-                                | CellOpKind::GetMut
-                                | CellOpKind::RefDeref
-                                | CellOpKind::RefMutDeref
-                                | CellOpKind::RefMutDerefMut
-                                | CellOpKind::GuardDropGlue => {}
-                                CellOpKind::DropGlue => {
-                                    let c_shared = effects.shared.get(s);
-                                    let c_excl = effects.exclusive.get(s);
-                                    let c_opaque = effects.opaque.contains(s);
-                                    check_call_conflict(
-                                        state, c_shared, c_excl, c_opaque, disq_cell,
-                                    );
-                                }
-                            }
-                            return;
-                        }
-                    }
-                    if let Some(target) = reachable.get(s) {
-                        check_call_conflict(
-                            state,
-                            effects.shared.get(target),
-                            effects.exclusive.get(target),
-                            effects.opaque.contains(target),
-                            disq_cell,
-                        );
-                    } else if !table.get(s).is_some_and(|callee_item| {
-                        crate::analysis::heap::is_dead_native_hook_item(heap, callee_item)
-                    }) {
+                    } else {
                         check_call_conflict(state, None, None, true, disq_cell);
                     }
                 }
                 RCallee::Runtime { .. } | RCallee::Nop => {}
-                RCallee::Indirect { .. } | RCallee::Virtual { .. } | RCallee::Foreign { .. } => {
+                RCallee::Foreign { symbol, .. }
+                    if is_default_alloc_foreign_symbol(default_allocator, interns.str(*symbol)) => {
+                }
+                RCallee::Indirect { .. } | RCallee::Foreign { .. } => {
                     check_call_conflict(state, None, None, true, disq_cell);
                 }
             },
@@ -2422,7 +4311,10 @@ fn check_func_guard_overlap(
                     };
                     if let Some(info) = discovery.supported_cell_items.get(s) {
                         if active_cell.contains(&info.cell_ty)
-                            && info.op == CellOpKind::GuardDropGlue
+                            && matches!(
+                                info.op,
+                                CellOpKind::GuardDropGlue | CellOpKind::GuardResultDropGlue
+                            )
                         {
                             return;
                         }
@@ -2450,6 +4342,9 @@ fn check_func_guard_overlap(
             },
             OpKind::Host { .. } => {
                 check_call_conflict(state, None, None, true, disq_cell);
+            }
+            OpKind::Assert { .. } => {
+                check_poison_on_possible_panic(state, disq_cell);
             }
             OpKind::Intrinsic {
                 name: iname,
@@ -2493,12 +4388,21 @@ fn check_func_guard_overlap(
                     .and_then(|s| discovery.supported_cell_items.get(s))
                     .filter(|info| active_cell.contains(&info.cell_ty))
                 {
-                    if matches!(info.op, CellOpKind::Borrow | CellOpKind::BorrowMut) {
+                    if matches!(
+                        info.op,
+                        CellOpKind::Borrow
+                            | CellOpKind::BorrowMut
+                            | CellOpKind::TryBorrow
+                            | CellOpKind::TryBorrowMut
+                    ) {
                         let tok = GuardToken {
                             block: bi as u32,
                             op_idx: oi as u32,
                             cell_ty: info.cell_ty,
-                            is_mut: info.op == CellOpKind::BorrowMut,
+                            is_mut: matches!(
+                                info.op,
+                                CellOpKind::BorrowMut | CellOpKind::TryBorrowMut
+                            ),
                         };
                         state.active.insert(tok);
                         if let Some(res) = op.result {
@@ -2516,6 +4420,22 @@ fn check_func_guard_overlap(
                 if let Some(res) = op.result {
                     if let Some(&st) = state.roots.get(&GuardLoc::Value(*src)) {
                         state.roots.insert(GuardLoc::Value(res), st);
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant: Some(0),
+                field: 0,
+            } => {
+                if let (Some(res), Some(base_ty)) = (op.result, func.ty(*base)) {
+                    if matches!(
+                        classify_guard_ty(types, base_ty, active_cell, discovery),
+                        GuardValClass::GuardResult(_)
+                    ) {
+                        if let Some(&st) = state.roots.get(&GuardLoc::Value(*base)) {
+                            state.roots.insert(GuardLoc::Value(res), st);
+                        }
                     }
                 }
             }
@@ -2565,14 +4485,24 @@ fn check_func_guard_overlap(
                 root,
                 path,
                 glue: DropGlue::Direct(d),
-            } if path.is_empty() => {
-                if let Some(info) = interns
+            } => {
+                let info = interns
                     .str(d.link_name)
                     .and_then(|s| discovery.supported_cell_items.get(s))
-                    .filter(|info| {
-                        active_cell.contains(&info.cell_ty) && info.op == CellOpKind::GuardDropGlue
-                    })
-                {
+                    .filter(|info| active_cell.contains(&info.cell_ty));
+                let releases_guard = info.is_some_and(|info| {
+                    (path.is_empty()
+                        && matches!(
+                            info.op,
+                            CellOpKind::GuardDropGlue | CellOpKind::GuardResultDropGlue
+                        ))
+                        || (matches!(
+                            path.as_slice(),
+                            [Proj::Downcast { variant: 0 }, Proj::Field { field: 0, .. }]
+                        ) && info.op == CellOpKind::GuardDropGlue)
+                });
+                if releases_guard {
+                    let info = info.expect("checked");
                     let loc = match root {
                         Root::Value(v) => GuardLoc::Value(*v),
                         Root::Cell(c) => GuardLoc::Cell(*c),
@@ -2618,35 +4548,98 @@ fn check_func_guard_overlap(
         };
         let block = &func.blocks[RBlockId(bi as u32)];
         for (oi, op) in block.plain_ops.iter().enumerate() {
+            let b = disq_cell.len();
             check_op_conflicts(bi, oi, op, &state, disq_cell);
+            if explain && disq_cell.len() > b {
+                eprintln!(
+                    "[rc_cell.overlap] in {func_name} bb{bi}#{oi} conflict on {:?} (vtable_opaque={})",
+                    match &op.kind {
+                        OpKind::Call { callee: RCallee::Direct { link_name, .. }, .. } => {
+                            let s = interns.str(*link_name).unwrap_or("?");
+                            format!(
+                                "Direct({s}, opaque={}, sh={}, ex={})",
+                                effects.opaque.contains(s),
+                                effects.shared.get(s).map_or(0, BTreeSet::len),
+                                effects.exclusive.get(s).map_or(0, BTreeSet::len)
+                            )
+                        }
+                        OpKind::Call { callee: RCallee::Virtual { slot, .. }, .. } => {
+                            format!("Virtual(slot={slot})")
+                        }
+                        OpKind::Drop { glue: DropGlue::Direct(d), .. } => {
+                            let s = interns.str(d.link_name).unwrap_or("?");
+                            format!("Drop({s}, opaque={})", effects.opaque.contains(s))
+                        }
+                        OpKind::Drop { glue: DropGlue::Dynamic, .. } => "Drop(Dynamic)".to_owned(),
+                        other => format!("{:?}", std::mem::discriminant(other)),
+                    },
+                    vtable_idx.world_opaque
+                );
+            }
+            let b2 = disq_cell.len();
             apply_op_state(bi, oi, op, &mut state, disq_cell);
+            if explain && disq_cell.len() > b2 {
+                eprintln!("[rc_cell.overlap] in {func_name} bb{bi}#{oi} apply_op_state disq");
+            }
         }
         let invoke_oi = block.plain_ops.len();
         match &block.term {
             RTerm::Goto(target) => {
                 propagate(target, &state, &mut entry_states, &mut queue, &mut in_queue);
             }
-            RTerm::Switch { cases, default, .. } => {
-                for c in cases {
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                let live_ok_only = discr_of_guard_result
+                    .get(scrut)
+                    .and_then(|&(base, cell_ty)| {
+                        matches!(
+                            state.roots.get(&GuardLoc::Value(base)),
+                            Some(RootTokenState::One(tok)) if tok.cell_ty == cell_ty
+                        )
+                        .then(|| {
+                            cases
+                                .iter()
+                                .find(|c| c.value == 0)
+                                .map_or(default, |c| &c.target)
+                        })
+                    });
+                if let Some(ok_target) = live_ok_only {
                     propagate(
-                        &c.target,
+                        ok_target,
+                        &state,
+                        &mut entry_states,
+                        &mut queue,
+                        &mut in_queue,
+                    );
+                } else {
+                    for c in cases {
+                        propagate(
+                            &c.target,
+                            &state,
+                            &mut entry_states,
+                            &mut queue,
+                            &mut in_queue,
+                        );
+                    }
+                    propagate(
+                        default,
                         &state,
                         &mut entry_states,
                         &mut queue,
                         &mut in_queue,
                     );
                 }
-                propagate(
-                    default,
-                    &state,
-                    &mut entry_states,
-                    &mut queue,
-                    &mut in_queue,
-                );
             }
             RTerm::Invoke { op, normal, unwind } => {
                 let raw_op = op.as_op();
                 check_op_conflicts(bi, invoke_oi, raw_op, &state, disq_cell);
+                // Any active exclusive lock on a poison-tracking `Mutex`/`RwLock` that crosses
+                // an unwind edge would poison the lock if the invoke throws -> fail closed.
+                check_poison_on_possible_panic(&state, disq_cell);
                 // Unwind edge sees pre-op state (a throwing borrow did NOT acquire a guard;
                 // a throwing drop conservatively retains the guard).
                 propagate(unwind, &state, &mut entry_states, &mut queue, &mut in_queue);
@@ -2708,7 +4701,11 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
     }
 }
 
-fn build_cell_native_body(cand: &CellCandidate, op: CellOpKind, drop_is_noop: bool) -> NativeBody {
+fn build_cell_native_body(
+    cand: &CellCandidate,
+    info: SupportedCellItem,
+    drop_is_noop: bool,
+) -> NativeBody {
     let p0 = "$native0".to_owned();
     let arg0 = jsast::id("$native0");
     let deref_expr = |recv: jsast::Expr| {
@@ -2718,7 +4715,11 @@ fn build_cell_native_body(cand: &CellCandidate, op: CellOpKind, drop_is_noop: bo
             ptr::slot(recv, jsast::string("value"))
         }
     };
-    match op {
+    let wrap_ok = |expr: jsast::Expr| match info.lock_ok_repr {
+        Some(repr) => repr.wrap_ok(expr),
+        None => expr,
+    };
+    match info.op {
         CellOpKind::New => {
             let val = if cand.payload_zst {
                 jsast::undefined()
@@ -2730,21 +4731,49 @@ fn build_cell_native_body(cand: &CellCandidate, op: CellOpKind, drop_is_noop: bo
                 statements: vec![jsast::ret(jsast::object_of(vec![("value", val)]))],
             }
         }
-        CellOpKind::Borrow | CellOpKind::BorrowMut => NativeBody {
+        CellOpKind::Borrow
+        | CellOpKind::BorrowMut
+        | CellOpKind::TryBorrow
+        | CellOpKind::TryBorrowMut => NativeBody {
             parameters: vec![p0],
-            statements: vec![jsast::ret(arg0)],
+            statements: vec![jsast::ret(wrap_ok(arg0))],
         },
-        CellOpKind::IntoInner => NativeBody {
+        CellOpKind::IntoInner => {
+            let val = if cand.payload_zst {
+                jsast::undefined()
+            } else {
+                jsast::member(arg0, "value")
+            };
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(wrap_ok(val))],
+            }
+        }
+        CellOpKind::GetMut => NativeBody {
             parameters: vec![p0],
-            statements: vec![jsast::ret(jsast::member(arg0, "value"))],
+            statements: vec![jsast::ret(wrap_ok(deref_expr(arg0)))],
         },
-        CellOpKind::GetMut
-        | CellOpKind::RefDeref
-        | CellOpKind::RefMutDeref
-        | CellOpKind::RefMutDerefMut => NativeBody {
+        CellOpKind::RefDeref | CellOpKind::RefMutDeref | CellOpKind::RefMutDerefMut => {
+            let cell_obj = if info.guard_direct {
+                jsast::index(ptr::slot_buf(arg0.clone()), ptr::slot_off(arg0))
+            } else {
+                arg0
+            };
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(deref_expr(cell_obj))],
+            }
+        }
+        CellOpKind::IsPoisoned => NativeBody {
             parameters: vec![p0],
-            statements: vec![jsast::ret(deref_expr(arg0))],
+            statements: vec![jsast::ret(jsast::Expr::Bool(false))],
         },
+        CellOpKind::ClearPoison | CellOpKind::GuardDropGlue | CellOpKind::GuardResultDropGlue => {
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret_void()],
+            }
+        }
         CellOpKind::Replace => {
             let new_val = if cand.payload_zst {
                 jsast::undefined()
@@ -2763,10 +4792,6 @@ fn build_cell_native_body(cand: &CellCandidate, op: CellOpKind, drop_is_noop: bo
                 ],
             }
         }
-        CellOpKind::GuardDropGlue => NativeBody {
-            parameters: vec![p0],
-            statements: vec![jsast::ret_void()],
-        },
         CellOpKind::DropGlue => {
             if drop_is_noop {
                 NativeBody {
@@ -2777,7 +4802,7 @@ fn build_cell_native_body(cand: &CellCandidate, op: CellOpKind, drop_is_noop: bo
                 let glue = cand
                     .elem_drop_glue
                     .as_ref()
-                    .expect("invariant: non-noop RefCell drop glue must have elem_drop_glue");
+                    .expect("invariant: non-noop cell drop glue must have elem_drop_glue");
                 NativeBody {
                     parameters: vec![p0],
                     statements: vec![
@@ -2794,10 +4819,10 @@ fn build_cell_native_body(cand: &CellCandidate, op: CellOpKind, drop_is_noop: bo
 }
 
 /// Runs the joint `cell_form` + `rcfree` whole-type planner and commits surviving `Rc`/`Arc` and
-/// `RefCell` replacements directly into `outcome`.
+/// `RefCell`/`Mutex`/`RwLock` replacements directly into `outcome`.
 #[expect(
     clippy::too_many_lines,
-    reason = "joint monotone fixpoint and NativeBody/inline-op commitment for Rc/Arc and RefCell"
+    reason = "joint monotone fixpoint and NativeBody/inline-op commitment for Rc/Arc and RefCell/Mutex/RwLock"
 )]
 pub(crate) fn plan_and_commit<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
@@ -2835,7 +4860,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
 
         let mut demoted = false;
 
-        // 1. Coinductive payload drop-free check for active `Rc`/`Arc` and `RefCell` drop elision.
+        // 1. Coinductive payload drop-free check for active `Rc`/`Arc` and cell drop elision.
         let mut cell_drop_is_noop: BTreeSet<TypeId> = BTreeSet::new();
         for (&rc_ty, cand) in &mut discovery.rc_candidates {
             if !cand.state.is_active() {
@@ -2890,9 +4915,14 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                     continue;
                 }
             }
-            if cand.elem_drop_glue.is_none() {
+            if cand.elem_drop_glue.is_none()
+                && discovery
+                    .supported_cell_items
+                    .values()
+                    .any(|info| info.cell_ty == cell_ty && info.op == CellOpKind::DropGlue)
+            {
                 cand.state =
-                    PlanState::Declined("legality.drop-glue missing RefCell payload drop glue");
+                    PlanState::Declined("legality.drop-glue missing cell payload drop glue");
                 demoted = true;
             }
         }
@@ -2900,7 +4930,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             continue;
         }
 
-        // 2. Reachability excluding active `Rc`/`RefCell` bodies and committed `outcome.bodies`.
+        // 2. Reachability excluding active `Rc`/cell bodies and committed `outcome.bodies`.
         let reachable = reachable_excluding_active(
             table,
             funcs,
@@ -2913,24 +4943,39 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             &cell_drop_is_noop,
         );
 
-        // 3. Interprocedural call-effect summary (only needed when at least one `RefCell` is active).
-        let effects = if active_cell.is_empty() {
-            CallEffects::default()
+        // 3. Closed-world vtable index + interprocedural call-effect summary (only needed when at
+        //    least one cell is active).
+        let (vtable_idx, effects) = if active_cell.is_empty() {
+            (CellVtableIndex::default(), CallEffects::default())
         } else {
-            compute_call_effects(
+            let vtable_idx = CellVtableIndex::build(
+                table,
+                funcs,
+                &reachable,
+                cx.heap,
+                &outcome.bodies,
+                &discovery,
+                &active_rc,
+                &active_cell,
+            );
+            let effects = compute_call_effects(
                 table,
                 funcs,
                 &reachable,
                 cx,
+                default_allocator,
                 &outcome.bodies,
                 &discovery,
                 &active_rc,
                 &active_cell,
                 &cell_drop_is_noop,
-            )
+                &vtable_idx,
+            );
+            (vtable_idx, effects)
         };
 
         // 4. Audit every reachable item.
+        let explain = std::env::var_os("MIRES_EXPLAIN_REPR").is_some();
         let mut disq_rc: BTreeSet<TypeId> = BTreeSet::new();
         let mut disq_cell: BTreeSet<TypeId> = BTreeSet::new();
         let mut type_memo = RcCellTypeMemo::default();
@@ -2947,6 +4992,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 continue;
             };
             let types = &interns.types;
+            let b_item = disq_cell.len();
 
             if item.linkage.is_exported() || item.linkage.is_root() {
                 if let Some(body) = item.jir.body_ref() {
@@ -2955,9 +5001,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                             type_memo.collect_mentioned_targets(
                                 types,
                                 ty,
+                                &discovery,
                                 &active_rc,
                                 &active_cell,
-                                &discovery.guard_to_cell,
                                 &mut disq_rc,
                                 &mut disq_cell,
                             );
@@ -2966,9 +5012,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                         type_memo.collect_mentioned_targets(
                             types,
                             st.ty,
+                            &discovery,
                             &active_rc,
                             &active_cell,
-                            &discovery.guard_to_cell,
                             &mut disq_rc,
                             &mut disq_cell,
                         );
@@ -2976,9 +5022,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                         type_memo.collect_mentioned_targets(
                             types,
                             vt.concrete,
+                            &discovery,
                             &active_rc,
                             &active_cell,
-                            &discovery.guard_to_cell,
                             &mut disq_rc,
                             &mut disq_cell,
                         );
@@ -3007,17 +5053,19 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                     if let Some(body) = item.jir.body() {
                         match body {
                             Body::Static(st) => {
-                                if st.mutable || !const_tree_is_rc_cell_free(&st.init) {
-                                    type_memo.collect_mentioned_targets(
-                                        types,
-                                        st.ty,
-                                        &active_rc,
-                                        &active_cell,
-                                        &discovery.guard_to_cell,
-                                        &mut disq_rc,
-                                        &mut disq_cell,
-                                    );
-                                }
+                                audit_const_tree(
+                                    &st.init,
+                                    st.ty,
+                                    types,
+                                    interns,
+                                    &reachable,
+                                    &discovery,
+                                    &active_rc,
+                                    &active_cell,
+                                    &mut type_memo,
+                                    &mut disq_rc,
+                                    &mut disq_cell,
+                                );
                             }
                             Body::Vtable(vt) => {
                                 if active_rc.contains(&vt.concrete) {
@@ -3027,10 +5075,14 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                 if active_rc.contains(&p) {
                                     disq_rc.insert(p);
                                 }
-                                if active_cell.contains(&p) {
-                                    disq_cell.insert(p);
+                                if let Some(&owner) = discovery.guard_to_cell.get(&vt.concrete) {
+                                    if active_cell.contains(&owner) {
+                                        disq_cell.insert(owner);
+                                    }
                                 }
-                                if let Some(&owner) = discovery.guard_to_cell.get(&p) {
+                                if let Some(&owner) =
+                                    discovery.guard_result_to_cell.get(&vt.concrete)
+                                {
                                     if active_cell.contains(&owner) {
                                         disq_cell.insert(owner);
                                     }
@@ -3062,9 +5114,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                     type_memo.collect_mentioned_targets(
                                         types,
                                         vt.concrete,
+                                        &discovery,
                                         &active_rc,
                                         &active_cell,
-                                        &discovery.guard_to_cell,
                                         &mut disq_rc,
                                         &mut disq_cell,
                                     );
@@ -3081,9 +5133,9 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                     type_memo.collect_mentioned_targets(
                                         types,
                                         ty,
+                                        &discovery,
                                         &active_rc,
                                         &active_cell,
-                                        &discovery.guard_to_cell,
                                         &mut disq_rc,
                                         &mut disq_cell,
                                     );
@@ -3091,11 +5143,37 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                             }
                         }
                     }
+                    if explain && disq_cell.len() > b_item {
+                        eprintln!("[rc_cell.disq] non-func item {name} kind={:?}", item.kind);
+                    }
                     continue;
                 }
             };
+            if explain && disq_cell.len() > b_item {
+                eprintln!("[rc_cell.disq] exported/root item {name}");
+            }
+
+            let (item_crate_name, item_path) =
+                crate::lower::semantic_ops::item_origin_info(item, interns);
+            let is_alloc_std_op = matches!(
+                item.jir.body_ref().and_then(|b| b.semantic()),
+                Some(BodySemantic::Standard(
+                    StandardOperation::BoxNew
+                        | StandardOperation::TypedAlloc
+                        | StandardOperation::TypedRealloc
+                        | StandardOperation::TypedDealloc
+                ))
+            );
+            let alloc_non_zeroed = (is_alloc_std_op
+                || item_crate_name == "alloc"
+                || item_path.starts_with("alloc::")
+                || item_path.starts_with("<alloc::"))
+                && !func_calls_zeroed_alloc(func, interns);
 
             audit_function(
+                name.as_str(),
+                alloc_non_zeroed,
+                default_allocator,
                 func,
                 interns,
                 table,
@@ -3105,9 +5183,11 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 &active_rc,
                 &active_cell,
                 &effects,
+                &vtable_idx,
                 &mut type_memo,
                 &mut disq_rc,
                 &mut disq_cell,
+                explain,
             );
         }
 
@@ -3125,7 +5205,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             if let Some(cand) = discovery.cell_candidates.get_mut(&ty) {
                 if cand.state.is_active() {
                     cand.state = PlanState::Declined(
-                        "legality.refcell-overlap RefCell observed by unsupported op, escaping guard, or overlapping borrow",
+                        "legality.cell-overlap cell observed by unsupported op, escaping guard, overlapping lock, or unwind poison",
                     );
                     demoted = true;
                 }
@@ -3174,6 +5254,8 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                 payload_indirect: cand.payload_indirect,
                                 payload_zst: cand.payload_zst,
                                 rc_direct: cand.rc_direct,
+                                guard_direct: false,
+                                lock_ok_repr: None,
                             },
                         );
                     }
@@ -3210,18 +5292,18 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
     }
 
     // Commit surviving `cell_form` candidates.
-    let mut cell_items_by_ty: BTreeMap<TypeId, Vec<(JsName, CellOpKind)>> = BTreeMap::new();
+    let mut cell_items_by_ty: BTreeMap<TypeId, Vec<(JsName, SupportedCellItem)>> = BTreeMap::new();
     for name in &final_reachable {
-        if let Some(info) = discovery.supported_cell_items.get(name) {
+        if let Some(&info) = discovery.supported_cell_items.get(name) {
             cell_items_by_ty
                 .entry(info.cell_ty)
                 .or_default()
-                .push((name.clone(), info.op));
+                .push((name.clone(), info));
         }
     }
     for (&cell_ty, cand) in &discovery.cell_candidates {
         let items_for_ty = cell_items_by_ty.get(&cell_ty);
-        let subject = format!("RefCell#{:016x}", cell_ty.0 as u64);
+        let subject = format!("{}#{:016x}", cand.kind.label(), cell_ty.0 as u64);
         let alternatives = vec!["baseline".to_owned(), "cell_form".to_owned()];
         match cand.state {
             PlanState::Active => {
@@ -3230,12 +5312,12 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 };
                 let drop_is_noop = final_cell_drop_noop.contains(&cell_ty);
                 let mut touched_set = BTreeSet::new();
-                for (name, op) in items_list {
-                    let body = build_cell_native_body(cand, *op, drop_is_noop);
+                for (name, info) in items_list {
+                    let body = build_cell_native_body(cand, *info, drop_is_noop);
                     outcome.bodies.insert(name.clone(), body);
                     outcome.touched.insert(name.clone());
                     touched_set.insert(name.clone());
-                    if let Some(std_op) = op.as_std_op() {
+                    if let Some(std_op) = info.std_op {
                         outcome.rc_cell_ops.insert(
                             name.clone(),
                             RcCellInlineOp {
@@ -3243,11 +5325,15 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                 payload_indirect: cand.payload_indirect,
                                 payload_zst: cand.payload_zst,
                                 rc_direct: false,
+                                guard_direct: info.guard_direct,
+                                lock_ok_repr: info.lock_ok_repr,
                             },
                         );
                     }
-                    if *op == CellOpKind::GuardDropGlue
-                        || (*op == CellOpKind::DropGlue && drop_is_noop)
+                    if matches!(
+                        info.op,
+                        CellOpKind::GuardDropGlue | CellOpKind::GuardResultDropGlue
+                    ) || (info.op == CellOpKind::DropGlue && drop_is_noop)
                     {
                         outcome.noop_drop_glues.insert(name.clone());
                     }
@@ -4534,6 +6620,955 @@ mod tests {
                 && outcome.noop_drop_glues.contains("guard_dg")
                 && outcome.noop_drop_glues.contains("cell_dg"),
             "all three drop glues (Rc, Ref, RefCell) must become no-ops"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum RwLockCase {
+        AbortClean,
+        AbortWithAllocAndCasts,
+        CustomAllocConflict,
+        BadZstRoundtrip,
+        UnsizedCellCoercion,
+        VirtualConflict,
+        OverlappingWrite,
+        PoisonAssert,
+        PoisonInvoke,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic JIR fixture covering RwLock ErrBox, direct guard, virtual dispatch, and unwind poisoning"
+    )]
+    fn run_rwlock_scenario(case: RwLockCase) -> ReprOutcome {
+        let can_poison = matches!(case, RwLockCase::PoisonAssert | RwLockCase::PoisonInvoke);
+        let virtual_conflicts = matches!(case, RwLockCase::VirtualConflict);
+        let with_invoke = matches!(case, RwLockCase::PoisonInvoke);
+        let with_overlap = matches!(case, RwLockCase::OverlappingWrite);
+        let default_allocator = !matches!(case, RwLockCase::CustomAllocConflict);
+        let with_alloc_and_casts = matches!(
+            case,
+            RwLockCase::AbortWithAllocAndCasts
+                | RwLockCase::CustomAllocConflict
+                | RwLockCase::BadZstRoundtrip
+        );
+        let bad_zst_roundtrip = matches!(case, RwLockCase::BadZstRoundtrip);
+        let with_unsized_coercion = matches!(case, RwLockCase::UnsizedCellCoercion);
+        use mires_jir_ssa::repr::{RAssertMessage, SwitchCase, ThrowingOpKind};
+        use mires_object::jir::semantic::VtableBody;
+        use mires_object::jir::types::{
+            EnumTagLayout, SpecializedEnumRepr, TransparentField, VariantDescriptor, WireEnumRepr,
+        };
+
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let i32_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let discr_ty = TypeId(4);
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Tuple(vec![]),
+            0,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(3, TypeKind::Bool, 1, false, DropKind::None));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            DropKind::None,
+        ));
+
+        let cell_ty = TypeId(10);
+        let f_state = interns.intern_str("state");
+        let f_poisoned = interns.intern_str("poisoned");
+        let f_data = interns.intern_str("data");
+        let mut cell_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(f_state),
+            ty: i32_ty,
+            offset: 0,
+        }];
+        if can_poison {
+            cell_fields.push(FieldDescriptor {
+                key: FieldKey::Name(f_poisoned),
+                ty: bool_ty,
+                offset: 4,
+            });
+        }
+        cell_fields.push(FieldDescriptor {
+            key: FieldKey::Name(f_data),
+            ty: i32_ty,
+            offset: 8,
+        });
+        let mut cell_desc = mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 10,
+                },
+                args: vec![i32_ty],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: cell_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+            DropKind::None,
+        );
+        cell_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::RwLock;
+        interns.types.insert(cell_desc);
+
+        let cell_ref = mk_ref(&mut interns, 11, cell_ty, false);
+        let i32_mut_ref = mk_ref(&mut interns, 12, i32_ty, true);
+
+        // Write guard: under `panic=abort` (`!can_poison`), single non-ZST field `lock: &RwLock<i32>`
+        // peels to `cell_ref` (`is_indirect = false`, `guard_direct = true`)!
+        let guard_ty = TypeId(13);
+        let mut guard_desc = mk_desc(
+            13,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                args: vec![i32_ty],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            if can_poison { 8 } else { 4 },
+            can_poison,
+            DropKind::Own,
+        );
+        guard_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::RwLockWriteGuard;
+        if !can_poison {
+            guard_desc.js.peeled = cell_ref;
+            guard_desc.js.transparent = Some(TransparentField {
+                field: 0,
+                ty: cell_ref,
+            });
+        }
+        interns.types.insert(guard_desc);
+        let guard_mut_ref = mk_ref(&mut interns, 14, guard_ty, true);
+
+        // `PoisonError<RwLockWriteGuard<i32>>`
+        let poison_ty = TypeId(15);
+        let mut poison_desc = mk_desc(
+            15,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 15,
+                },
+                args: vec![guard_ty],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: guard_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            can_poison,
+            DropKind::Structural,
+        );
+        poison_desc.js.peeled = if can_poison { guard_ty } else { cell_ref };
+        poison_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: guard_ty,
+        });
+        interns.types.insert(poison_desc);
+
+        // `LockResult<RwLockWriteGuard<i32>>` with `ErrBox` specialized repr.
+        let lock_res_ty = TypeId(16);
+        let ok_name = interns.intern_str("Ok");
+        let err_name = interns.intern_str("Err");
+        let f0_name = interns.intern_str("_0");
+        let mut res_desc = mk_desc(
+            16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 16,
+                },
+                args: vec![guard_ty, poison_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: ok_name,
+                            logical_discr: 0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: guard_ty,
+                                offset: 0,
+                            }],
+                        },
+                        VariantDescriptor {
+                            name: err_name,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: poison_ty,
+                                offset: 0,
+                            }],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            false,
+            DropKind::Structural,
+        );
+        res_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(res_desc);
+        interns.types.set_specialized_enum_repr(
+            lock_res_ty,
+            SpecializedEnumRepr::ErrBox {
+                ok_variant: 0,
+                ok_field: 0,
+                err_variant: 1,
+                err_field: 0,
+            },
+        );
+
+        let trait_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 777,
+        };
+        let dyn_ty = TypeId(20);
+        interns.types.insert(mk_desc(
+            20,
+            TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: vec![],
+            },
+            0,
+            true,
+            DropKind::None,
+        ));
+        let ref_dyn_ty = mk_ref(&mut interns, 21, dyn_ty, false);
+        let u32_ty = TypeId(22);
+        interns.types.insert(mk_desc(
+            22,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        let container_ty = TypeId(23);
+        let f_lock = interns.intern_str("lock");
+        interns.types.insert(mk_desc(
+            23,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 23,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_lock),
+                        ty: cell_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+            DropKind::None,
+        ));
+        let ptr_container_ty = TypeId(24);
+        interns.types.insert(mk_desc(
+            24,
+            TypeKind::RawPointer {
+                pointee: container_ty,
+                mutable: true,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        let ptr_unit_ty = TypeId(25);
+        interns.types.insert(mk_desc(
+            25,
+            TypeKind::RawPointer {
+                pointee: unit,
+                mutable: false,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        let s_rust_alloc = interns.intern_str("__rust_alloc");
+
+        let d_new = mk_direct_ref(&mut interns, "rw_new", 101);
+        let d_write = mk_direct_ref(&mut interns, "rw_write", 102);
+        let d_deref_mut = mk_direct_ref(&mut interns, "rw_wguard_deref_mut", 103);
+        let d_gdg = mk_direct_ref(&mut interns, "rw_wguard_dg", 104);
+        let d_res_dg = mk_direct_ref(&mut interns, "rw_res_dg", 105);
+        let d_vmethod = mk_direct_ref(&mut interns, "trait_method", 106);
+        let d_may_throw = mk_direct_ref(&mut interns, "may_throw", 107);
+        let d_unwrap_fail = mk_direct_ref(&mut interns, "unwrap_failed", 108);
+
+        let entry_sig = mk_sig(vec![ref_dyn_ty], unit, false);
+        let mut eb = FuncBuilder::new(mk_item_id(1), entry_sig.clone());
+        let b0 = FuncBuilder::ENTRY;
+        let b_ok = eb.block();
+        let b_err = eb.block();
+        let b_after_inv = eb.block();
+        let b_unwind = eb.block();
+        let dyn_arg = eb.param(ref_dyn_ty, O);
+        let c1 = eb.op(
+            b0,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            i32_ty,
+            O,
+        );
+        let lock = eb.op(
+            b0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_new.item,
+                    link_name: d_new.link_name,
+                },
+                args: vec![c1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RwLockNew),
+            },
+            cell_ty,
+            O,
+        );
+        let lref = eb.op(
+            b0,
+            OpKind::BorrowView {
+                root: Root::Value(lock),
+                path: vec![],
+                mutable: false,
+            },
+            cell_ref,
+            O,
+        );
+        let res = eb.op(
+            b0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_write.item,
+                    link_name: d_write.link_name,
+                },
+                args: vec![lref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RwLockWrite),
+            },
+            lock_res_ty,
+            O,
+        );
+        let discr = eb.op(b0, OpKind::Discriminant(res), discr_ty, O);
+        eb.terminate(
+            b0,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: discr_ty,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget {
+                        block: b_ok,
+                        args: vec![],
+                    },
+                }],
+                default: BlockTarget {
+                    block: b_err,
+                    args: vec![],
+                },
+            },
+        );
+
+        // Dead `Err` arm passes `PoisonError<Guard>` by value to `unwrap_failed` and terminates unreachable.
+        let err_val = eb.op(
+            b_err,
+            OpKind::Field {
+                base: res,
+                variant: Some(1),
+                field: 0,
+            },
+            poison_ty,
+            O,
+        );
+        eb.effect(
+            b_err,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_unwrap_fail.item,
+                    link_name: d_unwrap_fail.link_name,
+                },
+                args: vec![err_val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        eb.terminate(b_err, RTerm::Unreachable);
+
+        // Live `Ok` arm unwraps guard, derefs it, makes a virtual call while guard is live,
+        // optionally invokes or overlaps, then drops guard.
+        let g = eb.op(
+            b_ok,
+            OpKind::Field {
+                base: res,
+                variant: Some(0),
+                field: 0,
+            },
+            guard_ty,
+            O,
+        );
+        let gref = eb.op(
+            b_ok,
+            OpKind::BorrowView {
+                root: Root::Value(g),
+                path: vec![],
+                mutable: true,
+            },
+            guard_mut_ref,
+            O,
+        );
+        let _ = eb.op(
+            b_ok,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: d_deref_mut.item,
+                    link_name: d_deref_mut.link_name,
+                },
+                args: vec![gref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RwLockWriteGuardDerefMut),
+            },
+            i32_mut_ref,
+            O,
+        );
+        let _ = eb.op(
+            b_ok,
+            OpKind::Call {
+                callee: RCallee::Virtual {
+                    slot: 3,
+                    receiver: dyn_ty,
+                },
+                args: vec![dyn_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            i32_ty,
+            O,
+        );
+        if with_alloc_and_casts {
+            // Foreign `__rust_alloc` while write guard is live (safe only when default_allocator=true).
+            eb.effect(
+                b_ok,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 999,
+                        },
+                        symbol: s_rust_alloc,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            // `NonNull::dangling::<Container>()` (`u32 -> *mut Container`), null check
+            // (`*mut Container -> u32`), and `Weak::is_dangling` (`*mut Container -> *const ()`).
+            let align_c = eb.op(
+                b_ok,
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            let dang = eb.op(
+                b_ok,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: align_c,
+                    from: u32_ty,
+                    to: ptr_container_ty,
+                },
+                ptr_container_ty,
+                O,
+            );
+            let _addr = eb.op(
+                b_ok,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: dang,
+                    from: ptr_container_ty,
+                    to: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            let zst_p = eb.op(
+                b_ok,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: dang,
+                    from: ptr_container_ty,
+                    to: ptr_unit_ty,
+                },
+                ptr_unit_ty,
+                O,
+            );
+            if bad_zst_roundtrip {
+                let _bad = eb.op(
+                    b_ok,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: zst_p,
+                        from: ptr_unit_ty,
+                        to: ptr_container_ty,
+                    },
+                    ptr_container_ty,
+                    O,
+                );
+            }
+        }
+        if with_unsized_coercion {
+            // Structural `CoerceUnsized` on a wrapper holding the cell must disqualify the
+            // nested cell so sized `cell_form` cannot mismatch an unsized cell.
+            let _coerced = eb.op(
+                b_ok,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: lock,
+                    from: container_ty,
+                    to: dyn_ty,
+                },
+                dyn_ty,
+                O,
+            );
+        }
+        if with_overlap {
+            let res2 = eb.op(
+                b_ok,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_write.item,
+                        link_name: d_write.link_name,
+                    },
+                    args: vec![lref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RwLockWrite),
+                },
+                lock_res_ty,
+                O,
+            );
+            eb.effect(
+                b_ok,
+                OpKind::Drop {
+                    root: Root::Value(res2),
+                    path: vec![],
+                    glue: DropGlue::Direct(d_res_dg),
+                },
+                O,
+            );
+        }
+        if with_invoke {
+            eb.invoke_effect(
+                b_ok,
+                ThrowingOpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_may_throw.item,
+                        link_name: d_may_throw.link_name,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+                BlockTarget {
+                    block: b_after_inv,
+                    args: vec![],
+                },
+                BlockTarget {
+                    block: b_unwind,
+                    args: vec![],
+                },
+            );
+            eb.effect(
+                b_unwind,
+                OpKind::Drop {
+                    root: Root::Value(g),
+                    path: vec![],
+                    glue: DropGlue::Direct(d_gdg),
+                },
+                O,
+            );
+            eb.terminate(b_unwind, RTerm::Throw(None));
+            eb.effect(
+                b_after_inv,
+                OpKind::Drop {
+                    root: Root::Value(g),
+                    path: vec![],
+                    glue: DropGlue::Direct(d_gdg),
+                },
+                O,
+            );
+            eb.terminate(b_after_inv, RTerm::Return(None));
+        } else {
+            // Assert false condition is irrelevant to abort-mode, only poisons when `can_poison`.
+            let ctrue = eb.op(
+                b_ok,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                bool_ty,
+                O,
+            );
+            eb.effect(
+                b_ok,
+                OpKind::Assert {
+                    cond: ctrue,
+                    expected: true,
+                    msg: RAssertMessage::DivisionByZero(c1),
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            eb.effect(
+                b_ok,
+                OpKind::Drop {
+                    root: Root::Value(g),
+                    path: vec![],
+                    glue: DropGlue::Direct(d_gdg),
+                },
+                O,
+            );
+            eb.terminate(b_ok, RTerm::Return(None));
+        }
+
+        // Virtual method body: pure by default, or re-enters `rw_write` when `virtual_conflicts`.
+        let vm_sig = mk_sig(vec![cell_ref], i32_ty, false);
+        let mut vmb = FuncBuilder::new(d_vmethod.item, vm_sig.clone());
+        let vb0 = FuncBuilder::ENTRY;
+        let vm_arg = vmb.param(cell_ref, O);
+        if virtual_conflicts {
+            let r2 = vmb.op(
+                vb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_write.item,
+                        link_name: d_write.link_name,
+                    },
+                    args: vec![vm_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RwLockWrite),
+                },
+                lock_res_ty,
+                O,
+            );
+            vmb.effect(
+                vb0,
+                OpKind::Drop {
+                    root: Root::Value(r2),
+                    path: vec![],
+                    glue: DropGlue::Direct(d_res_dg),
+                },
+                O,
+            );
+        }
+        let c0 = vmb.op(
+            vb0,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            i32_ty,
+            O,
+        );
+        vmb.terminate(vb0, RTerm::Return(Some(c0)));
+
+        let mt_sig = mk_sig(vec![], unit, false);
+        let mut mtb = FuncBuilder::new(d_may_throw.item, mt_sig.clone());
+        mtb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let uf_sig = mk_sig(vec![poison_ty], unit, false);
+        let mut ufb = FuncBuilder::new(d_unwrap_fail.item, uf_sig.clone());
+        let _uf_arg = ufb.param(poison_ty, O);
+        ufb.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+
+        let vtable_item = LinkItem {
+            name: JsName::new("vt_dyn".to_owned()),
+            kind: ItemKind::Vtable,
+            js: String::new(),
+            refs: BTreeSet::from([JsName::new("trait_method".to_owned())]),
+            zombies: Vec::new(),
+            linkage: ItemLinkage::internal(),
+            debug_path: "vt_dyn".to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir: crate::item::LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from("vt_dyn"),
+                    Some(mk_item_id(109)),
+                ),
+                Body::Vtable(VtableBody {
+                    item: mk_item_id(109),
+                    concrete: i32_ty,
+                    trait_ref: Some(trait_def),
+                    drop_in_place: None,
+                    size: 4,
+                    align: std::num::NonZeroU64::new(4).unwrap(),
+                    methods: vec![VtableMethod::Method(d_vmethod)],
+                }),
+                crate::jir::origin::OriginTable::empty(mires_object::jir::StrId(0)),
+                std::sync::Arc::new(interns.clone()),
+            ),
+        };
+
+        let items = vec![
+            mk_item(
+                "entry",
+                1,
+                &interns,
+                BodySemantic::Ordinary,
+                entry_sig,
+                vec![
+                    "rw_new",
+                    "rw_write",
+                    "rw_wguard_deref_mut",
+                    "rw_wguard_dg",
+                    "rw_res_dg",
+                    "vt_dyn",
+                    "may_throw",
+                    "unwrap_failed",
+                ],
+                true,
+            ),
+            mk_item(
+                "rw_new",
+                101,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RwLockNew),
+                mk_sig(vec![i32_ty], cell_ty, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rw_write",
+                102,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RwLockWrite),
+                mk_sig(vec![cell_ref], lock_res_ty, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rw_wguard_deref_mut",
+                103,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RwLockWriteGuardDerefMut),
+                mk_sig(vec![guard_mut_ref], i32_mut_ref, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rw_wguard_dg",
+                104,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: guard_ty,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![guard_mut_ref], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rw_res_dg",
+                105,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: lock_res_ty,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![lock_res_ty], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "trait_method",
+                106,
+                &interns,
+                BodySemantic::Ordinary,
+                vm_sig,
+                if virtual_conflicts {
+                    vec!["rw_write", "rw_res_dg"]
+                } else {
+                    vec![]
+                },
+                false,
+            ),
+            mk_item(
+                "may_throw",
+                107,
+                &interns,
+                BodySemantic::Ordinary,
+                mt_sig,
+                vec![],
+                false,
+            ),
+            mk_item(
+                "unwrap_failed",
+                108,
+                &interns,
+                BodySemantic::Ordinary,
+                uf_sig,
+                vec![],
+                false,
+            ),
+            vtable_item,
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+        funcs.insert(JsName::new("trait_method".to_owned()), Ok(vmb.finish()));
+        funcs.insert(JsName::new("may_throw".to_owned()), Ok(mtb.finish()));
+        funcs.insert(JsName::new("unwrap_failed".to_owned()), Ok(ufb.finish()));
+
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let drop_glue = DropGlueIndex::default();
+        let heap = HeapPlan::default();
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+        let mut outcome = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx, default_allocator, &mut outcome);
+        outcome
+    }
+
+    #[test]
+    fn rwlock_cell_form_handles_errbox_direct_guard_virtual_dispatch_and_poisoning() {
+        // 1. panic=abort (`can_poison = false`), pure virtual call, dead `Err` arm -> COMMITS!
+        let ok = run_rwlock_scenario(RwLockCase::AbortClean);
+        assert!(
+            ok.committed_rc_cell_types.contains(&TypeId(10)),
+            "non-overlapping panic=abort RwLock with pure virtual call must commit to cell_form"
+        );
+        assert_eq!(
+            ok.rc_cell_ops
+                .get("rw_write")
+                .and_then(|op| op.lock_ok_repr),
+            Some(LockOkRepr::Bare),
+            "ErrBox LockResult must lower with LockOkRepr::Bare"
+        );
+        assert_eq!(
+            ok.rc_cell_ops
+                .get("rw_wguard_deref_mut")
+                .map(|op| op.guard_direct),
+            Some(true),
+            "peeled panic=abort RwLockWriteGuard must record guard_direct = true"
+        );
+        assert!(
+            ok.noop_drop_glues.contains("rw_wguard_dg") && ok.noop_drop_glues.contains("rw_res_dg"),
+            "both guard and LockResult drop glues must be marked no-op"
+        );
+
+        // 1b. Default-allocator `__rust_alloc` while write guard is live + dangling/null/ZST casts
+        //     + dead-arm by-value `PoisonError` to `unwrap_failed` -> COMMITS!
+        let alloc_ok = run_rwlock_scenario(RwLockCase::AbortWithAllocAndCasts);
+        assert!(
+            alloc_ok.committed_rc_cell_types.contains(&TypeId(10)),
+            "default_allocator __rust_alloc and harmless container pointer casts must commit"
+        );
+
+        // 1c. Custom global allocator (`default_allocator = false`) calling `__rust_alloc` while
+        //     write guard is live -> FAILS CLOSED!
+        let custom_alloc = run_rwlock_scenario(RwLockCase::CustomAllocConflict);
+        assert!(
+            !custom_alloc.committed_rc_cell_types.contains(&TypeId(10)),
+            "custom global allocator call while guard is live must fail closed"
+        );
+
+        // 1d. Casting `*const ()` back to `*mut Container` -> FAILS CLOSED!
+        let bad_zst = run_rwlock_scenario(RwLockCase::BadZstRoundtrip);
+        assert!(
+            !bad_zst.committed_rc_cell_types.contains(&TypeId(10)),
+            "casting *const () back to concrete pointer must fail closed"
+        );
+
+        // 1e. Structural `CoerceUnsized` on a container holding the cell -> FAILS CLOSED!
+        let unsized_res = run_rwlock_scenario(RwLockCase::UnsizedCellCoercion);
+        assert!(
+            !unsized_res.committed_rc_cell_types.contains(&TypeId(10)),
+            "structural PointerCoercion mentioning a cell must fail closed"
+        );
+
+        // 2. Virtual call whose live vtable re-enters `rw_write` -> FAILS CLOSED!
+        let vconf = run_rwlock_scenario(RwLockCase::VirtualConflict);
+        assert!(
+            !vconf.committed_rc_cell_types.contains(&TypeId(10)),
+            "virtual dispatch reaching rw_write while guard is live must fail closed"
+        );
+
+        // 3. Overlapping write lock -> FAILS CLOSED!
+        let ovl = run_rwlock_scenario(RwLockCase::OverlappingWrite);
+        assert!(
+            !ovl.committed_rc_cell_types.contains(&TypeId(10)),
+            "overlapping RwLock::write must fail closed"
+        );
+
+        // 4. panic=unwind (`can_poison = true`) with Assert while write guard is live -> FAILS CLOSED!
+        let poison_assert = run_rwlock_scenario(RwLockCase::PoisonAssert);
+        assert!(
+            !poison_assert.committed_rc_cell_types.contains(&TypeId(10)),
+            "poison-tracking RwLock with Assert while write guard is live must fail closed"
+        );
+
+        // 5. panic=unwind (`can_poison = true`) with Invoke while write guard is live -> FAILS CLOSED!
+        let poison_invoke = run_rwlock_scenario(RwLockCase::PoisonInvoke);
+        assert!(
+            !poison_invoke.committed_rc_cell_types.contains(&TypeId(10)),
+            "poison-tracking RwLock with Invoke while write guard is live must fail closed"
         );
     }
 }

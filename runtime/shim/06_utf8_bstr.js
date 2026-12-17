@@ -394,10 +394,18 @@ globalThis.__rt.bytes_is_ascii = (s) => {
 // TextDecoder C++ call), 49..=1024 reuse a shared scratch Uint8Array, and larger
 // strings allocate a fresh Uint8Array.
 globalThis.__rt.bstr_out = (s) => {
-  if (globalThis.__rt._bstr_is_ascii(s)) return s;
+  if (s === _bout_k0) return _bout_v0;
   const n = s.length;
+  if (globalThis.__rt._bstr_is_ascii(s)) {
+    if (n <= 256) {
+      _bout_k0 = s;
+      _bout_v0 = s;
+    }
+    return s;
+  }
+  let out;
   if (n <= 48) {
-    let out = "";
+    out = "";
     let i = 0;
     while (i < n) {
       const start = i;
@@ -424,23 +432,29 @@ globalThis.__rt.bstr_out = (s) => {
         i += 4;
       }
     }
-    return out;
+  } else if (_bstr_latin1_to_utf8 !== null) {
+    out = _bstr_latin1_to_utf8(s);
+  } else {
+    const bytes =
+      n <= 1024
+        ? (_bstr_out_buf || (_bstr_out_buf = new Uint8Array(1024))).subarray(0, n)
+        : new Uint8Array(n);
+    for (let j = 0; j < n; j++) bytes[j] = s.charCodeAt(j);
+    out = globalThis.__rt._decoder.decode(bytes);
   }
-  if (_bstr_latin1_to_utf8 !== null) {
-    return _bstr_latin1_to_utf8(s);
+  if (n <= 256) {
+    _bout_k0 = s;
+    _bout_v0 = out;
   }
-  const bytes =
-    n <= 1024
-      ? (_bstr_out_buf || (_bstr_out_buf = new Uint8Array(1024))).subarray(0, n)
-      : new Uint8Array(n);
-  for (let j = 0; j < n; j++) bytes[j] = s.charCodeAt(j);
-  return globalThis.__rt._decoder.decode(bytes);
+  return out;
 };
 const _bstr_latin1_to_utf8 =
   typeof Buffer === "function" && typeof Buffer.from === "function"
     ? (s) => Buffer.from(s, "latin1").toString("utf8")
     : null;
 let _bstr_out_buf;
+let _bout_k0 = "";
+let _bout_v0 = "";
 
 // bstr_char(point): the byte string of one Rust `char`, its UTF-8 bytes.
 globalThis.__rt.bstr_char = (c) => {
@@ -1582,4 +1596,220 @@ globalThis.__rt._bstr_wrap = (value, spec, out) => {
 
 globalThis.__rt.bstr_ref = (value, spec) => globalThis.__rt._bstr_wrap(value, spec, true);
 globalThis.__rt.bstr_ref_in = (value, spec) => globalThis.__rt._bstr_wrap(value, spec, false);
+
+// ---------------------------------------------------------------------------
+// Host UTF-16 string carrier (`StrWireRepr::HostUtf16`) & UTF-16 slice codecs
+// ---------------------------------------------------------------------------
+
+// hstr_in(s): ensures well-formed UTF-16 (lone surrogates -> U+FFFD, matching
+// WHATWG TextEncoder / bstr_in) while keeping native JS UTF-16 strings intact.
+globalThis.__rt.hstr_in = (s) => {
+  if (typeof s !== "string") return s;
+  if (_hstr_has_twf) return s.toWellFormed();
+  const n = s.length;
+  let out = null;
+  let start = 0;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdfff) {
+      if (c <= 0xdbff && i + 1 < n) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      if (out === null) out = "";
+      if (i > start) out += s.slice(start, i);
+      out += "\ufffd";
+      start = i + 1;
+    }
+  }
+  if (out === null) return s;
+  if (start < n) out += s.slice(start);
+  return out;
+};
+const _hstr_has_twf = typeof String.prototype.toWellFormed === "function";
+
+globalThis.__rt.hstr_trim_start = (s) => {
+  const n = s.length;
+  let i = 0;
+  while (i < n && _hstr_is_ws(s.charCodeAt(i))) i++;
+  return i === 0 ? s : s.slice(i);
+};
+function _hstr_is_ws(c) {
+  return (
+    c === 0x20 ||
+    (c >= 0x09 && c <= 0x0d) ||
+    c === 0x85 ||
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000
+  );
+}
+
+globalThis.__rt.hstr_trim_end = (s) => {
+  let j = s.length;
+  while (j > 0 && _hstr_is_ws(s.charCodeAt(j - 1))) j--;
+  return j === s.length ? s : s.slice(0, j);
+};
+
+globalThis.__rt.hstr_trim = (s) => {
+  const n = s.length;
+  let i = 0;
+  while (i < n && _hstr_is_ws(s.charCodeAt(i))) i++;
+  let j = n;
+  while (j > i && _hstr_is_ws(s.charCodeAt(j - 1))) j--;
+  return i === 0 && j === n ? s : s.slice(i, j);
+};
+
+// hstr_cmp(a, b): exact Rust UTF-8 / code-point `Ord` over well-formed UTF-16.
+globalThis.__rt.hstr_cmp = (a, b) => {
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  const n = la < lb ? la : lb;
+  for (let i = 0; i < n; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca !== cb) {
+      if ((ca | cb) < 0xd800) return ca < cb ? -1 : 1;
+      const ka = ca < 0xd800 ? ca : ca < 0xe000 ? ca + 0x2000 : ca - 0x0800;
+      const kb = cb < 0xd800 ? cb : cb < 0xe000 ? cb + 0x2000 : cb - 0x0800;
+      return ka < kb ? -1 : 1;
+    }
+  }
+  return la < lb ? -1 : la > lb ? 1 : 0;
+};
+
+// Validates a `&[u16]` slice (returns `null` on any lone surrogate) and yields a
+// well-formed UTF-16 host string.
+globalThis.__rt.hstr_from_utf16 = (buf, off, len) => {
+  if (len <= 0) return "";
+  if (_u16_validate_and_ascii(buf, off, len) < 0) return null;
+  return _u16_to_str(buf, off, len);
+};
+let _hstr_u16_chunk = null;
+function _u16_validate_and_ascii(buf, off, len) {
+  let o = 0;
+  for (let i = 0; i < len; i++) {
+    const u = buf[off + i] & 0xffff;
+    o |= u;
+    if (u >= 0xd800 && u <= 0xdfff) {
+      if (u <= 0xdbff && i + 1 < len) {
+        const next = buf[off + i + 1] & 0xffff;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      return -1;
+    }
+  }
+  return o < 128 ? 1 : 0;
+}
+function _u16_to_str_16(b, o, n) {
+  switch (n) {
+    case 1: return String.fromCharCode(b[o] & 0xffff);
+    case 2: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff);
+    case 3: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff);
+    case 4: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff);
+    case 5: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff);
+    case 6: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff);
+    case 7: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff);
+    case 8: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff);
+    case 9: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff);
+    case 10: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff);
+    case 11: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff);
+    case 12: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff);
+    case 13: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff);
+    case 14: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff, b[o + 13] & 0xffff);
+    case 15: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff, b[o + 13] & 0xffff, b[o + 14] & 0xffff);
+    default: return String.fromCharCode(b[o] & 0xffff, b[o + 1] & 0xffff, b[o + 2] & 0xffff, b[o + 3] & 0xffff, b[o + 4] & 0xffff, b[o + 5] & 0xffff, b[o + 6] & 0xffff, b[o + 7] & 0xffff, b[o + 8] & 0xffff, b[o + 9] & 0xffff, b[o + 10] & 0xffff, b[o + 11] & 0xffff, b[o + 12] & 0xffff, b[o + 13] & 0xffff, b[o + 14] & 0xffff, b[o + 15] & 0xffff);
+  }
+}
+function _u16_to_str(buf, off, len) {
+  if (len <= 0) return "";
+  if (len <= 16) return _u16_to_str_16(buf, off, len);
+  if (len <= 32) {
+    return _u16_to_str_16(buf, off, 16) + _u16_to_str_16(buf, off + 16, len - 16);
+  }
+  if (buf instanceof Uint16Array) {
+    let out = "";
+    for (let at = 0; at < len; at += 4096) {
+      const end = len < at + 4096 ? len : at + 4096;
+      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
+    }
+    return out;
+  }
+  if (_hstr_u16_chunk === null) _hstr_u16_chunk = new Uint16Array(4096);
+  const chunk = _hstr_u16_chunk;
+  let out = "";
+  for (let at = 0; at < len; at += 4096) {
+    const n = len - at < 4096 ? len - at : 4096;
+    for (let i = 0; i < n; i++) chunk[i] = buf[off + at + i] & 0xffff;
+    out += String.fromCharCode.apply(null, chunk.subarray(0, n));
+  }
+  return out;
+}
+
+// Validates a `&[u16]` slice (returns `null` on any lone surrogate) and yields a
+// Latin-1 UTF-8 byte string; pure ASCII slices skip UTF-8 re-encoding.
+globalThis.__rt.bstr_from_utf16 = (buf, off, len) => {
+  if (len <= 0) return "";
+  const kind = _u16_validate_and_ascii(buf, off, len);
+  if (kind < 0) return null;
+  const s = _u16_to_str(buf, off, len);
+  return kind === 1 ? s : globalThis.__rt.bstr_in(s);
+};
+
+globalThis.__rt.hstr_to_u16_vec = (s, start, end, extra) => {
+  const hasExtra = extra !== 0 ? 1 : 0;
+  const total = (end - start) + hasExtra;
+  if (total <= 0) return { buf: _hstr_empty_u16, len: 0 };
+  const buf = new Uint16Array(total);
+  let dst = 0;
+  if (hasExtra) buf[dst++] = extra;
+  for (let i = start; i < end; i++) buf[dst++] = s.charCodeAt(i);
+  return { buf, len: total };
+};
+const _hstr_empty_u16 = new Uint16Array(0);
+
+globalThis.__rt.bstr_to_u16_vec = (s, start, end, extra) => {
+  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
+  const host = globalThis.__rt.bstr_out(sub);
+  return globalThis.__rt.hstr_to_u16_vec(host, 0, host.length, extra);
+};
+
+globalThis.__rt.hstr_extend_u16_vec = (v, s, start, end, extra) => {
+  const hasExtra = extra !== 0 ? 1 : 0;
+  const add = (end - start) + hasExtra;
+  if (add <= 0) return;
+  const need = v.len + add;
+  if (need > 0x3fffffff) globalThis.__rt.alloc_error(need, 2);
+  let buf = v.buf;
+  if (need > buf.length) {
+    let cap = buf.length === 0 ? 8 : buf.length * 2;
+    if (cap < need) cap = need;
+    const next = new Uint16Array(cap);
+    if (v.len > 0) next.set(buf.subarray(0, v.len));
+    v.buf = next;
+    buf = next;
+  }
+  let dst = v.len;
+  if (hasExtra) buf[dst++] = extra;
+  for (let i = start; i < end; i++) buf[dst++] = s.charCodeAt(i);
+  v.len = need;
+};
+
+globalThis.__rt.bstr_extend_u16_vec = (v, s, start, end, extra) => {
+  const sub = start === 0 && end === s.length ? s : s.slice(start, end);
+  const host = globalThis.__rt.bstr_out(sub);
+  globalThis.__rt.hstr_extend_u16_vec(v, host, 0, host.length, extra);
+};
 

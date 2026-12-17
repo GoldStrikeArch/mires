@@ -74,6 +74,9 @@ pub struct ProgramBoundsFacts {
     pub param_slice_eq_len: BTreeMap<ItemId, Vec<ParamSliceEqLen>>,
     /// Exact `[lo, hi]` element intervals for immutable static unsigned scalar arrays/slices.
     pub static_array_bounds: BTreeMap<DefinitionId, (u128, u128)>,
+    /// Exact element lists for small (`<= 64` items) immutable static unsigned scalar arrays,
+    /// enabling exact bitwise-masked LUT bounds (`arr[i] & mask`) in `opt/range`.
+    pub static_array_small_elems: BTreeMap<DefinitionId, Vec<u128>>,
     /// Exact element counts for immutable static arrays/slices.
     pub static_array_lens: BTreeMap<DefinitionId, u128>,
 }

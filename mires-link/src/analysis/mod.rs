@@ -13,6 +13,7 @@ pub mod dataflow;
 pub mod effects;
 pub mod graph;
 pub mod heap;
+pub mod host_str_region;
 pub mod js_alloc;
 pub mod param_use;
 pub mod program_index;

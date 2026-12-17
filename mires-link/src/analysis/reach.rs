@@ -132,7 +132,7 @@ impl InterceptedOpPolicy {
             | S::NativeStrToAsciiUppercase
             | S::NativeStrRepeat => OpInterception::NativeStringHook,
 
-            S::StringAsStr | S::StrToLowercase | S::StrToUppercase => {
+            S::StringAsStr | S::StrToLowercase | S::StrToUppercase | S::StrFromUtf16 => {
                 OpInterception::NativeStringCallSite
             }
 
@@ -290,7 +290,13 @@ impl InterceptedOpPolicy {
             | S::CharToString
             | S::TypeIdEq
             | S::TypeIdPartialEq
-            | S::TypeIdPartialNe => OpInterception::Ordinary,
+            | S::TypeIdPartialNe
+            | S::StrEncodeUtf16
+            | S::EncodeUtf16Next
+            | S::EncodeUtf16SizeHint
+            | S::EncodeUtf16Count
+            | S::VecFromEncodeUtf16
+            | S::VecExtendEncodeUtf16 => OpInterception::Ordinary,
 
             S::RcNew
             | S::RcClone
@@ -304,7 +310,28 @@ impl InterceptedOpPolicy {
             | S::RefCellReplace
             | S::RefCellRefDeref
             | S::RefCellRefMutDeref
-            | S::RefCellRefMutDerefMut => OpInterception::RcCellOp,
+            | S::RefCellRefMutDerefMut
+            | S::MutexNew
+            | S::MutexLock
+            | S::MutexTryLock
+            | S::MutexIntoInner
+            | S::MutexGetMut
+            | S::MutexIsPoisoned
+            | S::MutexClearPoison
+            | S::MutexGuardDeref
+            | S::MutexGuardDerefMut
+            | S::RwLockNew
+            | S::RwLockRead
+            | S::RwLockTryRead
+            | S::RwLockWrite
+            | S::RwLockTryWrite
+            | S::RwLockIntoInner
+            | S::RwLockGetMut
+            | S::RwLockIsPoisoned
+            | S::RwLockClearPoison
+            | S::RwLockReadGuardDeref
+            | S::RwLockWriteGuardDeref
+            | S::RwLockWriteGuardDerefMut => OpInterception::RcCellOp,
         }
     }
 

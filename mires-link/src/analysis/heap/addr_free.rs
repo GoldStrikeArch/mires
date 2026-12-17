@@ -90,6 +90,10 @@ pub(crate) const fn is_ever_intercepted_std_op(op: StandardOperation) -> bool {
 /// Only operations whose lowered JS/runtime implementation is guaranteed never to read `_boxes`
 /// or `$bo`/`$ps`/`$f`/`$es` on `arg_idx` (and never to store `arg_idx` into escaping memory)
 /// return `NoAddrNoRet` / `NoAddrMayRet`. Every other operation fails closed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive single-source StandardOperation address-observation dispatch table"
+)]
 pub(crate) const fn std_op_addr_free_arg_mode(
     op: StandardOperation,
     arg_idx: usize,
@@ -213,6 +217,13 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         // Read-only str/byte-slice inspections and allocations copying bytes out.
         S::StrToLowercase
         | S::StrToUppercase
+        | S::StrFromUtf16
+        | S::StrEncodeUtf16
+        | S::EncodeUtf16Next
+        | S::EncodeUtf16SizeHint
+        | S::EncodeUtf16Count
+        | S::VecFromEncodeUtf16
+        | S::VecExtendEncodeUtf16
         | S::StrLen
         | S::StrIsCharBoundary
         | S::StrStartsWith
@@ -357,6 +368,27 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::RefCellRefDeref
         | S::RefCellRefMutDeref
         | S::RefCellRefMutDerefMut
+        | S::MutexNew
+        | S::MutexLock
+        | S::MutexTryLock
+        | S::MutexIntoInner
+        | S::MutexGetMut
+        | S::MutexIsPoisoned
+        | S::MutexClearPoison
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockNew
+        | S::RwLockRead
+        | S::RwLockTryRead
+        | S::RwLockWrite
+        | S::RwLockTryWrite
+        | S::RwLockIntoInner
+        | S::RwLockGetMut
+        | S::RwLockIsPoisoned
+        | S::RwLockClearPoison
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut
         | S::TypeIdEq
         | S::TypeIdPartialEq
         | S::TypeIdPartialNe => M::MayObserveOrEscape,

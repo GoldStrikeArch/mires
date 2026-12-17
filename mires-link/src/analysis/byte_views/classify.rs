@@ -81,7 +81,7 @@ pub(super) fn analyze_func(
 ) -> ByteViewHazard {
     let (mut h, _) =
         analyze_func_with_raw_alloc(item, func, interns, items, std_crate_ids, None, debug);
-    if h.raw_alloc_candidate {
+    if h.raw_alloc_candidate || h.has_catch_unwind_checks {
         h.raw_byte_derefs = true;
     }
     h
@@ -273,9 +273,14 @@ pub(super) fn analyze_func_with_raw_alloc(
         debug,
     };
 
-    let direct_alloc_escape_flags =
-        cx.check_escape_hazards(&cast_hits, wide_rawvec_byte_ptrs, &mut hazards);
-    let raw_alloc_scan = super::raw_alloc::scan_func_raw_allocs(
+    let mut catch_unwind_checks: Vec<(JsName, u64)> = Vec::new();
+    let direct_alloc_escape_flags = cx.check_escape_hazards(
+        &cast_hits,
+        wide_rawvec_byte_ptrs,
+        &mut hazards,
+        &mut catch_unwind_checks,
+    );
+    let mut raw_alloc_scan = super::raw_alloc::scan_func_raw_allocs(
         &cx,
         &cast_hits.direct_alloc_sites,
         &direct_alloc_escape_flags,
@@ -286,6 +291,16 @@ pub(super) fn analyze_func_with_raw_alloc(
     if raw_alloc_scan.has_candidate {
         hazards.raw_alloc_candidate = true;
     }
+    if !hazards.raw_byte_derefs {
+        raw_alloc_scan.summary.param0_non_scalar_unscale_size =
+            cx.compute_param0_non_scalar_unscale_size(pod_flat);
+        if !catch_unwind_checks.is_empty() {
+            catch_unwind_checks.sort();
+            catch_unwind_checks.dedup();
+            raw_alloc_scan.summary.catch_unwind_checks = catch_unwind_checks;
+            hazards.has_catch_unwind_checks = true;
+        }
+    }
     (hazards, raw_alloc_scan.summary)
 }
 
@@ -295,6 +310,7 @@ impl<'a> ByteViewFuncCx<'a> {
         cast_hits: &CastHits<'_>,
         wide_rawvec_byte_ptrs: Vec<(ValueId, u64)>,
         hazards: &mut ByteViewHazard,
+        catch_unwind_checks: &mut Vec<(JsName, u64)>,
     ) -> Vec<bool> {
         let mut direct_alloc_escape_flags = Vec::with_capacity(cast_hits.direct_alloc_sites.len());
         for &(res, alloc_kind, args) in &cast_hits.direct_alloc_sites {
@@ -326,7 +342,10 @@ impl<'a> ByteViewFuncCx<'a> {
         }
 
         for &(val, elem_size, eff_from) in &cast_hits.non_scalar_scales {
-            if let Some(why) = self.scale_value_escapes(val, elem_size, eff_from, None) {
+            let mut local_checks = Vec::new();
+            if let Some(why) =
+                self.scale_value_escapes(val, elem_size, eff_from, None, Some(&mut local_checks))
+            {
                 if self.debug {
                     eprintln!(
                         "[bv] {} ({}): non_scalar_scale_escape ({why})",
@@ -335,12 +354,14 @@ impl<'a> ByteViewFuncCx<'a> {
                     );
                 }
                 hazards.raw_byte_derefs = true;
+            } else {
+                catch_unwind_checks.extend(local_checks);
             }
         }
 
         for &(val, elem_size, eff_from, view) in &cast_hits.scalar_scales {
             if let Some(why) =
-                self.scale_value_escapes(val, elem_size, eff_from, view.int_or_char())
+                self.scale_value_escapes(val, elem_size, eff_from, view.int_or_char(), None)
             {
                 if view
                     .int_or_char()

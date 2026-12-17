@@ -499,6 +499,10 @@ pub fn optimize_for_inline_probe(
 
 /// The passes themselves, over whichever target the caller supplied.
 /// Returns the updated target and whether any pass modified the function.
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered SSA pass pipeline coordinating PEA/DCE fixpoint, slice/GVN/LICM, bce-hoist, and witnessed range passes"
+)]
 fn run<T: PipelineTarget>(
     mut target: T,
     cx: &PipelineCx<'_>,
@@ -655,6 +659,30 @@ fn run<T: PipelineTarget>(
         if gvn_or_licm_changed {
             pea_clean = false;
             promote_clean = false;
+        }
+    }
+
+    if cx.mode.runs_gvn_and_range() && passes.ssa_bce_hoist() {
+        let (epoch, versioned) = WitnessedTarget::begin(target).run_step(
+            cx,
+            JirPass::BceHoist,
+            &mut any_changed,
+            |func, witnesses| {
+                let changed = crate::profile::time("opt.bce_hoist", || {
+                    super::bce_hoist::run(func, table, witnesses)
+                });
+                if changed {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            },
+        )?;
+        // Verify `LoopVersioned` structural isomorphism immediately before `range` specializes
+        // the fast clone by deleting bounds checks.
+        target = epoch.finish_and_check(cx, stats)?;
+        if versioned {
+            stats.ast_dce_changed = true;
         }
     }
 
@@ -1046,6 +1074,9 @@ pub(crate) fn corrupt_witnesses(witnesses: &mut [Witness], target: WitnessFaultT
             }
             Witness::AlignedPrefix { result, .. } if target.general => {
                 *result = !*result;
+            }
+            Witness::LoopVersioned { fast_header, .. } if target.general => {
+                *fast_header = crate::jir::repr::RBlockId(u32::MAX);
             }
             _ => {}
         }

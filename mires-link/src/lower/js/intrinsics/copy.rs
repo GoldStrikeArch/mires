@@ -72,19 +72,12 @@ impl Intrinsic<'_, '_> {
             ));
         }
         let (dst, src) = (self.arg(target)?, self.arg(source)?);
-        if !volatile
-            && !overlapping
-            && !count_is_one
-            && self.can_inline_ta_copy_nonoverlapping(source, target, pointee)
-        {
-            return self.inline_ta_copy_nonoverlapping(source, target, pointee, dst, src);
+        if !volatile && !count_is_one && self.can_inline_ta_copy(source, target, pointee) {
+            return self.inline_ta_copy(source, target, pointee, dst, src, overlapping);
         }
-        if !volatile
-            && !overlapping
-            && !count_is_one
-            && self.can_inline_guarded_byte_copy_nonoverlapping(source, target, pointee)
+        if !volatile && !count_is_one && self.can_inline_guarded_byte_copy(source, target, pointee)
         {
-            return self.inline_guarded_byte_copy_nonoverlapping(source, target, pointee, dst, src);
+            return self.inline_guarded_byte_copy(source, target, pointee, dst, src, overlapping);
         }
         let count = self.arg(2)?;
         Ok(Outcome::Done(self.cx.ptr_copy(
@@ -97,15 +90,10 @@ impl Intrinsic<'_, '_> {
         )))
     }
 
-    /// Whether a non-overlapping, non-volatile `copy_nonoverlapping` on numeric scalar `pointee`
+    /// Whether a non-volatile `copy` / `copy_nonoverlapping` on numeric scalar `pointee`
     /// can emit an inline Tier-A same-type `TypedArray` fast path (avoiding `{ buf, off }` slot
-    /// allocations and `$rt_copy_nonoverlapping` dispatch on small copies).
-    fn can_inline_ta_copy_nonoverlapping(
-        &self,
-        source: usize,
-        target: usize,
-        pointee: TypeId,
-    ) -> bool {
+    /// allocations and `$rt_copy` / `$rt_copy_nonoverlapping` dispatch on small copies).
+    fn can_inline_ta_copy(&self, source: usize, target: usize, pointee: TypeId) -> bool {
         let table = self.cx.table;
         let heap = self.cx.heap();
         if !(heap.has_typed_heap()
@@ -175,13 +163,14 @@ impl Intrinsic<'_, '_> {
         clippy::too_many_lines,
         reason = "dispatches fresh-array store fusion, fallback-elided Tier-A fast paths, and guarded TypedArray/byte-array fallbacks"
     )]
-    fn inline_ta_copy_nonoverlapping(
+    fn inline_ta_copy(
         &mut self,
         source: usize,
         target: usize,
         pointee: TypeId,
         dst: Expr,
         src: Expr,
+        overlapping: bool,
     ) -> Res<Outcome> {
         let const_count = self.constant_u32(2);
         if const_count == Some(0) {
@@ -233,36 +222,40 @@ impl Intrinsic<'_, '_> {
             && self.cx.byte_views.elide_scale_scalar();
         let is_byte_scalar = value::size_of(self.cx.table, pointee) == Some(1);
 
-        let fresh_elems = if let Some(c) = const_count.filter(|&c| c <= 8) {
-            let signed_byte = matches!(
-                value::kind(self.cx.table, self.cx.table.peeled(pointee)),
-                Some(TypeKind::Integer {
-                    signed: true,
-                    width: IntWidth::W8,
-                })
-            );
-            let byte_signed = is_byte_scalar.then_some(signed_byte);
-            extract_fresh_array_literal(&src, c, byte_signed)
-                .or_else(|| {
-                    self.take_prelude_fresh_array_elems(&src, &dst_fallback, &n, c, byte_signed)
-                })
-                .or_else(|| {
-                    is_byte_scalar
-                        .then(|| {
-                            self.args.get(source).and_then(|&sv| {
-                                extract_ssa_fresh_array_elems(
-                                    self.cx,
-                                    self.args,
-                                    sv,
-                                    &src,
-                                    c,
-                                    signed_byte,
-                                    &mut body,
-                                )
+        let fresh_elems = if !overlapping {
+            if let Some(c) = const_count.filter(|&c| c <= 8) {
+                let signed_byte = matches!(
+                    value::kind(self.cx.table, self.cx.table.peeled(pointee)),
+                    Some(TypeKind::Integer {
+                        signed: true,
+                        width: IntWidth::W8,
+                    })
+                );
+                let byte_signed = is_byte_scalar.then_some(signed_byte);
+                extract_fresh_array_literal(&src, c, byte_signed)
+                    .or_else(|| {
+                        self.take_prelude_fresh_array_elems(&src, &dst_fallback, &n, c, byte_signed)
+                    })
+                    .or_else(|| {
+                        is_byte_scalar
+                            .then(|| {
+                                self.args.get(source).and_then(|&sv| {
+                                    extract_ssa_fresh_array_elems(
+                                        self.cx,
+                                        self.args,
+                                        sv,
+                                        &src,
+                                        c,
+                                        signed_byte,
+                                        &mut body,
+                                    )
+                                })
                             })
-                        })
-                        .flatten()
-                })
+                            .flatten()
+                    })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -318,47 +311,38 @@ impl Intrinsic<'_, '_> {
             }
         };
 
-        let build_unrolled = |c: u32| -> Vec<Stmt> {
-            (0..c)
-                .map(|k| {
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::index(db.clone(), add_const_offset(&doff, k)),
-                        jsast::index(sb.clone(), add_const_offset(&soff, k)),
-                    )
-                })
-                .collect()
+        let build_unrolled = |cx: &mut JsCx<'_>, c: u32| -> Vec<Stmt> {
+            if !overlapping {
+                return (0..c)
+                    .map(|k| {
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::index(db.clone(), add_const_offset(&doff, k)),
+                            jsast::index(sb.clone(), add_const_offset(&soff, k)),
+                        )
+                    })
+                    .collect();
+            }
+            // Overlapping small copy (`slice::copy_within` etc.): read every source element into
+            // temps before writing any destination slot so arbitrary forward/backward overlap and
+            // aliased `ArrayBuffer` views produce exact `memmove` semantics.
+            let mut stmts = Vec::with_capacity((c as usize) * 2);
+            let mut temps = Vec::with_capacity(c as usize);
+            for k in 0..c {
+                let (bind, val) = cx.temp(jsast::index(sb.clone(), add_const_offset(&soff, k)));
+                stmts.push(bind);
+                temps.push(val);
+            }
+            for (k, val) in temps.into_iter().enumerate() {
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(db.clone(), add_const_offset(&doff, k as u32)),
+                    val,
+                ));
+            }
+            stmts
         };
 
         let build_loop = |cx: &mut JsCx<'_>| -> Vec<Stmt> {
-            let (bind_i, idx_name) = cx.temp_var(jsast::num(0));
-            let idx = jsast::id(idx_name.clone());
-            let d_idx = if is_zero(&doff) {
-                idx.clone()
-            } else {
-                jsast::binary(BinOp::Add, doff.clone(), idx.clone())
-            };
-            let s_idx = if is_zero(&soff) {
-                idx.clone()
-            } else {
-                jsast::binary(BinOp::Add, soff.clone(), idx.clone())
-            };
-            vec![
-                bind_i,
-                jsast::while_(
-                    jsast::binary(BinOp::Lt, idx, n.clone()),
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::AssignTarget::index(db.clone(), d_idx),
-                            jsast::index(sb.clone(), s_idx),
-                        ),
-                        jsast::expr_stmt(jsast::compound_assign(
-                            jsast::CompoundOp::Add,
-                            jsast::AssignTarget::ident(idx_name),
-                            jsast::num(1),
-                        )),
-                    ],
-                ),
-            ]
+            build_copy_loop(cx, &db, &doff, &sb, &soff, &n, overlapping)
         };
 
         let build_bulk_set = || -> Stmt {
@@ -394,16 +378,22 @@ impl Intrinsic<'_, '_> {
             && dst_scale_guard.is_none()
             && src_scale_guard.is_none();
 
+        let fallback_helper = if overlapping {
+            ShimHelper::Copy
+        } else {
+            ShimHelper::CopyNonoverlapping
+        };
         if elide_fallback {
             let is_size = self.cx.opts.profile == Some(mires_object::opts::Profile::ReleaseSize);
             emit_elided_ta_copy(
+                self.cx,
                 const_count,
                 is_size,
                 &db,
                 &sb,
                 &n,
                 build_unrolled,
-                || build_loop(self.cx),
+                build_loop,
                 build_bulk_set,
                 &mut body,
             );
@@ -433,7 +423,7 @@ impl Intrinsic<'_, '_> {
             );
 
             let fast_branch = match const_count {
-                Some(c) if c <= 4 => build_unrolled(c),
+                Some(c) if c <= 4 => build_unrolled(self.cx, c),
                 Some(c) if c <= 32 => build_loop(self.cx),
                 Some(_) => vec![build_bulk_set()],
                 None => vec![jsast::if_else(
@@ -443,7 +433,7 @@ impl Intrinsic<'_, '_> {
                 )],
             };
             let fallback_branch = vec![jsast::expr_stmt(shim_call(
-                ShimHelper::CopyNonoverlapping,
+                fallback_helper,
                 vec![dst_fallback, src_fallback, n.clone()],
             ))];
             let else_branch = if is_byte_scalar && const_count.is_none_or(|c| c <= 128) {
@@ -457,7 +447,7 @@ impl Intrinsic<'_, '_> {
                     blk_guards.as_ref(),
                 );
                 let plain_branch = match const_count {
-                    Some(c) if c <= 4 => build_unrolled(c),
+                    Some(c) if c <= 4 => build_unrolled(self.cx, c),
                     _ => build_loop(self.cx),
                 };
                 vec![jsast::if_else(plain_cond, plain_branch, fallback_branch)]
@@ -477,16 +467,9 @@ impl Intrinsic<'_, '_> {
         }
     }
 
-    /// Whether a 1-byte (`u8`/`i8`) `copy_nonoverlapping` that could not use the proxy-free Tier-A
-    /// fast path (e.g. `raw_byte_derefs() == true`, `!elide_scale_scalar()`, or `!has_typed_heap()`)
-    /// can emit a fail-closed runtime-guarded inline byte-buffer copy (and fuse fresh `[u8; N]`
-    /// array literals directly into element stores).
-    fn can_inline_guarded_byte_copy_nonoverlapping(
-        &self,
-        source: usize,
-        target: usize,
-        pointee: TypeId,
-    ) -> bool {
+    /// Whether a 1-byte (`u8`/`i8`) `copy` / `copy_nonoverlapping` that could not use the
+    /// proxy-free Tier-A fast path can emit a fail-closed runtime-guarded inline byte-buffer copy.
+    fn can_inline_guarded_byte_copy(&self, source: usize, target: usize, pointee: TypeId) -> bool {
         let table = self.cx.table;
         if !self.cx.opts.is_optimized() {
             return false;
@@ -518,13 +501,14 @@ impl Intrinsic<'_, '_> {
             && table.pointer_form(dst_ty) == Some(mires_object::jir::types::PointerForm::Slot)
     }
 
-    fn inline_guarded_byte_copy_nonoverlapping(
+    fn inline_guarded_byte_copy(
         &mut self,
         source: usize,
         target: usize,
         pointee: TypeId,
         dst: Expr,
         src: Expr,
+        overlapping: bool,
     ) -> Res<Outcome> {
         let const_count = self.constant_u32(2);
         if const_count == Some(0) {
@@ -596,18 +580,28 @@ impl Intrinsic<'_, '_> {
             ))
         };
 
-        let fresh_elems = if let Some(c) = const_count.filter(|&c| c <= 8) {
-            extract_fresh_array_literal(&src, c, Some(signed))
-                .or_else(|| {
-                    self.take_prelude_fresh_array_elems(&src, &dst_ep.fallback, &n, c, Some(signed))
-                })
-                .or_else(|| {
-                    self.args.get(source).and_then(|&sv| {
-                        extract_ssa_fresh_array_elems(
-                            self.cx, self.args, sv, &src, c, signed, &mut body,
+        let fresh_elems = if !overlapping {
+            if let Some(c) = const_count.filter(|&c| c <= 8) {
+                extract_fresh_array_literal(&src, c, Some(signed))
+                    .or_else(|| {
+                        self.take_prelude_fresh_array_elems(
+                            &src,
+                            &dst_ep.fallback,
+                            &n,
+                            c,
+                            Some(signed),
                         )
                     })
-                })
+                    .or_else(|| {
+                        self.args.get(source).and_then(|&sv| {
+                            extract_ssa_fresh_array_elems(
+                                self.cx, self.args, sv, &src, c, signed, &mut body,
+                            )
+                        })
+                    })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -669,46 +663,34 @@ impl Intrinsic<'_, '_> {
         if let Some(stmt) = clear_fresh_stmt(&dst_ep.blk_id) {
             fast_branch.push(stmt);
         }
-        let build_unrolled = |c: u32| -> Vec<Stmt> {
-            (0..c)
-                .map(|k| {
-                    jsast::assign_stmt(
-                        jsast::AssignTarget::index(db.clone(), add_const_off(&doff, k)),
-                        jsast::index(sb.clone(), add_const_off(&soff, k)),
-                    )
-                })
-                .collect()
+        let build_unrolled = |cx: &mut JsCx<'_>, c: u32| -> Vec<Stmt> {
+            if !overlapping {
+                return (0..c)
+                    .map(|k| {
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::index(db.clone(), add_const_off(&doff, k)),
+                            jsast::index(sb.clone(), add_const_off(&soff, k)),
+                        )
+                    })
+                    .collect();
+            }
+            let mut stmts = Vec::with_capacity((c as usize) * 2);
+            let mut temps = Vec::with_capacity(c as usize);
+            for k in 0..c {
+                let (bind, val) = cx.temp(jsast::index(sb.clone(), add_const_off(&soff, k)));
+                stmts.push(bind);
+                temps.push(val);
+            }
+            for (k, val) in temps.into_iter().enumerate() {
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(db.clone(), add_const_off(&doff, k as u32)),
+                    val,
+                ));
+            }
+            stmts
         };
         let build_loop = |cx: &mut JsCx<'_>| -> Vec<Stmt> {
-            let (bind_i, idx_name) = cx.temp_var(jsast::num(0));
-            let idx = jsast::id(idx_name.clone());
-            let d_idx = if is_zero_expr(&doff) {
-                idx.clone()
-            } else {
-                jsast::binary(BinOp::Add, doff.clone(), idx.clone())
-            };
-            let s_idx = if is_zero_expr(&soff) {
-                idx.clone()
-            } else {
-                jsast::binary(BinOp::Add, soff.clone(), idx.clone())
-            };
-            vec![
-                bind_i,
-                jsast::while_(
-                    jsast::binary(BinOp::Lt, idx, n.clone()),
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::AssignTarget::index(db.clone(), d_idx),
-                            jsast::index(sb.clone(), s_idx),
-                        ),
-                        jsast::expr_stmt(jsast::compound_assign(
-                            jsast::CompoundOp::Add,
-                            jsast::AssignTarget::ident(idx_name),
-                            jsast::num(1),
-                        )),
-                    ],
-                ),
-            ]
+            build_copy_loop(cx, &db, &doff, &sb, &soff, &n, overlapping)
         };
         let build_bulk_set = || -> Stmt { emit_typed_array_bulk_set(&db, &doff, &sb, &soff, &n) };
         let both_views = jsast::binary(
@@ -718,7 +700,7 @@ impl Intrinsic<'_, '_> {
         );
 
         match const_count {
-            Some(c) if c <= 8 => fast_branch.extend(build_unrolled(c)),
+            Some(c) if c <= 8 => fast_branch.extend(build_unrolled(self.cx, c)),
             Some(c) if c <= 32 => fast_branch.extend(build_loop(self.cx)),
             Some(_) => fast_branch.push(jsast::if_else(
                 both_views,
@@ -736,8 +718,13 @@ impl Intrinsic<'_, '_> {
             )),
         }
 
+        let fallback_helper = if overlapping {
+            ShimHelper::Copy
+        } else {
+            ShimHelper::CopyNonoverlapping
+        };
         let fallback_branch = vec![jsast::expr_stmt(shim_call(
-            ShimHelper::CopyNonoverlapping,
+            fallback_helper,
             vec![dst_ep.fallback, src_fallback, n.clone()],
         ))];
         body.push(jsast::if_else(fast_cond, fast_branch, fallback_branch));
@@ -3162,18 +3149,146 @@ fn same_scalar_elem(
     )
 }
 
+fn build_copy_loop(
+    cx: &mut JsCx<'_>,
+    db: &Expr,
+    doff: &Expr,
+    sb: &Expr,
+    soff: &Expr,
+    n: &Expr,
+    overlapping: bool,
+) -> Vec<Stmt> {
+    let forward = |cx: &mut JsCx<'_>| -> Vec<Stmt> {
+        let (bind_i, idx_name) = cx.temp_var(jsast::num(0));
+        let idx = jsast::id(idx_name.clone());
+        let d_idx = if is_zero_expr(doff) {
+            idx.clone()
+        } else {
+            jsast::binary(BinOp::Add, doff.clone(), idx.clone())
+        };
+        let s_idx = if is_zero_expr(soff) {
+            idx.clone()
+        } else {
+            jsast::binary(BinOp::Add, soff.clone(), idx.clone())
+        };
+        vec![
+            bind_i,
+            jsast::while_(
+                jsast::binary(BinOp::Lt, idx, n.clone()),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(db.clone(), d_idx),
+                        jsast::index(sb.clone(), s_idx),
+                    ),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(idx_name),
+                        jsast::num(1),
+                    )),
+                ],
+            ),
+        ]
+    };
+    if !overlapping {
+        return forward(cx);
+    }
+    let backward = |cx: &mut JsCx<'_>| -> Vec<Stmt> {
+        let (bind_i, idx_name) = cx.temp_var(n.clone());
+        let idx = jsast::id(idx_name.clone());
+        let d_idx = if is_zero_expr(doff) {
+            idx.clone()
+        } else {
+            jsast::binary(BinOp::Add, doff.clone(), idx.clone())
+        };
+        let s_idx = if is_zero_expr(soff) {
+            idx.clone()
+        } else {
+            jsast::binary(BinOp::Add, soff.clone(), idx.clone())
+        };
+        vec![
+            bind_i,
+            jsast::while_(
+                jsast::binary(BinOp::Gt, idx, jsast::num(0)),
+                vec![
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Sub,
+                        jsast::AssignTarget::ident(idx_name),
+                        jsast::num(1),
+                    )),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(db.clone(), d_idx),
+                        jsast::index(sb.clone(), s_idx),
+                    ),
+                ],
+            ),
+        ]
+    };
+    let dst_byte_pos = if is_zero_expr(doff) {
+        jsast::member(db.clone(), "byteOffset")
+    } else {
+        jsast::binary(
+            BinOp::Add,
+            jsast::member(db.clone(), "byteOffset"),
+            jsast::binary(
+                BinOp::Mul,
+                doff.clone(),
+                jsast::member(db.clone(), "BYTES_PER_ELEMENT"),
+            ),
+        )
+    };
+    let src_byte_pos = if is_zero_expr(soff) {
+        jsast::member(sb.clone(), "byteOffset")
+    } else {
+        jsast::binary(
+            BinOp::Add,
+            jsast::member(sb.clone(), "byteOffset"),
+            jsast::binary(
+                BinOp::Mul,
+                soff.clone(),
+                jsast::member(sb.clone(), "BYTES_PER_ELEMENT"),
+            ),
+        )
+    };
+    let same_buf_gt = jsast::binary(
+        BinOp::And,
+        jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![db.clone()]),
+        jsast::binary(
+            BinOp::And,
+            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![sb.clone()]),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(db.clone(), "buffer"),
+                    jsast::member(sb.clone(), "buffer"),
+                ),
+                jsast::binary(BinOp::Gt, dst_byte_pos, src_byte_pos),
+            ),
+        ),
+    );
+    let overlap_backward = jsast::cond(
+        jsast::binary(BinOp::StrictEq, db.clone(), sb.clone()),
+        jsast::binary(BinOp::Gt, doff.clone(), soff.clone()),
+        same_buf_gt,
+    );
+    let bwd = backward(cx);
+    let fwd = forward(cx);
+    vec![jsast::if_else(overlap_backward, bwd, fwd)]
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "emits fallback-free Tier-A copy (unrolled / while loop / TypedArray.set) using caller builders"
+    reason = "emits fallback-elided TypedArray copy fast path over shared unroll/loop/bulk builders"
 )]
 fn emit_elided_ta_copy(
+    cx: &mut JsCx<'_>,
     const_count: Option<u32>,
     is_size: bool,
     db: &Expr,
     sb: &Expr,
     n: &Expr,
-    build_unrolled: impl FnOnce(u32) -> Vec<Stmt>,
-    mut build_loop: impl FnMut() -> Vec<Stmt>,
+    build_unrolled: impl FnOnce(&mut JsCx<'_>, u32) -> Vec<Stmt>,
+    mut build_loop: impl FnMut(&mut JsCx<'_>) -> Vec<Stmt>,
     build_bulk_set: impl FnOnce() -> Stmt,
     body: &mut Vec<Stmt>,
 ) {
@@ -3194,15 +3309,15 @@ fn emit_elided_ta_copy(
         )
     };
     match const_count {
-        Some(c) if c <= 4 => body.extend(build_unrolled(c)),
-        Some(c) if c <= 32 => body.extend(build_loop()),
-        Some(_) if is_size => body.extend(build_loop()),
+        Some(c) if c <= 4 => body.extend(build_unrolled(cx, c)),
+        Some(c) if c <= 32 => body.extend(build_loop(cx)),
+        Some(_) if is_size => body.extend(build_loop(cx)),
         Some(_) => body.push(jsast::if_else(
             same_ta_cond(),
             vec![build_bulk_set()],
-            build_loop(),
+            build_loop(cx),
         )),
-        None if is_size => body.extend(build_loop()),
+        None if is_size => body.extend(build_loop(cx)),
         None => body.push(jsast::if_else(
             jsast::binary(
                 BinOp::And,
@@ -3210,7 +3325,7 @@ fn emit_elided_ta_copy(
                 same_ta_cond(),
             ),
             vec![build_bulk_set()],
-            build_loop(),
+            build_loop(cx),
         )),
     }
 }

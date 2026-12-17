@@ -19,8 +19,8 @@ use super::gvn::LenOrigin;
 use super::iv::{width_max, Iv};
 use super::metadata::is_slice_pointer;
 use super::{
-    peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, NeFact, OpSite, RangeInputs, RangeMode,
-    Rel, Site,
+    peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, MinParamFact, NeFact, OpSite,
+    RangeInputs, RangeMode, Rel, Site,
 };
 
 fn inspect_val_ty(table: &TypeTable, ty: TypeId, need_vec_check: bool) -> (Option<u32>, bool) {
@@ -200,6 +200,7 @@ impl Analysis {
             arena_len_handle: BTreeMap::new(),
             arena_val_origin: BTreeMap::new(),
             ret_vec_elem_len: BTreeMap::new(),
+            min_param_facts: Vec::new(),
             mode,
         };
         let no_excluded = BTreeSet::new();
@@ -217,6 +218,7 @@ impl Analysis {
         analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
         if has_unsigned {
+            analysis.collect_min_param_facts(func);
             analysis.compute_intervals(ctx);
         }
         (analysis, has_vec)
@@ -509,12 +511,17 @@ impl Analysis {
         }
     }
 
-    pub(super) fn intervals_for_smi(func: &Func, table: &TypeTable, interns: &Interns) -> Self {
+    pub(super) fn intervals_for_smi(
+        func: &Func,
+        table: &TypeTable,
+        interns: &Interns,
+        arena_facts: Option<&ProgramBoundsFacts>,
+    ) -> Self {
         Self::init(
             func,
             table,
             Some(interns),
-            None,
+            arena_facts,
             None,
             RangeMode::SmiEstimate,
         )
@@ -658,8 +665,10 @@ impl Analysis {
         }
         self.intervals.as_mut_slice().fill(None);
         self.downward_bounds.clear();
+        self.min_param_facts.clear();
         self.collect_facts(ctx.func, ctx.table, ctx.interns, excluded);
         self.scope_facts(ctx.func);
+        self.collect_min_param_facts(ctx.func);
         self.compute_intervals(ctx);
         self.compute_downward_bounds(ctx.func, ctx.table);
     }
@@ -846,7 +855,50 @@ impl Analysis {
                     rel,
                     y: Bound::Value(y),
                     site,
+                    synthetic_interval_only: false,
                 });
+                // Reverse-transfer of wrapping subtraction: if `(a - k) < C` (or `<= C`) at
+                // unsigned width `W` with `0 < k` and `U + k <= 2^W - 1` (where `U = C - 1` for
+                // `<` or `U = C` for `<=`), then `a < k` would wrap above `U`, so `a in [k, U + k]`.
+                if let Some(c) = const_val(y) {
+                    if let Some(OpKind::Binary {
+                        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                        l: sub_a,
+                        r: sub_k,
+                        ty: sub_ty,
+                    }) = self.def_kind(func, self.canon(x))
+                    {
+                        if let (Some((false, bits)), Some(k)) =
+                            (table.int_info(*sub_ty), const_val(*sub_k))
+                        {
+                            let max = width_max(bits);
+                            let u = match rel {
+                                Rel::Lt => c.checked_sub(1),
+                                Rel::Le => Some(c),
+                            };
+                            if k > 0 {
+                                if let Some(hi) = u.and_then(|u| u.checked_add(k)) {
+                                    if hi <= max {
+                                        facts.push(Fact {
+                                            x: Bound::Const(k),
+                                            rel: Rel::Le,
+                                            y: Bound::Value(*sub_a),
+                                            site,
+                                            synthetic_interval_only: true,
+                                        });
+                                        facts.push(Fact {
+                                            x: Bound::Value(*sub_a),
+                                            rel: Rel::Le,
+                                            y: Bound::Const(hi),
+                                            site,
+                                            synthetic_interval_only: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             };
             match (op, positive) {
                 (BinaryOp::Lt, true) => push(*l, Rel::Lt, *r),
@@ -958,12 +1010,14 @@ impl Analysis {
                         rel: Rel::Le,
                         y: Bound::Value(*scrut),
                         site,
+                        synthetic_interval_only: false,
                     });
                     facts.push(Fact {
                         x: Bound::Value(*scrut),
                         rel: Rel::Le,
                         y: Bound::Const(c),
                         site,
+                        synthetic_interval_only: false,
                     });
                 }
             } else if !matches!(
@@ -1091,6 +1145,111 @@ impl Analysis {
                 };
                 ne_list.extend_from_slice(edges);
                 self.entry_ne_facts[block] = ne_list;
+            }
+        }
+    }
+
+    /// Derives `param <= rhs` facts for two-predecessor acyclic merge parameters `param = min(a, b)`
+    /// where one predecessor proves `other_arg <= rhs` (or `<`) at its terminator.
+    pub(super) fn collect_min_param_facts(&mut self, func: &Func) {
+        if func.blocks.len() <= 1 || self.facts.is_empty() {
+            return;
+        }
+        let mut derived: Vec<(RBlockId, ValueId, ValueId, Site)> = Vec::new();
+        for &blk in &self.doms.rpo {
+            if blk.0 == 0 || func.blocks[blk].params.is_empty() {
+                continue;
+            }
+            let preds = &self.doms.preds[blk];
+            if preds.is_empty() || preds.len() > 2 {
+                continue;
+            }
+            if preds.iter().any(|&p| self.doms.dominates(blk, p)) {
+                continue;
+            }
+            let mut edges: Vec<(RBlockId, &[ValueId])> = Vec::new();
+            for &pred in preds {
+                for (target, args) in func.blocks[pred].term.edges() {
+                    if target == blk {
+                        edges.push((pred, args));
+                    }
+                }
+            }
+            if edges.len() != 2 {
+                continue;
+            }
+            let (p0, args0) = edges[0];
+            let (p1, args1) = edges[1];
+            if p0 == p1 {
+                continue;
+            }
+            let tf0 = self.term_facts(p0);
+            let tf1 = self.term_facts(p1);
+            for (pos, &param) in func.blocks[blk].params.iter().enumerate() {
+                if self.widths[param].is_none() {
+                    continue;
+                }
+                let (Some(&a0), Some(&a1)) = (args0.get(pos), args1.get(pos)) else {
+                    continue;
+                };
+                let c0 = self.canon(a0);
+                let c1 = self.canon(a1);
+                if c0 == c1 {
+                    continue;
+                }
+                let resolve_dom_rhs = |v: ValueId, vc: ValueId| -> Option<ValueId> {
+                    if self.doms.dominates(self.def_blocks[v], blk) {
+                        Some(v)
+                    } else if self.doms.dominates(self.def_blocks[vc], blk) {
+                        Some(vc)
+                    } else {
+                        None
+                    }
+                };
+                let find_le_guard =
+                    |term_facts: &[usize], lo_c: ValueId, hi_c: ValueId| -> Option<Site> {
+                        term_facts.iter().find_map(|&fi| {
+                            let f = &self.facts[fi];
+                            if f.synthetic_interval_only {
+                                return None;
+                            }
+                            let (Bound::Value(fx), Bound::Value(fy)) = (f.x, f.y) else {
+                                return None;
+                            };
+                            (self.canon(fx) == lo_c && self.canon(fy) == hi_c).then_some(f.site)
+                        })
+                    };
+                if let Some(rhs) = resolve_dom_rhs(a1, c1) {
+                    if let Some(g0) = find_le_guard(&tf0, c0, c1) {
+                        derived.push((blk, param, rhs, g0));
+                    }
+                }
+                if let Some(rhs) = resolve_dom_rhs(a0, c0) {
+                    if let Some(g1) = find_le_guard(&tf1, c1, c0) {
+                        derived.push((blk, param, rhs, g1));
+                    }
+                }
+            }
+        }
+        for (blk, param, rhs, other_guard) in derived {
+            self.min_param_facts.push(MinParamFact {
+                param,
+                block: blk,
+                rhs,
+                other_guard,
+            });
+            let fact_idx = self.facts.len();
+            self.facts.push(Fact {
+                x: Bound::Value(param),
+                rel: Rel::Le,
+                y: Bound::Value(rhs),
+                site: other_guard,
+                synthetic_interval_only: true,
+            });
+            for &b in &self.doms.rpo {
+                if self.doms.dominates(blk, b) {
+                    self.entry_facts[b].push(fact_idx);
+                }
             }
         }
     }

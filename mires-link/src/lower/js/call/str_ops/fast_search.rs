@@ -20,6 +20,7 @@ impl JsCx<'_> {
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let is_bstr = self.bstr_enabled();
+        let is_js_str = self.str_repr.is_js_string();
         match operation {
             StandardOperation::BstrEq => {
                 let [a_v, b_v] = args else {
@@ -33,7 +34,7 @@ impl JsCx<'_> {
                     b,
                 ))))
             }
-            StandardOperation::BstrCmp if is_bstr => {
+            StandardOperation::BstrCmp if is_js_str => {
                 let [a_v, b_v] = args else {
                     return Ok(None);
                 };
@@ -58,7 +59,7 @@ impl JsCx<'_> {
                     prelude.push(bind);
                     id
                 };
-                let Some(cmp) = self.str_cmp_expr(res_ty, a, b) else {
+                let Some(cmp) = self.str_cmp_expr(res_ty, a, b, &mut prelude) else {
                     return Ok(None);
                 };
                 Ok(Some(Lowered::Value(prelude, cmp)))
@@ -88,9 +89,13 @@ impl JsCx<'_> {
         };
         let const_h = self.const_str_value(*h_v);
         let h = self.expr_of(*h_v)?;
-        let n = match self.const_utf8_from_encoded_str(*n_v) {
-            Some(encoded) => jsast::string(encoded),
-            None => self.expr_of(*n_v)?,
+        let n = if self.bstr_enabled() {
+            match self.const_utf8_from_encoded_str(*n_v) {
+                Some(encoded) => jsast::string(encoded),
+                None => self.expr_of(*n_v)?,
+            }
+        } else {
+            self.expr_of(*n_v)?
         };
         if let Expr::Str(ref lit) = n {
             if let Some(ref h_lit) = const_h {

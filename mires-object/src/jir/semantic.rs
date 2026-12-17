@@ -804,6 +804,62 @@ pub enum StandardOperation {
     RefCellRefMutDeref,
     /// `<RefMut<'_, T> as DerefMut>::deref_mut(&mut self) -> &mut T`.
     RefCellRefMutDerefMut,
+    /// `alloc::string::String::from_utf16(v: &[u16]) -> Result<String, FromUtf16Error>`.
+    StrFromUtf16,
+    /// `core::str::<impl str>::encode_utf16(&self) -> core::str::EncodeUtf16<'_>`.
+    StrEncodeUtf16,
+    /// `<core::str::EncodeUtf16<'_> as Iterator>::next(&mut self) -> Option<u16>`.
+    EncodeUtf16Next,
+    /// `<core::str::EncodeUtf16<'_> as Iterator>::size_hint(&self) -> (usize, Option<usize>)`.
+    EncodeUtf16SizeHint,
+    /// `<core::str::EncodeUtf16<'_> as Iterator>::count(self) -> usize`.
+    EncodeUtf16Count,
+    /// `<alloc::vec::Vec<u16> as FromIterator<u16>>::from_iter(iter: EncodeUtf16<'_>) -> Vec<u16>`.
+    VecFromEncodeUtf16,
+    /// `<alloc::vec::Vec<u16> as Extend<u16>>::extend(&mut self, iter: EncodeUtf16<'_>)`.
+    VecExtendEncodeUtf16,
+    /// `Mutex::new(val) -> Mutex<T>`.
+    MutexNew,
+    /// `Mutex::lock(&self) -> LockResult<MutexGuard<'_, T>>`.
+    MutexLock,
+    /// `Mutex::try_lock(&self) -> TryLockResult<MutexGuard<'_, T>>`.
+    MutexTryLock,
+    /// `Mutex::into_inner(self) -> LockResult<T>`.
+    MutexIntoInner,
+    /// `Mutex::get_mut(&mut self) -> LockResult<&mut T>`.
+    MutexGetMut,
+    /// `Mutex::is_poisoned(&self) -> bool`.
+    MutexIsPoisoned,
+    /// `Mutex::clear_poison(&self)`.
+    MutexClearPoison,
+    /// `<MutexGuard<'_, T> as Deref>::deref(&self) -> &T`.
+    MutexGuardDeref,
+    /// `<MutexGuard<'_, T> as DerefMut>::deref_mut(&mut self) -> &mut T`.
+    MutexGuardDerefMut,
+    /// `RwLock::new(val) -> RwLock<T>`.
+    RwLockNew,
+    /// `RwLock::read(&self) -> LockResult<RwLockReadGuard<'_, T>>`.
+    RwLockRead,
+    /// `RwLock::try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>>`.
+    RwLockTryRead,
+    /// `RwLock::write(&self) -> LockResult<RwLockWriteGuard<'_, T>>`.
+    RwLockWrite,
+    /// `RwLock::try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>>`.
+    RwLockTryWrite,
+    /// `RwLock::into_inner(self) -> LockResult<T>`.
+    RwLockIntoInner,
+    /// `RwLock::get_mut(&mut self) -> LockResult<&mut T>`.
+    RwLockGetMut,
+    /// `RwLock::is_poisoned(&self) -> bool`.
+    RwLockIsPoisoned,
+    /// `RwLock::clear_poison(&self)`.
+    RwLockClearPoison,
+    /// `<RwLockReadGuard<'_, T> as Deref>::deref(&self) -> &T`.
+    RwLockReadGuardDeref,
+    /// `<RwLockWriteGuard<'_, T> as Deref>::deref(&self) -> &T`.
+    RwLockWriteGuardDeref,
+    /// `<RwLockWriteGuard<'_, T> as DerefMut>::deref_mut(&mut self) -> &mut T`.
+    RwLockWriteGuardDerefMut,
 }
 
 /// Intrinsics lowered natively by `mires-link` in every profile without ever calling their

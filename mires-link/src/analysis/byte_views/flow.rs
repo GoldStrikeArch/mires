@@ -451,6 +451,136 @@ impl<'a> ByteViewFuncCx<'a> {
         false
     }
 
+    /// Resolves a direct function-pointer value (reified `FnDef` coercion or `Global::Function`
+    /// constant) back to its target `JsName`.
+    fn resolve_fn_target(&self, mut v: ValueId) -> Option<crate::item::JsName> {
+        for _ in 0..32 {
+            let op = self.def_map[v]?;
+            match &op.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Global {
+                    target: mires_object::jir::semantic::GlobalReference::Function(func_ref),
+                    offset: 0,
+                }) => {
+                    return self
+                        .interns
+                        .str(func_ref.link_name)
+                        .map(|s| crate::item::JsName::new(s.to_owned()));
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: inner,
+                    from,
+                    ..
+                } => {
+                    if let Some(TypeKind::FnDef {
+                        instance: Some(instance),
+                        ..
+                    }) = value::kind(self.table, *from)
+                    {
+                        return self
+                            .interns
+                            .str(instance.link_name)
+                            .map(|s| crate::item::JsName::new(s.to_owned()));
+                    }
+                    v = *inner;
+                }
+                OpKind::Cast {
+                    kind: CastKind::FnPtrToPtr | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => v = *inner,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Returns `Some(size)` when this function takes a single byte-pointer parameter whose ONLY
+    /// reachable uses are casting back to a thin raw pointer to a non-scalar, non-`PodFlat`
+    /// pointee of exact byte size `size > 0` (plus trivial copies/moves/null checks).
+    pub(super) fn compute_param0_non_scalar_unscale_size(
+        &self,
+        pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
+    ) -> Option<u64> {
+        let entry_params = &self.func.blocks[mires_jir_ssa::repr::RBlockId(0)].params;
+        if entry_params.len() != 1 {
+            return None;
+        }
+        let param0 = entry_params[0];
+        if !super::classify::is_byte_ptr(self.table, self.func.values[param0].ty) {
+            return None;
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = vec![param0];
+        let mut unscale_size: Option<u64> = None;
+        while let Some(v) = queue.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            for site in &self.uses[v] {
+                match site {
+                    UseSite::EdgeArg(p) => queue.push(*p),
+                    UseSite::Return | UseSite::OtherTerm | UseSite::SwitchZero => return None,
+                    UseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            if let Some(res) = op.result {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::Binary {
+                            op: BinaryOp::Eq | BinaryOp::Ne,
+                            l,
+                            r,
+                            ..
+                        } if (*l == v && self.is_null_or_zero_const(*r))
+                            || (*r == v && self.is_null_or_zero_const(*l)) => {}
+                        OpKind::Cast { from, to, .. }
+                            if same_byte_ptr_sign(self.table, *from, *to) =>
+                        {
+                            if let Some(res) = op.result {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: kind @ (CastKind::PtrToPtr | CastKind::Transmute),
+                            from,
+                            to,
+                            ..
+                        } if (*kind == CastKind::PtrToPtr
+                            || (is_thin_raw_ptr(self.table, *from)
+                                && is_thin_raw_ptr(self.table, *to))) =>
+                        {
+                            let to_p = value::pointee_of(self.table, self.table.peeled(*to))?;
+                            let eff_to = self.table.peeled(to_p);
+                            if self.table.is_zst(eff_to)
+                                || super::classify::is_byte_int(self.table, eff_to)
+                                || super::classify::scalar_view_origin(self.table, eff_to).is_some()
+                                || crate::plan::pod_flat::PodFlatPlan::flat_byte_shape(
+                                    self.table, pod_flat, eff_to,
+                                )
+                                .is_some()
+                            {
+                                return None;
+                            }
+                            let sz = value::size_of(self.table, eff_to)?;
+                            if sz == 0 {
+                                return None;
+                            }
+                            match unscale_size {
+                                None => unscale_size = Some(sz),
+                                Some(prev) if prev == sz => {}
+                                Some(_) => return None,
+                            }
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+        }
+        unscale_size
+    }
+
     /// Checks whether a `scale` / `scale_scalar` result escapes outside wide stdlib container
     /// plumbing (`RawVec`/`Vec`/`Box`/`IntoIter`/`dealloc`/`realloc`), or (when `origin` is
     /// `Some(ScalarOrigin)`) same-type whole-element `compare_bytes(a, b, n) == 0 / != 0`.
@@ -461,6 +591,7 @@ impl<'a> ByteViewFuncCx<'a> {
         elem_size: u64,
         eff_from: TypeId,
         origin: Option<ScalarOrigin>,
+        mut catch_unwind_checks: Option<&mut Vec<(crate::item::JsName, u64)>>,
     ) -> Option<&'static str> {
         let mut visited = BTreeSet::new();
         let mut queue = vec![start];
@@ -584,8 +715,33 @@ impl<'a> ByteViewFuncCx<'a> {
                             }
                         }
                         OpKind::Call {
-                            callee, semantic, ..
+                            callee,
+                            args,
+                            semantic,
+                            ..
                         } => {
+                            let is_catch_unwind = match callee {
+                                RCallee::Runtime { member, .. } => {
+                                    self.interns.str(*member) == Some("js_catch_unwind")
+                                }
+                                RCallee::Foreign { symbol, .. } => {
+                                    self.interns.str(*symbol) == Some("js_catch_unwind")
+                                }
+                                _ => false,
+                            };
+                            if is_catch_unwind
+                                && origin.is_none()
+                                && args.len() == 2
+                                && args[1] == v
+                                && args[0] != v
+                            {
+                                if let Some(checks) = catch_unwind_checks.as_deref_mut() {
+                                    if let Some(target_name) = self.resolve_fn_target(args[0]) {
+                                        checks.push((target_name, elem_size));
+                                        continue;
+                                    }
+                                }
+                            }
                             match self.classify_stdlib_ptr_call(
                                 callee,
                                 semantic,

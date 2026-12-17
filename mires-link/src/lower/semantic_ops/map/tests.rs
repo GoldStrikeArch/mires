@@ -548,9 +548,11 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
     // Emit unboxed StdHashMap ops.
     let unboxed = MapRewriteOpts {
         unboxed_values: true,
+        ..MapRewriteOpts::default()
     };
     let boxed = MapRewriteOpts {
         unboxed_values: false,
+        ..MapRewriteOpts::default()
     };
     let drop_glue_name = JsName::new("drop_val".to_owned());
     let lower_op = |kind, op, args: Vec<TypeId>, result: TypeId, opts, glue: Option<&JsName>| {
@@ -1738,5 +1740,414 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         )
         .is_ok(),
         "js-str=bytes without fat_str must admit ordered String BTreeMap"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Tier-1 packed-tuple entry and transparent HostHashMap lowering regression test"
+)]
+fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
+    use crate::jir::types::{
+        AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
+        VariantDescriptor, WireEnumRepr,
+    };
+    let mut interns = Interns::new();
+    let rs_name = interns.intern_str("RandomState");
+    let occ_name = interns.intern_str("Occupied");
+    let vac_name = interns.intern_str("Vacant");
+    let f0_name = interns.intern_str("_0");
+    let none_name = interns.intern_str("None");
+    let some_name = interns.intern_str("Some");
+
+    let u32_ty = TypeId(1);
+    let u16_ty = TypeId(2);
+    let pair_ty = TypeId(3);
+    let rs_ty = TypeId(4);
+    let map_ty = TypeId(5);
+    let map_mut_ref = TypeId(6);
+    let val_mut_ref = TypeId(7);
+    let opt_val = TypeId(8);
+    let occ_ty = TypeId(9);
+    let vac_ty = TypeId(10);
+    let entry_ty = TypeId(11);
+    let host_map_ty = TypeId(12);
+    let host_map_ref = TypeId(13);
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        },
+        2,
+        false,
+    ));
+    interns
+        .types
+        .insert(mk_desc(3, TypeKind::Tuple(vec![u32_ty, u16_ty]), 8, true));
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: rs_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    ));
+    let mut hm = mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 5,
+            },
+            args: vec![pair_ty, u32_ty, rs_ty],
+            kind: AdtKind::Struct {
+                name: mires_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        24,
+        true,
+    );
+    hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    interns.types.insert(hm);
+
+    let mut hm_mut = mk_desc(
+        6,
+        TypeKind::Reference {
+            pointee: map_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    );
+    hm_mut.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    interns.types.insert(hm_mut);
+
+    let mut v_mut = mk_desc(
+        7,
+        TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    );
+    v_mut.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    interns.types.insert(v_mut);
+
+    let mut opt = mk_desc(
+        8,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 8,
+            },
+            args: vec![u32_ty],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: u32_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        8,
+        true,
+    );
+    opt.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt);
+
+    interns.types.insert(mk_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 9,
+            },
+            args: vec![pair_ty, u32_ty],
+            kind: AdtKind::Struct {
+                name: occ_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        8,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            args: vec![pair_ty, u32_ty],
+            kind: AdtKind::Struct {
+                name: vac_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    ));
+    let mut entry = mk_desc(
+        11,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 11,
+            },
+            args: vec![pair_ty, u32_ty],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: occ_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: occ_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: vac_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: vac_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    entry.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(entry);
+
+    // `HostHashMap<u32, u32>` with `NominalAbi::Transparent` (must NOT be rejected).
+    let mut host_hm = mk_desc(
+        12,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 12,
+            },
+            args: vec![u32_ty, u32_ty],
+            kind: AdtKind::Struct {
+                name: mires_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        false,
+    );
+    host_hm.adt_meta_mut().unwrap().abi = mires_object::jir::types::NominalAbi::Transparent;
+    host_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostHashMap;
+    interns.types.insert(host_hm);
+    let mut host_hm_ref_desc = mk_desc(
+        13,
+        TypeKind::Reference {
+            pointee: host_map_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    );
+    host_hm_ref_desc.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    interns.types.insert(host_hm_ref_desc);
+
+    let layout = classify_tier1_layout(
+        &interns.types,
+        &interns,
+        NativeCollectionKind::StdHashMap,
+        map_ty,
+        false,
+    )
+    .expect("(u32, u16) -> u32 StdHashMap must qualify for Tier-1");
+    assert_eq!(layout.key, Tier1KeyKind::F64);
+    assert_eq!(layout.val, Tier1ValKind::Typed(TypedArrayKind::U32));
+
+    let opts = MapRewriteOpts {
+        tier1: Some(layout),
+        ..MapRewriteOpts::default()
+    };
+    let ins_sig = Signature {
+        abi: AbiSignature {
+            parameters: 3,
+            ..AbiSignature::default()
+        },
+        arguments: vec![map_mut_ref, pair_ty, u32_ty],
+        result: opt_val,
+    };
+    let ins_cx = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        sig: &ins_sig,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: None,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        fat_str: false,
+    };
+    let ins_js = render_rewrite(
+        "t1_ins",
+        rewrite_collection_with_config(
+            &ins_cx,
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            opts,
+            MapLowerConfig::default(),
+        )
+        .expect("Tier-1 insert"),
+    );
+    assert!(
+        ins_js.contains("t1_put_f64"),
+        "expected t1_put_f64:\n{ins_js}"
+    );
+    assert!(
+        ins_js.contains("65536"),
+        "expected 48-bit tuple packing:\n{ins_js}"
+    );
+
+    let entry_sig = Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![map_mut_ref, pair_ty],
+        result: entry_ty,
+    };
+    let entry_cx = LowerCx {
+        sig: &entry_sig,
+        ..ins_cx
+    };
+    let entry_js = render_rewrite(
+        "t1_entry",
+        rewrite_collection_with_config(
+            &entry_cx,
+            NativeCollectionKind::StdHashMap,
+            MapOp::Entry,
+            opts,
+            MapLowerConfig::default(),
+        )
+        .expect("Tier-1 entry"),
+    );
+    assert!(
+        entry_js.contains("t1_find_f64"),
+        "expected t1_find_f64:\n{entry_js}"
+    );
+    assert!(
+        classify_entry_meta(
+            &entry_cx,
+            NativeCollectionKind::StdHashMap,
+            map_ty,
+            opts,
+            MapLowerConfig::default(),
+        )
+        .is_some(),
+        "Tier-1 packed tuple entry must qualify for Phase C scalarization"
+    );
+
+    let vac_sig = Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![vac_ty, u32_ty],
+        result: val_mut_ref,
+    };
+    let vac_cx = LowerCx {
+        sig: &vac_sig,
+        ..ins_cx
+    };
+    let vac_js = render_rewrite(
+        "t1_vac_ins",
+        rewrite_hash_aux(
+            &vac_cx,
+            NativeCollectionKind::StdHashMap,
+            map_ty,
+            HashAuxOp::VacantInsert,
+            opts,
+            MapLowerConfig::default(),
+        )
+        .expect("Tier-1 VacantInsert"),
+    );
+    assert!(
+        vac_js.contains("t1_put_f64"),
+        "expected t1_put_f64:\n{vac_js}"
+    );
+    assert!(
+        vac_js.contains("$b: $nm.v"),
+        "expected direct TypedArray slot ref:\n{vac_js}"
+    );
+
+    let host_len_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![host_map_ref],
+        result: u32_ty,
+    };
+    let host_len_cx = LowerCx {
+        sig: &host_len_sig,
+        ..ins_cx
+    };
+    assert!(
+        rewrite_collection_with_config(
+            &host_len_cx,
+            NativeCollectionKind::HostHashMap,
+            MapOp::Len,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .is_ok(),
+        "NominalAbi::Transparent HostHashMap must be admitted"
     );
 }

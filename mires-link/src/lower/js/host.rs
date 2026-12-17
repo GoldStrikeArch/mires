@@ -1078,7 +1078,7 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
 /// crosses as it is.
 fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
     let mode = cx.str_repr;
-    if mode.is_bytes() && cx.is_known_ascii(arg) {
+    if mode.is_host_utf16() || (mode.is_bytes() && cx.is_known_ascii(arg)) {
         return Ok(value);
     }
     let carrier = cx

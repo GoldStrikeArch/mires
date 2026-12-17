@@ -21,7 +21,7 @@ use super::key_layout::{
     check_iter_struct_return, check_ordered_config, check_preserve_key_match, check_usize_return,
     classify_clone_val, expected_iter_item_payload, iter_family_of, iter_kv, lookup_key_lowering,
     map_kv, map_kv_full, none_expr, option_layout, owned_key_lowering, size_hint_layout, some_expr,
-    some_expr_for, ExpectedOptionPayload,
+    some_expr_for, zst_ref_expr, ExpectedOptionPayload,
 };
 use super::{receiver, MapLowerConfig, MapOp, MapRewriteOpts, NativeCollectionKind};
 
@@ -272,7 +272,10 @@ fn emit_btree_registry_op(
         cx,
         NativeCollectionKind::BTreeMap,
         op,
-        MapRewriteOpts { unboxed_values },
+        MapRewriteOpts {
+            unboxed_values,
+            ..MapRewriteOpts::default()
+        },
         cfg,
         &validated,
         helpers,
@@ -434,6 +437,7 @@ fn emit_btree_map_clone(
     let entry_clone = if cfg.preserve_key {
         let cloned_k = clone_native_str_expr(jsast::index(jsast::id("$nv"), jsast::num(1)));
         let cloned_v = match val_kind {
+            CloneValKind::Zst => jsast::num(0),
             CloneValKind::DirectCopy => jsast::index(jsast::id("$nv"), jsast::num(0)),
             CloneValKind::NativeString => {
                 clone_native_str_expr(jsast::index(jsast::id("$nv"), jsast::num(0)))
@@ -442,6 +446,7 @@ fn emit_btree_map_clone(
         jsast::array(vec![cloned_v, cloned_k])
     } else {
         match val_kind {
+            CloneValKind::Zst => jsast::num(0),
             CloneValKind::DirectCopy if unboxed_values => jsast::id("$nv"),
             CloneValKind::DirectCopy => {
                 jsast::array(vec![jsast::index(jsast::id("$nv"), jsast::num(0))])
@@ -616,11 +621,14 @@ fn emit_iter_step(
         )));
     }
 
+    let v_zst = kv.v_desc.layout.is_zst();
     let v_indirect = kv.v_desc.js.is_indirect;
     let payload = if fast_str_vals {
         // `$ne` is `[v, orig_k]`
         let slot_val_ref = |base: Expr| {
-            if v_indirect {
+            if v_zst {
+                zst_ref_expr(kv.v_desc)
+            } else if v_indirect {
                 jsast::index(base, jsast::num(0))
             } else {
                 ptr::slot(base, jsast::num(0))
@@ -635,7 +643,11 @@ fn emit_iter_step(
             IterFamily::Values => slot_val_ref(jsast::id("$ne")),
             IterFamily::IntoIter => jsast::array(vec![
                 jsast::index(jsast::id("$ne"), jsast::num(1)),
-                jsast::index(jsast::id("$ne"), jsast::num(0)),
+                if v_zst {
+                    jsast::undefined()
+                } else {
+                    jsast::index(jsast::id("$ne"), jsast::num(0))
+                },
             ]),
         }
     } else if cfg.preserve_key {
@@ -645,7 +657,9 @@ fn emit_iter_step(
             jsast::index(jsast::id("$ne"), jsast::num(1)),
         ));
         let slot_val_ref = |base: Expr| {
-            if v_indirect {
+            if v_zst {
+                zst_ref_expr(kv.v_desc)
+            } else if v_indirect {
                 jsast::index(base, jsast::num(0))
             } else {
                 ptr::slot(base, jsast::num(0))
@@ -660,12 +674,18 @@ fn emit_iter_step(
             IterFamily::Values => slot_val_ref(jsast::id("$ns")),
             IterFamily::IntoIter => jsast::array(vec![
                 jsast::index(jsast::id("$ns"), jsast::num(1)),
-                jsast::index(jsast::id("$ns"), jsast::num(0)),
+                if v_zst {
+                    jsast::undefined()
+                } else {
+                    jsast::index(jsast::id("$ns"), jsast::num(0))
+                },
             ]),
         }
     } else {
         // `$ne` is `[k_js, val_or_box]`
-        let val_ref = if v_indirect {
+        let val_ref = if v_zst {
+            zst_ref_expr(kv.v_desc)
+        } else if v_indirect {
             jsast::index(jsast::id("$ne"), jsast::num(1))
         } else {
             ptr::slot(jsast::index(jsast::id("$ne"), jsast::num(1)), jsast::num(0))
@@ -676,7 +696,9 @@ fn emit_iter_step(
             }
             IterFamily::Values => val_ref,
             IterFamily::IntoIter => {
-                let owned_v = if v_indirect || unboxed_values {
+                let owned_v = if v_zst {
+                    jsast::undefined()
+                } else if v_indirect || unboxed_values {
                     jsast::index(jsast::id("$ne"), jsast::num(1))
                 } else {
                     jsast::index(jsast::index(jsast::id("$ne"), jsast::num(1)), jsast::num(0))

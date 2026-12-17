@@ -1309,14 +1309,16 @@ impl<'a> LoweredProgram<'a> {
 
     fn install_facades(&mut self, dcx: &Sink) -> bool {
         let fat_str = self.lane_run.fat_str();
+        let host_str_active = !fat_str && self.lane_run.host_str_mode().is_active();
         let mode = crate::lower::StrWireRepr::from_fat(fat_str);
         let bstr_prefix = match mode {
             crate::lower::StrWireRepr::Bytes => "$bstr$",
             crate::lower::StrWireRepr::FatSlice => "$fstr$",
+            crate::lower::StrWireRepr::HostUtf16 => "$hstr$",
         };
 
         // Pre-scan `reachable` once so programs without eligible exported JIR functions or
-        // `$bstr$`/`$fstr$` refs skip full-table `MarshalRecorder` key cloning,
+        // `$bstr$`/`$fstr$`/`$hstr$` refs skip full-table `MarshalRecorder` key cloning,
         // `collect_panic_location_context` double scans, and `synthesize_converters_for`.
         let mut has_js_export_candidate = false;
         let mut has_bstr_facade_candidate = false;
@@ -1324,20 +1326,27 @@ impl<'a> LoweredProgram<'a> {
 
         let mut inspect_item = |name: &JsName, item: &LinkItem| -> bool {
             // `$` (0x24) precedes ASCII digits, letters, and `_`, so if the minimum ref starts
-            // with a byte > `$` no ref can carry a `$bstr$`/`$fstr$` prefix.
+            // with a byte > `$` no ref can carry a `$bstr$`/`$fstr$`/`$hstr$` prefix.
             if !has_bstr_converter_ref
                 && item.refs.first().is_some_and(|first| {
                     first.as_str().as_bytes().first().copied().unwrap_or(0) <= b'$'
                 })
             {
-                for r in item
-                    .refs
-                    .range::<str, _>((Bound::Included(bstr_prefix), Bound::Unbounded))
-                    .take_while(|r| r.as_str().starts_with(bstr_prefix))
-                {
-                    if !self.table.contains_key(r) {
-                        has_bstr_converter_ref = true;
-                        break;
+                let prefixes: &[&str] = if host_str_active {
+                    &[bstr_prefix, "$hstr$"]
+                } else {
+                    &[bstr_prefix]
+                };
+                'pfx: for &pfx in prefixes {
+                    for r in item
+                        .refs
+                        .range::<str, _>((Bound::Included(pfx), Bound::Unbounded))
+                        .take_while(|r| r.as_str().starts_with(pfx))
+                    {
+                        if !self.table.contains_key(r) {
+                            has_bstr_converter_ref = true;
+                            break 'pfx;
+                        }
                     }
                 }
             }
@@ -1396,14 +1405,22 @@ impl<'a> LoweredProgram<'a> {
         let pre_len = self.reachable.len();
         let js_export_changed = if has_js_export_candidate {
             self.apply_facade_pass(|table, reachable, opts, lane_run| {
-                js_export_facades(table, reachable, lane_run.heap(), opts, fat_str)
+                js_export_facades(table, reachable, lane_run.heap(), opts, |name| {
+                    lane_run.str_repr_for(name)
+                })
             })
         } else {
             false
         };
         let bstr_changed = if has_bstr_facade_candidate {
-            self.apply_facade_pass(|table, reachable, opts, _| {
-                byte_string_facades(dcx, table, reachable, mode, opts)
+            self.apply_facade_pass(|table, reachable, opts, lane_run| {
+                byte_string_facades(
+                    dcx,
+                    table,
+                    reachable,
+                    |name| lane_run.str_repr_for(name),
+                    opts,
+                )
             })
         } else {
             false
@@ -1421,6 +1438,15 @@ impl<'a> LoweredProgram<'a> {
                 mode,
                 &self.config.opts,
             );
+            if host_str_active {
+                crate::lower::bstr::synthesize_converters_for(
+                    &mut self.table,
+                    &mut self.reachable,
+                    native_vec_enabled,
+                    crate::lower::StrWireRepr::HostUtf16,
+                    &self.config.opts,
+                );
+            }
         }
         js_export_changed || bstr_changed || self.reachable.len() != pre_len
     }
@@ -3643,7 +3669,7 @@ mod tests {
             &dcx,
             &mut table,
             &mut reachable,
-            crate::lower::StrWireRepr::Bytes,
+            |_| crate::lower::StrWireRepr::Bytes,
             &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);
@@ -3888,7 +3914,7 @@ mod tests {
             &dcx,
             &mut table,
             &mut reachable,
-            crate::lower::StrWireRepr::Bytes,
+            |_| crate::lower::StrWireRepr::Bytes,
             &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);

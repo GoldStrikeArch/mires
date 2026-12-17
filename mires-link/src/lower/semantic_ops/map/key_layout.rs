@@ -9,7 +9,7 @@ use crate::jir::types::{
     AdtKind, AllocatorIdentity, EnumRepr, FieldKey, NominalAbi, PinnedBoundary,
     RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
-use crate::jsast::{self, Expr, Stmt};
+use crate::jsast::{self, BinOp, Expr, Stmt};
 use crate::lower::semantic_ops::{
     is_shared_str, is_trivial_clone_primitive, slot_type, type_get, unsigned_bits, LowerCx,
     SemanticDecline, SignatureSlot,
@@ -18,7 +18,7 @@ use crate::ptr;
 
 use super::classify::{
     classify_key, is_u16_ty, is_u8_ty, native_vec_string_field, validate_kv, BaselineStringLayout,
-    CloneValKind, IterFamily, IterReceiver, KeyKind, KeyLowering,
+    CloneValKind, IterFamily, IterReceiver, KeyKind, KeyLowering, PackedTupleSpec,
 };
 use super::{emit_rt_call, MapLowerConfig};
 
@@ -170,7 +170,11 @@ pub(super) fn check_ordered_config(
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
         }
-        KeyKind::U16SliceRef | KeyKind::OwnedU16Vec | KeyKind::U8SliceRef | KeyKind::OwnedU8Vec => {
+        KeyKind::PackedIntTuple(_)
+        | KeyKind::U16SliceRef
+        | KeyKind::OwnedU16Vec
+        | KeyKind::U8SliceRef
+        | KeyKind::OwnedU8Vec => {
             return Err(SemanticDecline::WrongArgumentType(0));
         }
     }
@@ -185,6 +189,9 @@ pub(super) fn classify_clone_val(
     v_desc: &TypeDescriptor,
     cfg: MapLowerConfig,
 ) -> Option<CloneValKind> {
+    if v_desc.layout.is_zst() {
+        return Some(CloneValKind::Zst);
+    }
     if !v_desc.js.is_indirect
         && (is_trivial_clone_primitive(v_desc)
             || (!cx.fat_str && is_shared_str(cx.table, v_desc.id)))
@@ -224,6 +231,7 @@ pub(super) fn owned_key_lowering_for(
     }
     match k_kind {
         KeyKind::Primitive => Ok(KeyLowering::Direct),
+        KeyKind::PackedIntTuple(spec) => Ok(KeyLowering::PackedTuple(spec)),
         KeyKind::StrRef => {
             if cx.fat_str {
                 Ok(KeyLowering::FatStrRef)
@@ -300,6 +308,12 @@ pub(super) fn lookup_key_lowering_for(
                 return Err(SemanticDecline::WrongArgumentType(1));
             }
             Ok(KeyLowering::SlotDeref)
+        }
+        KeyKind::PackedIntTuple(spec) => {
+            if q_ty != k_desc.id {
+                return Err(SemanticDecline::WrongArgumentType(1));
+            }
+            Ok(KeyLowering::PackedTuple(spec))
         }
         KeyKind::StrRef => {
             if q_desc.kind == TypeKind::Str {
@@ -420,6 +434,7 @@ pub(super) fn emit_key(
     match lowering {
         KeyLowering::Direct => (None, arg),
         KeyLowering::SlotDeref => (None, ptr::slot_element(arg)),
+        KeyLowering::PackedTuple(spec) => (None, emit_pack_tuple(arg, *spec)),
         KeyLowering::FatStrRef => (
             None,
             emit_rt_call(
@@ -577,19 +592,185 @@ pub(super) enum ExpectedOptionPayload {
     Value(TypeId),
     Ref { pointee: TypeId, mutable: bool },
     RefPair { first: TypeId, second: TypeId },
+    RefMutPair { first: TypeId, second: TypeId },
     ValuePair { first: TypeId, second: TypeId },
 }
 
-pub(super) fn is_shared_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId) -> bool {
+pub(super) fn is_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId, mutable: bool) -> bool {
     type_get(table, table.peeled(ty)).is_ok_and(|d| {
         matches!(
             d.kind,
             TypeKind::Reference {
                 pointee: p,
-                mutable: false,
-            } if table.peeled(p) == pointee
+                mutable: m,
+            } if table.peeled(p) == pointee && m == mutable
         )
     })
+}
+
+pub(super) fn is_shared_ref_to(table: &TypeTable, ty: TypeId, pointee: TypeId) -> bool {
+    is_ref_to(table, ty, pointee, false)
+}
+
+pub(super) fn zst_ref_expr(v_desc: &TypeDescriptor) -> Expr {
+    let align = v_desc.layout.align().unwrap_or(1).max(1);
+    ptr::slot(jsast::null(), jsast::num(align as f64))
+}
+
+fn unsigned_part(expr: Expr, bits: u8, is_bool: bool) -> Expr {
+    if is_bool {
+        jsast::cond(expr, jsast::num(1), jsast::num(0))
+    } else if bits == 32 {
+        jsast::binary(BinOp::UShr, expr, jsast::num(0))
+    } else {
+        let mask = (1u32 << bits) - 1;
+        jsast::binary(BinOp::BitAnd, expr, jsast::num(f64::from(mask)))
+    }
+}
+
+fn decode_part(expr: Expr, bits: u8, signed: bool, is_bool: bool) -> Expr {
+    if is_bool {
+        jsast::binary(BinOp::StrictNe, expr, jsast::num(0))
+    } else if !signed {
+        expr
+    } else if bits == 32 {
+        jsast::binary(BinOp::BitOr, expr, jsast::num(0))
+    } else {
+        let shift = 32 - u32::from(bits);
+        jsast::binary(
+            BinOp::Shr,
+            jsast::binary(BinOp::Shl, expr, jsast::num(f64::from(shift))),
+            jsast::num(f64::from(shift)),
+        )
+    }
+}
+
+pub(crate) fn emit_pack_tuple(tuple_expr: Expr, spec: PackedTupleSpec) -> Expr {
+    let a = unsigned_part(
+        jsast::index(tuple_expr.clone(), jsast::num(0)),
+        spec.a_bits,
+        spec.a_bool,
+    );
+    let b = unsigned_part(
+        jsast::index(tuple_expr, jsast::num(1)),
+        spec.b_bits,
+        spec.b_bool,
+    );
+    if spec.fits_u32() {
+        let shifted = jsast::binary(BinOp::Shl, a, jsast::num(f64::from(spec.b_bits)));
+        jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::BitOr, shifted, b),
+            jsast::num(0),
+        )
+    } else {
+        let mult = (1u64 << spec.b_bits) as f64;
+        jsast::binary(
+            BinOp::Add,
+            jsast::binary(BinOp::Mul, a, jsast::num(mult)),
+            b,
+        )
+    }
+}
+
+pub(crate) fn emit_unpack_tuple(key_expr: Expr, spec: PackedTupleSpec) -> Expr {
+    if spec.fits_u32() {
+        let a_raw = jsast::binary(
+            BinOp::UShr,
+            key_expr.clone(),
+            jsast::num(f64::from(spec.b_bits)),
+        );
+        let b_mask = (1u32 << spec.b_bits) - 1;
+        let b_raw = jsast::binary(BinOp::BitAnd, key_expr, jsast::num(f64::from(b_mask)));
+        jsast::array(vec![
+            decode_part(a_raw, spec.a_bits, spec.a_signed, spec.a_bool),
+            decode_part(b_raw, spec.b_bits, spec.b_signed, spec.b_bool),
+        ])
+    } else {
+        let mult = (1u64 << spec.b_bits) as f64;
+        let a_raw = jsast::method_call(
+            jsast::id("Math"),
+            "floor",
+            vec![jsast::binary(
+                BinOp::Div,
+                key_expr.clone(),
+                jsast::num(mult),
+            )],
+        );
+        let b_raw = jsast::binary(BinOp::Rem, key_expr, jsast::num(mult));
+        jsast::array(vec![
+            decode_part(a_raw, spec.a_bits, spec.a_signed, spec.a_bool),
+            decode_part(b_raw, spec.b_bits, spec.b_signed, spec.b_bool),
+        ])
+    }
+}
+
+/// Decodes a stored JS key back into a Rust owned key value (`None` for non-reconstructible keys
+/// like `Vec<u16>`/`Vec<u8>` or `OwnedString` without `preserve_key`).
+pub(super) fn emit_decode_owned_key(
+    cx: &LowerCx<'_>,
+    key_expr: Expr,
+    k_kind: KeyKind,
+    key_is_bool: bool,
+) -> Option<Expr> {
+    match k_kind {
+        KeyKind::Primitive => {
+            if key_is_bool {
+                Some(jsast::binary(BinOp::StrictNe, key_expr, jsast::num(0)))
+            } else {
+                Some(key_expr)
+            }
+        }
+        KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
+        KeyKind::StrRef if !cx.fat_str => Some(key_expr),
+        _ => None,
+    }
+}
+
+/// Locates `Entry::Occupied` and `Entry::Vacant` variant indices, field keys, and inner ADT `TypeId`s.
+pub(super) fn entry_enum_layout(
+    cx: &LowerCx<'_>,
+    entry_ty: TypeId,
+) -> Result<(u32, String, TypeId, u32, String, TypeId), SemanticDecline> {
+    let peeled = cx.table.peeled(entry_ty);
+    let desc = type_get(cx.table, peeled)?;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return Err(SemanticDecline::WrongReturnType);
+    };
+    if variants.len() != 2 {
+        return Err(SemanticDecline::WrongReturnType);
+    }
+    let mut occ = None;
+    let mut vac = None;
+    for (idx, v) in variants.iter().enumerate() {
+        let vname = cx.interns.str(v.name).unwrap_or("");
+        let [field] = v.fields.as_slice() else {
+            return Err(SemanticDecline::WrongReturnType);
+        };
+        let fname = match field.key {
+            FieldKey::Name(id) => cx
+                .interns
+                .str(id)
+                .ok_or(SemanticDecline::WrongReturnType)?
+                .to_owned(),
+            FieldKey::Index(i) => format!("_{i}"),
+            FieldKey::Transparent => return Err(SemanticDecline::WrongReturnType),
+        };
+        let fty = cx.table.peeled(field.ty);
+        if vname == "Occupied" {
+            occ = Some((idx as u32, fname, fty));
+        } else if vname == "Vacant" {
+            vac = Some((idx as u32, fname, fty));
+        }
+    }
+    let (Some((oi, of, oty)), Some((vi, vf, vty))) = (occ, vac) else {
+        return Err(SemanticDecline::WrongReturnType);
+    };
+    Ok((oi, of, oty, vi, vf, vty))
 }
 
 pub(super) fn option_layout_for(
@@ -601,8 +782,9 @@ pub(super) fn option_layout_for(
     if !matches!(
         cx.table.enum_repr(result.id),
         Some(
-            EnumRepr::Tag { fieldless: false }
-                | EnumRepr::IntTag { fieldless: false }
+            EnumRepr::Number { .. }
+                | EnumRepr::Tag { .. }
+                | EnumRepr::IntTag { .. }
                 | EnumRepr::NullNiche { .. }
                 | EnumRepr::SentinelNiche { .. }
         )
@@ -628,21 +810,23 @@ pub(super) fn option_layout_for(
                 let field_ty = cx.table.peeled(field.ty);
                 let matches = match expected {
                     ExpectedOptionPayload::Value(v_ty) => field_ty == v_ty,
-                    ExpectedOptionPayload::Ref { pointee, mutable } => type_get(cx.table, field_ty)
-                        .is_ok_and(|d| {
-                            matches!(
-                                d.kind,
-                                TypeKind::Reference {
-                                    pointee: p,
-                                    mutable: m,
-                                } if cx.table.peeled(p) == pointee && m == mutable
-                            )
-                        }),
+                    ExpectedOptionPayload::Ref { pointee, mutable } => {
+                        is_ref_to(cx.table, field_ty, pointee, mutable)
+                    }
                     ExpectedOptionPayload::RefPair { first, second } => {
                         type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
                             TypeKind::Tuple(elems) if elems.len() == 2 => {
                                 is_shared_ref_to(cx.table, elems[0], first)
                                     && is_shared_ref_to(cx.table, elems[1], second)
+                            }
+                            _ => false,
+                        })
+                    }
+                    ExpectedOptionPayload::RefMutPair { first, second } => {
+                        type_get(cx.table, field_ty).is_ok_and(|d| match &d.kind {
+                            TypeKind::Tuple(elems) if elems.len() == 2 => {
+                                is_shared_ref_to(cx.table, elems[0], first)
+                                    && is_ref_to(cx.table, elems[1], second, true)
                             }
                             _ => false,
                         })

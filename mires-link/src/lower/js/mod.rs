@@ -30,6 +30,7 @@ pub mod i128_limbs;
 pub mod i64_pair;
 pub mod intrinsics;
 pub mod loop_opt;
+mod map_entry;
 pub mod module_ops;
 pub mod place;
 pub(crate) mod pod_codec;
@@ -465,6 +466,8 @@ pub struct ProgramPlans<'a> {
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
+    pub map_inline_ops: Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
+    pub bounds_facts: Option<&'a crate::analysis::arena::ProgramBoundsFacts>,
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
@@ -501,6 +504,8 @@ impl Default for ProgramPlans<'_> {
             soa: None,
             pod_flat: None,
             rc_cell_ops: None,
+            map_inline_ops: None,
+            bounds_facts: None,
             flat_i64_array: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
@@ -563,6 +568,10 @@ pub struct LowerEnv<'a> {
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     /// Committed direct call-site inline lowerings for `rcfree` (`Rc`/`Arc`) and `cell_form` (`RefCell`).
     pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
+    /// Committed direct call-site lowering metadata for `StdHashMap::entry` + `OccupiedEntry` /
+    /// `VacantEntry` scalarization.
+    pub(crate) map_inline_ops:
+        Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
     /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
@@ -639,6 +648,8 @@ pub struct LowerEnv<'a> {
     /// (`path.is_empty()`), stored as 1-element `SoaCols` buffers so `&c` / `&mut c` yields
     /// `{ $b: c, $o: 0 }`.
     pub(super) soa_boxed_cells: BTreeSet<CellId>,
+    /// Per-function plan of non-escaping `StdHashMap::entry` sites lowered directly to scalar locals.
+    scalar_entries: map_entry::ScalarEntryPlan,
 }
 
 const VF_ZST: u16 = 1 << 0;
@@ -1294,6 +1305,12 @@ impl<'a> LowerEnv<'a> {
     #[inline]
     pub(super) const fn is_fat_str(&self) -> bool {
         self.str_repr.is_fat()
+    }
+
+    /// Whether this lowering holds `&str` / `NativeString.s` as well-formed JS UTF-16 strings.
+    #[inline]
+    pub(super) const fn is_host_utf16(&self) -> bool {
+        self.str_repr.is_host_utf16()
     }
 
     /// Whether a pointer to `str` (`ty`) is held as a `{ $b, $o, $l }` UTF-8 fat slice: always
@@ -3064,7 +3081,8 @@ impl<'a> JsCx<'a> {
             }
         }
         if opts.is_optimized() && has_u32_value {
-            let set = crate::opt::range::nonneg_i31_u32_values(func, table, interns);
+            let set =
+                crate::opt::range::nonneg_i31_u32_values(func, table, interns, plans.bounds_facts);
             for v in set {
                 set_value_flag(&mut value_flags, v, VF_SMI_I31_U32);
             }
@@ -3213,6 +3231,8 @@ impl<'a> JsCx<'a> {
             || !ptr_to_int.addr_diffs.is_empty()
             || !ptr_to_int.addr_zero_eqs.is_empty();
         let has_scalar_compare_eq_skipped = !scalar_compare_eq.skipped_ops.is_empty();
+        let scalar_entries =
+            map_entry::ScalarEntryPlan::analyze(func, table, interns, plans.map_inline_ops);
         let mut loc_files: BTreeMap<StrId, Arc<str>> = BTreeMap::new();
         if emit_locs {
             if let Some(origins) = plans.origins {
@@ -3261,6 +3281,7 @@ impl<'a> JsCx<'a> {
                 soa: plans.soa,
                 pod_flat: plans.pod_flat,
                 rc_cell_ops: plans.rc_cell_ops,
+                map_inline_ops: plans.map_inline_ops,
                 flat_i64_array: plans.flat_i64_array,
                 nested_clone,
                 ascii: plans.ascii,
@@ -3291,6 +3312,7 @@ impl<'a> JsCx<'a> {
                 has_ptr_to_int_ops,
                 has_scalar_compare_eq_skipped,
                 soa_boxed_cells,
+                scalar_entries,
             },
             state: EmitState::default(),
         }

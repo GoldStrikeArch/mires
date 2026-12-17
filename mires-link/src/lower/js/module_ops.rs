@@ -280,7 +280,7 @@ fn normalize_chunk_specifier(chunk_name: &str, ext: &str) -> String {
 /// `bytes`, and selective fat-slice `&str` modes.
 fn host_str_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
     let mode = cx.str_repr;
-    if mode.is_bytes() && cx.is_known_ascii(arg) {
+    if mode.is_host_utf16() || (mode.is_bytes() && cx.is_known_ascii(arg)) {
         return Ok(value);
     }
     let carrier = cx

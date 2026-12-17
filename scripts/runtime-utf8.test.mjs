@@ -349,3 +349,57 @@ test('detach_str_memo detaches memoized bstr_bytes/bstr_bytes_const/bstr_utf8_by
   const stackSlice = { $b: [97, 98, 99], $o: 0, $l: 3 }
   assert.equal(rt.detach_str_memo(stackSlice), stackSlice)
 })
+
+test('HostUtf16 helpers match Rust UTF-8 semantics on surrogates, White_Space, Ord, and UTF-16 slices', () => {
+  const rt = runtime(source)
+
+  // hstr_in: lone surrogates become U+FFFD; valid astral pairs & non-strings pass cleanly.
+  assert.equal(rt.hstr_in('hello'), 'hello')
+  assert.equal(rt.hstr_in('a' + astral + 'b'), 'a' + astral + 'b')
+  assert.equal(rt.hstr_in('a\uD800b\uDC00c'), 'a\uFFFDb\uFFFDc')
+  assert.equal(rt.hstr_in('\uDC00\uD800'), '\uFFFD\uFFFD')
+  assert.equal(rt.hstr_in(undefined), undefined)
+
+  // hstr_trim*: exact 25 Unicode White_Space chars (trims U+0085 NEL, keeps U+FEFF BOM).
+  assert.equal(rt.hstr_trim('\u0085\u2003hello\u3000\u00A0'), 'hello')
+  assert.equal(rt.hstr_trim('\uFEFFhello\uFEFF'), '\uFEFFhello\uFEFF')
+  assert.equal(rt.hstr_trim_start('\u0085\t a '), 'a ')
+  assert.equal(rt.hstr_trim_end(' a \u2028\u2029'), ' a')
+
+  // hstr_cmp: exact Rust UTF-8 Ord even across BMP private-use (U+E000) vs astral (U+10000)!
+  // In UTF-16, 0xD800 < 0xE000, so raw JS '<' gets U+10000 vs U+E000 WRONG.
+  // In UTF-8 / Unicode scalar order, U+E000 < U+10000.
+  assert.equal(rt.hstr_cmp('\uE000', '\u{10000}'), -1)
+  assert.equal(rt.hstr_cmp('\u{10000}', '\uE000'), 1)
+  assert.equal(rt.hstr_cmp('\uD7FF', '\u{10000}'), -1)
+  assert.equal(rt.hstr_cmp('\uFFFF', '\u{10000}'), -1)
+  assert.equal(rt.hstr_cmp('abc', 'abc'), 0)
+  assert.equal(rt.hstr_cmp('ab', 'abc'), -1)
+  assert.equal(rt.hstr_cmp('café', 'cafe'), 1)
+
+  // hstr_from_utf16 / bstr_from_utf16: valid ASCII, BMP, astral, and lone-surrogate rejection.
+  const u16Valid = new Uint16Array([0x63, 0x61, 0x66, 0x00e9, 0xd83d, 0xde00])
+  assert.equal(rt.hstr_from_utf16(u16Valid, 0, u16Valid.length), 'café' + astral)
+  assert.equal(rt.bstr_out(rt.bstr_from_utf16(u16Valid, 0, u16Valid.length)), 'café' + astral)
+  const u16Ascii = new Uint16Array([0x68, 0x65, 0x6c, 0x6c, 0x6f])
+  assert.equal(rt.bstr_from_utf16(u16Ascii, 0, u16Ascii.length), 'hello')
+  const u16Bad = new Uint16Array([0x61, 0xd800, 0x62])
+  assert.equal(rt.hstr_from_utf16(u16Bad, 0, u16Bad.length), null)
+  assert.equal(rt.bstr_from_utf16(u16Bad, 0, u16Bad.length), null)
+
+  // hstr_to_u16_vec / bstr_to_u16_vec / extend: exact Uint16Array round-trip including astral.
+  const hv = rt.hstr_to_u16_vec('café' + astral, 0, 6, 0)
+  assert.equal(hv.buf.constructor.name, 'Uint16Array')
+  assert.deepEqual(Array.from(hv.buf.subarray(0, hv.len)), Array.from(u16Valid))
+  const bs = rt.bstr_in('café' + astral)
+  const bv = rt.bstr_to_u16_vec(bs, 0, bs.length, 0)
+  assert.deepEqual(Array.from(bv.buf.subarray(0, bv.len)), Array.from(u16Valid))
+  rt.hstr_extend_u16_vec(hv, '!', 0, 1, 0)
+  assert.equal(hv.len, 7)
+  assert.equal(hv.buf[6], 0x21)
+
+  // bstr_out 1-entry cache hit returns identical result on repeated non-ASCII string.
+  const repeated = rt.bstr_in('café/bar/baz')
+  assert.equal(rt.bstr_out(repeated), 'café/bar/baz')
+  assert.equal(rt.bstr_out(repeated), 'café/bar/baz')
+})

@@ -53,13 +53,19 @@ impl JsCx<'_> {
         prelude: &mut Vec<Stmt>,
     ) -> Res<Option<Expr>> {
         if self.is_str_val(value)? {
-            if let Some(encoded) = self.const_utf8_from_encoded_str(value) {
-                return Ok(Some(jsast::string(encoded)));
+            if self.bstr_enabled() {
+                if let Some(encoded) = self.const_utf8_from_encoded_str(value) {
+                    return Ok(Some(jsast::string(encoded)));
+                }
             }
             return Ok(Some(self.hold_str_val(value, prelude)?));
         }
         if self.is_char_val(value)? {
+            let is_host = self.is_host_utf16();
             if let Some(ch) = self.const_char_value(value) {
+                if is_host {
+                    return Ok(Some(jsast::string(ch.to_string())));
+                }
                 let mut buf = [0u8; 4];
                 return Ok(Some(jsast::string(crate::lower::bstr::byte_string(
                     ch.encode_utf8(&mut buf),
@@ -70,8 +76,21 @@ impl JsCx<'_> {
                     if point.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(&point) =>
                 {
                     if let Some(ch) = char::from_u32(point as u32) {
-                        let mut buf = [0u8; 4];
-                        jsast::string(crate::lower::bstr::byte_string(ch.encode_utf8(&mut buf)))
+                        if is_host {
+                            jsast::string(ch.to_string())
+                        } else {
+                            let mut buf = [0u8; 4];
+                            jsast::string(crate::lower::bstr::byte_string(ch.encode_utf8(&mut buf)))
+                        }
+                    } else if is_host {
+                        self.hold_str_atom(
+                            jsast::method_call(
+                                jsast::id("String"),
+                                "fromCodePoint",
+                                vec![Expr::Num(point)],
+                            ),
+                            prelude,
+                        )
                     } else {
                         self.hold_str_atom(
                             crate::lower::bstr::ByteStrExpr::from_char(Expr::Num(point))
@@ -80,6 +99,10 @@ impl JsCx<'_> {
                         )
                     }
                 }
+                point if is_host => self.hold_str_atom(
+                    jsast::method_call(jsast::id("String"), "fromCodePoint", vec![point]),
+                    prelude,
+                ),
                 point => self.hold_str_atom(
                     crate::lower::bstr::ByteStrExpr::from_char(point).into_expr(),
                     prelude,
@@ -89,8 +112,17 @@ impl JsCx<'_> {
         Ok(None)
     }
 
-    /// Three-way `Ordering` result expression `a < b ? Less : a === b ? Equal : Greater`.
-    pub(super) fn str_cmp_expr(&self, ordering_ty: TypeId, a: Expr, b: Expr) -> Option<Expr> {
+    /// Three-way `Ordering` result expression.
+    ///
+    /// Under `Bytes`, code-unit `<` is exact UTF-8 byte order; under `HostUtf16`, delegates to
+    /// `__rt.hstr_cmp(a, b)` so `U+E000..=U+FFFF` vs `U+10000..=U+10FFFF` matches Rust UTF-8 `Ord`.
+    pub(super) fn str_cmp_expr(
+        &mut self,
+        ordering_ty: TypeId,
+        a: Expr,
+        b: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Option<Expr> {
         let table = self.table;
         let variant = |name: &str| -> Option<Expr> {
             let index = table
@@ -104,6 +136,20 @@ impl JsCx<'_> {
         else {
             return None;
         };
+        if self.is_host_utf16() {
+            let (bind, cmp_id) =
+                self.temp(crate::lower::js::shim_call(ShimHelper::HstrCmp, vec![a, b]));
+            prelude.push(bind);
+            return Some(jsast::cond(
+                jsast::binary(jsast::BinOp::Lt, cmp_id.clone(), jsast::num(0)),
+                less,
+                jsast::cond(
+                    jsast::binary(jsast::BinOp::StrictEq, cmp_id, jsast::num(0)),
+                    equal,
+                    greater,
+                ),
+            ));
+        }
         Some(jsast::cond(
             jsast::binary(jsast::BinOp::Lt, a.clone(), b.clone()),
             less,
@@ -193,9 +239,12 @@ impl JsCx<'_> {
         None
     }
 
-    /// Resolves a constant `&str` / `str` value to its ByteStr JS string representation.
+    /// Resolves a constant `&str` / `str` value to its active JS string representation.
     pub(super) fn const_str_value(&self, v: ValueId) -> Option<String> {
         let text = self.const_utf8_str(v)?;
+        if self.is_host_utf16() {
+            return Some(text.to_owned());
+        }
         Some(crate::lower::bstr::byte_string(text))
     }
 }

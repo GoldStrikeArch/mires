@@ -5,7 +5,6 @@
 //! `unscale_1_ind` / `retype`) are strictly isolated from Tier-A typed-heap buffers.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ops::ControlFlow;
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
@@ -25,12 +24,31 @@ use crate::lower::js::value;
 use crate::opts::Opts;
 use crate::plan::pod_flat::PodFlatPlan;
 
-use super::boxes::target_is_dynamic;
-use super::{
-    is_raw_alloc_shim_name, item_std_op, peel_ptr_pointee, walk_place_fields, ReachOutcome,
-};
+use crate::opt::cfg::Cfg;
 
-type AdtField = (DefinitionId, u32);
+use super::boxes::target_is_dynamic;
+use super::{is_raw_alloc_shim_name, item_std_op, peel_ptr_pointee, ReachOutcome};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum AdtTarget {
+    Struct(DefinitionId),
+    Enum(TypeId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum AdtField {
+    Struct(DefinitionId, u32),
+    Enum(TypeId, u32, u32),
+}
+
+impl AdtField {
+    const fn target(self) -> AdtTarget {
+        match self {
+            Self::Struct(def, _) => AdtTarget::Struct(def),
+            Self::Enum(ty, _, _) => AdtTarget::Enum(ty),
+        }
+    }
+}
 
 const MAX_TRACKED_FIELDS: usize = 8;
 
@@ -39,9 +57,16 @@ const MAX_TRACKED_FIELDS: usize = 8;
 struct KnownProv {
     raw_alloc: bool,
     const_or_dangling: bool,
-    scaled: bool,
+    /// `true` when a `Top` pointer passed through a wide-to-byte `scale` cast (safe for byte
+    /// retypes, fails closed at `dealloc`/`realloc`).
+    scaled_top: bool,
     fields: BTreeSet<AdtField>,
+    /// ADT fields whose pointers passed through `scale`: required only at `dealloc`/`realloc`
+    /// sinks (byte retypes reverse `$s` without consulting `_blocks`).
+    scaled_fields: BTreeSet<AdtField>,
     params: u64,
+    /// Parameter bits that passed through `scale`: required only at `dealloc`/`realloc` sinks.
+    scaled_params: u64,
 }
 
 impl KnownProv {
@@ -49,9 +74,11 @@ impl KnownProv {
     fn is_empty(&self) -> bool {
         !self.raw_alloc
             && !self.const_or_dangling
-            && !self.scaled
+            && !self.scaled_top
             && self.fields.is_empty()
+            && self.scaled_fields.is_empty()
             && self.params == 0
+            && self.scaled_params == 0
     }
 }
 
@@ -81,11 +108,26 @@ impl PtrProv {
         })
     }
 
-    fn scaled() -> Self {
-        Self::Finite(KnownProv {
-            scaled: true,
-            ..KnownProv::default()
-        })
+    fn scaled_from(inner: &Self) -> Self {
+        match inner {
+            Self::Top => Self::Finite(KnownProv {
+                scaled_top: true,
+                ..KnownProv::default()
+            }),
+            Self::Finite(known) => {
+                let mut scaled_fields = known.scaled_fields.clone();
+                scaled_fields.extend(known.fields.iter().copied());
+                Self::Finite(KnownProv {
+                    raw_alloc: known.raw_alloc,
+                    const_or_dangling: known.const_or_dangling,
+                    scaled_top: known.scaled_top,
+                    fields: BTreeSet::new(),
+                    scaled_fields,
+                    params: 0,
+                    scaled_params: known.params | known.scaled_params,
+                })
+            }
+        }
     }
 
     fn field(af: AdtField) -> Self {
@@ -118,10 +160,12 @@ impl PtrProv {
             Self::Finite(KnownProv {
                 raw_alloc: false,
                 const_or_dangling: true,
-                scaled: false,
+                scaled_top: false,
                 fields,
+                scaled_fields,
                 params: 0,
-            }) if fields.is_empty()
+                scaled_params: 0,
+            }) if fields.is_empty() && scaled_fields.is_empty()
         )
     }
 
@@ -132,9 +176,11 @@ impl PtrProv {
                 let mut out = Self::Finite(KnownProv {
                     raw_alloc: known.raw_alloc,
                     const_or_dangling: known.const_or_dangling,
-                    scaled: known.scaled,
+                    scaled_top: known.scaled_top,
                     fields: known.fields.clone(),
+                    scaled_fields: known.scaled_fields.clone(),
                     params: 0,
+                    scaled_params: 0,
                 });
                 let mut mask = known.params;
                 while mask != 0 {
@@ -144,6 +190,16 @@ impl PtrProv {
                         out.join(&caller_prov[arg.0 as usize]);
                     } else {
                         out.join(&Self::Top);
+                    }
+                }
+                let mut smask = known.scaled_params;
+                while smask != 0 {
+                    let idx = smask.trailing_zeros() as usize;
+                    smask &= smask - 1;
+                    if let Some(&arg) = args.get(idx) {
+                        out.join(&Self::scaled_from(&caller_prov[arg.0 as usize]));
+                    } else {
+                        out.join(&Self::scaled_from(&Self::Top));
                     }
                 }
                 out
@@ -177,12 +233,16 @@ impl Lattice for PtrProv {
                     dst.const_or_dangling = true;
                     changed = true;
                 }
-                if src.scaled && !dst.scaled {
-                    dst.scaled = true;
+                if src.scaled_top && !dst.scaled_top {
+                    dst.scaled_top = true;
                     changed = true;
                 }
                 if (dst.params | src.params) != dst.params {
                     dst.params |= src.params;
+                    changed = true;
+                }
+                if (dst.scaled_params | src.scaled_params) != dst.scaled_params {
+                    dst.scaled_params |= src.scaled_params;
                     changed = true;
                 }
                 for af in &src.fields {
@@ -190,7 +250,12 @@ impl Lattice for PtrProv {
                         changed = true;
                     }
                 }
-                if dst.fields.len() > MAX_TRACKED_FIELDS {
+                for af in &src.scaled_fields {
+                    if dst.scaled_fields.insert(*af) {
+                        changed = true;
+                    }
+                }
+                if dst.fields.len() + dst.scaled_fields.len() > MAX_TRACKED_FIELDS {
                     *self = Self::Top;
                     return true;
                 }
@@ -549,23 +614,51 @@ fn is_wide_to_byte_scale_cast(
         && !ty_is_all_byte_fields(table, from_peeled)
 }
 
-/// Returns `(def, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct.
-fn struct_def_and_single_field(table: &TypeTable, ty: TypeId) -> Option<(DefinitionId, bool)> {
+/// Returns `(target, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct or an
+/// explicitly-variant-indexed enum. Structs are keyed by `DefinitionId`; enums are keyed by
+/// monomorphic `TypeId` so generic enums (`Option<NonNull<u8>>` vs `Option<T>`) stay separate.
+fn adt_target_and_single_field(
+    table: &TypeTable,
+    ty: TypeId,
+    variant: Option<u32>,
+) -> Option<(AdtTarget, bool)> {
     let peeled = table.peeled(ty);
-    let TypeKind::Adt {
-        def,
-        kind: AdtKind::Struct { fields, .. },
-        ..
-    } = value::kind(table, peeled)?
-    else {
-        return None;
-    };
-    let non_zst_count = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
-    Some((*def, non_zst_count == 1))
+    match value::kind(table, peeled)? {
+        TypeKind::Adt {
+            def,
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } if variant.is_none() => {
+            let non_zst_count = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
+            Some((AdtTarget::Struct(*def), non_zst_count == 1))
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } if variant.is_some() => Some((AdtTarget::Enum(peeled), false)),
+        _ => None,
+    }
 }
 
-/// Resolves the struct `(adt_def, field_idx)` read by dereferencing a `BorrowView`/`RawView`,
-/// stepping past trailing single-non-ZST-field wrapper fields (e.g. `NonNull::pointer`).
+fn make_adt_field(target: AdtTarget, variant: Option<u32>, field: u32) -> Option<AdtField> {
+    match (target, variant) {
+        (AdtTarget::Struct(def), None) => Some(AdtField::Struct(def, field)),
+        (AdtTarget::Enum(ty), Some(v)) => Some(AdtField::Enum(ty, v, field)),
+        _ => None,
+    }
+}
+
+/// Returns `(def, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct.
+fn struct_def_and_single_field(table: &TypeTable, ty: TypeId) -> Option<(DefinitionId, bool)> {
+    match adt_target_and_single_field(table, ty, None)? {
+        (AdtTarget::Struct(def), single) => Some((def, single)),
+        (AdtTarget::Enum(_), _) => None,
+    }
+}
+
+/// Resolves the struct or enum-variant `(adt_def, variant, field_idx)` read by dereferencing a
+/// `BorrowView`/`RawView`, stepping past trailing single-non-ZST-field wrapper fields (e.g.
+/// `NonNull::pointer`).
 fn view_adt_field_origin(
     func: &Func,
     table: &TypeTable,
@@ -574,35 +667,34 @@ fn view_adt_field_origin(
 ) -> Option<AdtField> {
     let mut cur = func.root_ty(*root)?;
     let mut origin: Option<AdtField> = None;
-    let mut downcast = false;
+    let mut downcast: Option<u32> = None;
     for proj in path {
         match proj {
             Proj::Deref => {
                 origin = None;
-                downcast = false;
+                downcast = None;
                 cur = value::pointee_of(table, table.peeled(cur))?;
             }
-            Proj::Downcast { .. } => {
+            Proj::Downcast { variant } => {
                 origin = None;
-                downcast = true;
+                downcast = Some(*variant);
             }
             Proj::Field { field, ty } => {
-                if !downcast {
-                    if let Some((def, is_single_wrapper)) = struct_def_and_single_field(table, cur)
-                    {
-                        if !(origin.is_some() && is_single_wrapper) {
-                            origin = Some((def, *field));
-                        }
-                    } else {
-                        origin = None;
+                if let Some((target, is_single_wrapper)) =
+                    adt_target_and_single_field(table, cur, downcast)
+                {
+                    if !(origin.is_some() && is_single_wrapper) {
+                        origin = make_adt_field(target, downcast, *field);
                     }
+                } else {
+                    origin = None;
                 }
-                downcast = false;
+                downcast = None;
                 cur = *ty;
             }
             Proj::Index(_) | Proj::ConstantIndex { .. } => {
                 origin = None;
-                downcast = false;
+                downcast = None;
                 cur = match value::kind(table, table.peeled(cur)) {
                     Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
                     _ => return None,
@@ -610,14 +702,14 @@ fn view_adt_field_origin(
             }
             Proj::Subslice { .. } => {
                 origin = None;
-                downcast = false;
+                downcast = None;
             }
         }
     }
     origin
 }
 
-/// Whether `path` from `root` projects through any struct field in `targets`.
+/// Whether `path` from `root` projects through any struct or enum-variant field in `targets`.
 fn place_crosses_any_adt_field(
     func: &Func,
     table: &TypeTable,
@@ -625,49 +717,76 @@ fn place_crosses_any_adt_field(
     path: &[Proj],
     targets: &BTreeSet<AdtField>,
 ) -> Option<AdtField> {
-    let mut hit = None;
-    walk_place_fields(func, table, root, path, |cur, field| {
-        if let Some((def, _)) = struct_def_and_single_field(table, cur) {
-            if targets.contains(&(def, field)) {
-                hit = Some((def, field));
-                return ControlFlow::Break(());
+    let mut cur = func.root_ty(*root)?;
+    let mut downcast: Option<u32> = None;
+    for proj in path {
+        match proj {
+            Proj::Deref => {
+                downcast = None;
+                cur = value::pointee_of(table, table.peeled(cur))?;
+            }
+            Proj::Downcast { variant } => {
+                downcast = Some(*variant);
+            }
+            Proj::Field { field, ty } => {
+                if let Some((target, _)) = adt_target_and_single_field(table, cur, downcast) {
+                    if let Some(af) = make_adt_field(target, downcast, *field) {
+                        if targets.contains(&af) {
+                            return Some(af);
+                        }
+                    }
+                }
+                downcast = None;
+                cur = *ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                downcast = None;
+                cur = match value::kind(table, table.peeled(cur)) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return None,
+                };
+            }
+            Proj::Subslice { .. } => {
+                downcast = None;
             }
         }
-        ControlFlow::Continue(())
-    });
-    hit
+    }
+    None
 }
 
-fn ty_contains_adt_by_value(table: &TypeTable, ty: TypeId, target: DefinitionId) -> bool {
+fn ty_matches_target(table: &TypeTable, cur: TypeId, target: AdtTarget) -> bool {
+    let peeled = table.peeled(cur);
+    match target {
+        AdtTarget::Struct(def_target) => matches!(
+            value::kind(table, peeled),
+            Some(TypeKind::Adt { def, .. }) if *def == def_target
+        ),
+        AdtTarget::Enum(ty_target) => peeled == ty_target,
+    }
+}
+
+fn ty_contains_adt_by_value(table: &TypeTable, ty: TypeId, target: AdtTarget) -> bool {
     let mut found = false;
     table.visit_types(
         ty,
         mires_object::jir::types::TypeWalk::ByValue,
         &mut |cur| {
-            if !found {
-                if let Some(TypeKind::Adt { def, .. }) = value::kind(table, table.peeled(cur)) {
-                    if *def == target {
-                        found = true;
-                    }
-                }
+            if !found && ty_matches_target(table, cur, target) {
+                found = true;
             }
         },
     );
     found
 }
 
-fn ty_mentions_adt(table: &TypeTable, ty: TypeId, target: DefinitionId) -> bool {
+fn ty_mentions_adt(table: &TypeTable, ty: TypeId, target: AdtTarget) -> bool {
     let mut found = false;
     table.visit_types(
         ty,
         mires_object::jir::types::TypeWalk::ThroughPointers,
         &mut |cur| {
-            if !found {
-                if let Some(TypeKind::Adt { def, .. }) = value::kind(table, table.peeled(cur)) {
-                    if *def == target {
-                        found = true;
-                    }
-                }
+            if !found && ty_matches_target(table, cur, target) {
+                found = true;
             }
         },
     );
@@ -1287,19 +1406,24 @@ fn compute_func_ptr_prov(
                             PtrProv::Top
                         }
                     }
-                    OpKind::Field { base, field, .. } => {
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } => {
                         if let Some(base_ty) = func.ty(*base) {
-                            if let Some((def, is_single_wrapper)) =
-                                struct_def_and_single_field(table, base_ty)
+                            if let Some((target, is_single_wrapper)) =
+                                adt_target_and_single_field(table, base_ty, *variant)
                             {
+                                let af = make_adt_field(target, *variant, *field);
                                 if is_single_wrapper {
                                     if val_prov[base.0 as usize].is_non_empty_finite() {
                                         val_prov[base.0 as usize].clone()
                                     } else {
-                                        PtrProv::field((def, *field))
+                                        af.map_or(PtrProv::Top, PtrProv::field)
                                     }
                                 } else {
-                                    PtrProv::field((def, *field))
+                                    af.map_or(PtrProv::Top, PtrProv::field)
                                 }
                             } else {
                                 val_prov[base.0 as usize].clone()
@@ -1370,7 +1494,7 @@ fn compute_func_ptr_prov(
                         kind, v, from, to, ..
                     } => {
                         if is_wide_to_byte_scale_cast(table, pod_flat, *kind, *from, *to) {
-                            PtrProv::scaled()
+                            PtrProv::scaled_from(&val_prov[v.0 as usize])
                         } else if matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion) {
                             val_prov[v.0 as usize].clone()
                         } else if *kind == CastKind::Transmute {
@@ -1510,17 +1634,495 @@ fn check_prov_at_sink(
     match prov {
         PtrProv::Top => Err(format!("{context}: Top provenance")),
         PtrProv::Finite(known) => {
-            if known.scaled && !allow_scaled {
+            if !allow_scaled && known.scaled_top {
                 return Err(format!("{context}: scaled non-raw pointer"));
             }
-            if known.params != 0 && caller_external {
+            let effective_params = if allow_scaled {
+                known.params
+            } else {
+                known.params | known.scaled_params
+            };
+            if effective_params != 0 && caller_external {
                 return Err(format!("{context}: param on external/addr-taken fn"));
             }
             required_fields.extend(known.fields.iter().copied());
-            *param_mask_out |= known.params;
+            if !allow_scaled {
+                required_fields.extend(known.scaled_fields.iter().copied());
+            }
+            *param_mask_out |= effective_params;
             Ok(())
         }
     }
+}
+
+/// Path-sensitive correlated-branch refinement for `dealloc`/`realloc` sinks: when a value has
+/// `Top` (or `scaled_top`) flow-insensitive provenance because it passed through a merge block
+/// split on a boolean `Switch(b)` (e.g. `SmallVec`'s `if spilled { heap_ptr } else { inline_ptr }`)
+/// and the sink block `sink_blk` is dominated by a correlated `Switch` on `b` or `!b` that makes
+/// the non-heap predecessor provably infeasible along every path to `sink_blk`, evaluates `val`
+/// using only the feasible incoming edge(s).
+#[expect(
+    clippy::too_many_lines,
+    reason = "path-sensitive boolean dominator refinement for correlated phi provenance"
+)]
+fn refine_dealloc_prov_at_block(
+    func: &Func,
+    interns: &Interns,
+    pod_flat: Option<&PodFlatPlan>,
+    sink_blk: RBlockId,
+    val: ValueId,
+    val_prov: &[PtrProv],
+) -> PtrProv {
+    let base = &val_prov[val.0 as usize];
+    let needs_refine =
+        matches!(base, PtrProv::Top) || matches!(base, PtrProv::Finite(known) if known.scaled_top);
+    if !needs_refine {
+        return base.clone();
+    }
+    let cfg = Cfg::of(func);
+    let types = &interns.types;
+    let mut op_defs: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
+    let mut param_defs: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (p_idx, &bp) in block.params.iter().enumerate() {
+            param_defs[bp.0 as usize] = Some((bb, p_idx));
+        }
+        for (op_idx, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                op_defs[res.0 as usize] = Some((bb, op_idx));
+            }
+        }
+    }
+
+    let const_u128 = |v: ValueId| -> Option<u128> {
+        let mut cur = v;
+        for _ in 0..8 {
+            let (bb, oi) = op_defs[cur.0 as usize]?;
+            match &func.blocks[bb].op(oi)?.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => cur = *x,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits, bytes }) => {
+                    return Some(crate::opt::cfg::mask(*bits, *bytes));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let normalize_bool = |mut v: ValueId, mut expect_true: bool| -> (ValueId, bool) {
+        for _ in 0..12 {
+            let Some((bb, oi)) = op_defs[v.0 as usize] else {
+                break;
+            };
+            let Some(op) = func.blocks[bb].op(oi) else {
+                break;
+            };
+            match &op.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => v = *x,
+                OpKind::Unary {
+                    op: mires_object::jir::semantic::UnaryOp::Not,
+                    v: inner,
+                    ..
+                } if matches!(
+                    func.ty(*inner)
+                        .and_then(|t| value::kind(types, types.peeled(t))),
+                    Some(TypeKind::Bool)
+                ) =>
+                {
+                    v = *inner;
+                    expect_true = !expect_true;
+                }
+                OpKind::Binary {
+                    op: BinaryOp::BitXor,
+                    l,
+                    r,
+                    ..
+                } if matches!(
+                    func.ty(*l)
+                        .and_then(|t| value::kind(types, types.peeled(t))),
+                    Some(TypeKind::Bool)
+                ) =>
+                {
+                    if const_u128(*r) == Some(1) {
+                        v = *l;
+                        expect_true = !expect_true;
+                    } else if const_u128(*l) == Some(1) {
+                        v = *r;
+                        expect_true = !expect_true;
+                    } else {
+                        break;
+                    }
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l,
+                    r,
+                    ..
+                } if matches!(
+                    func.ty(*l)
+                        .and_then(|t| value::kind(types, types.peeled(t))),
+                    Some(TypeKind::Bool)
+                ) =>
+                {
+                    if const_u128(*r) == Some(0) {
+                        v = *l;
+                        expect_true = !expect_true;
+                    } else if const_u128(*l) == Some(0) {
+                        v = *r;
+                        expect_true = !expect_true;
+                    } else if const_u128(*r) == Some(1) {
+                        v = *l;
+                    } else if const_u128(*l) == Some(1) {
+                        v = *r;
+                    } else {
+                        break;
+                    }
+                }
+                OpKind::Binary {
+                    op: BinaryOp::Ne,
+                    l,
+                    r,
+                    ..
+                } if matches!(
+                    func.ty(*l)
+                        .and_then(|t| value::kind(types, types.peeled(t))),
+                    Some(TypeKind::Bool)
+                ) =>
+                {
+                    if const_u128(*r) == Some(0) {
+                        v = *l;
+                    } else if const_u128(*l) == Some(0) {
+                        v = *r;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        (v, expect_true)
+    };
+
+    let edge_bool_fact = |pred: RBlockId, target: RBlockId| -> Option<(ValueId, bool)> {
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &func.blocks[pred].term
+        else {
+            return None;
+        };
+        if !matches!(
+            value::kind(types, types.peeled(*scrut_ty)),
+            Some(TypeKind::Bool)
+        ) || cases.len() != 1
+        {
+            return None;
+        }
+        let case_val = cases[0].value;
+        if case_val > 1 {
+            return None;
+        }
+        let in_case = cases[0].target.block == target;
+        let in_def = default.block == target;
+        if in_case == in_def {
+            return None;
+        }
+        let scrut_is_true = if in_case {
+            case_val != 0
+        } else {
+            case_val == 0
+        };
+        Some(normalize_bool(*scrut, scrut_is_true))
+    };
+
+    // Collect every dominating boolean switch constraint holding on all paths to `sink_blk`.
+    let mut known_bool: BTreeMap<ValueId, bool> = BTreeMap::new();
+    let mut cur_b = sink_blk;
+    while cur_b != RBlockId(0) {
+        if cfg.preds[cur_b].len() == 1 {
+            let pred = cfg.preds[cur_b][0];
+            if let Some((bv, expect)) = edge_bool_fact(pred, cur_b) {
+                known_bool.entry(bv).or_insert(expect);
+            }
+        }
+        let Some(idom) = cfg.doms.idom[cur_b] else {
+            break;
+        };
+        if idom == cur_b {
+            break;
+        }
+        cur_b = idom;
+    }
+    if known_bool.is_empty() {
+        return base.clone();
+    }
+
+    let edge_infeasible = |pred: RBlockId, join_blk: RBlockId| -> bool {
+        if let Some((bv, expect)) = edge_bool_fact(pred, join_blk) {
+            if known_bool.get(&bv) == Some(&!expect) {
+                return true;
+            }
+        }
+        let mut b = pred;
+        while b != RBlockId(0) {
+            if cfg.preds[b].len() == 1 {
+                let p = cfg.preds[b][0];
+                if let Some((bv, expect)) = edge_bool_fact(p, b) {
+                    if known_bool.get(&bv) == Some(&!expect) {
+                        return true;
+                    }
+                }
+            }
+            let Some(idom) = cfg.doms.idom[b] else {
+                break;
+            };
+            if idom == b {
+                break;
+            }
+            b = idom;
+        }
+        false
+    };
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive bounded value provenance refinement under dominating boolean constraints"
+    )]
+    fn resolve_val(
+        func: &Func,
+        interns: &Interns,
+        pod_flat: Option<&PodFlatPlan>,
+        cfg: &Cfg,
+        sink_blk: RBlockId,
+        op_defs: &[Option<(RBlockId, usize)>],
+        param_defs: &[Option<(RBlockId, usize)>],
+        val_prov: &[PtrProv],
+        edge_infeasible: &impl Fn(RBlockId, RBlockId) -> bool,
+        v: ValueId,
+        depth: u8,
+    ) -> PtrProv {
+        let cur = &val_prov[v.0 as usize];
+        let needs_refine = matches!(cur, PtrProv::Top)
+            || matches!(cur, PtrProv::Finite(known) if known.scaled_top);
+        if !needs_refine || depth >= 12 {
+            return cur.clone();
+        }
+        let types = &interns.types;
+        if let Some((join_blk, pos)) = param_defs[v.0 as usize] {
+            if join_blk != RBlockId(0) && cfg.doms.dominates(join_blk, sink_blk) {
+                let mut filtered_any = false;
+                let mut acc = PtrProv::bottom();
+                for &pred in &cfg.preds[join_blk] {
+                    if edge_infeasible(pred, join_blk) {
+                        filtered_any = true;
+                        continue;
+                    }
+                    let mut edge_hits = 0usize;
+                    let mut check_target = |t: &mires_jir_ssa::repr::BlockTarget| {
+                        if t.block == join_blk {
+                            edge_hits += 1;
+                            if let Some(&arg) = t.args.get(pos) {
+                                let ap = resolve_val(
+                                    func,
+                                    interns,
+                                    pod_flat,
+                                    cfg,
+                                    sink_blk,
+                                    op_defs,
+                                    param_defs,
+                                    val_prov,
+                                    edge_infeasible,
+                                    arg,
+                                    depth + 1,
+                                );
+                                acc.join(&ap);
+                            } else {
+                                acc = PtrProv::Top;
+                            }
+                        }
+                    };
+                    match &func.blocks[pred].term {
+                        RTerm::Goto(t) => check_target(t),
+                        RTerm::Switch { cases, default, .. } => {
+                            for c in cases {
+                                check_target(&c.target);
+                            }
+                            check_target(default);
+                        }
+                        RTerm::Invoke { normal, unwind, .. } => {
+                            check_target(normal);
+                            check_target(unwind);
+                        }
+                        _ => {}
+                    }
+                    if edge_hits == 0 {
+                        acc = PtrProv::Top;
+                    }
+                }
+                if filtered_any {
+                    return acc;
+                }
+            }
+            return cur.clone();
+        }
+        let Some((bb, oi)) = op_defs[v.0 as usize] else {
+            return cur.clone();
+        };
+        let Some(op) = func.blocks[bb].op(oi) else {
+            return cur.clone();
+        };
+        match &op.kind {
+            OpKind::Copy(x)
+            | OpKind::Move(x)
+            | OpKind::SliceView { ptr: x, .. }
+            | OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: x,
+                ..
+            } => resolve_val(
+                func,
+                interns,
+                pod_flat,
+                cfg,
+                sink_blk,
+                op_defs,
+                param_defs,
+                val_prov,
+                edge_infeasible,
+                *x,
+                depth + 1,
+            ),
+            OpKind::Cast {
+                kind,
+                v: x,
+                from,
+                to,
+                ..
+            } => {
+                if is_wide_to_byte_scale_cast(types, pod_flat, *kind, *from, *to) {
+                    let inner = resolve_val(
+                        func,
+                        interns,
+                        pod_flat,
+                        cfg,
+                        sink_blk,
+                        op_defs,
+                        param_defs,
+                        val_prov,
+                        edge_infeasible,
+                        *x,
+                        depth + 1,
+                    );
+                    PtrProv::scaled_from(&inner)
+                } else if matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion)
+                    || (*kind == CastKind::Transmute
+                        && peel_ptr_pointee(types, *from).is_some()
+                        && peel_ptr_pointee(types, *to).is_some())
+                {
+                    resolve_val(
+                        func,
+                        interns,
+                        pod_flat,
+                        cfg,
+                        sink_blk,
+                        op_defs,
+                        param_defs,
+                        val_prov,
+                        edge_infeasible,
+                        *x,
+                        depth + 1,
+                    )
+                } else {
+                    cur.clone()
+                }
+            }
+            OpKind::Aggregate { ty, fields, .. }
+                if struct_def_and_single_field(types, *ty).is_some_and(|(_, s)| s) =>
+            {
+                let mut acc = PtrProv::bottom();
+                for &f in fields {
+                    if func.ty(f).is_none_or(|t| !types.is_zst(t)) {
+                        let fp = resolve_val(
+                            func,
+                            interns,
+                            pod_flat,
+                            cfg,
+                            sink_blk,
+                            op_defs,
+                            param_defs,
+                            val_prov,
+                            edge_infeasible,
+                            f,
+                            depth + 1,
+                        );
+                        acc.join(&fp);
+                    }
+                }
+                acc
+            }
+            OpKind::Field { base, variant, .. }
+                if func.ty(*base).is_some_and(|bt| {
+                    adt_target_and_single_field(types, bt, *variant).is_some_and(|(_, s)| s)
+                }) =>
+            {
+                resolve_val(
+                    func,
+                    interns,
+                    pod_flat,
+                    cfg,
+                    sink_blk,
+                    op_defs,
+                    param_defs,
+                    val_prov,
+                    edge_infeasible,
+                    *base,
+                    depth + 1,
+                )
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if matches!(
+                    interns.str(*name),
+                    Some("offset" | "arith_offset" | "ptr_mask")
+                ) =>
+            {
+                args.first().map_or_else(
+                    || cur.clone(),
+                    |&a| {
+                        resolve_val(
+                            func,
+                            interns,
+                            pod_flat,
+                            cfg,
+                            sink_blk,
+                            op_defs,
+                            param_defs,
+                            val_prov,
+                            edge_infeasible,
+                            a,
+                            depth + 1,
+                        )
+                    },
+                )
+            }
+            _ => cur.clone(),
+        }
+    }
+
+    resolve_val(
+        func,
+        interns,
+        pod_flat,
+        &cfg,
+        sink_blk,
+        &op_defs,
+        &param_defs,
+        val_prov,
+        &edge_infeasible,
+        val,
+        0,
+    )
 }
 
 /// Whether a pointer cast `from_pt -> to_pt` is a layout-preserving structural coercion
@@ -1531,7 +2133,7 @@ fn is_structural_same_element_cast(
     from_pt: TypeId,
     to_pt: TypeId,
     to_ty: TypeId,
-    def: DefinitionId,
+    def: AdtTarget,
 ) -> bool {
     let f = table.peeled(from_pt);
     let t = table.peeled(to_pt);
@@ -2077,7 +2679,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
     loop {
         let prev_req_len = required.len();
         let prev_pw = param_writes.clone();
-        let required_defs: BTreeSet<DefinitionId> = required.iter().map(|(d, _)| *d).collect();
+        let required_defs: BTreeSet<AdtTarget> = required.iter().map(|af| af.target()).collect();
 
         // 1. No external/root/exported function may accept a parameter mentioning an isolated ADT.
         for name in prov_info_map.keys() {
@@ -2128,41 +2730,69 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                 };
                 for op in block.all_ops() {
                     match &op.kind {
-                        OpKind::Aggregate { ty, fields, .. } => {
-                            if let Some((def, _)) = struct_def_and_single_field(types, *ty) {
-                                if required_defs.contains(&def) {
+                        OpKind::Aggregate {
+                            ty,
+                            variant,
+                            fields,
+                            ..
+                        } => {
+                            let eff_variant = matches!(
+                                value::kind(types, types.peeled(*ty)),
+                                Some(TypeKind::Adt {
+                                    kind: AdtKind::Enum { .. },
+                                    ..
+                                })
+                            )
+                            .then_some(*variant);
+                            if let Some((target, _)) =
+                                adt_target_and_single_field(types, *ty, eff_variant)
+                            {
+                                if required_defs.contains(&target) {
                                     for (f_idx, f_val) in fields.iter().enumerate() {
-                                        let af = (def, f_idx as u32);
-                                        if required.contains(&af) {
-                                            let mask =
-                                                param_writes.entry(name.clone()).or_insert(0);
-                                            check_prov_at_sink(
-                                                &val_prov[f_val.0 as usize],
-                                                false,
-                                                caller_ext,
-                                                &mut required,
-                                                mask,
-                                                &format!("{name}: Aggregate field {f_idx}"),
-                                            )?;
+                                        if let Some(af) =
+                                            make_adt_field(target, eff_variant, f_idx as u32)
+                                        {
+                                            if required.contains(&af) {
+                                                let mask =
+                                                    param_writes.entry(name.clone()).or_insert(0);
+                                                check_prov_at_sink(
+                                                    &val_prov[f_val.0 as usize],
+                                                    false,
+                                                    caller_ext,
+                                                    &mut required,
+                                                    mask,
+                                                    &format!("{name}: Aggregate field {f_idx}"),
+                                                )?;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        OpKind::SetField { base, field, v, .. } => {
+                        OpKind::SetField {
+                            base,
+                            variant,
+                            field,
+                            v,
+                            ..
+                        } => {
                             if let Some(base_ty) = func.ty(*base) {
-                                if let Some((def, _)) = struct_def_and_single_field(types, base_ty)
+                                if let Some((target, _)) =
+                                    adt_target_and_single_field(types, base_ty, *variant)
                                 {
-                                    if required.contains(&(def, *field)) {
-                                        let mask = param_writes.entry(name.clone()).or_insert(0);
-                                        check_prov_at_sink(
-                                            &val_prov[v.0 as usize],
-                                            false,
-                                            caller_ext,
-                                            &mut required,
-                                            mask,
-                                            &format!("{name}: SetField {field}"),
-                                        )?;
+                                    if let Some(af) = make_adt_field(target, *variant, *field) {
+                                        if required.contains(&af) {
+                                            let mask =
+                                                param_writes.entry(name.clone()).or_insert(0);
+                                            check_prov_at_sink(
+                                                &val_prov[v.0 as usize],
+                                                false,
+                                                caller_ext,
+                                                &mut required,
+                                                mask,
+                                                &format!("{name}: SetField {field}"),
+                                            )?;
+                                        }
                                     }
                                 }
                             }
@@ -2902,8 +3532,11 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                     {
                         if let Some(&ptr_arg) = args.first() {
                             let mask = param_reaches_dealloc.entry(name.clone()).or_insert(0);
+                            let refined = refine_dealloc_prov_at_block(
+                                func, interns, pod_flat, b_id, ptr_arg, val_prov,
+                            );
                             if let Err(err) = check_prov_at_sink(
-                                &val_prov[ptr_arg.0 as usize],
+                                &refined,
                                 false,
                                 caller_ext,
                                 &mut dealloc_fields,
@@ -3007,8 +3640,11 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                                 let prev_fields = dealloc_fields.len();
                                 let entry = param_reaches_dealloc.entry(name.clone()).or_insert(0);
                                 let prev_mask = *entry;
+                                let refined = refine_dealloc_prov_at_block(
+                                    func, interns, pod_flat, b_id, arg, val_prov,
+                                );
                                 if let Err(err) = check_prov_at_sink(
-                                    &val_prov[arg.0 as usize],
+                                    &refined,
                                     false,
                                     caller_ext,
                                     &mut dealloc_fields,

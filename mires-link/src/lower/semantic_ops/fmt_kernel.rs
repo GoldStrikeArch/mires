@@ -3378,7 +3378,8 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
             if pieces.len() != texts.len() + 1 {
                 return Err(kernel_decline("marked format template arity"));
             }
-            let byte_strings = cx.heap().native_string_enabled || cx.bstr_enabled();
+            let byte_strings =
+                !cx.is_host_utf16() && (cx.heap().native_string_enabled || cx.bstr_enabled());
             Ok(Some(Lowered::value(concat_format_pieces_with_bytes(
                 &pieces,
                 &texts,
@@ -3559,7 +3560,8 @@ fn format_text(
 ) -> Res<(Vec<Stmt>, Expr)> {
     let walk = cx.walk_place(&root, path)?;
     let loaded = cx.read_place(&walk.place);
-    let byte_strings = cx.heap().native_string_enabled || cx.bstr_enabled();
+    let byte_strings =
+        !cx.is_host_utf16() && (cx.heap().native_string_enabled || cx.bstr_enabled());
     let mut setup = Vec::new();
     let expr = match (format, kind) {
         (ArgFormat::Display, DisplayKind::Integer { .. }) => {
@@ -3630,7 +3632,7 @@ fn format_text(
         // Under `js-str=bytes` / universal `NativeString`, every `&str` is already a well-formed
         // UTF-8 byte string.
         (ArgFormat::Display, DisplayKind::Str) => {
-            if byte_strings {
+            if byte_strings || cx.is_host_utf16() {
                 loaded
             } else {
                 return Err(kernel_decline("Str display requires byte-string mode"));

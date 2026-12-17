@@ -77,7 +77,12 @@ fn element_drop_is_trivially_nonthrowing_inner(
                         | RepresentationCandidate::Arc
                         | RepresentationCandidate::RefCell
                         | RepresentationCandidate::RefCellRef
-                        | RepresentationCandidate::RefCellRefMut => {}
+                        | RepresentationCandidate::RefCellRefMut
+                        | RepresentationCandidate::Mutex
+                        | RepresentationCandidate::MutexGuard
+                        | RepresentationCandidate::RwLock
+                        | RepresentationCandidate::RwLockReadGuard
+                        | RepresentationCandidate::RwLockWriteGuard => {}
                     }
                 }
                 match desc.boundary_kind() {

@@ -32,8 +32,11 @@ pub(super) fn collect_static_array_bounds(
         if static_body.mutable {
             continue;
         }
-        let Some((len, bounds)) =
-            extract_static_array_info(&interns.types, static_body.ty, &static_body.init)
+        let Some(StaticArrayInfo {
+            len,
+            bounds,
+            small_elems,
+        }) = extract_static_array_info(&interns.types, static_body.ty, &static_body.init)
         else {
             continue;
         };
@@ -45,14 +48,25 @@ pub(super) fn collect_static_array_bounds(
                 .static_array_bounds
                 .insert(static_body.item.definition, interval);
         }
+        if let Some(elems) = small_elems {
+            facts
+                .static_array_small_elems
+                .insert(static_body.item.definition, elems);
+        }
     }
+}
+
+struct StaticArrayInfo {
+    len: u128,
+    bounds: Option<(u128, u128)>,
+    small_elems: Option<Vec<u128>>,
 }
 
 fn extract_static_array_info(
     types: &TypeTable,
     result_ty: TypeId,
     init: &ConstTree,
-) -> Option<(u128, Option<(u128, u128)>)> {
+) -> Option<StaticArrayInfo> {
     let mut ty = types.peeled(result_ty);
     let mut tree = init;
     while let ConstTree::Reference(inner) = tree {
@@ -70,31 +84,39 @@ fn extract_static_array_info(
         _ => return None,
     };
     let len = items.len() as u128;
-    let bounds = scalar_items_bounds(types, elem_ty, items);
-    Some((len, bounds))
+    let (bounds, small_elems) = scalar_items_bounds(types, elem_ty, items);
+    Some(StaticArrayInfo {
+        len,
+        bounds,
+        small_elems,
+    })
 }
 
 fn scalar_items_bounds(
     types: &TypeTable,
     elem_ty: TypeId,
     items: &[ConstTree],
-) -> Option<(u128, u128)> {
-    let (false, bits) = types.int_info(types.peeled(elem_ty))? else {
-        return None;
+) -> (Option<(u128, u128)>, Option<Vec<u128>>) {
+    let Some((false, bits)) = types.int_info(types.peeled(elem_ty)) else {
+        return (None, None);
     };
     if items.is_empty() {
-        return None;
+        return (None, None);
     }
     let max_val = width_max(bits);
     let mut lo = u128::MAX;
     let mut hi = 0u128;
+    let mut small = (items.len() <= 64).then(|| Vec::with_capacity(items.len()));
     for elem in items {
         let ConstTree::Scalar { bits: raw, bytes } = elem else {
-            return None;
+            return (None, None);
         };
         let v = mask_bits(*raw, *bytes).min(max_val);
         lo = lo.min(v);
         hi = hi.max(v);
+        if let Some(ref mut vec) = small {
+            vec.push(v);
+        }
     }
-    Some((lo, hi))
+    (Some((lo, hi)), small)
 }

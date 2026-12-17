@@ -11,6 +11,7 @@
 //! * `native-representations` ⇒ whole-type native container lowering in `plan::native_types`.
 //! * `link-dedup` ⇒ runs at link time on emitted JavaScript items (`link_dedup.rs`).
 
+pub mod bce_hoist;
 pub mod candidates;
 pub(crate) mod cfg;
 pub(crate) mod copy_elide;

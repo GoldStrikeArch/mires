@@ -83,8 +83,13 @@ globalThis.__rt._w2_enable = (() => {
         );
       }
     }
-    const nextAb = new ArrayBuffer(next);
-    new Uint8Array(nextAb).set(u8);
+    let nextAb;
+    if (typeof ab.transfer === "function") {
+      nextAb = ab.transfer(next);
+    } else {
+      nextAb = new ArrayBuffer(next);
+      new Uint8Array(nextAb).set(u8);
+    }
     bindBuffer(nextAb);
   };
 

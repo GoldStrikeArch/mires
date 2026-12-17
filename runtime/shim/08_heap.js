@@ -967,6 +967,8 @@ globalThis.__rt.dealloc = (p, size, align) => {
   }
   block.sv = undefined;
   block.svk = undefined;
+  block.sv2 = undefined;
+  block.svk2 = undefined;
   if (block.typed !== undefined) block.typed[_blk] = undefined;
   if (_has_minted_addrs) globalThis.__rt._addr_release(active);
   if (Array.isArray(active)) active.length = 0;
@@ -1112,6 +1114,8 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     block.bytes = new_size;
     block.sv = undefined;
     block.svk = undefined;
+    block.sv2 = undefined;
+    block.svk2 = undefined;
     if (_has_minted_addrs) globalThis.__rt._addr_release(active);
     active[globalThis.__rt._freed] = true;
     _has_freed_ta = true;

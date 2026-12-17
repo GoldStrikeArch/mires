@@ -297,11 +297,15 @@ impl MarshalEmitter<'_, '_> {
             return self.iife_block("v", expr, |this, v_id| {
                 let s_name = this.fresh("s");
                 let s_id = jsast::id(s_name.clone());
+                let s_init = if this.cx.str_repr.is_host_utf16() {
+                    HostStrExpr::from_host(v_id)
+                        .sanitize_for_host_utf16()
+                        .into_expr()
+                } else {
+                    HostStrExpr::from_host(v_id).encode_to_bytes().into_expr()
+                };
                 vec![
-                    jsast::const_(
-                        s_name,
-                        HostStrExpr::from_host(v_id).encode_to_bytes().into_expr(),
-                    ),
+                    jsast::const_(s_name, s_init),
                     jsast::ret(jsast::object_of(vec![
                         ("s", s_id.clone()),
                         ("cap", jsast::member(s_id, "length")),

@@ -178,12 +178,19 @@ fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrWireRepr) -> (Str
         )
     };
     let (default_file, wrapped_loc) = match (mode, keys.file_is_mut_str) {
-        (StrWireRepr::Bytes, true) | (StrWireRepr::FatSlice, _) => {
+        (StrWireRepr::Bytes | StrWireRepr::HostUtf16, true) | (StrWireRepr::FatSlice, _) => {
             let default_file = bstr::ByteStrExpr::literal("<host>")
                 .into_fat_slice()
                 .into_expr();
             let converted_file = bstr::HostStrExpr::from_host(file_member.clone())
                 .encode_to_fat_slice()
+                .into_expr();
+            (default_file, wrap_string_field(converted_file, file_member))
+        }
+        (StrWireRepr::HostUtf16, false) => {
+            let default_file = jsast::string("<host>");
+            let converted_file = bstr::HostStrExpr::from_host(file_member.clone())
+                .sanitize_for_host_utf16()
                 .into_expr();
             (default_file, wrap_string_field(converted_file, file_member))
         }
@@ -225,10 +232,8 @@ pub(super) fn js_export_facades(
     reachable: &mut Vec<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
     opts: &Opts,
-    fat_str: bool,
+    str_repr_for: impl Fn(&JsName) -> StrWireRepr,
 ) -> Vec<(JsName, JsName)> {
-    let str_repr = StrWireRepr::from_fat(fat_str);
-    let loc_mode = str_repr;
     let mut recorder = MarshalRecorder::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
         .with_boundary_checks(opts.boundary_checks);
     let mut eligible = Vec::new();
@@ -259,6 +264,7 @@ pub(super) fn js_export_facades(
         {
             continue;
         }
+        let str_repr = str_repr_for(name);
         let boundary = BoundaryCx {
             table: &interns.types,
             interns,
@@ -308,6 +314,7 @@ pub(super) fn js_export_facades(
         let Some(signature) = body.fn_signature() else {
             continue;
         };
+        let str_repr = str_repr_for(name);
         let boundary = BoundaryCx {
             table: &interns.types,
             interns,
@@ -336,7 +343,7 @@ pub(super) fn js_export_facades(
                 global_loc_defs,
                 core_crate_ids,
             );
-            Some(build_caller_location_arg(keys, loc_mode))
+            Some(build_caller_location_arg(keys, str_repr))
         } else {
             None
         };
@@ -413,13 +420,12 @@ pub(super) fn byte_string_facades(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
-    mode: StrWireRepr,
+    str_repr_for: impl Fn(&JsName) -> StrWireRepr,
     opts: &Opts,
 ) -> Vec<(JsName, JsName)> {
-    let is_fat = mode.is_fat();
-    let loc_mode = mode;
     let (global_loc_defs, core_crate_ids) = collect_panic_location_context(table);
     let mut facades = Vec::new();
+    let mut any_fat = false;
     for name in reachable.iter() {
         let Some(item) = table.get(name) else {
             continue;
@@ -437,12 +443,17 @@ pub(super) fn byte_string_facades(
         let Some(signature) = body.fn_signature() else {
             continue;
         };
+        let mode = str_repr_for(name);
+        let is_fat = mode.is_fat();
+        any_fat |= is_fat;
         let types = &interns.types;
         let reaches = |ty: &TypeId| bstr::reaches_str(types, *ty);
-        if !signature.arguments.iter().any(reaches)
-            && !reaches(&signature.result)
-            && !signature.abi.caller_location
-        {
+        let any_arg_reaches = signature.arguments.iter().any(reaches);
+        let ret_reaches = reaches(&signature.result);
+        if !any_arg_reaches && !ret_reaches && !signature.abi.caller_location {
+            continue;
+        }
+        if mode.is_host_utf16() && !any_arg_reaches && !signature.abi.caller_location {
             continue;
         }
         let refuse = |why: &str| {
@@ -458,11 +469,14 @@ pub(super) fn byte_string_facades(
             refuse("its JavaScript parameters are not one per Rust argument");
             continue;
         }
-        let inner = JsName::new(format!(
-            "{}${}",
-            name.as_str(),
-            if is_fat { "fstr" } else { "bstr" }
-        ));
+        let suffix = if is_fat {
+            "fstr"
+        } else if mode.is_host_utf16() {
+            "hstr"
+        } else {
+            "bstr"
+        };
+        let inner = JsName::new(format!("{}${suffix}", name.as_str()));
         if table.contains_key(&inner) {
             refuse("its body's private name is taken");
             continue;
@@ -500,7 +514,7 @@ pub(super) fn byte_string_facades(
                 &global_loc_defs,
                 &core_crate_ids,
             );
-            let (loc_param, loc_expr) = build_caller_location_arg(keys, loc_mode);
+            let (loc_param, loc_expr) = build_caller_location_arg(keys, mode);
             params.push(loc_param);
             arguments.push(loc_expr);
         }
@@ -526,7 +540,7 @@ pub(super) fn byte_string_facades(
         table,
         reachable,
         facades,
-        if is_fat {
+        if any_fat {
             "fat-str facade"
         } else {
             "bstr facade"

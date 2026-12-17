@@ -1389,36 +1389,97 @@ impl<'a, F> HeapReachState<'a, F> {
                 self.bfs.enqueue(key, next_non_rc);
             }
         }
-        // Follow any vtables introduced by post-inline `CastKind::PointerCoercion` unsizing
-        // coercions whose pre-inline `item.refs` on the caller did not yet include them.
-        let mut inlined_vtables: BTreeSet<&str> = BTreeSet::new();
+        // Follow any vtables, statics, or function references introduced by post-inline
+        // `CastKind::PointerCoercion` (unsizing / fn-ptr reification) or `OpKind::Const` whose
+        // pre-inline `item.refs` on the caller did not yet include them.
+        let mut inlined_refs: BTreeSet<&str> = BTreeSet::new();
         for b_id in reachable_blocks(func, &interns.types) {
             let Some(block) = func.blocks.get(b_id) else {
                 continue;
             };
             for op in block.all_ops() {
-                if let OpKind::Cast {
-                    kind: CastKind::PointerCoercion,
-                    from,
-                    to,
-                    ..
-                } = &op.kind
-                {
-                    collect_unsize_vtables_with(
-                        &interns.types,
-                        *from,
-                        *to,
-                        &mut |concrete, principal| {
-                            self.vtables.get(&(concrete, principal)).map(|n| n.as_str())
-                        },
-                        &mut inlined_vtables,
-                        0,
-                    );
+                match &op.kind {
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        from,
+                        to,
+                        ..
+                    } => {
+                        collect_unsize_vtables_with(
+                            &interns.types,
+                            *from,
+                            *to,
+                            &mut |concrete, principal| {
+                                self.vtables.get(&(concrete, principal)).map(|n| n.as_str())
+                            },
+                            &mut inlined_refs,
+                            0,
+                        );
+                        if let Some(desc) = interns.types.get(interns.types.peeled(*from)) {
+                            match &desc.kind {
+                                TypeKind::FnDef {
+                                    instance: Some(r), ..
+                                }
+                                | TypeKind::Closure {
+                                    fn_pointer_shim: Some(r),
+                                    ..
+                                } => {
+                                    if let Some(s) = interns.str(r.link_name) {
+                                        inlined_refs.insert(s);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    OpKind::Const(tree) => {
+                        let _ = crate::analysis::std_index::visit_const_tree_refs(tree, &mut |r| {
+                            let link = match r {
+                                crate::analysis::std_index::ConstTreeRef::Global(
+                                    mires_object::jir::semantic::GlobalReference::Function(d),
+                                ) => interns.str(d.link_name),
+                                crate::analysis::std_index::ConstTreeRef::Global(
+                                    mires_object::jir::semantic::GlobalReference::Static(d),
+                                )
+                                | crate::analysis::std_index::ConstTreeRef::StaticAccess(d) => {
+                                    interns.str(d.link_name)
+                                }
+                                crate::analysis::std_index::ConstTreeRef::Vtable(v) => {
+                                    interns.str(v)
+                                }
+                                crate::analysis::std_index::ConstTreeRef::Global(
+                                    mires_object::jir::semantic::GlobalReference::Type(_),
+                                ) => None,
+                            };
+                            if let Some(s) = link {
+                                inlined_refs.insert(s);
+                            }
+                            std::ops::ControlFlow::<()>::Continue(())
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
-        for vname in inlined_vtables {
-            if let Some((key, _)) = self.table.get_key_value(vname) {
+        for rname in inlined_refs {
+            if let Some((key, ref_item)) = self.table.get_key_value(rname) {
+                if item_std_op(Some(ref_item))
+                    .is_some_and(|op| self.op_policy.is_dead_hook_item(op))
+                {
+                    continue;
+                }
+                if self.op_policy.native_string && is_string_drop_glue(Some(ref_item)) {
+                    continue;
+                }
+                if self.op_policy.native_vec
+                    && is_noop_global_vec_drop_glue(
+                        Some(ref_item),
+                        self.op_policy.native_string,
+                        self.op_policy.native_vec,
+                    )
+                {
+                    continue;
+                }
                 self.bfs.enqueue(key, next_non_rc);
             }
         }

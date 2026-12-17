@@ -89,12 +89,23 @@ impl HostStrExpr {
         }
     }
 
-    /// Encodes this host string into the active non-UTF-16 Rust `&str` representation.
+    /// Ensures this host string is well-formed UTF-16 (`__rt.hstr_in`, replacing lone surrogates
+    /// with U+FFFD to match Rust's Unicode scalar invariant).
+    #[inline]
+    pub(crate) fn sanitize_for_host_utf16(self) -> Self {
+        match self.0 {
+            Expr::Str(_) => self,
+            value => Self(rt_call(ShimHelper::HstrIn, vec![value])),
+        }
+    }
+
+    /// Encodes this host string into the active Rust `&str` representation.
     #[inline]
     pub(crate) fn encode_for(self, repr: crate::lower::StrWireRepr) -> Expr {
         match repr {
             crate::lower::StrWireRepr::Bytes => self.encode_to_bytes().into_expr(),
             crate::lower::StrWireRepr::FatSlice => self.encode_to_fat_slice().into_expr(),
+            crate::lower::StrWireRepr::HostUtf16 => self.sanitize_for_host_utf16().into_expr(),
         }
     }
 
@@ -284,6 +295,7 @@ pub fn host_out_for(value: Expr, repr: crate::lower::StrWireRepr) -> Expr {
         crate::lower::StrWireRepr::FatSlice => FatStrSliceExpr::from_slice(value)
             .decode_to_host()
             .into_expr(),
+        crate::lower::StrWireRepr::HostUtf16 => value,
     }
 }
 

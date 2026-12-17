@@ -279,6 +279,13 @@ impl SiteCollector<'_> {
                             crate::jir::semantic::StandardOperation::StringAsStr
                                 | crate::jir::semantic::StandardOperation::StrToLowercase
                                 | crate::jir::semantic::StandardOperation::StrToUppercase
+                                | crate::jir::semantic::StandardOperation::StrFromUtf16
+                                | crate::jir::semantic::StandardOperation::StrEncodeUtf16
+                                | crate::jir::semantic::StandardOperation::EncodeUtf16Next
+                                | crate::jir::semantic::StandardOperation::EncodeUtf16SizeHint
+                                | crate::jir::semantic::StandardOperation::EncodeUtf16Count
+                                | crate::jir::semantic::StandardOperation::VecFromEncodeUtf16
+                                | crate::jir::semantic::StandardOperation::VecExtendEncodeUtf16
                         ))
                     && !(speed
                         && *std_op == crate::jir::semantic::StandardOperation::VecResize
@@ -452,6 +459,13 @@ impl SiteCollector<'_> {
                             op,
                             crate::jir::semantic::StandardOperation::StrToLowercase
                                 | crate::jir::semantic::StandardOperation::StrToUppercase
+                                | crate::jir::semantic::StandardOperation::StrFromUtf16
+                                | crate::jir::semantic::StandardOperation::StrEncodeUtf16
+                                | crate::jir::semantic::StandardOperation::EncodeUtf16Next
+                                | crate::jir::semantic::StandardOperation::EncodeUtf16SizeHint
+                                | crate::jir::semantic::StandardOperation::EncodeUtf16Count
+                                | crate::jir::semantic::StandardOperation::VecFromEncodeUtf16
+                                | crate::jir::semantic::StandardOperation::VecExtendEncodeUtf16
                         ))
                     || (speed
                         && op == crate::jir::semantic::StandardOperation::VecResize

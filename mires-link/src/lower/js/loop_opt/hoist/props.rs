@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, Visit};
+use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, Visit, VisitMut};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::item::JsName;
@@ -895,14 +895,14 @@ pub(super) fn slice_prop_prefix(prop: &str) -> &'static str {
 }
 
 /// Round 2: hoist invariant `.buf`/`.off`/`.len` property loads (including single-use loads
-/// inside call-free hot loops).
+/// inside call-free hot loops), returning any newly hoisted read-only `(buf, off)` local pairs.
 fn hoist_loop_slice_props(
     loop_stmt: &mut Stmt,
     analysis: &LoopHoistAnalysis,
     prescanned_reads: Option<HashMap<(String, String), usize>>,
     cx: &mut HoistPropsCx<'_>,
     pre_hoisted_stmts: &mut Vec<Stmt>,
-) {
+) -> Vec<(String, String)> {
     let prop_reads = match prescanned_reads {
         Some(reads) => reads,
         None => {
@@ -922,7 +922,7 @@ fn hoist_loop_slice_props(
         }
     };
     if prop_reads.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let iter0_guard = if !analysis.has_non_panic {
@@ -938,6 +938,7 @@ fn hoist_loop_slice_props(
         cx,
     );
 
+    let mut hoisted_ro_pairs: Vec<(String, String)> = Vec::new();
     if !uncond_cands.is_empty() {
         let mut subst: HashMap<(String, String), String> = HashMap::new();
         for (obj, prop) in uncond_cands {
@@ -948,6 +949,18 @@ fn hoist_loop_slice_props(
             ));
             subst.insert((obj, prop), tmp);
         }
+        for obj in cx.readonly_slice_descriptors {
+            let buf_tmp = subst
+                .get(&(obj.clone(), mires_jsast::ptr::BUF.to_owned()))
+                .or_else(|| subst.get(&(obj.clone(), "buf".to_owned())));
+            let off_tmp = subst
+                .get(&(obj.clone(), mires_jsast::ptr::OFF.to_owned()))
+                .or_else(|| subst.get(&(obj.clone(), "off".to_owned())));
+            if let (Some(hb), Some(ho)) = (buf_tmp, off_tmp) {
+                hoisted_ro_pairs.push((hb.clone(), ho.clone()));
+            }
+        }
+        hoisted_ro_pairs.sort();
         replace_hoisted_props_stmt(loop_stmt, &subst);
     }
 
@@ -972,6 +985,130 @@ fn hoist_loop_slice_props(
             }
         }
     }
+    hoisted_ro_pairs
+}
+
+/// For proven read-only loop-invariant `(buf, off)` slice pairs with `>= 2` offset-added index
+/// reads `buf[off + idx]` (or `buf[idx + off]` / `buf[off]`) inside `loop_stmt`, hoists a
+/// zero-offset base view `hz = off === 0 ? buf : ArrayBuffer.isView(buf) ? buf.subarray(off) :
+/// buf.slice(off)` before the loop and rewrites those reads to `hz[idx]`.
+fn hoist_zero_offset_slice_bases(
+    loop_stmt: &mut Stmt,
+    assigned_in_loop: &HashSet<String>,
+    pairs: &[(String, String)],
+    cx: &mut HoistPropsCx<'_>,
+    pre_hoisted_stmts: &mut Vec<Stmt>,
+) {
+    if pairs.is_empty() || cx.local_names.contains("ArrayBuffer") {
+        return;
+    }
+
+    struct ZeroOffScan<'a> {
+        buf: &'a str,
+        off: &'a str,
+        reads: usize,
+        has_write: bool,
+    }
+    impl Visit for ZeroOffScan<'_> {
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Index(obj, key) = target {
+                if matches!(obj.as_ref(), Expr::Ident(id) if id == self.buf) {
+                    self.has_write = true;
+                }
+                self.visit_expr(obj);
+                self.visit_expr(key);
+                return;
+            }
+            jsast::walk_assign_target(self, target);
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Index(obj, key) = expr {
+                if matches!(obj.as_ref(), Expr::Ident(id) if id == self.buf) {
+                    let matches_off = match key.as_ref() {
+                        Expr::Ident(id) => id == self.off,
+                        Expr::Binary(BinOp::Add, l, r) => {
+                            matches!(l.as_ref(), Expr::Ident(id) if id == self.off)
+                                || matches!(r.as_ref(), Expr::Ident(id) if id == self.off)
+                        }
+                        _ => false,
+                    };
+                    if matches_off {
+                        self.reads += 1;
+                    }
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+
+    struct ZeroOffRewrite<'a> {
+        buf: &'a str,
+        off: &'a str,
+        hz: &'a str,
+    }
+    impl VisitMut for ZeroOffRewrite<'_> {
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            jsast::walk_expr_mut(self, expr);
+            let Expr::Index(obj, key) = expr else {
+                return;
+            };
+            if !matches!(obj.as_ref(), Expr::Ident(id) if id == self.buf) {
+                return;
+            }
+            let new_key = match key.as_mut() {
+                Expr::Ident(id) if id == self.off => Some(jsast::num(0)),
+                Expr::Binary(BinOp::Add, l, r) => {
+                    if matches!(l.as_ref(), Expr::Ident(id) if id == self.off) {
+                        Some(std::mem::replace(r.as_mut(), Expr::Undefined))
+                    } else if matches!(r.as_ref(), Expr::Ident(id) if id == self.off) {
+                        Some(std::mem::replace(l.as_mut(), Expr::Undefined))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(nk) = new_key {
+                *obj.as_mut() = Expr::Ident(self.hz.to_owned());
+                *key.as_mut() = nk;
+            }
+        }
+    }
+
+    for (buf, off) in pairs {
+        if assigned_in_loop.contains(buf) || assigned_in_loop.contains(off) {
+            continue;
+        }
+        let mut scan = ZeroOffScan {
+            buf,
+            off,
+            reads: 0,
+            has_write: false,
+        };
+        scan.visit_stmt(loop_stmt);
+        if scan.has_write || scan.reads < 2 {
+            continue;
+        }
+        let hz = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hz_");
+        let buf_e = Expr::Ident(buf.clone());
+        let off_e = Expr::Ident(off.clone());
+        let init_rhs = jsast::cond(
+            jsast::binary(BinOp::StrictEq, off_e.clone(), jsast::num(0)),
+            buf_e.clone(),
+            jsast::cond(
+                jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![buf_e.clone()]),
+                jsast::method_call(buf_e.clone(), "subarray", vec![off_e.clone()]),
+                jsast::method_call(buf_e, "slice", vec![off_e]),
+            ),
+        );
+        pre_hoisted_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(&hz),
+            init_rhs,
+        ));
+        ZeroOffRewrite { buf, off, hz: &hz }.visit_stmt_mut(loop_stmt);
+        cx.changed = true;
+    }
 }
 
 pub(super) fn hoist_loop_props(
@@ -982,6 +1119,19 @@ pub(super) fn hoist_loop_props(
 ) -> usize {
     let mut pre_hoisted_stmts: Vec<Stmt> = Vec::new();
     let mut initial_scan = scan_loop(stmts, i, cx.local_names, cx.readonly_callees, state);
+
+    // Hoist zero-offset read-only flat slice bases ONCE outside the outermost invariant loop
+    // before recursing into nested loops (so `N[O + idx]` inside inner loops also uses `$hz_0[idx]`).
+    if !cx.readonly_flat_pairs.is_empty() {
+        let flat_pairs = cx.readonly_flat_pairs.to_vec();
+        hoist_zero_offset_slice_bases(
+            &mut stmts[i],
+            &initial_scan.analysis.assigned_in_loop,
+            &flat_pairs,
+            cx,
+            &mut pre_hoisted_stmts,
+        );
+    }
 
     let mut scanned = if initial_scan.has_nested_loop {
         let mut extra_inner_non_null: HashSet<String> = HashSet::new();
@@ -1019,6 +1169,34 @@ pub(super) fn hoist_loop_props(
             }
         }
 
+        // Hoist outer-loop-invariant slice descriptors (`a.$b`/`a.$o`/`a.$l`) and read-only
+        // zero-offset bases BEFORE recursing into nested loops so inner loops never re-hoist
+        // `ArrayBuffer.isView(L) ? L.subarray(X) : L.slice(X)` per outer iteration.
+        if !initial_scan.slice_prop_reads.is_empty() || pre_mutated {
+            let before_len = pre_hoisted_stmts.len();
+            let prescanned_outer_slices =
+                (!pre_mutated).then(|| std::mem::take(&mut initial_scan.slice_prop_reads));
+            let outer_ro_pairs = hoist_loop_slice_props(
+                &mut stmts[i],
+                &initial_scan.analysis,
+                prescanned_outer_slices,
+                cx,
+                &mut pre_hoisted_stmts,
+            );
+            if !outer_ro_pairs.is_empty() {
+                hoist_zero_offset_slice_bases(
+                    &mut stmts[i],
+                    &initial_scan.analysis.assigned_in_loop,
+                    &outer_ro_pairs,
+                    cx,
+                    &mut pre_hoisted_stmts,
+                );
+            }
+            if pre_hoisted_stmts.len() != before_len {
+                pre_mutated = true;
+            }
+        }
+
         // Recurse into nested loops to hoist inner-only invariants.
         let (written, prop_w, has_call) = if !pre_mutated {
             (
@@ -1051,6 +1229,11 @@ pub(super) fn hoist_loop_props(
                 initial_scan.analysis.any_prop_name_written,
                 initial_scan.has_mutating_call_all,
             );
+            if !pre_hoisted_stmts.is_empty() {
+                let inserted = pre_hoisted_stmts.len();
+                stmts.splice(i..i, pre_hoisted_stmts);
+                return inserted;
+            }
             return 0;
         }
         initial_scan
@@ -1064,13 +1247,22 @@ pub(super) fn hoist_loop_props(
         &mut pre_hoisted_stmts,
     );
     let prescanned_slices = (!field_mutated).then(|| std::mem::take(&mut scanned.slice_prop_reads));
-    hoist_loop_slice_props(
+    let hoisted_ro_pairs = hoist_loop_slice_props(
         &mut stmts[i],
         &scanned.analysis,
         prescanned_slices,
         cx,
         &mut pre_hoisted_stmts,
     );
+    if !hoisted_ro_pairs.is_empty() {
+        hoist_zero_offset_slice_bases(
+            &mut stmts[i],
+            &scanned.analysis.assigned_in_loop,
+            &hoisted_ro_pairs,
+            cx,
+            &mut pre_hoisted_stmts,
+        );
+    }
     let mut ran_window_hoist = false;
     if !scanned.analysis.has_mutating_call && scanned.has_window_op {
         let before_len = pre_hoisted_stmts.len();

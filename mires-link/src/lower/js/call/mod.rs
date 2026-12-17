@@ -247,6 +247,10 @@ impl JsCx<'_> {
             return Ok(Some(lowered));
         }
 
+        if let Some(lowered) = self.try_lower_scalar_entry_call(callee, args)? {
+            return Ok(Some(lowered));
+        }
+
         if let Some(lowered) =
             self.try_lower_standard_semantic_call(op, callee, args, track_caller, semantic)?
         {
@@ -456,7 +460,9 @@ impl JsCx<'_> {
                 }
             }
             StandardOperation::RcDrop => Ok(Some(Lowered::Done(Vec::new()))),
-            StandardOperation::RefCellNew => {
+            StandardOperation::RefCellNew
+            | StandardOperation::MutexNew
+            | StandardOperation::RwLockNew => {
                 let [val] = args else {
                     return Ok(None);
                 };
@@ -469,35 +475,110 @@ impl JsCx<'_> {
                     "value", inner,
                 )]))))
             }
-            StandardOperation::RefCellBorrow | StandardOperation::RefCellBorrowMut => {
-                let [recv] = args else {
-                    return Ok(None);
-                };
-                Ok(Some(Lowered::value(self.expr_of(*recv)?)))
-            }
-            StandardOperation::RefCellIntoInner => {
-                let [recv] = args else {
-                    return Ok(None);
-                };
-                Ok(Some(Lowered::value(jsast::member(
-                    self.expr_of(*recv)?,
-                    "value",
-                ))))
-            }
-            StandardOperation::RefCellGetMut
-            | StandardOperation::RefCellRefDeref
-            | StandardOperation::RefCellRefMutDeref
-            | StandardOperation::RefCellRefMutDerefMut => {
+            StandardOperation::RefCellBorrow
+            | StandardOperation::RefCellBorrowMut
+            | StandardOperation::MutexLock
+            | StandardOperation::MutexTryLock
+            | StandardOperation::RwLockRead
+            | StandardOperation::RwLockTryRead
+            | StandardOperation::RwLockWrite
+            | StandardOperation::RwLockTryWrite => {
                 let [recv] = args else {
                     return Ok(None);
                 };
                 let r = self.expr_of(*recv)?;
-                let expr = if inline.payload_indirect {
+                let out = match inline.lock_ok_repr {
+                    Some(repr) => repr.wrap_ok(r),
+                    None => r,
+                };
+                Ok(Some(Lowered::value(out)))
+            }
+            StandardOperation::RefCellIntoInner
+            | StandardOperation::MutexIntoInner
+            | StandardOperation::RwLockIntoInner => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let val = if inline.payload_zst {
+                    jsast::undefined()
+                } else {
+                    jsast::member(r, "value")
+                };
+                let out = match inline.lock_ok_repr {
+                    Some(repr) => repr.wrap_ok(val),
+                    None => val,
+                };
+                Ok(Some(Lowered::value(out)))
+            }
+            StandardOperation::RefCellGetMut
+            | StandardOperation::MutexGetMut
+            | StandardOperation::RwLockGetMut => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let deref = if inline.payload_indirect {
                     jsast::member(r, "value")
                 } else {
                     ptr::slot(r, jsast::string("value"))
                 };
-                Ok(Some(Lowered::value(expr)))
+                let out = match inline.lock_ok_repr {
+                    Some(repr) => repr.wrap_ok(deref),
+                    None => deref,
+                };
+                Ok(Some(Lowered::value(out)))
+            }
+            StandardOperation::MutexIsPoisoned | StandardOperation::RwLockIsPoisoned => {
+                let [_recv] = args else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::value(Expr::Bool(false))))
+            }
+            StandardOperation::MutexClearPoison | StandardOperation::RwLockClearPoison => {
+                let [_recv] = args else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::Done(Vec::new())))
+            }
+            StandardOperation::RefCellRefDeref
+            | StandardOperation::RefCellRefMutDeref
+            | StandardOperation::RefCellRefMutDerefMut
+            | StandardOperation::MutexGuardDeref
+            | StandardOperation::MutexGuardDerefMut
+            | StandardOperation::RwLockReadGuardDeref
+            | StandardOperation::RwLockWriteGuardDeref
+            | StandardOperation::RwLockWriteGuardDerefMut => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let (prelude, cell_obj) = if inline.guard_direct {
+                    if matches!(&r, Expr::Ident(_)) {
+                        (
+                            Vec::new(),
+                            jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r)),
+                        )
+                    } else {
+                        let (stmt, id) = self.temp(r);
+                        (
+                            vec![stmt],
+                            jsast::index(ptr::slot_buf(id.clone()), ptr::slot_off(id)),
+                        )
+                    }
+                } else {
+                    (Vec::new(), r)
+                };
+                let expr = if inline.payload_indirect {
+                    jsast::member(cell_obj, "value")
+                } else {
+                    ptr::slot(cell_obj, jsast::string("value"))
+                };
+                if prelude.is_empty() {
+                    Ok(Some(Lowered::value(expr)))
+                } else {
+                    Ok(Some(Lowered::Value(prelude, expr)))
+                }
             }
             StandardOperation::RefCellReplace => {
                 let [recv, val] = args else {
@@ -640,9 +721,25 @@ impl JsCx<'_> {
             }
         }
 
-        // `js-str=bytes`: a `str` method with a producer-tagged identity is the JavaScript string
-        // operation it is on a byte string (`lower/bstr.rs`).
-        if operation.is_str() && self.bstr_enabled() {
+        // UTF-16 `String::from_utf16` and `str::encode_utf16` fast hooks.
+        if matches!(
+            operation,
+            StandardOperation::StrFromUtf16
+                | StandardOperation::StrEncodeUtf16
+                | StandardOperation::EncodeUtf16Next
+                | StandardOperation::EncodeUtf16SizeHint
+                | StandardOperation::EncodeUtf16Count
+                | StandardOperation::VecFromEncodeUtf16
+                | StandardOperation::VecExtendEncodeUtf16
+        ) {
+            if let Some(lowered) = self.lower_utf16_str_call(op, *operation, callee, args)? {
+                return Ok(Some(lowered));
+            }
+        }
+
+        // `js-str=bytes` / `HostUtf16`: a `str` method with a producer-tagged identity is the
+        // JavaScript string operation it is on that string carrier (`lower/bstr.rs`).
+        if operation.is_str() && self.str_repr.is_js_string() {
             if let Some(lowered) =
                 self.lower_str_call(op, *operation, callee, args, track_caller)?
             {
@@ -912,7 +1009,7 @@ impl JsCx<'_> {
         // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
         let mode = self.str_repr;
         for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
-            if mode.is_bytes() && self.is_known_ascii(*arg) {
+            if mode.is_host_utf16() || (mode.is_bytes() && self.is_known_ascii(*arg)) {
                 continue;
             }
             *argument = host::crossing(

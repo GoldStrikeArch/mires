@@ -1017,6 +1017,7 @@ fn convert_leaf_str(value: Expr, dir: Crossing, mode: StrWireRepr) -> Expr {
         (Crossing::Out, StrWireRepr::FatSlice) => FatStrSliceExpr::from_slice(value)
             .decode_to_host()
             .into_expr(),
+        (Crossing::Out, StrWireRepr::HostUtf16) => value,
     }
 }
 
@@ -1097,6 +1098,10 @@ impl<'a> ConvCx<'a> {
                 rt_member_expr(ShimHelper::FstrOut),
                 rt_member_expr(ShimHelper::FstrStrIn),
             ]),
+            StrWireRepr::HostUtf16 => jsast::array(vec![
+                jsast::arrow(vec!["x".to_owned()], jsast::id("x")),
+                rt_member_expr(ShimHelper::HstrIn),
+            ]),
         }
     }
 
@@ -1135,6 +1140,10 @@ impl<'a> ConvCx<'a> {
                 (StrWireRepr::FatSlice, Crossing::In, false) => "$fstr$in$",
                 (StrWireRepr::FatSlice, Crossing::Out, true) => "$fstr$out$r$",
                 (StrWireRepr::FatSlice, Crossing::In, true) => "$fstr$in$r$",
+                (StrWireRepr::HostUtf16, Crossing::Out, false) => "$hstr$out$",
+                (StrWireRepr::HostUtf16, Crossing::In, false) => "$hstr$in$",
+                (StrWireRepr::HostUtf16, Crossing::Out, true) => "$hstr$out$r$",
+                (StrWireRepr::HostUtf16, Crossing::In, true) => "$hstr$in$r$",
             };
             Ok(Some(JsName::new(format!(
                 "{prefix}{:016x}",
@@ -1617,7 +1626,10 @@ pub fn host_convert_carrier_for(
     direction: Crossing,
     mode: StrWireRepr,
 ) -> Result<Expr, String> {
-    if !reaches_str(table, ty) || table.is_zst(ty) {
+    if (direction == Crossing::Out && mode.is_host_utf16())
+        || !reaches_str(table, ty)
+        || table.is_zst(ty)
+    {
         return Ok(value);
     }
     if let Some(leaf) = leaf_kind(table, interns, ty) {
@@ -1694,6 +1706,7 @@ pub fn synthesize_converters_for(
     let prefix = match mode {
         StrWireRepr::Bytes => "$bstr$",
         StrWireRepr::FatSlice => "$fstr$",
+        StrWireRepr::HostUtf16 => "$hstr$",
     };
     let mut needed: BTreeSet<JsName> = BTreeSet::new();
     for name in reachable.iter() {

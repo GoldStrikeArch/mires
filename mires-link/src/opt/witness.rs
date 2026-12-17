@@ -237,6 +237,7 @@ pub enum WitnessFailure {
     BoundsInvalid(&'static str),
     AlignedPrefix(&'static str),
     SliceCursorInvalid(&'static str),
+    LoopVersioned(&'static str),
     InvokePrune(String),
 }
 
@@ -266,6 +267,7 @@ impl fmt::Display for WitnessFailure {
             Self::BoundsInvalid(msg) => write!(f, "BoundsRemoved: {msg}"),
             Self::AlignedPrefix(msg) => write!(f, "AlignedPrefix: {msg}"),
             Self::SliceCursorInvalid(msg) => write!(f, "SliceCursorLoop: {msg}"),
+            Self::LoopVersioned(msg) => write!(f, "LoopVersioned: {msg}"),
             Self::InvokePrune(msg) => f.write_str(msg),
         }
     }
@@ -329,6 +331,16 @@ pub enum Witness {
         body_cursor: ValueId,
         next: ValueId,
     },
+    /// A natural loop was versioned behind a pure invariant precondition chain into isomorphic
+    /// `(fast_header, slow_header)` clones before `range` specializes the fast clone.
+    LoopVersioned {
+        guard_blocks: Vec<RBlockId>,
+        fast_entry: RBlockId,
+        fast_header: RBlockId,
+        slow_entry: RBlockId,
+        slow_header: RBlockId,
+        block_pairs: Vec<(RBlockId, RBlockId)>,
+    },
 }
 
 /// The evidence a [`Witness::BoundsRemoved`] carries.
@@ -369,6 +381,55 @@ pub enum BoundsFact {
         vec_root: LocalVecRoot,
         load_val: ValueId,
         sub_offset: SubOffset,
+    },
+    /// Bounded transitive relational chain `index <=_0 v_1 <=_1 ... <_k length`, where each step is
+    /// independently checked by `witness::check_bounds_chain`.
+    Chain(Vec<ChainStep>),
+}
+
+/// One checked relational inequality step inside [`BoundsFact::Chain`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChainStep {
+    /// Dominating comparison guard proving `lhs < rhs` (`strict`) or `lhs <= rhs` (`!strict`),
+    /// with optional non-wrapping affine shift from current value to `lhs`.
+    Guard {
+        guard: GuardSite,
+        lhs: ValueId,
+        rhs: ValueId,
+        strict: bool,
+    },
+    /// Unsigned bitwise AND `lhs = x & mask` (or `mask & x`) implies `lhs <= mask`.
+    BitAndMask { lhs: ValueId, mask: ValueId },
+    /// Two-predecessor merge block parameter `lhs = min(a, b)` implies `lhs <= rhs` (`rhs` is one
+    /// incoming arg, and `other_guard` proves `other <= rhs` on the other predecessor).
+    MinParam {
+        lhs: ValueId,
+        rhs: ValueId,
+        other_guard: GuardSite,
+    },
+    /// Non-underflowing unsigned subtraction `lhs = minuend - subtrahend` implies `lhs <= minuend`
+    /// when `subtrahend <= minuend` (certified by `sub_guard`, optionally bridged through a
+    /// `MinParam` `J` with `subtrahend <= J <= base` where `base` is `minuend` or a non-wrapping
+    /// addend of `minuend`).
+    SubMonotone {
+        lhs: ValueId,
+        minuend: ValueId,
+        sub_guard: GuardSite,
+        bridge_min: Option<(ValueId, GuardSite)>,
+    },
+    /// Non-wrapping sum cancellation `lhs = base + x`, where `diff = rhs - base`, `base <= rhs`
+    /// (`base_guard`), and `x < diff` (`x_strict`) or `x <= diff` (`!x_strict`), optionally bridged
+    /// through a `MinParam` `z = min(c, diff)`.
+    SumCancel {
+        lhs: ValueId,
+        base: ValueId,
+        x: ValueId,
+        diff: ValueId,
+        rhs: ValueId,
+        x_guard: GuardSite,
+        x_strict: bool,
+        base_guard: GuardSite,
+        bridge_min: Option<(ValueId, GuardSite)>,
     },
 }
 
@@ -522,6 +583,7 @@ impl Witness {
                 result,
             } => check_aligned_prefix(cx, *left, *right, *op, *result),
             Self::SliceCursorLoop { .. } => check_slice_cursor_loop(cx, self),
+            Self::LoopVersioned { .. } => check_loop_versioned(cx, self),
         }
     }
 }
@@ -1211,6 +1273,9 @@ fn check_bounds(
             load_val,
             sub_offset,
         } => check_bounds_local_vec(cx, block, vec_root, load_val, sub_offset),
+        BoundsFact::Chain(ref steps) => {
+            check_bounds_chain(cx, arena_facts, block, index, length, steps)
+        }
     }
 }
 
@@ -2368,6 +2433,420 @@ fn check_bounds_dominating(
     }
 }
 
+fn guard_directed_pairs(
+    cx: &WitnessCheckCx<'_>,
+    role: &'static str,
+    guard: GuardSite,
+    block: RBlockId,
+    strict: bool,
+) -> Result<Vec<(ValueId, ValueId)>, WitnessFailure> {
+    let polarities = cx.check_dominating_guard(role, guard, block)?;
+    let Some(OpKind::Binary { op, l, r, ty }) = cx.def_kind(cx.peel(guard.cond)) else {
+        return Err(WitnessFailure::GuardInvalid {
+            role,
+            guard,
+            detail: "chain guard is not an unsigned comparison",
+        });
+    };
+    if !matches!(cx.table.int_info(*ty), Some((false, _))) {
+        return Err(WitnessFailure::GuardInvalid {
+            role,
+            guard,
+            detail: "chain guard comparison is not unsigned",
+        });
+    }
+    let mut pairs = Vec::new();
+    for &pol in &polarities {
+        match (pol, op) {
+            (GuardPolarity::Bool(true), BinaryOp::Lt)
+            | (GuardPolarity::Bool(false), BinaryOp::Ge) => {
+                // `l < r` implies both strict (`<`) and non-strict (`<=`).
+                pairs.push((*l, *r));
+            }
+            (GuardPolarity::Bool(true), BinaryOp::Gt)
+            | (GuardPolarity::Bool(false), BinaryOp::Le) => {
+                pairs.push((*r, *l));
+            }
+            (GuardPolarity::Bool(true), BinaryOp::Le)
+            | (GuardPolarity::Bool(false), BinaryOp::Gt)
+                if !strict =>
+            {
+                pairs.push((*l, *r));
+            }
+            (GuardPolarity::Bool(true), BinaryOp::Ge)
+            | (GuardPolarity::Bool(false), BinaryOp::Lt)
+                if !strict =>
+            {
+                pairs.push((*r, *l));
+            }
+            (GuardPolarity::Bool(true), BinaryOp::Eq)
+            | (GuardPolarity::Bool(false), BinaryOp::Ne)
+                if !strict =>
+            {
+                pairs.push((*l, *r));
+                pairs.push((*r, *l));
+            }
+            _ => {}
+        }
+    }
+    if pairs.is_empty() {
+        return Err(WitnessFailure::GuardInvalid {
+            role,
+            guard,
+            detail: "chain guard polarity does not imply claimed relation",
+        });
+    }
+    Ok(pairs)
+}
+
+fn affine_le_match(cx: &WitnessCheckCx<'_>, cur: ValueId, lhs: ValueId) -> bool {
+    if same_ssa_value(cx, cur, lhs, 0) {
+        return true;
+    }
+    let (cur_base, cur_k) = witness_peel_affine(cx, cur);
+    let (lhs_base, lhs_k) = witness_peel_affine(cx, lhs);
+    same_ssa_value(cx, cur_base, lhs_base, 0) && cur_k <= lhs_k
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared relational guard verification helper for BoundsFact::Chain steps"
+)]
+fn guard_proves_rel(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    role: &'static str,
+    guard: GuardSite,
+    block: RBlockId,
+    lhs: ValueId,
+    rhs: ValueId,
+    strict: bool,
+) -> Result<(), WitnessFailure> {
+    let pairs = guard_directed_pairs(cx, role, guard, block, strict)?;
+    let matched = pairs.iter().any(|&(fx, fy)| {
+        affine_le_match(cx, lhs, fx)
+            && (same_ssa_value(cx, fy, rhs, 0) || same_length_value(cx, arena_facts, fy, rhs))
+    });
+    matched.then_some(()).ok_or(WitnessFailure::GuardInvalid {
+        role,
+        guard,
+        detail: "chain guard operands do not match claimed relation",
+    })
+}
+
+fn check_min_param_step(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    block: RBlockId,
+    lhs: ValueId,
+    rhs: ValueId,
+    other_guard: GuardSite,
+) -> Result<(), WitnessFailure> {
+    let req = |ok: bool, msg| ok.then_some(()).ok_or(WitnessFailure::BoundsInvalid(msg));
+    let p_lhs = cx.peel(lhs);
+    let Some((blk, pos)) = cx.def_use().param_site(p_lhs).filter(|(b, _)| b.0 != 0) else {
+        return Err(WitnessFailure::BoundsInvalid(
+            "MinParam lhs is not a non-entry block parameter",
+        ));
+    };
+    req(
+        cx.cfg().doms.dominates(blk, block),
+        "MinParam block does not dominate bounds site",
+    )?;
+    let mut incoming: Vec<(RBlockId, ValueId)> = Vec::new();
+    for &pred in &cx.cfg().preds[blk] {
+        for (target, args) in cx.func.blocks[pred].term.edges() {
+            if target == blk {
+                let Some(&arg) = args.get(pos) else {
+                    return Err(WitnessFailure::BoundsInvalid("MinParam missing edge arg"));
+                };
+                incoming.push((pred, arg));
+            }
+        }
+    }
+    req(
+        incoming.len() == 2,
+        "MinParam merge block must have exactly 2 incoming edges",
+    )?;
+    let (other_pred, other_arg) = if same_ssa_value(cx, incoming[0].1, rhs, 0) {
+        incoming[1]
+    } else if same_ssa_value(cx, incoming[1].1, rhs, 0) {
+        incoming[0]
+    } else {
+        return Err(WitnessFailure::BoundsInvalid(
+            "MinParam rhs does not match either incoming argument",
+        ));
+    };
+    guard_proves_rel(
+        cx,
+        arena_facts,
+        "min param",
+        other_guard,
+        other_pred,
+        other_arg,
+        rhs,
+        false,
+    )
+}
+
+fn check_bounds_chain(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    block: RBlockId,
+    index: ValueId,
+    length: ValueId,
+    steps: &[ChainStep],
+) -> Result<(), WitnessFailure> {
+    let req = |ok: bool, msg| ok.then_some(()).ok_or(WitnessFailure::BoundsInvalid(msg));
+    req(
+        !steps.is_empty() && steps.len() <= 6,
+        "relational chain must have 1..=6 steps",
+    )?;
+    let mut cur = index;
+    let mut any_strict = false;
+    for &step in steps {
+        match step {
+            ChainStep::Guard {
+                guard,
+                lhs,
+                rhs,
+                strict,
+            } => {
+                if (lhs.0 as usize) >= cx.func.values.len()
+                    || (rhs.0 as usize) >= cx.func.values.len()
+                {
+                    return Err(WitnessFailure::OperandsOutOfRange);
+                }
+                req(
+                    affine_le_match(cx, cur, lhs),
+                    "chain Guard step lhs does not connect to previous value",
+                )?;
+                guard_proves_rel(
+                    cx,
+                    arena_facts,
+                    "chain guard",
+                    guard,
+                    block,
+                    lhs,
+                    rhs,
+                    strict,
+                )?;
+                cur = rhs;
+                any_strict |= strict;
+            }
+            ChainStep::BitAndMask { lhs, mask } => {
+                if (lhs.0 as usize) >= cx.func.values.len()
+                    || (mask.0 as usize) >= cx.func.values.len()
+                {
+                    return Err(WitnessFailure::OperandsOutOfRange);
+                }
+                req(
+                    same_ssa_value(cx, cur, lhs, 0),
+                    "chain BitAndMask lhs does not connect to previous value",
+                )?;
+                let is_and = matches!(
+                    cx.def_kind(cx.peel(lhs)),
+                    Some(OpKind::Binary {
+                        op: BinaryOp::BitAnd,
+                        l,
+                        r,
+                        ty,
+                    }) if matches!(cx.table.int_info(*ty), Some((false, _)))
+                        && (same_ssa_value(cx, *l, mask, 0) || same_ssa_value(cx, *r, mask, 0))
+                );
+                req(is_and, "chain BitAndMask step is not an unsigned BitAnd")?;
+                cur = mask;
+            }
+            ChainStep::MinParam {
+                lhs,
+                rhs,
+                other_guard,
+            } => {
+                if (lhs.0 as usize) >= cx.func.values.len()
+                    || (rhs.0 as usize) >= cx.func.values.len()
+                {
+                    return Err(WitnessFailure::OperandsOutOfRange);
+                }
+                req(
+                    same_ssa_value(cx, cur, lhs, 0),
+                    "chain MinParam lhs does not connect to previous value",
+                )?;
+                check_min_param_step(cx, arena_facts, block, lhs, rhs, other_guard)?;
+                cur = rhs;
+            }
+            ChainStep::SubMonotone {
+                lhs,
+                minuend,
+                sub_guard,
+                bridge_min,
+            } => {
+                if (lhs.0 as usize) >= cx.func.values.len()
+                    || (minuend.0 as usize) >= cx.func.values.len()
+                {
+                    return Err(WitnessFailure::OperandsOutOfRange);
+                }
+                req(
+                    same_ssa_value(cx, cur, lhs, 0),
+                    "chain SubMonotone lhs does not connect to previous value",
+                )?;
+                let Some(OpKind::Binary {
+                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                    l,
+                    r,
+                    ty,
+                }) = cx.def_kind(cx.peel(lhs))
+                else {
+                    return Err(WitnessFailure::BoundsInvalid(
+                        "chain SubMonotone is not an unsigned subtraction",
+                    ));
+                };
+                req(
+                    matches!(cx.table.int_info(*ty), Some((false, _)))
+                        && same_ssa_value(cx, *l, minuend, 0),
+                    "chain SubMonotone minuend mismatch",
+                )?;
+                // `subtrahend <= base` where `base` is `minuend` or a non-wrapping addend of `minuend`.
+                let mut valid_bases = vec![minuend];
+                if let Some(OpKind::Binary {
+                    op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                    l: al,
+                    r: ar,
+                    ty: aty,
+                }) = cx.def_kind(cx.peel(minuend))
+                {
+                    if matches!(cx.table.int_info(*aty), Some((false, _))) {
+                        valid_bases.push(*al);
+                        valid_bases.push(*ar);
+                    }
+                }
+                let sub_ok = if let Some((mid, mid_guard)) = bridge_min {
+                    guard_proves_rel(
+                        cx,
+                        arena_facts,
+                        "sub monotone",
+                        sub_guard,
+                        block,
+                        *r,
+                        mid,
+                        false,
+                    )
+                    .is_ok()
+                        && valid_bases.iter().any(|&base| {
+                            check_min_param_step(cx, arena_facts, block, mid, base, mid_guard)
+                                .is_ok()
+                        })
+                } else {
+                    valid_bases.iter().any(|&base| {
+                        guard_proves_rel(
+                            cx,
+                            arena_facts,
+                            "sub monotone",
+                            sub_guard,
+                            block,
+                            *r,
+                            base,
+                            false,
+                        )
+                        .is_ok()
+                    })
+                };
+                req(
+                    sub_ok,
+                    "chain SubMonotone could not certify subtrahend <= minuend",
+                )?;
+                cur = minuend;
+            }
+            ChainStep::SumCancel {
+                lhs,
+                base,
+                x,
+                diff,
+                rhs,
+                x_guard,
+                x_strict,
+                base_guard,
+                bridge_min,
+            } => {
+                if [lhs, base, x, diff, rhs]
+                    .iter()
+                    .any(|v| (v.0 as usize) >= cx.func.values.len())
+                {
+                    return Err(WitnessFailure::OperandsOutOfRange);
+                }
+                req(
+                    same_ssa_value(cx, cur, lhs, 0),
+                    "chain SumCancel lhs does not connect to previous value",
+                )?;
+                let add_ok = matches!(
+                    cx.def_kind(cx.peel(lhs)),
+                    Some(OpKind::Binary {
+                        op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                        l,
+                        r,
+                        ty,
+                    }) if matches!(cx.table.int_info(*ty), Some((false, _)))
+                        && ((same_ssa_value(cx, *l, base, 0) && same_ssa_value(cx, *r, x, 0))
+                            || (same_ssa_value(cx, *r, base, 0) && same_ssa_value(cx, *l, x, 0)))
+                );
+                req(add_ok, "chain SumCancel lhs is not base + x")?;
+                let diff_ok = matches!(
+                    cx.def_kind(cx.peel(diff)),
+                    Some(OpKind::Binary {
+                        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                        l,
+                        r,
+                        ty,
+                    }) if matches!(cx.table.int_info(*ty), Some((false, _)))
+                        && same_ssa_value(cx, *l, rhs, 0)
+                        && same_ssa_value(cx, *r, base, 0)
+                );
+                req(diff_ok, "chain SumCancel diff is not rhs - base")?;
+                guard_proves_rel(
+                    cx,
+                    arena_facts,
+                    "sum cancel base",
+                    base_guard,
+                    block,
+                    base,
+                    rhs,
+                    false,
+                )?;
+                if let Some((mid, mid_guard)) = bridge_min {
+                    guard_proves_rel(
+                        cx,
+                        arena_facts,
+                        "sum cancel x",
+                        x_guard,
+                        block,
+                        x,
+                        mid,
+                        x_strict,
+                    )?;
+                    check_min_param_step(cx, arena_facts, block, mid, diff, mid_guard)?;
+                } else {
+                    guard_proves_rel(
+                        cx,
+                        arena_facts,
+                        "sum cancel x",
+                        x_guard,
+                        block,
+                        x,
+                        diff,
+                        x_strict,
+                    )?;
+                }
+                cur = rhs;
+                any_strict |= x_strict;
+            }
+        }
+    }
+    req(any_strict, "relational chain has no strict inequality step")?;
+    req(
+        same_length_value(cx, arena_facts, cur, length),
+        "relational chain endpoint does not match assert length",
+    )
+}
+
 fn check_bounds_arena(
     cx: &WitnessCheckCx<'_>,
     arena_facts: Option<&ProgramBoundsFacts>,
@@ -2696,6 +3175,346 @@ fn check_slice_cursor_loop(
         }),
         "direct block does not compute next = body_cursor + 1",
     )
+}
+
+/// Structural equivalence verification for [`Witness::LoopVersioned`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies guard purity, entry trampolines, value/block bijections, and full op/terminator isomorphism"
+)]
+fn check_loop_versioned(cx: &WitnessCheckCx<'_>, witness: &Witness) -> Result<(), WitnessFailure> {
+    let Witness::LoopVersioned {
+        guard_blocks,
+        fast_entry,
+        fast_header,
+        slow_entry,
+        slow_header,
+        block_pairs,
+    } = witness
+    else {
+        unreachable!("called only for LoopVersioned");
+    };
+    let req = |ok: bool, msg| ok.then_some(()).ok_or(WitnessFailure::LoopVersioned(msg));
+    let func = cx.func;
+    req(
+        !guard_blocks.is_empty() && guard_blocks.len() <= 16,
+        "guard_blocks must have 1..=16 blocks",
+    )?;
+    req(!block_pairs.is_empty(), "block_pairs must be non-empty")?;
+    req(
+        *fast_header != *slow_header
+            && *fast_header != *slow_entry
+            && *fast_header != *fast_entry
+            && *slow_header != *slow_entry
+            && *slow_header != *fast_entry
+            && *fast_entry != *slow_entry,
+        "fast_entry, fast_header, slow_entry, and slow_header must be distinct",
+    )?;
+    let has_blk = |b: RBlockId| (b.0 as usize) < func.blocks.len();
+    req(
+        has_blk(*fast_entry)
+            && has_blk(*fast_header)
+            && has_blk(*slow_entry)
+            && has_blk(*slow_header),
+        "header or entry block out of range",
+    )?;
+
+    let mut guard_set: BTreeSet<RBlockId> = BTreeSet::new();
+    for (i, &gb) in guard_blocks.iter().enumerate() {
+        req(has_blk(gb), "guard block out of range")?;
+        req(guard_set.insert(gb), "duplicate guard block")?;
+        let blk = &func.blocks[gb];
+        req(blk.params.is_empty(), "guard block must have no params")?;
+        for op in &blk.plain_ops {
+            let pure_guard_op = match &op.kind {
+                OpKind::Const(ConstTree::Scalar { .. }) | OpKind::Copy(_) | OpKind::Move(_) => true,
+                OpKind::Binary { op: bop, ty, .. } => {
+                    matches!(
+                        bop,
+                        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                    ) && matches!(cx.table.int_info(*ty), Some((false, _)))
+                }
+                _ => false,
+            };
+            req(pure_guard_op, "guard block contains non-pure operation")?;
+        }
+        let RTerm::Switch { cases, default, .. } = &blk.term else {
+            return Err(WitnessFailure::LoopVersioned(
+                "guard block terminator must be Switch",
+            ));
+        };
+        req(
+            cases.len() == 1
+                && cases[0].value == 0
+                && cases[0].target.block == *slow_entry
+                && cases[0].target.args.is_empty(),
+            "guard false edge must jump directly to slow_entry with no args",
+        )?;
+        if i + 1 < guard_blocks.len() {
+            req(
+                default.block == guard_blocks[i + 1] && default.args.is_empty(),
+                "intermediate guard default edge must jump to next guard block",
+            )?;
+        } else {
+            req(
+                default.block == *fast_entry && default.args.is_empty(),
+                "final guard default edge must jump to fast_entry with no args",
+            )?;
+        }
+    }
+
+    let fast_entry_blk = &func.blocks[*fast_entry];
+    req(
+        fast_entry_blk.params.is_empty() && fast_entry_blk.plain_ops.is_empty(),
+        "fast_entry must be a pure empty trampoline",
+    )?;
+    let RTerm::Goto(fast_goto) = &fast_entry_blk.term else {
+        return Err(WitnessFailure::LoopVersioned(
+            "fast_entry terminator must be Goto(fast_header)",
+        ));
+    };
+    req(
+        fast_goto.block == *fast_header,
+        "fast_entry must enter fast_header",
+    )?;
+
+    let slow_entry_blk = &func.blocks[*slow_entry];
+    req(
+        slow_entry_blk.params.is_empty() && slow_entry_blk.plain_ops.is_empty(),
+        "slow_entry must be a pure empty trampoline",
+    )?;
+    let RTerm::Goto(slow_goto) = &slow_entry_blk.term else {
+        return Err(WitnessFailure::LoopVersioned(
+            "slow_entry terminator must be Goto(slow_header)",
+        ));
+    };
+    req(
+        slow_goto.block == *slow_header && slow_goto.args == fast_goto.args,
+        "slow_entry must enter slow_header with identical init args",
+    )?;
+
+    let mut fast_to_slow_blk: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+    let mut slow_seen: BTreeSet<RBlockId> = BTreeSet::new();
+    for &(bf, bs) in block_pairs {
+        req(has_blk(bf) && has_blk(bs), "paired loop block out of range")?;
+        req(
+            bf != bs
+                && !guard_set.contains(&bf)
+                && !guard_set.contains(&bs)
+                && bf != *fast_entry
+                && bs != *fast_entry
+                && bf != *slow_entry
+                && bs != *slow_entry,
+            "paired blocks must be distinct from guards and entries",
+        )?;
+        req(
+            fast_to_slow_blk.insert(bf, bs).is_none(),
+            "duplicate fast block in block_pairs",
+        )?;
+        req(slow_seen.insert(bs), "duplicate slow block in block_pairs")?;
+    }
+    req(
+        fast_to_slow_blk.keys().all(|bf| !slow_seen.contains(bf)),
+        "fast and slow loop block sets must be disjoint",
+    )?;
+    req(
+        fast_to_slow_blk.get(fast_header) == Some(slow_header),
+        "block_pairs must pair fast_header with slow_header",
+    )?;
+
+    let mut fast_to_slow_val: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut slow_defined_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut record_val_pair = |vf: ValueId, vs: ValueId| -> Result<(), WitnessFailure> {
+        if vf == vs {
+            return Err(WitnessFailure::LoopVersioned(
+                "cloned fast value must be distinct from slow value",
+            ));
+        }
+        if func.values.get(vf) != func.values.get(vs) {
+            return Err(WitnessFailure::LoopVersioned(
+                "cloned value definition type/carrier mismatch",
+            ));
+        }
+        if fast_to_slow_val.insert(vf, vs).is_some() || !slow_defined_vals.insert(vs) {
+            return Err(WitnessFailure::LoopVersioned(
+                "non-bijective value pairing in cloned loop",
+            ));
+        }
+        Ok(())
+    };
+
+    for &(bf, bs) in block_pairs {
+        let blk_f = &func.blocks[bf];
+        let blk_s = &func.blocks[bs];
+        req(
+            blk_f.params.len() == blk_s.params.len(),
+            "paired blocks differ in param count",
+        )?;
+        for (&pf, &ps) in blk_f.params.iter().zip(blk_s.params.iter()) {
+            record_val_pair(pf, ps)?;
+        }
+        req(
+            blk_f.plain_ops.len() == blk_s.plain_ops.len(),
+            "paired blocks differ in plain_ops count",
+        )?;
+        for (opf, ops) in blk_f.plain_ops.iter().zip(blk_s.plain_ops.iter()) {
+            match (opf.result, ops.result) {
+                (Some(vf), Some(vs)) => record_val_pair(vf, vs)?,
+                (None, None) => {}
+                _ => {
+                    return Err(WitnessFailure::LoopVersioned(
+                        "paired ops differ in result presence",
+                    ));
+                }
+            }
+        }
+        match (blk_f.term.invoke_op(), blk_s.term.invoke_op()) {
+            (Some(opf), Some(ops)) => match (opf.result(), ops.result()) {
+                (Some(vf), Some(vs)) => record_val_pair(vf, vs)?,
+                (None, None) => {}
+                _ => {
+                    return Err(WitnessFailure::LoopVersioned(
+                        "paired invoke ops differ in result presence",
+                    ));
+                }
+            },
+            (None, None) => {}
+            _ => {
+                return Err(WitnessFailure::LoopVersioned(
+                    "paired blocks differ in Invoke terminator",
+                ));
+            }
+        }
+    }
+
+    let map_val = |v: ValueId| -> Result<ValueId, WitnessFailure> {
+        if let Some(&mapped) = fast_to_slow_val.get(&v) {
+            Ok(mapped)
+        } else if slow_defined_vals.contains(&v) {
+            Err(WitnessFailure::LoopVersioned(
+                "fast loop references value defined inside slow loop",
+            ))
+        } else {
+            Ok(v)
+        }
+    };
+    let check_op_iso =
+        |opf: &crate::jir::repr::Op, ops: &crate::jir::repr::Op| -> Result<(), WitnessFailure> {
+            req(
+                opf.origin == ops.origin,
+                "paired ops differ in diagnostic origin",
+            )?;
+            let mut remapped = opf.kind.clone();
+            let mut err: Option<WitnessFailure> = None;
+            remapped.visit_values_mut(|v| {
+                if err.is_none() {
+                    match map_val(*v) {
+                        Ok(m) => *v = m,
+                        Err(e) => err = Some(e),
+                    }
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            req(remapped == ops.kind, "paired ops are not isomorphic")
+        };
+    let check_target_iso = |tf: &crate::jir::repr::BlockTarget,
+                            ts: &crate::jir::repr::BlockTarget|
+     -> Result<(), WitnessFailure> {
+        let mapped_blk = fast_to_slow_blk.get(&tf.block).copied().unwrap_or(tf.block);
+        req(
+            mapped_blk == ts.block && tf.args.len() == ts.args.len(),
+            "paired terminator targets do not match",
+        )?;
+        if !fast_to_slow_blk.contains_key(&tf.block) {
+            req(
+                !slow_seen.contains(&tf.block),
+                "fast loop edge jumps directly into slow loop",
+            )?;
+        }
+        for (&af, &as_) in tf.args.iter().zip(ts.args.iter()) {
+            req(
+                map_val(af)? == as_,
+                "paired terminator edge args do not match",
+            )?;
+        }
+        Ok(())
+    };
+
+    for &(bf, bs) in block_pairs {
+        let blk_f = &func.blocks[bf];
+        let blk_s = &func.blocks[bs];
+        for (opf, ops) in blk_f.plain_ops.iter().zip(blk_s.plain_ops.iter()) {
+            check_op_iso(opf, ops)?;
+        }
+        match (&blk_f.term, &blk_s.term) {
+            (RTerm::Goto(tf), RTerm::Goto(ts)) => check_target_iso(tf, ts)?,
+            (
+                RTerm::Switch {
+                    scrut: sf,
+                    scrut_ty: stf,
+                    cases: cf,
+                    default: df,
+                },
+                RTerm::Switch {
+                    scrut: ss,
+                    scrut_ty: sts,
+                    cases: cs,
+                    default: ds,
+                },
+            ) => {
+                req(
+                    map_val(*sf)? == *ss && stf == sts && cf.len() == cs.len(),
+                    "paired Switch terminators do not match",
+                )?;
+                for (case_f, case_s) in cf.iter().zip(cs.iter()) {
+                    req(
+                        case_f.value == case_s.value,
+                        "paired Switch case values do not match",
+                    )?;
+                    check_target_iso(&case_f.target, &case_s.target)?;
+                }
+                check_target_iso(df, ds)?;
+            }
+            (
+                RTerm::Invoke {
+                    op: opf,
+                    normal: nf,
+                    unwind: uf,
+                },
+                RTerm::Invoke {
+                    op: ops,
+                    normal: ns,
+                    unwind: us,
+                },
+            ) => {
+                check_op_iso(opf.as_ref(), ops.as_ref())?;
+                check_target_iso(nf, ns)?;
+                check_target_iso(uf, us)?;
+            }
+            (RTerm::Return(vf), RTerm::Return(vs)) | (RTerm::Throw(vf), RTerm::Throw(vs)) => {
+                match (vf, vs) {
+                    (Some(a), Some(b)) => {
+                        req(map_val(*a)? == *b, "paired Return/Throw values differ")?
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(WitnessFailure::LoopVersioned(
+                            "paired Return/Throw operand presence differs",
+                        ));
+                    }
+                }
+            }
+            (RTerm::Unreachable, RTerm::Unreachable) => {}
+            _ => {
+                return Err(WitnessFailure::LoopVersioned(
+                    "paired block terminators differ in kind",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_invoke_prune_fault_injected() -> bool {

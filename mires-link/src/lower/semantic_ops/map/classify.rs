@@ -3,13 +3,17 @@
 use crate::jir::interns::Interns;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalAbi, PinnedBoundary,
-    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntWidth, NominalAbi,
+    PinnedBoundary, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use crate::jsast::{self, Expr};
+use crate::lower::js::ast_util::TypedArrayKind;
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
 
-use super::{MapOp, NativeCollectionKind};
+use super::{
+    EntryKeyEncoding, MapEntryMeta, MapLowerConfig, MapOp, MapRewriteOpts, NativeCollectionKind,
+    Tier1KeyKind, Tier1Layout, Tier1ValKind,
+};
 
 /// Classifies `ty` (after transparent peeling) as one of the native JS `Map`/`Set` families.
 pub(crate) fn collection_kind_of(
@@ -83,6 +87,19 @@ pub(crate) fn is_default_random_state(
         return false;
     }
     interns.str(*name) == Some("RandomState")
+}
+
+/// True when `hasher_ty` is the standard side-effect-free `RandomState`.
+///
+/// Arbitrary user-defined `BuildHasher`s (even zero-sized ones) may observe hash calls via side
+/// effects or panics, so native lowering fails closed to baseline for custom hashers.
+pub(crate) fn is_supported_hasher_ty(
+    table: &TypeTable,
+    interns: &Interns,
+    map_crate_id: u64,
+    hasher_ty: TypeId,
+) -> bool {
+    is_default_random_state(table, interns, map_crate_id, hasher_ty)
 }
 
 /// True when a direct value of Rust type `raw_ty` is provably never represented as JS `undefined`
@@ -324,10 +341,36 @@ pub(super) fn walk_string_leaves(
     Some(())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+/// Bit-packing metadata for a 2-tuple of scalar integer/`char`/`bool` primitives whose total
+/// bit width is at most 52 bits (bijective into an exact IEEE-754 non-negative integer).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PackedTupleSpec {
+    pub(crate) a_bits: u8,
+    pub(crate) b_bits: u8,
+    pub(crate) a_signed: bool,
+    pub(crate) b_signed: bool,
+    pub(crate) a_bool: bool,
+    pub(crate) b_bool: bool,
+}
+
+impl PackedTupleSpec {
+    #[inline]
+    pub(super) const fn total_bits(self) -> u8 {
+        self.a_bits + self.b_bits
+    }
+
+    #[inline]
+    pub(super) const fn fits_u32(self) -> bool {
+        self.total_bits() <= 32
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum KeyKind {
     /// Primitive key (`bool`, `char`, integer <= 64 bits).
     Primitive,
+    /// Packed 2-tuple of integers/`char`/`bool` with total width <= 52 bits (e.g. `(usize, u16)`).
+    PackedIntTuple(PackedTupleSpec),
     /// `&str` key (plain JS string in UTF-16 mode, `{ $b, $o, $l }` fat slice in `js-str=bytes`).
     StrRef,
     /// Canonical global `String` key (`{ s, cap }` when `native_string_enabled`, else baseline).
@@ -360,6 +403,8 @@ pub(super) enum IterReceiver {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum CloneValKind {
+    /// Zero-sized value (`()`, `SetValZST`): stored as sentinel `0`.
+    Zst,
     /// Primitive (`bool`, `char`, `Int`, `Uint`, `Float`) or `!fat_str` `&str`: direct JS value.
     DirectCopy,
     /// Universal native `{ s, cap }` `String` (`native_string_enabled && bstr && !fat_str`).
@@ -371,6 +416,8 @@ pub(super) enum KeyLowering {
     Direct,
     /// Argument is a `{ $b, $o }` slot reference to a primitive or `&str` (`$native1.$b[$native1.$o]`).
     SlotDeref,
+    /// Argument is a 2-tuple `(A, B)` or `&(A, B)` (indirect JS array `[a, b]`) packed into an exact integer.
+    PackedTuple(PackedTupleSpec),
     /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) decoded via `__rt.bytes_str`.
     FatStrRef,
     /// Argument is a `{ $b, $o }` slot holding a fat-slice `&str` (`&&str` under `fat_str`).
@@ -472,6 +519,24 @@ pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<K
     }
 }
 
+fn classify_packed_elem(table: &TypeTable, ty: TypeId) -> Option<(u8, bool, bool)> {
+    let desc = table.get(table.peeled(ty))?;
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
+        return None;
+    }
+    match desc.kind {
+        TypeKind::Bool => Some((1, false, true)),
+        TypeKind::Char => Some((21, false, false)),
+        TypeKind::Integer { signed, width } => match width {
+            IntWidth::W8 => Some((8, signed, false)),
+            IntWidth::W16 => Some((16, signed, false)),
+            IntWidth::W32 => Some((32, signed, false)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn classify_key_for(
     table: &TypeTable,
     kind: NativeCollectionKind,
@@ -490,6 +555,22 @@ pub(super) fn classify_key_for(
         return None;
     }
     match &desc.kind {
+        TypeKind::Tuple(elems) if elems.len() == 2 => {
+            let (a_bits, a_signed, a_bool) = classify_packed_elem(table, elems[0])?;
+            let (b_bits, b_signed, b_bool) = classify_packed_elem(table, elems[1])?;
+            if a_bits + b_bits <= 52 {
+                Some(KeyKind::PackedIntTuple(PackedTupleSpec {
+                    a_bits,
+                    b_bits,
+                    a_signed,
+                    b_signed,
+                    a_bool,
+                    b_bool,
+                }))
+            } else {
+                None
+            }
+        }
         TypeKind::Reference {
             pointee,
             mutable: false,
@@ -515,6 +596,116 @@ pub(super) fn classify_key_for(
     }
 }
 
+/// Determines whether a committed collection is eligible for a Tier-1 flat TypedArray
+/// open-addressed hash table (beating V8's `Map`/`Set` on numeric and packed-tuple keys).
+pub(crate) fn classify_tier1_layout(
+    table: &TypeTable,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    host_iter_reachable: bool,
+) -> Option<Tier1Layout> {
+    if kind == NativeCollectionKind::BTreeMap {
+        return None;
+    }
+    // `mires::HashMap::iter` explicitly guarantees JS `Map` insertion order; keep it on Tier-2
+    // whenever iteration is reachable, while non-iterated numeric `HostHashMap`s may use Tier-1.
+    if kind == NativeCollectionKind::HostHashMap && host_iter_reachable {
+        return None;
+    }
+    let desc = table.get(map_ty)?;
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    let k_desc = table.get(table.peeled(*args.first()?))?;
+    let k_kind = classify_key_for(table, kind, k_desc)?;
+    let (key, key_is_bool) = match k_kind {
+        KeyKind::Primitive => match k_desc.kind {
+            TypeKind::Bool => (Tier1KeyKind::U32, true),
+            TypeKind::Char => (Tier1KeyKind::U32, false),
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+            } => (Tier1KeyKind::U32, false),
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+            } => (Tier1KeyKind::I32, false),
+            _ => return None,
+        },
+        KeyKind::PackedIntTuple(spec) => {
+            if spec.fits_u32() {
+                (Tier1KeyKind::U32, false)
+            } else {
+                (Tier1KeyKind::F64, false)
+            }
+        }
+        _ => return None,
+    };
+    let val = if kind == NativeCollectionKind::StdHashSet {
+        Tier1ValKind::None
+    } else {
+        let raw_v_ty = *args.get(1)?;
+        let v_desc = table.get(table.peeled(raw_v_ty))?;
+        if v_desc.layout.is_zst() {
+            Tier1ValKind::None
+        } else if let Some(ta) = TypedArrayKind::from_native_vec_elem(table, interns, raw_v_ty) {
+            Tier1ValKind::Typed(ta)
+        } else {
+            Tier1ValKind::JsArray
+        }
+    };
+    Some(Tier1Layout {
+        key,
+        val,
+        key_is_bool,
+    })
+}
+
+/// Builds Phase C non-escaping `entry()` scalarization metadata for a committed `StdHashMap::entry`
+/// item, returning `None` if the key/value layout falls outside the zero-alloc scalarization set.
+pub(crate) fn classify_entry_meta(
+    cx: &LowerCx<'_>,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    opts: MapRewriteOpts,
+    cfg: MapLowerConfig,
+) -> Option<MapEntryMeta> {
+    if kind != NativeCollectionKind::StdHashMap {
+        return None;
+    }
+    let validated = validate_collection_desc(cx, kind, map_ty).ok()?;
+    let (_, v_desc) = validated.val?;
+    let (occ_variant, _, _, vac_variant, _, _) =
+        super::key_layout::entry_enum_layout(cx, cx.sig.result).ok()?;
+    let key_encoding = match validated.k_kind {
+        KeyKind::Primitive => EntryKeyEncoding::Direct {
+            is_bool: validated.k_desc.kind == TypeKind::Bool,
+        },
+        KeyKind::PackedIntTuple(spec) => EntryKeyEncoding::PackedTuple(spec),
+        KeyKind::StrRef if !cx.fat_str => EntryKeyEncoding::Direct { is_bool: false },
+        KeyKind::OwnedString if cx.native_string_enabled => EntryKeyEncoding::NativeString,
+        KeyKind::OwnedU16Vec if cx.native_vec_enabled => EntryKeyEncoding::NativeVecU16,
+        KeyKind::OwnedU8Vec if cx.native_vec_enabled => EntryKeyEncoding::NativeVecU8,
+        KeyKind::U16SliceRef => EntryKeyEncoding::U16SliceRef,
+        KeyKind::U8SliceRef => EntryKeyEncoding::U8SliceRef,
+        _ => return None,
+    };
+    Some(MapEntryMeta {
+        map_ty,
+        occ_variant,
+        vac_variant,
+        key_is_indirect: validated.k_desc.js.is_indirect
+            || (validated.k_kind == KeyKind::StrRef && !cx.fat_str),
+        val_is_indirect: v_desc.js.is_indirect,
+        val_is_zst: v_desc.layout.is_zst(),
+        val_align: v_desc.layout.align().unwrap_or(1).max(1),
+        preserve_key: cfg.preserve_key,
+        key_encoding,
+        tier1: opts.tier1,
+    })
+}
+
 pub(super) struct ValidatedCollection<'a> {
     pub(super) k_desc: &'a TypeDescriptor,
     pub(super) k_kind: KeyKind,
@@ -530,7 +721,9 @@ pub(super) fn validate_collection_desc<'a>(
     map_ty: TypeId,
 ) -> Result<ValidatedCollection<'a>, SemanticDecline> {
     let map_desc = type_get(cx.table, map_ty)?;
-    if map_desc.abi() != NominalAbi::Rust
+    let abi_ok = map_desc.abi() == NominalAbi::Rust
+        || (kind == NativeCollectionKind::HostHashMap && map_desc.abi() == NominalAbi::Transparent);
+    if !abi_ok
         || map_desc.boundary() != PinnedBoundary::None
         || !map_desc.layout.is_sized()
         || map_desc.layout.is_zst()
@@ -551,7 +744,7 @@ pub(super) fn validate_collection_desc<'a>(
         NativeCollectionKind::StdHashMap => {
             if map_desc.boundary_kind() != BoundaryKind::StdHashMap
                 || args.len() != 3
-                || !is_default_random_state(cx.table, cx.interns, def.crate_id, args[2])
+                || !is_supported_hasher_ty(cx.table, cx.interns, def.crate_id, args[2])
             {
                 return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
             }
@@ -559,7 +752,7 @@ pub(super) fn validate_collection_desc<'a>(
         NativeCollectionKind::StdHashSet => {
             if map_desc.boundary_kind() != BoundaryKind::StdHashSet
                 || args.len() != 2
-                || !is_default_random_state(cx.table, cx.interns, def.crate_id, args[1])
+                || !is_supported_hasher_ty(cx.table, cx.interns, def.crate_id, args[1])
             {
                 return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
             }
@@ -589,7 +782,7 @@ pub(super) fn validate_collection_desc<'a>(
         return Err(SemanticDecline::UnknownElementLayout);
     };
     let v_desc = type_get(cx.table, cx.table.peeled(raw_v_ty))?;
-    if !v_desc.layout.is_sized() || v_desc.layout.is_zst() {
+    if !v_desc.layout.is_sized() {
         return Err(SemanticDecline::ZeroSizedElement);
     }
     if v_desc.layout.size().is_none() || v_desc.layout.align().is_none() {
@@ -625,9 +818,20 @@ pub(super) fn collection_ty_from_sig(
         | MapOp::Clear
         | MapOp::ContainsKey
         | MapOp::Get
+        | MapOp::GetKeyValue
         | MapOp::GetMut
         | MapOp::Insert
         | MapOp::Remove
+        | MapOp::RemoveEntry
+        | MapOp::Entry
+        | MapOp::Iter
+        | MapOp::IterMut
+        | MapOp::Keys
+        | MapOp::Values
+        | MapOp::ValuesMut
+        | MapOp::IntoIter
+        | MapOp::IntoKeys
+        | MapOp::IntoValues
         | MapOp::Reserve
         | MapOp::ShrinkToFit
         | MapOp::ShrinkTo => slot_type(cx.sig, SignatureSlot::Argument(0))?,
@@ -651,7 +855,7 @@ pub(super) fn validate_kv<'a>(
         return Err(SemanticDecline::WrongArgumentType(1));
     };
     let v_desc = type_get(cx.table, cx.table.peeled(raw_v_ty))?;
-    if !v_desc.layout.is_sized() || v_desc.layout.is_zst() {
+    if !v_desc.layout.is_sized() {
         return Err(SemanticDecline::ZeroSizedElement);
     }
     if v_desc.layout.size().is_none() || v_desc.layout.align().is_none() {

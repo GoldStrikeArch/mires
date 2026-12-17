@@ -359,6 +359,7 @@ fn associated_item_op<'tcx>(
         .or_else(|| btree_map_iter_op(&call, name))
         .or_else(|| rc_op(&call, name))
         .or_else(|| refcell_op(&call, name))
+        .or_else(|| mutex_rwlock_op(&call, name))
 }
 
 /// Whether `ty` is the compiler's `#[lang = "type_id"]` (`core::any::TypeId`) struct.
@@ -635,7 +636,31 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         if lang.drop_trait() == call.trait_id() && name == "drop" {
             return Some(StandardOperation::VecDrop);
         }
+        if name == "extend"
+            && call.signature.inputs().len() == 2
+            && call
+                .receiver_ty
+                .and_then(|ty| vec_elem_ty(tcx, ty))
+                .is_some_and(|elem| matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
+            && is_encode_utf16_ty(tcx, call.signature.inputs()[1])
+            && call
+                .trait_id()
+                .is_some_and(|tid| is_core_extend_trait(tcx, tid))
+        {
+            return Some(StandardOperation::VecExtendEncodeUtf16);
+        }
         return None;
+    }
+
+    if call.result_owner == Some(RepresentationCandidate::Vec)
+        && call.has_trait_diag("FromIterator")
+        && name == "from_iter"
+        && call.signature.inputs().len() == 1
+        && vec_elem_ty(tcx, call.result_ty)
+            .is_some_and(|elem| matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
+        && is_encode_utf16_ty(tcx, call.signature.inputs()[0])
+    {
+        return Some(StandardOperation::VecFromEncodeUtf16);
     }
 
     (call.result_owner == Some(RepresentationCandidate::Vec)
@@ -645,9 +670,32 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
     .then_some(StandardOperation::VecNew)
 }
 
-/// `String` inherent methods, trait impls, and `String::with_capacity`.
+fn is_encode_utf16_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, _) = ty.kind() else {
+        return false;
+    };
+    let did = def.did();
+    tcx.crate_name(did.krate).as_str() == "core"
+        && tcx.item_name(did).as_str() == "EncodeUtf16"
+        && tcx
+            .opt_parent(did)
+            .filter(|&m| tcx.opt_item_name(m).is_some_and(|s| s.as_str() == "iter"))
+            .and_then(|m| tcx.opt_parent(m))
+            .and_then(|gp| tcx.opt_item_name(gp))
+            .is_some_and(|s| s.as_str() == "str")
+}
+
+fn is_core_extend_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
+    tcx.crate_name(trait_id.krate).as_str() == "core"
+        && tcx.item_name(trait_id).as_str() == "Extend"
+        && top_level_mod_name(tcx, trait_id).is_some_and(|m| m.as_str() == "iter")
+}
+
+/// `String` inherent methods, trait impls, `String::with_capacity`, `String::from_utf16`,
+/// and `str::encode_utf16` / `EncodeUtf16` iterator ops.
 fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
-    let lang = call.tcx.lang_items();
+    let tcx = call.tcx;
+    let lang = tcx.lang_items();
     if call.receiver == Some(RepresentationCandidate::String) {
         if call.standard_impl() == Some(RepresentationCandidate::String) {
             return match name {
@@ -667,6 +715,47 @@ fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperati
             return Some(StandardOperation::StringDrop);
         }
         return None;
+    }
+
+    if call
+        .inherent_owner()
+        .is_some_and(|owner| matches!(owner.kind(), ty::Str))
+        && name == "encode_utf16"
+        && call.signature.inputs().len() == 1
+        && is_encode_utf16_ty(tcx, call.result_ty)
+    {
+        return Some(StandardOperation::StrEncodeUtf16);
+    }
+
+    if call
+        .receiver_ty
+        .is_some_and(|recv| is_encode_utf16_ty(tcx, recv))
+        && call.has_trait_diag("Iterator")
+    {
+        return match name {
+            "next" if call.signature.inputs().len() == 1 => {
+                Some(StandardOperation::EncodeUtf16Next)
+            }
+            "size_hint" if call.signature.inputs().len() == 1 => {
+                Some(StandardOperation::EncodeUtf16SizeHint)
+            }
+            "count" if call.signature.inputs().len() == 1 => {
+                Some(StandardOperation::EncodeUtf16Count)
+            }
+            _ => None,
+        };
+    }
+
+    if call.standard_impl() == Some(RepresentationCandidate::String)
+        && name == "from_utf16"
+        && call.signature.inputs().len() == 1
+        && matches!(
+            call.signature.inputs()[0].kind(),
+            ty::Ref(_, inner, Mutability::Not)
+                if matches!(inner.kind(), ty::Slice(elem) if matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
+        )
+    {
+        return Some(StandardOperation::StrFromUtf16);
     }
 
     (call.result_owner == Some(RepresentationCandidate::String)
@@ -955,6 +1044,272 @@ fn refcell_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperat
             return Some(StandardOperation::RefCellNew);
         }
     }
+    None
+}
+
+fn lock_result_ok_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ret_ty: Ty<'tcx>,
+    expected_err_name: &str,
+) -> Option<Ty<'tcx>> {
+    let ty::Adt(res_def, res_args) = ret_ty.kind() else {
+        return None;
+    };
+    if !matches!(
+        classify_known_type(tcx, res_def.did()),
+        Some(KnownType::Result)
+    ) {
+        return None;
+    }
+    let mut tys = res_args.types();
+    let ok_ty = tys.next()?;
+    let err_ty = tys.next()?;
+    let ty::Adt(err_def, _) = err_ty.kind() else {
+        return None;
+    };
+    let err_krate = tcx.crate_name(err_def.did().krate);
+    if !matches!(err_krate.as_str(), "mires_std" | "std")
+        || tcx.item_name(err_def.did()).as_str() != expected_err_name
+    {
+        return None;
+    }
+    Some(ok_ty)
+}
+
+fn mutex_rwlock_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    let tcx = call.tcx;
+    if !matches!(
+        tcx.crate_name(call.definition.krate).as_str(),
+        "mires_std" | "std"
+    ) {
+        return None;
+    }
+    let lang = tcx.lang_items();
+    let inputs = call.signature.inputs();
+    let output = call.signature.output();
+
+    if call.receiver == Some(RepresentationCandidate::Mutex) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if call.standard_impl() != Some(RepresentationCandidate::Mutex) {
+            return None;
+        }
+        return match name {
+            "lock"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "PoisonError").is_some_and(|ok| {
+                        standard_owner(tcx, ok) == Some(RepresentationCandidate::MutexGuard)
+                            && refcell_sized_payload(tcx, ok) == Some(payload)
+                    }) =>
+            {
+                Some(StandardOperation::MutexLock)
+            }
+            "try_lock"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "TryLockError").is_some_and(|ok| {
+                        standard_owner(tcx, ok) == Some(RepresentationCandidate::MutexGuard)
+                            && refcell_sized_payload(tcx, ok) == Some(payload)
+                    }) =>
+            {
+                Some(StandardOperation::MutexTryLock)
+            }
+            "into_inner"
+                if inputs.len() == 1
+                    && inputs[0] == recv_ty
+                    && lock_result_ok_ty(tcx, output, "PoisonError") == Some(payload) =>
+            {
+                Some(StandardOperation::MutexIntoInner)
+            }
+            "get_mut"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "PoisonError").is_some_and(|ok| {
+                        matches!(ok.kind(), ty::Ref(_, out, Mutability::Mut) if out == payload)
+                    }) =>
+            {
+                Some(StandardOperation::MutexGetMut)
+            }
+            "is_poisoned"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && output.is_bool() =>
+            {
+                Some(StandardOperation::MutexIsPoisoned)
+            }
+            "clear_poison"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && output.is_unit() =>
+            {
+                Some(StandardOperation::MutexClearPoison)
+            }
+            _ => None,
+        };
+    }
+
+    if call.receiver == Some(RepresentationCandidate::MutexGuard) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if inputs.len() != 1 {
+            return None;
+        }
+        if lang.deref_trait() == call.trait_id()
+            && name == "deref"
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+            && matches!(output.kind(), ty::Ref(_, out, Mutability::Not) if out == payload)
+        {
+            return Some(StandardOperation::MutexGuardDeref);
+        }
+        if lang.deref_mut_trait() == call.trait_id()
+            && name == "deref_mut"
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty)
+            && matches!(output.kind(), ty::Ref(_, out, Mutability::Mut) if out == payload)
+        {
+            return Some(StandardOperation::MutexGuardDerefMut);
+        }
+        return None;
+    }
+
+    if call.receiver == Some(RepresentationCandidate::RwLock) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if call.standard_impl() != Some(RepresentationCandidate::RwLock) {
+            return None;
+        }
+        return match name {
+            "read"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "PoisonError").is_some_and(|ok| {
+                        standard_owner(tcx, ok) == Some(RepresentationCandidate::RwLockReadGuard)
+                            && refcell_sized_payload(tcx, ok) == Some(payload)
+                    }) =>
+            {
+                Some(StandardOperation::RwLockRead)
+            }
+            "try_read"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "TryLockError").is_some_and(|ok| {
+                        standard_owner(tcx, ok) == Some(RepresentationCandidate::RwLockReadGuard)
+                            && refcell_sized_payload(tcx, ok) == Some(payload)
+                    }) =>
+            {
+                Some(StandardOperation::RwLockTryRead)
+            }
+            "write"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "PoisonError").is_some_and(|ok| {
+                        standard_owner(tcx, ok) == Some(RepresentationCandidate::RwLockWriteGuard)
+                            && refcell_sized_payload(tcx, ok) == Some(payload)
+                    }) =>
+            {
+                Some(StandardOperation::RwLockWrite)
+            }
+            "try_write"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "TryLockError").is_some_and(|ok| {
+                        standard_owner(tcx, ok) == Some(RepresentationCandidate::RwLockWriteGuard)
+                            && refcell_sized_payload(tcx, ok) == Some(payload)
+                    }) =>
+            {
+                Some(StandardOperation::RwLockTryWrite)
+            }
+            "into_inner"
+                if inputs.len() == 1
+                    && inputs[0] == recv_ty
+                    && lock_result_ok_ty(tcx, output, "PoisonError") == Some(payload) =>
+            {
+                Some(StandardOperation::RwLockIntoInner)
+            }
+            "get_mut"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty)
+                    && lock_result_ok_ty(tcx, output, "PoisonError").is_some_and(|ok| {
+                        matches!(ok.kind(), ty::Ref(_, out, Mutability::Mut) if out == payload)
+                    }) =>
+            {
+                Some(StandardOperation::RwLockGetMut)
+            }
+            "is_poisoned"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && output.is_bool() =>
+            {
+                Some(StandardOperation::RwLockIsPoisoned)
+            }
+            "clear_poison"
+                if inputs.len() == 1
+                    && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+                    && output.is_unit() =>
+            {
+                Some(StandardOperation::RwLockClearPoison)
+            }
+            _ => None,
+        };
+    }
+
+    if call.receiver == Some(RepresentationCandidate::RwLockReadGuard) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if lang.deref_trait() == call.trait_id()
+            && name == "deref"
+            && inputs.len() == 1
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+            && matches!(output.kind(), ty::Ref(_, out, Mutability::Not) if out == payload)
+        {
+            return Some(StandardOperation::RwLockReadGuardDeref);
+        }
+        return None;
+    }
+
+    if call.receiver == Some(RepresentationCandidate::RwLockWriteGuard) {
+        let recv_ty = call.receiver_ty?;
+        let payload = refcell_sized_payload(tcx, recv_ty)?;
+        if inputs.len() != 1 {
+            return None;
+        }
+        if lang.deref_trait() == call.trait_id()
+            && name == "deref"
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+            && matches!(output.kind(), ty::Ref(_, out, Mutability::Not) if out == payload)
+        {
+            return Some(StandardOperation::RwLockWriteGuardDeref);
+        }
+        if lang.deref_mut_trait() == call.trait_id()
+            && name == "deref_mut"
+            && matches!(inputs[0].kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty)
+            && matches!(output.kind(), ty::Ref(_, out, Mutability::Mut) if out == payload)
+        {
+            return Some(StandardOperation::RwLockWriteGuardDerefMut);
+        }
+        return None;
+    }
+
+    if call.result_owner == Some(RepresentationCandidate::Mutex)
+        && call.standard_impl() == Some(RepresentationCandidate::Mutex)
+        && name == "new"
+    {
+        let payload = refcell_sized_payload(tcx, call.result_ty)?;
+        if matches!(inputs, [arg] if *arg == payload) {
+            return Some(StandardOperation::MutexNew);
+        }
+    }
+
+    if call.result_owner == Some(RepresentationCandidate::RwLock)
+        && call.standard_impl() == Some(RepresentationCandidate::RwLock)
+        && name == "new"
+    {
+        let payload = refcell_sized_payload(tcx, call.result_ty)?;
+        if matches!(inputs, [arg] if *arg == payload) {
+            return Some(StandardOperation::RwLockNew);
+        }
+    }
+
     None
 }
 
@@ -1466,6 +1821,11 @@ pub(crate) enum KnownType {
     RefCell,
     RefCellRef,
     RefCellRefMut,
+    Mutex,
+    MutexGuard,
+    RwLock,
+    RwLockReadGuard,
+    RwLockWriteGuard,
     MiresJs(BoundaryKind),
 }
 
@@ -1508,6 +1868,15 @@ fn classify_known_path_parts(
         ("core", Some("cell"), "RefCell") => Some(KnownType::RefCell),
         ("core", Some("cell"), "Ref") => Some(KnownType::RefCellRef),
         ("core", Some("cell"), "RefMut") => Some(KnownType::RefCellRefMut),
+        ("mires_std" | "std", Some("mutex" | "sync"), "Mutex") => Some(KnownType::Mutex),
+        ("mires_std" | "std", Some("mutex" | "sync"), "MutexGuard") => Some(KnownType::MutexGuard),
+        ("mires_std" | "std", Some("rwlock" | "sync"), "RwLock") => Some(KnownType::RwLock),
+        ("mires_std" | "std", Some("rwlock" | "sync"), "RwLockReadGuard") => {
+            Some(KnownType::RwLockReadGuard)
+        }
+        ("mires_std" | "std", Some("rwlock" | "sync"), "RwLockWriteGuard") => {
+            Some(KnownType::RwLockWriteGuard)
+        }
         _ => None,
     }
 }
@@ -1637,6 +2006,11 @@ fn standard_owner(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<RepresentationCandidate
         Some(KnownType::RefCell) => Some(RepresentationCandidate::RefCell),
         Some(KnownType::RefCellRef) => Some(RepresentationCandidate::RefCellRef),
         Some(KnownType::RefCellRefMut) => Some(RepresentationCandidate::RefCellRefMut),
+        Some(KnownType::Mutex) => Some(RepresentationCandidate::Mutex),
+        Some(KnownType::MutexGuard) => Some(RepresentationCandidate::MutexGuard),
+        Some(KnownType::RwLock) => Some(RepresentationCandidate::RwLock),
+        Some(KnownType::RwLockReadGuard) => Some(RepresentationCandidate::RwLockReadGuard),
+        Some(KnownType::RwLockWriteGuard) => Some(RepresentationCandidate::RwLockWriteGuard),
         _ => None,
     }
 }
@@ -1663,7 +2037,12 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
             | KnownType::Arc
             | KnownType::RefCell
             | KnownType::RefCellRef
-            | KnownType::RefCellRefMut,
+            | KnownType::RefCellRefMut
+            | KnownType::Mutex
+            | KnownType::MutexGuard
+            | KnownType::RwLock
+            | KnownType::RwLockReadGuard
+            | KnownType::RwLockWriteGuard,
         )
         | None => {}
     }
@@ -1813,6 +2192,11 @@ fn classify_representation_candidate<'tcx>(
         Some(KnownType::RefCell) => return RepresentationCandidate::RefCell,
         Some(KnownType::RefCellRef) => return RepresentationCandidate::RefCellRef,
         Some(KnownType::RefCellRefMut) => return RepresentationCandidate::RefCellRefMut,
+        Some(KnownType::Mutex) => return RepresentationCandidate::Mutex,
+        Some(KnownType::MutexGuard) => return RepresentationCandidate::MutexGuard,
+        Some(KnownType::RwLock) => return RepresentationCandidate::RwLock,
+        Some(KnownType::RwLockReadGuard) => return RepresentationCandidate::RwLockReadGuard,
+        Some(KnownType::RwLockWriteGuard) => return RepresentationCandidate::RwLockWriteGuard,
         _ => {}
     }
     if definition.is_enum() && is_structural_eq_enum(tcx, ty, definition) {
@@ -2010,7 +2394,12 @@ fn allocator_identity(
         | RepresentationCandidate::StructuralEqEnum
         | RepresentationCandidate::RefCell
         | RepresentationCandidate::RefCellRef
-        | RepresentationCandidate::RefCellRefMut => AllocatorIdentity::NotApplicable,
+        | RepresentationCandidate::RefCellRefMut
+        | RepresentationCandidate::Mutex
+        | RepresentationCandidate::MutexGuard
+        | RepresentationCandidate::RwLock
+        | RepresentationCandidate::RwLockReadGuard
+        | RepresentationCandidate::RwLockWriteGuard => AllocatorIdentity::NotApplicable,
         RepresentationCandidate::String => AllocatorIdentity::Global,
         RepresentationCandidate::Box
         | RepresentationCandidate::Vec

@@ -953,7 +953,36 @@ globalThis.__rt._byte_view_of = {
   },
 };
 let _has_byte_views = false;
-globalThis.__rt._cl_of = new WeakMap();
+globalThis.__rt._cl_of = (() => {
+  const _sym = Symbol("mires.cl");
+  let _fb = null;
+  return {
+    get: (k) => {
+      if (k === null || typeof k !== "object") return undefined;
+      const v = k[_sym];
+      if (v !== undefined) return v;
+      return _fb !== null ? _fb.get(k) : undefined;
+    },
+    set(k, v) {
+      if (k !== null && typeof k === "object") {
+        if (k[_sym] === v && (_fb === null || !_fb.has(k))) return this;
+        if (v === false && k[_sym] === undefined && _fb === null) {
+          const blk = globalThis.__rt._blk_get(k);
+          if (blk !== undefined && blk.cl === undefined) return this;
+        }
+        try {
+          k[_sym] = v;
+          if (_fb !== null) _fb.delete(k);
+          return this;
+        } catch (_) {
+          if (_fb === null) _fb = new WeakMap();
+          _fb.set(k, v);
+        }
+      }
+      return this;
+    },
+  };
+})();
 globalThis.__rt._prefix_of = new WeakMap();
 let _has_prefix_views = false;
 

@@ -335,6 +335,27 @@ pub(super) fn is_pre_repr_protected_map_callee(
                 | StandardOperation::RefCellRefDeref
                 | StandardOperation::RefCellRefMutDeref
                 | StandardOperation::RefCellRefMutDerefMut
+                | StandardOperation::MutexNew
+                | StandardOperation::MutexLock
+                | StandardOperation::MutexTryLock
+                | StandardOperation::MutexIntoInner
+                | StandardOperation::MutexGetMut
+                | StandardOperation::MutexIsPoisoned
+                | StandardOperation::MutexClearPoison
+                | StandardOperation::MutexGuardDeref
+                | StandardOperation::MutexGuardDerefMut
+                | StandardOperation::RwLockNew
+                | StandardOperation::RwLockRead
+                | StandardOperation::RwLockTryRead
+                | StandardOperation::RwLockWrite
+                | StandardOperation::RwLockTryWrite
+                | StandardOperation::RwLockIntoInner
+                | StandardOperation::RwLockGetMut
+                | StandardOperation::RwLockIsPoisoned
+                | StandardOperation::RwLockClearPoison
+                | StandardOperation::RwLockReadGuardDeref
+                | StandardOperation::RwLockWriteGuardDeref
+                | StandardOperation::RwLockWriteGuardDerefMut
         )
     ) {
         return true;
@@ -356,6 +377,11 @@ pub(super) fn is_pre_repr_protected_map_callee(
                         | RepresentationCandidate::RefCell
                         | RepresentationCandidate::RefCellRef
                         | RepresentationCandidate::RefCellRefMut
+                        | RepresentationCandidate::Mutex
+                        | RepresentationCandidate::MutexGuard
+                        | RepresentationCandidate::RwLock
+                        | RepresentationCandidate::RwLockReadGuard
+                        | RepresentationCandidate::RwLockWriteGuard
                 )
             });
         if drops_rc_cell {

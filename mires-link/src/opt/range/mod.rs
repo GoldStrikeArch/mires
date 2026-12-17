@@ -116,7 +116,8 @@ pub(super) fn peeled_desc(table: &TypeTable, ty: TypeId) -> Option<&TypeDescript
 use super::cfg::Cfg;
 use super::dynamic_witness::{self, BceShadowSite};
 use super::witness::{
-    ArenaIndexSource, BoundsFact, CmpOp, IntBytes, LocalVecRoot, SentinelGuard, SubOffset, Witness,
+    ArenaIndexSource, BoundsFact, ChainStep, CmpOp, IntBytes, LocalVecRoot, SentinelGuard,
+    SubOffset, Witness,
 };
 use gvn::LenOrigin;
 use iv::{width_max, Iv};
@@ -236,6 +237,7 @@ pub fn nonneg_i31_u32_values(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
 ) -> BTreeSet<ValueId> {
     let is_u32_num = |ty: TypeId| {
         table
@@ -297,7 +299,7 @@ pub fn nonneg_i31_u32_values(
     if !has_candidate {
         return BTreeSet::new();
     }
-    let analysis = Analysis::intervals_for_smi(func, table, interns);
+    let analysis = Analysis::intervals_for_smi(func, table, interns, arena_facts);
     let i31_max = u128::from(i32::MAX as u32);
     let mut out = BTreeSet::new();
     for (v, def) in func.values.iter_enumerated() {
@@ -844,6 +846,94 @@ impl ProtectedBoundsInfo {
                         protect_val(guard.cond);
                     }
                 }
+                BoundsFact::Chain(steps) => {
+                    for step in steps {
+                        match *step {
+                            ChainStep::Guard {
+                                guard, lhs, rhs, ..
+                            } => {
+                                info.guard_blocks.insert(guard.block);
+                                info.blocks.insert(guard.block);
+                                info.dominance_pairs.push((guard.block, *block));
+                                protect_val(guard.cond);
+                                protect_val(lhs);
+                                protect_val(rhs);
+                            }
+                            ChainStep::BitAndMask { lhs, mask } => {
+                                protect_val(lhs);
+                                protect_val(mask);
+                            }
+                            ChainStep::MinParam {
+                                lhs,
+                                rhs,
+                                other_guard,
+                            } => {
+                                info.guard_blocks.insert(other_guard.block);
+                                info.blocks.insert(other_guard.block);
+                                let min_blk = analysis.def_blocks[lhs];
+                                info.blocks.insert(min_blk);
+                                info.dominance_pairs.push((min_blk, *block));
+                                protect_val(other_guard.cond);
+                                protect_val(lhs);
+                                protect_val(rhs);
+                            }
+                            ChainStep::SubMonotone {
+                                lhs,
+                                minuend,
+                                sub_guard,
+                                bridge_min,
+                            } => {
+                                info.guard_blocks.insert(sub_guard.block);
+                                info.blocks.insert(sub_guard.block);
+                                info.dominance_pairs.push((sub_guard.block, *block));
+                                protect_val(sub_guard.cond);
+                                protect_val(lhs);
+                                protect_val(minuend);
+                                if let Some((mid, mid_guard)) = bridge_min {
+                                    info.guard_blocks.insert(mid_guard.block);
+                                    info.blocks.insert(mid_guard.block);
+                                    let min_blk = analysis.def_blocks[mid];
+                                    info.blocks.insert(min_blk);
+                                    info.dominance_pairs.push((min_blk, *block));
+                                    protect_val(mid_guard.cond);
+                                    protect_val(mid);
+                                }
+                            }
+                            ChainStep::SumCancel {
+                                lhs,
+                                base,
+                                x,
+                                diff,
+                                rhs,
+                                x_guard,
+                                base_guard,
+                                bridge_min,
+                                ..
+                            } => {
+                                for g in [x_guard, base_guard] {
+                                    info.guard_blocks.insert(g.block);
+                                    info.blocks.insert(g.block);
+                                    info.dominance_pairs.push((g.block, *block));
+                                    protect_val(g.cond);
+                                }
+                                protect_val(lhs);
+                                protect_val(base);
+                                protect_val(x);
+                                protect_val(diff);
+                                protect_val(rhs);
+                                if let Some((mid, mid_guard)) = bridge_min {
+                                    info.guard_blocks.insert(mid_guard.block);
+                                    info.blocks.insert(mid_guard.block);
+                                    let min_blk = analysis.def_blocks[mid];
+                                    info.blocks.insert(min_blk);
+                                    info.dominance_pairs.push((min_blk, *block));
+                                    protect_val(mid_guard.cond);
+                                    protect_val(mid);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         info
@@ -1013,6 +1103,19 @@ struct Fact {
     rel: Rel,
     y: Bound,
     site: Site,
+    /// True for derived interval/relational facts (reverse-subtraction `a - k < C` bounds and
+    /// `min(a, b)` merge-param bounds) that refine intervals and chains but must not be emitted
+    /// directly as single-guard `BoundsFact::Dominating` witnesses.
+    synthetic_interval_only: bool,
+}
+
+/// Certified `min(a, b)` merge block parameter fact `param <= rhs` backed by `other_guard`.
+#[derive(Clone, Copy, Debug)]
+struct MinParamFact {
+    param: ValueId,
+    block: RBlockId,
+    rhs: ValueId,
+    other_guard: Site,
 }
 
 /// The two flood-fill directions of [`Analysis::flood`].
@@ -1142,6 +1245,8 @@ struct Analysis {
     arena_val_origin: BTreeMap<ValueId, ArenaValOrigin>,
     /// Elements loaded from a `ReturnVecElemBound`-certified `Vec`: `load_canon -> (len_canon, callee)`.
     ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
+    /// Certified `min(a, b)` merge block parameter bounds (`param <= rhs`).
+    min_param_facts: Vec<MinParamFact>,
     /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
     mode: RangeMode,
 }
@@ -1277,7 +1382,7 @@ mod guard_tests {
         b.terminate(entry, RTerm::Return(Some(five)));
         let func = b.finish();
 
-        let smi = nonneg_i31_u32_values(&func, &table, &interns);
+        let smi = nonneg_i31_u32_values(&func, &table, &interns, None);
         assert!(
             smi.is_empty(),
             "has_candidate must ignore non-u32 ops and fast-return empty"

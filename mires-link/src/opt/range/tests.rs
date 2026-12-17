@@ -3431,7 +3431,7 @@ fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
 
     // 2. Positive (SmiEstimate without Vec): `nonneg_i31_u32_values` proves `8 * h` (h < 16)
     //    fits in `[0, i32::MAX]` while skipping VecLenTracker.
-    let smi_vals = nonneg_i31_u32_values(&func, &tbl, &interns);
+    let smi_vals = nonneg_i31_u32_values(&func, &tbl, &interns, None);
     assert!(
         smi_vals.contains(&idx_hi) && smi_vals.contains(&idx_wrap),
         "SmiEstimate must prove 8 * h + 7 <= i32::MAX"
@@ -4688,14 +4688,14 @@ fn smi_intervals_bounds_unit_stepped_zero_eq_loop_and_rejects_step_two() {
     };
 
     let (f1, i1, next1) = build(1);
-    let smi1 = nonneg_i31_u32_values(&f1, &tbl, &interns);
+    let smi1 = nonneg_i31_u32_values(&f1, &tbl, &interns, None);
     assert!(
         smi1.contains(&i1) && smi1.contains(&next1),
         "0..len unit-stepped Eq/Ne loop must prove i and i+1 <= i32::MAX: {smi1:?}"
     );
 
     let (f2, _i2, next2) = build(2);
-    let smi2 = nonneg_i31_u32_values(&f2, &tbl, &interns);
+    let smi2 = nonneg_i31_u32_values(&f2, &tbl, &interns, None);
     assert!(
         !smi2.contains(&next2),
         "step-2 Eq/Ne loop can skip past len and wrap, so i+2 must NOT be proven <= i32::MAX"

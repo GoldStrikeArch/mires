@@ -1971,6 +1971,31 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
             | ShimHelper::BstrOf
             | ShimHelper::BstrIn
             | ShimHelper::BstrOut
+            | ShimHelper::HstrIn
+            | ShimHelper::HstrTrim
+            | ShimHelper::HstrTrimStart
+            | ShimHelper::HstrTrimEnd
+            | ShimHelper::HstrCmp
+            | ShimHelper::HstrFromUtf16
+            | ShimHelper::BstrFromUtf16
+            | ShimHelper::HstrToU16Vec
+            | ShimHelper::BstrToU16Vec
+            | ShimHelper::HstrExtendU16Vec
+            | ShimHelper::BstrExtendU16Vec
+            | ShimHelper::U16Key
+            | ShimHelper::T1New
+            | ShimHelper::T1FindU32
+            | ShimHelper::T1FindI32
+            | ShimHelper::T1FindF64
+            | ShimHelper::T1PutU32
+            | ShimHelper::T1PutI32
+            | ShimHelper::T1PutF64
+            | ShimHelper::T1DelU32
+            | ShimHelper::T1DelI32
+            | ShimHelper::T1DelF64
+            | ShimHelper::T1Clear
+            | ShimHelper::T1Reserve
+            | ShimHelper::T1NextSlot
             | ShimHelper::FstrOut
             | ShimHelper::BstrBoundary
             | ShimHelper::F2i

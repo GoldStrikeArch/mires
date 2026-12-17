@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use mires_object::jir::hash::Hasher128;
 
-use crate::opts::{OptimizerPass, OptimizerPassMask, Opts};
+use crate::opts::{OptimizerPass, OptimizerPassMask, Opts, Profile};
 
 /// Canonical JIR optimizer pass identifier unifying `MIRES_JIR_PASSES` selection, interprocedural
 /// Phase O toggles, and step verification diagnostics.
@@ -28,6 +28,7 @@ pub enum JirPass {
     Gvn = 9,
     InlineProbe = 10,
     Licm = 11,
+    BceHoist = 12,
 }
 
 impl JirPass {
@@ -57,7 +58,9 @@ impl JirPass {
             Self::Inline => Some("inline"),
             Self::Devirt => Some("devirt"),
             Self::HostArgs => Some("host-args"),
-            Self::SliceForward | Self::Gvn | Self::InlineProbe | Self::Licm => None,
+            Self::SliceForward | Self::Gvn | Self::InlineProbe | Self::Licm | Self::BceHoist => {
+                None
+            }
         }
     }
 
@@ -75,6 +78,7 @@ impl JirPass {
             Self::Gvn => "gvn",
             Self::InlineProbe => "inline-probe",
             Self::Licm => "licm",
+            Self::BceHoist => "bce-hoist",
         }
     }
 }
@@ -273,6 +277,7 @@ impl PassGroupMask {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PassConfig {
     optimized: bool,
+    release_speed: bool,
     optimizer_passes: OptimizerPassMask,
     flat_abi_opt: bool,
     jir_passes: JirPassMask,
@@ -302,6 +307,7 @@ impl PassConfig {
     ) -> Self {
         Self {
             optimized: opts.is_optimized(),
+            release_speed: matches!(opts.profile, Some(Profile::ReleaseSpeed)),
             optimizer_passes: opts.optimizer.pass_mask(),
             flat_abi_opt: opts.flat_abi,
             jir_passes,
@@ -376,6 +382,13 @@ impl PassConfig {
     #[must_use]
     pub const fn ssa_range(self) -> bool {
         self.applies_opt(OptimizerPass::AstDce) && self.jir_pass(JirPass::Range)
+    }
+
+    /// Whether speed-profile loop versioning / BCE-hoist is enabled before SSA range analysis.
+    #[inline]
+    #[must_use]
+    pub const fn ssa_bce_hoist(self) -> bool {
+        self.release_speed && self.ssa_range() && self.group_enabled(PassGroup::LoopOpt)
     }
 
     /// Whether SSA partial escape analysis / scalarization is enabled.

@@ -192,8 +192,9 @@ impl<'a> LoweringPhase<'a> {
 
 /// Effective runtime wire representation of shared `&str` values for one lowered item.
 ///
-/// Mutually exclusive between default Latin-1 byte strings (`Bytes`) and selective provenance-promoted
-/// `{ $b, $o, $l }` fat UTF-8 slices (`FatSlice`).
+/// Mutually exclusive between default Latin-1 byte strings (`Bytes`), selective provenance-promoted
+/// `{ $b, $o, $l }` fat UTF-8 slices (`FatSlice`), and native well-formed JS UTF-16 strings
+/// (`HostUtf16`, when no UTF-8 byte-offset / byte-view operation is observed in the region).
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum StrWireRepr {
     /// `&str` is a byte-string JavaScript `string` (one UTF-8 byte per code unit).
@@ -201,6 +202,8 @@ pub enum StrWireRepr {
     Bytes,
     /// `&str` is a `{ $b, $o, $l }` fat UTF-8 slice (`analysis::str_provenance`).
     FatSlice,
+    /// `&str` is a well-formed UTF-16 JavaScript host `string` (`analysis::host_str_region`).
+    HostUtf16,
 }
 
 impl StrWireRepr {
@@ -224,6 +227,18 @@ impl StrWireRepr {
     #[must_use]
     pub const fn is_fat(self) -> bool {
         matches!(self, Self::FatSlice)
+    }
+
+    /// Returns `true` when `&str` is lowered as a native well-formed JS UTF-16 host string.
+    #[must_use]
+    pub const fn is_host_utf16(self) -> bool {
+        matches!(self, Self::HostUtf16)
+    }
+
+    /// Returns `true` when `&str` is lowered as a primitive JS `string` (`Bytes` or `HostUtf16`).
+    #[must_use]
+    pub const fn is_js_string(self) -> bool {
+        matches!(self, Self::Bytes | Self::HostUtf16)
     }
 }
 
@@ -427,10 +442,12 @@ pub struct LowerPassPlans<'a> {
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
+    pub map_inline_ops: Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
     pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
     pub has_int_to_ptr: bool,
     pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
     pub vtable_pics: Option<&'a js::unsize::VtablePicIndex>,
+    pub bounds_facts: Option<&'a crate::analysis::arena::ProgramBoundsFacts>,
     /// Backing object carrying compressed S5 `OriginTable` bytes for on-demand cold lookups
     /// (zombies, `core::slice::align_to` casts, untracked `caller_location`) when `OriginPolicy::None`
     /// skipped eager S5 decoding.
@@ -444,10 +461,12 @@ impl Default for LowerPassPlans<'_> {
             soa: None,
             pod_flat: None,
             rc_cell_ops: None,
+            map_inline_ops: None,
             windowed_chunk_slice_params: None,
             has_int_to_ptr: true,
             readonly_callees: None,
             vtable_pics: None,
+            bounds_facts: None,
             origin_object: None,
         }
     }

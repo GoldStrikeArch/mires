@@ -347,7 +347,7 @@ fn lower_boundary_helper(
         Vec::new(),
         Vec::new(),
         input.phase.bigints(),
-        &HashSet::new(),
+        &super::loop_opt::ImmutableSliceFacts::default(),
         std::collections::BTreeMap::new(),
         None,
     )
@@ -452,7 +452,7 @@ fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
         Vec::new(),
         Vec::new(),
         input.phase.bigints(),
-        &HashSet::new(),
+        &super::loop_opt::ImmutableSliceFacts::default(),
         std::collections::BTreeMap::new(),
         None,
     )
@@ -492,6 +492,8 @@ fn build_js_cx<'a>(
             soa: pass_plans.soa,
             pod_flat: pass_plans.pod_flat,
             rc_cell_ops: pass_plans.rc_cell_ops,
+            map_inline_ops: pass_plans.map_inline_ops,
+            bounds_facts: pass_plans.bounds_facts,
             flat_i64_array,
             nested_clone: input.nested_clone,
             ascii: pass_plans.ascii,
@@ -540,7 +542,7 @@ fn setup_flat_abi_params(
         );
     }
     for value in &plan.physical_slots {
-        if cx.pair_arrays().is_skipped_decl(*value) {
+        if cx.pair_arrays().is_skipped_decl(*value) || cx.is_skipped_scalar_entry_decl(*value) {
             continue;
         }
         let Some(name) = cx.name_of(*value) else {
@@ -800,7 +802,10 @@ fn lower_body_regions(
     let mut declarations: Vec<(String, Option<Expr>)> = Vec::new();
     let mut declared: HashSet<String> = HashSet::new();
     for v in &plan.declared_order {
-        if cx.pair_arrays().is_skipped_decl(*v) || cx.is_skipped_ptr_to_int_decl(*v) {
+        if cx.pair_arrays().is_skipped_decl(*v)
+            || cx.is_skipped_ptr_to_int_decl(*v)
+            || cx.is_skipped_scalar_entry_decl(*v)
+        {
             continue;
         }
         let Some(name) = cx.name_of(*v) else {
@@ -856,6 +861,11 @@ fn lower_body_regions(
     for lane in unpacked_pair_locals {
         if declared.insert(lane.clone()) {
             declarations.push((lane, None));
+        }
+    }
+    for decl in cx.scalar_entry_decls() {
+        if declared.insert(decl.clone()) {
+            declarations.push((decl, None));
         }
     }
     let mut soa_cell_inits: Vec<Stmt> = Vec::new();
@@ -1009,8 +1019,33 @@ fn build_function_decl(
     }
 
     let decl = jsast::function(input.name.as_str(), params, out);
-    let mut immutable_slices: HashSet<String> = HashSet::new();
+    let mut slice_facts = super::loop_opt::ImmutableSliceFacts::default();
     if input.phase.is_final() {
+        let is_readonly_scalar_slice = |ty: mires_object::jir::semantic::TypeId| -> bool {
+            let Some(mires_object::jir::types::TypeKind::Reference {
+                mutable: false,
+                pointee,
+            }) = input.table.get(input.table.peeled(ty)).map(|d| &d.kind)
+            else {
+                return false;
+            };
+            let Some(mires_object::jir::types::TypeKind::Slice(elem)) = input
+                .table
+                .get(input.table.peeled(*pointee))
+                .map(|d| &d.kind)
+            else {
+                return false;
+            };
+            matches!(
+                input.table.get(input.table.peeled(*elem)).map(|d| &d.kind),
+                Some(
+                    mires_object::jir::types::TypeKind::Integer { .. }
+                        | mires_object::jir::types::TypeKind::Float(_)
+                        | mires_object::jir::types::TypeKind::Bool
+                        | mires_object::jir::types::TypeKind::Char
+                )
+            )
+        };
         for &param in func.params() {
             let Ok(ty) = cx.ty_of(param) else { continue };
             if input.table.pointer_form(ty) != Some(mires_object::jir::types::PointerForm::FatSlice)
@@ -1025,8 +1060,21 @@ fn build_function_decl(
                 .param_cells
                 .iter()
                 .any(|(cell, p)| *p == param && cx.cell_boxed(*cell));
-            if !is_boxed_param && formal_param_names.contains(name) {
-                immutable_slices.insert(name.to_owned());
+            if is_boxed_param {
+                continue;
+            }
+            let ro_scalar = is_readonly_scalar_slice(ty);
+            if formal_param_names.contains(name) {
+                slice_facts.descriptors.insert(name.to_owned());
+                if ro_scalar {
+                    slice_facts.readonly_descriptors.insert(name.to_owned());
+                }
+            } else if ro_scalar {
+                let buf = format!("{name}$buf");
+                let off = format!("{name}$off");
+                if formal_param_names.contains(&buf) && formal_param_names.contains(&off) {
+                    slice_facts.readonly_flat_pairs.push((buf, off));
+                }
             }
         }
     }
@@ -1051,7 +1099,7 @@ fn build_function_decl(
         cx.take_zombies(),
         allocation_origins,
         input.phase.bigints(),
-        &immutable_slices,
+        &slice_facts,
         cx.take_hoisted_consts(),
         readonly_callees,
     )
@@ -1141,7 +1189,7 @@ fn try_lower_slice_sort_verified(
             Vec::new(),
             Vec::new(),
             input.phase.bigints(),
-            &HashSet::new(),
+            &super::loop_opt::ImmutableSliceFacts::default(),
             std::collections::BTreeMap::new(),
             None,
         )
@@ -1316,7 +1364,7 @@ fn try_lower_slice_sort_verified(
         Vec::new(),
         Vec::new(),
         input.phase.bigints(),
-        &HashSet::new(),
+        &super::loop_opt::ImmutableSliceFacts::default(),
         std::collections::BTreeMap::new(),
         None,
     )
@@ -2481,7 +2529,7 @@ pub(crate) fn lower_static_with_plans(
         cx.take_zombies(),
         Vec::new(),
         None,
-        &HashSet::new(),
+        &super::loop_opt::ImmutableSliceFacts::default(),
         cx.take_hoisted_consts(),
         None,
     )
@@ -2515,7 +2563,7 @@ pub(crate) fn lower_vtable_verified(input: &LowerInput<'_>) -> Result<LoweredOut
         Vec::new(),
         Vec::new(),
         None,
-        &HashSet::new(),
+        &super::loop_opt::ImmutableSliceFacts::default(),
         std::collections::BTreeMap::new(),
         None,
     )
@@ -2553,7 +2601,7 @@ fn finish(
     zombies: Vec<mires_object::item::Zombie>,
     js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
     bigints: Option<&crate::lower::bigint::BigIntNames>,
-    immutable_slices: &HashSet<String>,
+    slice_facts: &super::loop_opt::ImmutableSliceFacts,
     mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
     readonly_callees: Option<&std::sync::Arc<BTreeSet<JsName>>>,
 ) -> Result<LoweredOutput, Decline> {
@@ -2597,10 +2645,10 @@ fn finish(
             } else {
                 super::post_opt::PostOptMode::SpeedFirst
             };
-            post_opt_changed = super::post_opt::run_speed_post_opts_with_mode(
+            post_opt_changed = super::post_opt::run_speed_post_opts_with_slice_facts(
                 &mut decl,
                 mode,
-                immutable_slices,
+                slice_facts,
                 readonly_callees.map(std::sync::Arc::as_ref),
             );
         }
@@ -2626,10 +2674,10 @@ fn finish(
                     } else {
                         super::post_opt::PostOptMode::SpeedFirst
                     };
-                    post_opt_changed |= super::post_opt::run_speed_post_opts_with_mode(
+                    post_opt_changed |= super::post_opt::run_speed_post_opts_with_slice_facts(
                         &mut decl,
                         mode,
-                        immutable_slices,
+                        slice_facts,
                         readonly_callees.map(std::sync::Arc::as_ref),
                     );
                 }

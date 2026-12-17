@@ -69,6 +69,9 @@ impl<'a> JsCx<'a> {
         if self.is_fat_str() {
             return self.fat_str_literal(text);
         }
+        if self.is_host_utf16() {
+            return jsast::string(text);
+        }
         jsast::string(crate::lower::bstr::byte_string(text))
     }
 

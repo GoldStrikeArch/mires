@@ -353,7 +353,18 @@ pub(super) fn is_inline_lowered_std_op(op: crate::jir::semantic::StandardOperati
         || op.is_str()
         || matches!(
             op,
-            Std::StringAsStr | Std::VecAsSlice | Std::VecAsMutSlice | Std::VecLen | Std::VecIsEmpty
+            Std::StringAsStr
+                | Std::VecAsSlice
+                | Std::VecAsMutSlice
+                | Std::VecLen
+                | Std::VecIsEmpty
+                | Std::StrFromUtf16
+                | Std::StrEncodeUtf16
+                | Std::EncodeUtf16Next
+                | Std::EncodeUtf16SizeHint
+                | Std::EncodeUtf16Count
+                | Std::VecFromEncodeUtf16
+                | Std::VecExtendEncodeUtf16
         )
 }
 

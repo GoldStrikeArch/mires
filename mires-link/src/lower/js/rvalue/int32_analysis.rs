@@ -203,7 +203,7 @@ pub(in super::super) fn int32_only_values(
             && table.int_info(ty).is_some_and(|(_, bits)| bits == 32)
     };
     let ta_u32_ptrs = if optimized {
-        collect_local_u32_typed_array_ptrs(func, table)
+        collect_local_u32_typed_array_ptrs(func, table, interns)
     } else {
         IndexVec::new()
     };
@@ -418,10 +418,19 @@ pub(in super::super) fn int32_only_values(
 }
 
 /// Identifies element pointers (`&mut u32`) provably indexing a local `[u32; N]` (`N >= 8`)
-/// allocated as a JS `Uint32Array` (`OpKind::Repeat` or all-zero `OpKind::Aggregate`, never
-/// overwritten by a non-TypedArray store). Writing a signed `Int32` into such a pointer invokes
-/// `Uint32Array[[Set]]` (`ToUint32`), which is bit-identical to writing `v >>> 0`.
-fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVec<ValueId, bool> {
+/// allocated as a JS `Uint32Array` (`OpKind::Repeat`, all-zero `OpKind::Aggregate`, or uninit
+/// `[MaybeUninit<u32>; N]` transmuted to `[u32; N]`, never overwritten by a non-TypedArray store).
+/// Writing a signed `Int32` into such a pointer invokes `Uint32Array[[Set]]` (`ToUint32`), which
+/// is bit-identical to writing `v >>> 0`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass TypedArray provenance and cell-escape fixpoint for local [u32; N] arrays"
+)]
+fn collect_local_u32_typed_array_ptrs(
+    func: &Func,
+    table: &TypeTable,
+    interns: &mires_object::jir::interns::Interns,
+) -> IndexVec<ValueId, bool> {
     use mires_jir_ssa::repr::{Proj, Root};
     use mires_object::jir::types::TypeKind;
 
@@ -486,22 +495,18 @@ fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVe
             }
         }
     }
-    // Track local cells exclusively stored with proven `ta_val` values and never whole-cell
-    // overwritten through an escaping `&mut [u32; N]` reference.
-    let mut cell_has_ta_store = IndexVec::from_elem(false, n_cells);
-    let mut cell_tainted = IndexVec::from_elem(false, n_cells);
-    // Collect candidate whole-array borrows `&mut [u32; N]` rooted at a cell so we can verify
-    // whether any such reference is ever overwritten (`StoreThrough`) or escapes to a call.
+    // Collect per-cell stores and check whether any cell has a `RawView` or an escaping mutable
+    // whole-array borrow (any use outside element indexing `BorrowView([Deref, Index|ConstIndex])`,
+    // `Copy`/`Move`, or `Deref` reads).
+    let mut cell_stores: IndexVec<mires_jir_ssa::repr::CellId, Vec<ValueId>> =
+        IndexVec::from_elem(Vec::new(), n_cells);
+    let mut cell_addr_tainted = IndexVec::from_elem(false, n_cells);
     let mut whole_cell_borrows: Vec<(ValueId, mires_jir_ssa::repr::CellId)> = Vec::new();
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::CellStore { cell, v } => {
-                    if ta_val.get(*v).copied().unwrap_or(false) {
-                        cell_has_ta_store[*cell] = true;
-                    } else {
-                        cell_tainted[*cell] = true;
-                    }
+                    cell_stores[*cell].push(*v);
                 }
                 OpKind::BorrowView {
                     root: Root::Cell(cell),
@@ -511,27 +516,24 @@ fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVe
                     if let Some(res) = op.result {
                         whole_cell_borrows.push((res, *cell));
                     } else {
-                        cell_tainted[*cell] = true;
+                        cell_addr_tainted[*cell] = true;
                     }
                 }
                 OpKind::RawView {
                     root: Root::Cell(cell),
                     ..
                 } => {
-                    cell_tainted[*cell] = true;
+                    cell_addr_tainted[*cell] = true;
                 }
                 _ => {}
             }
         }
     }
-    // Check whether any whole-cell borrow `&mut [u32; N]` escapes outside element-indexing
-    // `BorrowView([Deref, Index|ConstantIndex])`, `Copy`/`Move`, or `Deref` reads.
-    let mut ta_arr_ref = IndexVec::from_elem(false, n_vals);
+    let mut ref_owner: IndexVec<ValueId, Option<mires_jir_ssa::repr::CellId>> =
+        IndexVec::from_elem(None, n_vals);
     if !whole_cell_borrows.is_empty() {
-        let mut ref_owner: IndexVec<ValueId, Option<mires_jir_ssa::repr::CellId>> =
-            IndexVec::from_elem(None, n_vals);
         for &(v, c) in &whole_cell_borrows {
-            if cell_has_ta_store[c] && !cell_tainted[c] {
+            if !cell_addr_tainted[c] {
                 ref_owner[v] = Some(c);
             }
         }
@@ -558,7 +560,7 @@ fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVe
         for block in &func.blocks {
             block.term.for_each_use(|u| {
                 if let Some(c) = ref_owner[u] {
-                    cell_tainted[c] = true;
+                    cell_addr_tainted[c] = true;
                 }
             });
             for op in block.all_ops() {
@@ -576,35 +578,57 @@ fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVe
                     other => {
                         other.for_each_use(|u| {
                             if let Some(c) = ref_owner[u] {
-                                cell_tainted[c] = true;
+                                cell_addr_tainted[c] = true;
                             }
                         });
                     }
                 }
             }
         }
-        for (v, owner) in ref_owner.iter_enumerated() {
-            if let Some(c) = *owner {
-                if cell_has_ta_store[c] && !cell_tainted[c] {
-                    ta_arr_ref[v] = true;
-                }
-            }
-        }
     }
-    // Propagate through `Copy`/`Move`/`CellLoad` of proven-TypedArray values.
+    // Joint fixpoint across `ta_val` (`Copy`/`Move`/`CellLoad`/same-layout `Transmute` e.g.
+    // `[MaybeUninit<u32>; N] -> [u32; N]`) and `cell_ta` (cells whose every `CellStore` stores a
+    // proven `ta_val` and whose address never escapes).
+    let mut cell_ta = IndexVec::from_elem(false, n_cells);
     loop {
         let mut grew = false;
+        for (c, stores) in cell_stores.iter_enumerated() {
+            if !cell_ta[c]
+                && !cell_addr_tainted[c]
+                && !stores.is_empty()
+                && stores
+                    .iter()
+                    .all(|&v| ta_val.get(v).copied().unwrap_or(false))
+            {
+                cell_ta[c] = true;
+                grew = true;
+            }
+        }
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if ta_val[res] {
+                if ta_val[res] || !is_ta_u32_array(func.values[res].ty) {
                     continue;
                 }
                 let src_ta = match &op.kind {
                     OpKind::Copy(src) | OpKind::Move(src) => {
                         ta_val.get(*src).copied().unwrap_or(false)
                     }
-                    OpKind::CellLoad(cell) => cell_has_ta_store[*cell] && !cell_tainted[*cell],
+                    OpKind::CellLoad(cell) => cell_ta[*cell],
+                    OpKind::Cast {
+                        kind: CastKind::Transmute | CastKind::Subtype,
+                        v,
+                        ..
+                    } => ta_val.get(*v).copied().unwrap_or(false),
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                interns.str(*name),
+                                Some("transmute" | "transmute_unchecked")
+                            ) =>
+                    {
+                        ta_val.get(args[0]).copied().unwrap_or(false)
+                    }
                     _ => false,
                 };
                 if src_ta {
@@ -615,6 +639,14 @@ fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVe
         }
         if !grew {
             break;
+        }
+    }
+    let mut ta_arr_ref = IndexVec::from_elem(false, n_vals);
+    for (v, owner) in ref_owner.iter_enumerated() {
+        if let Some(c) = *owner {
+            if cell_ta[c] {
+                ta_arr_ref[v] = true;
+            }
         }
     }
 
@@ -634,7 +666,7 @@ fn collect_local_u32_typed_array_ptrs(func: &Func, table: &TypeTable) -> IndexVe
                     [Proj::Index(_) | Proj::ConstantIndex { .. }]
                 ) && match *root {
                     Root::Value(v) => ta_val.get(v).copied().unwrap_or(false),
-                    Root::Cell(c) => cell_has_ta_store[c] && !cell_tainted[c],
+                    Root::Cell(c) => cell_ta[c],
                 };
                 let through_ref_elem = matches!(
                     path.as_slice(),

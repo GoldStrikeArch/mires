@@ -5897,7 +5897,7 @@ mod tests {
         func.verify(&interns.types).expect("pre-GVN verifies");
 
         // Verify range SMI analysis proves `i + 1` under `i < s.len()` fits in `[0, i32::MAX]`.
-        let smi_vals = range::nonneg_i31_u32_values(&func, &interns.types, interns);
+        let smi_vals = range::nonneg_i31_u32_values(&func, &interns.types, interns, None);
         assert!(
             smi_vals.contains(&next_i),
             "i + 1 under i < JsString::len() must be proven non-negative i31"

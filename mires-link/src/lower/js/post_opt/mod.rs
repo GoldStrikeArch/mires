@@ -200,10 +200,24 @@ fn scan_post_opt_features(body: &[Stmt]) -> PostOptFeatures {
 ///
 /// Returns `true` if any pass modified expressions/statements in a way that may expose follow-up
 /// `fn_opt` cleanups.
+#[cfg(test)]
 pub(super) fn run_speed_post_opts_with_mode(
     decl: &mut Stmt,
     mode: PostOptMode,
     immutable_slices: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) -> bool {
+    let facts = loop_opt::ImmutableSliceFacts {
+        descriptors: immutable_slices.clone(),
+        ..loop_opt::ImmutableSliceFacts::default()
+    };
+    run_speed_post_opts_with_slice_facts(decl, mode, &facts, readonly_callees)
+}
+
+pub(super) fn run_speed_post_opts_with_slice_facts(
+    decl: &mut Stmt,
+    mode: PostOptMode,
+    slice_facts: &loop_opt::ImmutableSliceFacts,
     readonly_callees: Option<&BTreeSet<JsName>>,
 ) -> bool {
     let Stmt::FunctionDecl { params, body, .. } = decl else {
@@ -236,11 +250,11 @@ pub(super) fn run_speed_post_opts_with_mode(
             .contains(crate::opt::pass_config::PassGroup::LoopOpt)
     {
         changed |= crate::profile::time("post_opt.hoist_props", || {
-            loop_opt::hoist_loop_invariant_props(
+            loop_opt::hoist_loop_invariant_props_with_facts(
                 body,
                 &mut local_names,
                 &mut extra_decls,
-                immutable_slices,
+                slice_facts,
                 readonly_callees,
             )
         });

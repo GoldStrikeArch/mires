@@ -29,8 +29,9 @@ use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::{
     analyze_func_for_partition_with_raw_alloc, collect_unsize_vtable_keys,
-    intrinsic_never_uses_fallback, reachable_blocks, solve_raw_alloc_initialized, ByteViewHazard,
-    ByteViewPlan, CallSiteHandling, RawAllocCallSite, RawAllocCarrier, RawAllocFnSummary,
+    intrinsic_never_uses_fallback, reachable_blocks, solve_catch_unwind_trampolines,
+    solve_raw_alloc_initialized, ByteViewHazard, ByteViewPlan, CallSiteHandling, RawAllocCallSite,
+    RawAllocCarrier, RawAllocFnSummary,
 };
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
@@ -211,7 +212,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 7;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 8;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -244,7 +245,8 @@ const FLAG_BV_RAW_ALLOC_CANDIDATE: u32 = 1 << 26;
 const FLAG_HAS_PTR_MASK_OR_BITOP: u32 = 1 << 27;
 const FLAG_HAS_OVER_ALIGNED: u32 = 1 << 28;
 const FLAG_HAS_MIXED_SCALAR_RETYPE: u32 = 1 << 29;
-const ALL_VALID_FLAGS: u32 = (1 << 30) - 1;
+const FLAG_BV_CATCH_UNWIND_CHECKS: u32 = 1 << 30;
+const ALL_VALID_FLAGS: u32 = (1 << 31) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -460,6 +462,8 @@ struct PartRawAllocSummary {
     has_locally_initialized_alloc: bool,
     call_sites: Vec<PartRawAllocCallSite>,
     addr_taken_callees: Vec<u32>,
+    param0_non_scalar_unscale_size: Option<u64>,
+    catch_unwind_checks: Vec<(u32, u64)>,
 }
 
 impl PartRawAllocSummary {
@@ -481,6 +485,12 @@ impl PartRawAllocSummary {
                 .into_iter()
                 .map(|n| str_pool.intern_name(&n))
                 .collect(),
+            param0_non_scalar_unscale_size: summary.param0_non_scalar_unscale_size,
+            catch_unwind_checks: summary
+                .catch_unwind_checks
+                .into_iter()
+                .map(|(n, sz)| (str_pool.intern_name(&n), sz))
+                .collect(),
         }
     }
 
@@ -501,6 +511,12 @@ impl PartRawAllocSummary {
                 .addr_taken_callees
                 .iter()
                 .map(|&idx| str_pool[idx as usize].clone())
+                .collect(),
+            param0_non_scalar_unscale_size: self.param0_non_scalar_unscale_size,
+            catch_unwind_checks: self
+                .catch_unwind_checks
+                .iter()
+                .map(|&(idx, sz)| (str_pool[idx as usize].clone(), sz))
                 .collect(),
         }
     }
@@ -606,6 +622,7 @@ impl ItemHeapFact {
             raw_byte_derefs: self.has_flag(FLAG_BV_RAW_BYTE_DEREFS),
             scalar_byte_views: self.has_flag(FLAG_BV_SCALAR_BYTE_VIEWS),
             raw_alloc_candidate: self.has_flag(FLAG_BV_RAW_ALLOC_CANDIDATE),
+            has_catch_unwind_checks: self.has_flag(FLAG_BV_CATCH_UNWIND_CHECKS),
         }
     }
 }
@@ -692,6 +709,8 @@ type WireRawAllocSummary = (
     bool,
     Vec<WireRawAllocCallSite>,
     Vec<u32>,
+    Option<u64>,
+    Vec<(u32, u64)>,
 );
 type WireCalleeEdge = (u32, u8, Option<StandardOperation>, u8);
 type WireItemCore = (
@@ -1600,6 +1619,8 @@ fn encode_raw_alloc_summary(
             })
             .collect(),
         summary.addr_taken_callees.clone(),
+        summary.param0_non_scalar_unscale_size,
+        summary.catch_unwind_checks.clone(),
     )
 }
 
@@ -1607,9 +1628,12 @@ fn decode_raw_alloc_summary(
     raw: WireRawAllocSummary,
     resolver: &WirePoolsResolver<'_>,
 ) -> Option<PartRawAllocSummary> {
-    let (direct_raw, has_local, sites_raw, addr_taken) = raw;
+    let (direct_raw, has_local, sites_raw, addr_taken, param0_unscale, catch_checks) = raw;
     if !resolver.check_strs(&addr_taken) {
         return None;
+    }
+    for &(callee_idx, _) in &catch_checks {
+        resolver.check_str(callee_idx)?;
     }
     let direct_return_carrier = match direct_raw {
         Some(c) => Some(decode_raw_alloc_carrier(c, resolver)?),
@@ -1636,6 +1660,8 @@ fn decode_raw_alloc_summary(
         has_locally_initialized_alloc: has_local,
         call_sites,
         addr_taken_callees: addr_taken,
+        param0_non_scalar_unscale_size: param0_unscale,
+        catch_unwind_checks: catch_checks,
     })
 }
 
@@ -2015,6 +2041,8 @@ fn collect_partition_referenced_types(
                 | RepresentationCandidate::Rc
                 | RepresentationCandidate::Arc
                 | RepresentationCandidate::RefCell
+                | RepresentationCandidate::Mutex
+                | RepresentationCandidate::RwLock
         ) || matches!(
             desc.boundary_kind(),
             BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
@@ -2123,6 +2151,9 @@ fn scan_bv_hazard_and_raw_alloc(
     }
     if bv_haz.raw_alloc_candidate {
         bv_flags |= FLAG_BV_RAW_ALLOC_CANDIDATE;
+    }
+    if bv_haz.has_catch_unwind_checks {
+        bv_flags |= FLAG_BV_CATCH_UNWIND_CHECKS;
     }
     let raw_alloc = (!raw_alloc_summary.is_empty()).then(|| {
         Box::new(PartRawAllocSummary::from_summary(
@@ -2673,15 +2704,15 @@ fn solve_byte_views_from_index(index: &DenseHeapIndex<'_>) -> ByteViewPlan {
         }
     }
 
-    if !hazards.raw_alloc_candidate {
+    if !hazards.raw_alloc_candidate && !hazards.has_catch_unwind_checks {
         return hazards.into_plan();
     }
-    if hazards.scalar_byte_views {
+    if hazards.raw_alloc_candidate && hazards.scalar_byte_views {
         return ByteViewPlan::RawByteDerefs;
     }
 
-    // Solve interprocedural raw-alloc byte initialization using the exact same worklist solver as
-    // whole-program `byte_views::analyze_reachable`.
+    // Solve interprocedural `js_catch_unwind` trampoline unscales and raw-alloc byte
+    // initialization using the exact same solvers as whole-program `byte_views::analyze_reachable`.
     let mut blocked: BTreeSet<JsName> = index
         .seeds
         .iter()
@@ -2713,6 +2744,15 @@ fn solve_byte_views_from_index(index: &DenseHeapIndex<'_>) -> ByteViewPlan {
         if let Some(raw) = fact.raw_alloc.as_deref() {
             summaries.push((item.name, raw.to_summary(pool)));
         }
+    }
+
+    if hazards.has_catch_unwind_checks
+        && !solve_catch_unwind_trampolines(summaries.iter().map(|(n, s)| (*n, s)))
+    {
+        return ByteViewPlan::RawByteDerefs;
+    }
+    if !hazards.raw_alloc_candidate {
+        return hazards.into_plan();
     }
 
     if solve_raw_alloc_initialized(summaries.iter().map(|(n, s)| (*n, s)), &blocked) {
@@ -4803,6 +4843,8 @@ mod tests {
                     ],
                 }],
                 addr_taken_callees: vec![s_vt_a],
+                param0_non_scalar_unscale_size: Some(24),
+                catch_unwind_checks: vec![(s_helper, 24)],
             })),
         };
         acc.dyn_unsized_zsts = TrackedSet::All;
@@ -4871,7 +4913,7 @@ mod tests {
                 (
                     0,
                     ItemKind::Fn,
-                    1u32 << 30,
+                    !ALL_VALID_FLAGS,
                     None,
                     Vec::new(),
                     Vec::new(),
@@ -4985,7 +5027,14 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
-                    Some((Some((9, 0, 0)), false, Vec::new(), Vec::new())),
+                    Some((
+                        Some((9, 0, 0)),
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        Vec::new(),
+                    )),
                 ),
             )],
             Vec::new(),

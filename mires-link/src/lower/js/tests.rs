@@ -13508,7 +13508,7 @@ fn smi_range_demotion_uses_bitor_zero_for_bounded_loops_and_keeps_ushr_for_unbou
         b.terminate(exit, RTerm::Return(Some(acc_param)));
         let f = b.finish();
 
-        let smi_set = crate::opt::range::nonneg_i31_u32_values(&f, &interns.types, &interns);
+        let smi_set = crate::opt::range::nonneg_i31_u32_values(&f, &interns.types, &interns, None);
         assert!(
             smi_set.contains(&next_i),
             "next_i must be proven [0, i32::MAX]"
@@ -13641,7 +13641,7 @@ fn smi_range_demotion_uses_bitor_zero_for_bounded_loops_and_keeps_ushr_for_unbou
         );
         b.terminate(e, RTerm::Return(Some(ored)));
         let f = b.finish();
-        let smi_set = crate::opt::range::nonneg_i31_u32_values(&f, &interns.types, &interns);
+        let smi_set = crate::opt::range::nonneg_i31_u32_values(&f, &interns.types, &interns, None);
         assert!(
             !smi_set.contains(&ored),
             "x | 0x8000_0000 can be >= 2^31 and must NOT be in smi_set"

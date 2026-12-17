@@ -340,6 +340,29 @@ impl ReprBlock {
     }
 }
 
+/// Active `HostUtf16` string representation scope produced by the JIR lane for link-time facades.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum LaneHostStrMode {
+    #[default]
+    Off,
+    WholeProgram,
+    Partitioned(std::collections::BTreeSet<JsName>),
+}
+
+impl LaneHostStrMode {
+    pub(crate) fn is_active(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub(crate) fn is_host_utf16(&self, name: &JsName) -> bool {
+        match self {
+            Self::Off => false,
+            Self::WholeProgram => true,
+            Self::Partitioned(items) => items.contains(name),
+        }
+    }
+}
+
 /// Everything one lane pass decided, in name order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LaneRun {
@@ -369,6 +392,8 @@ pub(crate) struct LaneRun {
     /// Whole-program finalized heap plan (single source of truth for `native_vec_enabled` and
     /// `fat_str`, needed by `link.rs::js_export_facades`).
     pub(super) heap: crate::analysis::heap::HeapPlan,
+    /// Whole-program or partitioned `HostUtf16` string scope for link-time boundary facades.
+    pub(super) host_str_mode: LaneHostStrMode,
 }
 
 impl LaneRun {
@@ -385,6 +410,23 @@ impl LaneRun {
     /// Whether selective `&str` pointer/offset provenance promoted `&str` to `{ $b, $o, $l }`.
     pub(crate) fn fat_str(&self) -> bool {
         self.heap.fat_str
+    }
+
+    /// Effective `StrWireRepr` for an exported function `name` at link-time facade generation.
+    pub(crate) fn str_repr_for(&self, name: &JsName) -> crate::lower::StrWireRepr {
+        if self.heap.fat_str {
+            return crate::lower::StrWireRepr::FatSlice;
+        }
+        if self.host_str_mode.is_host_utf16(name) {
+            crate::lower::StrWireRepr::HostUtf16
+        } else {
+            crate::lower::StrWireRepr::Bytes
+        }
+    }
+
+    /// Active `HostUtf16` mode for link-time converter synthesis.
+    pub(crate) fn host_str_mode(&self) -> &LaneHostStrMode {
+        &self.host_str_mode
     }
 
     /// Total optimizer witnesses recorded across per-item passes and O-group passes.

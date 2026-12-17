@@ -108,6 +108,128 @@ impl Analysis {
         Iv::try_new(lo, hi)
     }
 
+    /// Exact `[min(e & mask_val), max(e & mask_val)]` interval when `val` is a `Deref` (or widening
+    /// `IntToInt` cast of a `Deref`) from a small (`<= 256` elems) immutable constant/static array.
+    pub(super) fn const_array_masked_interval(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        arena_facts: Option<&ProgramBoundsFacts>,
+        val: ValueId,
+        mask_val: u128,
+        max: u128,
+    ) -> Option<Iv> {
+        let mut cur = self.canon(val);
+        for _ in 0..3 {
+            match self.def_kind(func, cur)? {
+                OpKind::Copy(src) | OpKind::Move(src) => cur = self.canon(*src),
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v,
+                    from,
+                    to,
+                } => {
+                    let (Some((false, fb)), Some((false, tb))) =
+                        (table.int_info(*from), table.int_info(*to))
+                    else {
+                        return None;
+                    };
+                    if tb < fb {
+                        return None;
+                    }
+                    cur = self.canon(*v);
+                }
+                OpKind::Deref(ptr) => {
+                    let (root_val, path) = match self.def_kind(func, self.canon(*ptr))? {
+                        OpKind::BorrowView {
+                            root: Root::Value(v),
+                            path,
+                            mutable: false,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(v),
+                            path,
+                            mutable: false,
+                            ..
+                        } => (*v, path),
+                        _ => return None,
+                    };
+                    let is_deref_index = matches!(path.as_slice(), [Proj::Deref, Proj::Index(_)]);
+                    let is_direct_index = matches!(path.as_slice(), [Proj::Index(_)]);
+                    if !is_deref_index && !is_direct_index {
+                        return None;
+                    }
+                    let root_canon = self.canon(root_val);
+                    let OpKind::Const(root_tree) = self.def_kind(func, root_canon)? else {
+                        return None;
+                    };
+                    if is_deref_index {
+                        if !matches!(
+                            peeled_desc(table, func.values[root_val].ty).map(|d| &d.kind),
+                            Some(TypeKind::Reference { mutable: false, .. })
+                        ) {
+                            return None;
+                        }
+                    } else if root_val != root_canon
+                        || !is_unmutated_const_aggregate(func, root_val)
+                    {
+                        return None;
+                    }
+                    let mut tree: &ConstTree = root_tree;
+                    while let ConstTree::Reference(inner) = tree {
+                        tree = inner.as_ref();
+                    }
+                    if let Some(af) = arena_facts {
+                        let static_def = match tree {
+                            ConstTree::Global {
+                                target: GlobalReference::Static(stat),
+                                offset: 0,
+                            } => Some(&stat.definition),
+                            ConstTree::StaticSlice { target, path, .. } if path.is_empty() => {
+                                Some(&target.definition)
+                            }
+                            _ => None,
+                        };
+                        if let Some(definition) = static_def {
+                            if let Some(elems) = af.static_array_small_elems.get(definition) {
+                                let mut lo = u128::MAX;
+                                let mut hi = 0u128;
+                                for &e in elems {
+                                    let mv = (e & mask_val).min(max);
+                                    lo = lo.min(mv);
+                                    hi = hi.max(mv);
+                                }
+                                return Iv::try_new(lo, hi);
+                            }
+                        }
+                    }
+                    let items = match tree {
+                        ConstTree::Aggregate(items) | ConstTree::Slice(items)
+                            if !items.is_empty() && items.len() <= 256 =>
+                        {
+                            items
+                        }
+                        _ => return None,
+                    };
+                    let mut lo = u128::MAX;
+                    let mut hi = 0u128;
+                    for item in items {
+                        let ConstTree::Scalar { bits: raw, bytes } = item else {
+                            return None;
+                        };
+                        let mv = (mask(*raw, *bytes) & mask_val).min(max);
+                        lo = lo.min(mv);
+                        hi = hi.max(mv);
+                    }
+                    return Iv::try_new(lo, hi);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// The length bound of a pointer's metadata: a slice of elements of size `elem_size >= 1`,
     /// or `str`, cannot be longer than `isize::MAX / elem_size`, which certifies `+ k` and
     /// `* elem_size` arithmetic without overflow.

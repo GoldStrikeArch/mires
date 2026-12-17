@@ -2255,17 +2255,27 @@ fn clone_struct_inline(
                 jsast::object_of(vec![("ptr", jsast::member(v, "ptr"))])
             })
         }
-        RepresentationCandidate::RefCell if nested_clone.rc_cell => {
+        RepresentationCandidate::RefCell
+        | RepresentationCandidate::Mutex
+        | RepresentationCandidate::RwLock
+            if nested_clone.rc_cell =>
+        {
+            let (flag_key, payload_key) = match descriptor.candidate() {
+                RepresentationCandidate::RefCell => ("borrow", "value"),
+                RepresentationCandidate::Mutex => ("locked", "data"),
+                RepresentationCandidate::RwLock => ("state", "data"),
+                _ => unreachable!(),
+            };
             let val_ty = fields
                 .iter()
-                .find(|f| key_name(interns, f.key).as_deref() == Some("value"))
+                .find(|f| key_name(interns, f.key).as_deref() == Some(payload_key))
                 .map(|f| f.ty);
             if let Some(val_ty) = val_ty {
                 clone_once(value, "$cc", |v| {
                     jsast::cond(
                         jsast::binary(
                             BinOp::StrictEq,
-                            jsast::member(v.clone(), "borrow"),
+                            jsast::member(v.clone(), flag_key),
                             jsast::undefined(),
                         ),
                         jsast::object_of(vec![(
@@ -2279,14 +2289,24 @@ fn clone_struct_inline(
                 struct_clone(value)
             }
         }
-        RepresentationCandidate::RefCellRef | RepresentationCandidate::RefCellRefMut
+        RepresentationCandidate::RefCellRef
+        | RepresentationCandidate::RefCellRefMut
+        | RepresentationCandidate::MutexGuard
+        | RepresentationCandidate::RwLockReadGuard
+        | RepresentationCandidate::RwLockWriteGuard
             if nested_clone.rc_cell =>
         {
+            let flag_key = match descriptor.candidate() {
+                RepresentationCandidate::RefCellRef | RepresentationCandidate::RefCellRefMut => {
+                    "borrow"
+                }
+                _ => "lock",
+            };
             clone_once(value, "$cg", |v| {
                 jsast::cond(
                     jsast::binary(
                         BinOp::StrictEq,
-                        jsast::member(v.clone(), "borrow"),
+                        jsast::member(v.clone(), flag_key),
                         jsast::undefined(),
                     ),
                     v.clone(),

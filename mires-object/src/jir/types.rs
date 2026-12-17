@@ -1166,6 +1166,16 @@ pub enum RepresentationCandidate {
     RefCellRef,
     /// `core::cell::RefMut<'_, T>` exclusive borrow guard paired with [`Self::RefCell`].
     RefCellRefMut,
+    /// `std::sync::Mutex<T>` candidate for single-threaded non-reentrant lock elision (`cell_form`).
+    Mutex,
+    /// `std::sync::MutexGuard<'_, T>` exclusive lock guard paired with [`Self::Mutex`].
+    MutexGuard,
+    /// `std::sync::RwLock<T>` candidate for single-threaded non-reentrant lock elision (`cell_form`).
+    RwLock,
+    /// `std::sync::RwLockReadGuard<'_, T>` shared lock guard paired with [`Self::RwLock`].
+    RwLockReadGuard,
+    /// `std::sync::RwLockWriteGuard<'_, T>` exclusive lock guard paired with [`Self::RwLock`].
+    RwLockWriteGuard,
 }
 
 impl RepresentationCandidate {
@@ -1182,7 +1192,16 @@ impl RepresentationCandidate {
     pub const fn is_rc_cell(self) -> bool {
         matches!(
             self,
-            Self::Rc | Self::Arc | Self::RefCell | Self::RefCellRef | Self::RefCellRefMut
+            Self::Rc
+                | Self::Arc
+                | Self::RefCell
+                | Self::RefCellRef
+                | Self::RefCellRefMut
+                | Self::Mutex
+                | Self::MutexGuard
+                | Self::RwLock
+                | Self::RwLockReadGuard
+                | Self::RwLockWriteGuard
         )
     }
 }
@@ -3039,7 +3058,12 @@ impl TypeTable {
                     | RepresentationCandidate::Arc
                     | RepresentationCandidate::RefCell
                     | RepresentationCandidate::RefCellRef
-                    | RepresentationCandidate::RefCellRefMut => {
+                    | RepresentationCandidate::RefCellRefMut
+                    | RepresentationCandidate::Mutex
+                    | RepresentationCandidate::MutexGuard
+                    | RepresentationCandidate::RwLock
+                    | RepresentationCandidate::RwLockReadGuard
+                    | RepresentationCandidate::RwLockWriteGuard => {
                         if !matches!(kind, AdtKind::Struct { .. }) {
                             return Err(VerifyError::new(
                                 "late-IR struct representation candidate attached to a non-struct type",

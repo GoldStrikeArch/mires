@@ -28,6 +28,12 @@ impl<'a> JsCx<'a> {
     /// Appends the statements one op becomes directly into `out`, avoiding temporary single-element
     /// `Vec<Stmt>` heap allocations on the common assignment and effect paths.
     pub(super) fn op_stmts_into(&mut self, op: &Op, out: &mut Vec<Stmt>) -> Res<()> {
+        if !self.scalar_entries.is_empty() {
+            if let Some(stmts) = self.try_scalar_entry_op_stmts(op)? {
+                out.extend(stmts);
+                return Ok(());
+            }
+        }
         if let Some(stmts) = self.try_sentinel_or_virtual_op_stmts(op)? {
             out.extend(stmts);
             return Ok(());
@@ -625,6 +631,11 @@ impl<'a> JsCx<'a> {
         result: ValueId,
         result_ty: TypeId,
     ) -> Res<Expr> {
+        if !self.scalar_entries.is_empty() {
+            if let Some(expr) = self.try_scalar_entry_discriminant(base, result, result_ty) {
+                return Ok(expr);
+            }
+        }
         let table = self.table;
         self.ensure_virtual_carriers();
         if self.state.has_special_values() {

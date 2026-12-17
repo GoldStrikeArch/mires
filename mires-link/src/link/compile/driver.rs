@@ -198,6 +198,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
             added_items: res.added_items,
             byte_views: res.byte_views,
             heap: res.heap,
+            host_str_mode: res.host_str_mode,
         },
         needs_box_sym_non_enum,
     )
@@ -2616,6 +2617,7 @@ pub(super) fn run_partitioned_baseline_with_cgu(
         added_items: res.added_items,
         byte_views: snapshot.byte_views,
         heap: snapshot.heap,
+        host_str_mode: super::report::LaneHostStrMode::Off,
     }
 }
 
@@ -4616,14 +4618,25 @@ impl<'a> PhaseABuilt<'a> {
             }
         }
 
-        let (fat_region, fat_str_opt) = crate::profile::time("lane.B1.install_fat_region", || {
-            self.core.install_fat_region_and_bodies(
-                &mut self.funcs,
-                &mut repr.outcome_mut().bodies,
-                &region_plan,
-                self.core.opts.is_optimized().then_some(&mut table_undo),
-            )
-        });
+        let (fat_region, fat_str_opt) = if self.core.indexes.fat_str() {
+            crate::profile::time("lane.B1.install_fat_region", || {
+                self.core.install_fat_region_and_bodies(
+                    &mut self.funcs,
+                    &mut repr.outcome_mut().bodies,
+                    &region_plan,
+                    self.core.opts.is_optimized().then_some(&mut table_undo),
+                )
+            })
+        } else {
+            let host_region = crate::profile::time("lane.B1.host_str_region", || {
+                let host_plan = self
+                    .core
+                    .compute_host_str_region_plan(&self.funcs, &repr.outcome().bodies);
+                self.core
+                    .install_host_region_and_bodies(&mut repr.outcome_mut().bodies, &host_plan)
+            });
+            (host_region, FatStrOptCtx::default())
+        };
         if fat_region.has_added_items() {
             effects.mark_stale();
         }
@@ -4862,9 +4875,10 @@ impl<'a> PhaseB2Ready<'a> {
                             Some(self.core.indexes.pod_flat()),
                             abi_plan,
                             |caller| {
-                                let is_fat = fat_region.is_fat(caller, fat_str, Some(abi_plan));
+                                let str_repr =
+                                    fat_region.str_repr_for(caller, fat_str, Some(abi_plan));
                                 let plan_retargets = abi_plan.call_retargets(caller);
-                                match fat_region.merged_retargets(is_fat, plan_retargets) {
+                                match fat_region.merged_retargets_for(str_repr, plan_retargets) {
                                     Some(merged) => std::borrow::Cow::Owned(merged),
                                     None => std::borrow::Cow::Borrowed(plan_retargets),
                                 }
@@ -4959,7 +4973,7 @@ impl<'a> PhaseB2Ready<'a> {
                         let hp = &self.core.indexes.heap_state.heap;
                         let abi_drops = self.stage_b2.plan.drop_reason_counts();
                         eprintln!(
-                            "[repr] heap: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={}",
+                            "[repr] heap: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} host_str={:?}",
                             hp.typed_heap_mode,
                             hp.native_vec_enabled,
                             hp.native_string_enabled,
@@ -4969,6 +4983,13 @@ impl<'a> PhaseB2Ready<'a> {
                             hp.smi_u32_fields.len(),
                             hp.split_i64_fields.len(),
                             hp.fat_str,
+                            match &self.stage_b1.fat_region {
+                                InstalledFatRegion::HostUtf16Whole => "whole".to_owned(),
+                                InstalledFatRegion::HostUtf16Partition(p) => {
+                                    format!("part({})", p.host_items.len())
+                                }
+                                _ => "off".to_owned(),
+                            },
                         );
                         eprintln!(
                             "[repr] plans: repr_touched={} soa_types={} pod_flat_active={} flat_i64_arr_active={} abi_accepted={} abi_drops={:?}",
@@ -4979,6 +5000,12 @@ impl<'a> PhaseB2Ready<'a> {
                             self.stage_b2.plan.flat_map().len(),
                             abi_drops,
                         );
+                        for dec in &self.stage_b1.repr.outcome().block.decisions {
+                            eprintln!(
+                                "[repr.decision] {} family={} chosen={} decline={:?}",
+                                dec.subject, dec.family, dec.chosen, dec.decline
+                            );
+                        }
                     }
                     break result;
                 }
@@ -5229,6 +5256,58 @@ impl LaneCore<'_> {
         install_fat_region_and_bodies(&mut env, funcs, repr_bodies, region_plan, table_undo)
     }
 
+    fn compute_host_str_region_plan<F: Borrow<Func>>(
+        &self,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+        repr_bodies: &BTreeMap<JsName, NativeBody>,
+    ) -> crate::analysis::host_str_region::HostStrRegion {
+        let passes = PassConfig::from_opts(self.opts);
+        if !self.indexes.fat_str()
+            && passes.is_optimized()
+            && passes.bstr_opt()
+            && crate::analysis::host_str_region::env_enabled()
+        {
+            crate::analysis::host_str_region::compute_host_str_region(
+                self.table,
+                funcs,
+                repr_bodies,
+                &self.indexes.items,
+                &self.indexes.vtables,
+                &self.opts.roots,
+                self.indexes.heap().native_string_enabled,
+                self.indexes.heap().string_capacity_observed,
+            )
+        } else {
+            crate::analysis::host_str_region::HostStrRegion::Disabled
+        }
+    }
+
+    fn install_host_region_and_bodies(
+        &mut self,
+        repr_bodies: &mut BTreeMap<JsName, NativeBody>,
+        host_plan: &crate::analysis::host_str_region::HostStrRegion,
+    ) -> InstalledFatRegion {
+        let fat_str = self.indexes.fat_str();
+        let byte_views = self.indexes.byte_views();
+        let mut env = FatRegionEnv {
+            table: self.table,
+            defined: &mut self.defined,
+            live: &mut self.live,
+            names: &mut self.names,
+            items: &mut self.indexes.items,
+            vtables: &self.indexes.vtables,
+            byte_views,
+            heap: &mut self.indexes.heap_state.heap,
+            fat_str,
+            opts: self.opts,
+        };
+        crate::link::compile::fat_region::install_host_region_and_bodies(
+            &mut env,
+            repr_bodies,
+            host_plan,
+        )
+    }
+
     fn install_heap_post_repr(&mut self, mut snapshot: HeapSnapshot, repr: &ReprState) {
         // `repr.bodies` were emitted against `repr`'s locked container modes; keep the post-repr
         // heap plan in lockstep so native bodies and lowered items agree.
@@ -5367,13 +5446,23 @@ impl LaneCore<'_> {
         stage_b1.o_range_asserts = o_range_asserts;
         stage_b1.o_range_comparisons = o_range_comparisons;
         self.refresh_heap_post_repr(&funcs, &stage_b1.repr, stage_a.enum_plan.as_ref());
-        let region_plan = self.compute_fat_region_plan(&funcs, &stage_b1.repr.outcome().bodies);
-        let (fat_region, fat_str_opt) = self.install_fat_region_and_bodies(
-            &mut funcs,
-            &mut stage_b1.repr.outcome_mut().bodies,
-            &region_plan,
-            self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
-        );
+        let (fat_region, fat_str_opt) = if self.indexes.fat_str() {
+            let region_plan = self.compute_fat_region_plan(&funcs, &stage_b1.repr.outcome().bodies);
+            self.install_fat_region_and_bodies(
+                &mut funcs,
+                &mut stage_b1.repr.outcome_mut().bodies,
+                &region_plan,
+                self.opts.is_optimized().then_some(&mut stage_b1.table_undo),
+            )
+        } else {
+            let host_plan =
+                self.compute_host_str_region_plan(&funcs, &stage_b1.repr.outcome().bodies);
+            let host_region = self.install_host_region_and_bodies(
+                &mut stage_b1.repr.outcome_mut().bodies,
+                &host_plan,
+            );
+            (host_region, FatStrOptCtx::default())
+        };
         if fat_region.has_added_items() {
             effects.mark_stale();
         }
@@ -5778,13 +5867,14 @@ impl LaneCore<'_> {
 
         // When region-scoped `fat_str` kept every root/export outside `R`, report `fat_str = false`
         // to `link.rs` so host export facades use fast `StrWireRepr::Bytes`.
-        let final_fat_str = if stage_b1.fat_region.is_enabled() {
+        let final_fat_str = if stage_b1.fat_region.is_fat_partition() {
             false
         } else {
             self.indexes.fat_str()
         };
         let mut heap = self.indexes.heap_state.heap;
         heap.fat_str = final_fat_str;
+        let host_str_mode = stage_b1.fat_region.host_str_mode();
 
         LaneRun {
             outcomes,
@@ -5801,6 +5891,7 @@ impl LaneCore<'_> {
             added_items,
             byte_views: self.indexes.heap_state.byte_views,
             heap,
+            host_str_mode,
         }
     }
 }
@@ -7140,9 +7231,14 @@ fn lower_one_item(
         windowed_override,
     } = work;
     let plan = abi_plan.unwrap_or(lcx.plan);
-    let is_fat = lcx.fat_region.is_fat(name, lcx.ctx.fat_str, Some(plan));
+    let str_repr = lcx
+        .fat_region
+        .str_repr_for(name, lcx.ctx.fat_str, Some(plan));
+    let is_fat = str_repr.is_fat();
     let plan_retargets = plan.call_retargets(name);
-    let merged = lcx.fat_region.merged_retargets(is_fat, plan_retargets);
+    let merged = lcx
+        .fat_region
+        .merged_retargets_for(str_repr, plan_retargets);
     let retargets = merged.as_ref().unwrap_or(plan_retargets);
     let mut input = lower_input_with_retargets(
         name,
@@ -7158,7 +7254,7 @@ fn lower_one_item(
     if let Some(heap) = heap_override {
         input.heap = Some(heap);
     }
-    input.str_repr = StrWireRepr::from_fat(is_fat);
+    input.str_repr = str_repr;
     input.vtables = lcx.fat_region.vtables_for(is_fat, lcx.ctx.vtables);
     input.nested_clone.map = lcx.repr.has_native_map();
     input.nested_clone.rc_cell = lcx.repr.has_rc_cell();
@@ -7204,12 +7300,15 @@ fn lower_one_item(
                                 pod_flat: Some(lcx.pod_flat),
                                 rc_cell_ops: (!lcx.repr.rc_cell_ops.is_empty())
                                     .then_some(&lcx.repr.rc_cell_ops),
+                                map_inline_ops: (!lcx.repr.map_inline_ops.is_empty())
+                                    .then_some(&lcx.repr.map_inline_ops),
                                 windowed_chunk_slice_params: Some(
                                     windowed_override.unwrap_or(lcx.windowed_chunk_slice_params),
                                 ),
                                 has_int_to_ptr: lcx.has_int_to_ptr,
                                 readonly_callees,
                                 vtable_pics: (!is_fat).then_some(lcx.vtable_pics).flatten(),
+                                bounds_facts: opt_cx.bounds_facts,
                                 origin_object: item.jir.object().map(Arc::as_ref),
                             },
                             Some(lcx.flat_i64_array),
@@ -7303,11 +7402,13 @@ fn compute_recursive_function_names_jir(
         let Some(interns) = lcx.table.get(caller_name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        let is_fat = lcx
+        let str_repr = lcx
             .fat_region
-            .is_fat(caller_name, lcx.ctx.fat_str, Some(lcx.plan));
+            .str_repr_for(caller_name, lcx.ctx.fat_str, Some(lcx.plan));
         let plan_retargets = lcx.plan.call_retargets(caller_name);
-        let merged = lcx.fat_region.merged_retargets(is_fat, plan_retargets);
+        let merged = lcx
+            .fat_region
+            .merged_retargets_for(str_repr, plan_retargets);
         let retargets = merged.as_ref().unwrap_or(plan_retargets);
         let mut record_callee = |callee: &RCallee| {
             let RCallee::Direct { item, link_name } = callee else {

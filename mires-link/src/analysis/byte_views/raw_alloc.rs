@@ -84,7 +84,8 @@ impl RawAllocCallSite {
     }
 }
 
-/// Partition-local per-function summary for interprocedural raw-alloc initialization solving.
+/// Partition-local per-function summary for interprocedural raw-alloc initialization and
+/// `js_catch_unwind` trampoline unscale solving.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RawAllocFnSummary {
     /// Set when this function directly invokes `DirectAllocKind::Alloc` and returns the fresh
@@ -98,6 +99,12 @@ pub(crate) struct RawAllocFnSummary {
     /// Functions whose address is taken inside this function (const refs, fn-ptr casts, closure
     /// coercions, host ops, intrinsic fallbacks, foreign calls).
     pub(crate) addr_taken_callees: Vec<JsName>,
+    /// Set when this 1-parameter byte-pointer function ONLY casts param 0 back to a non-scalar
+    /// pointer of exact byte size `S > 0` (never reading/writing/copying/escaping it as bytes).
+    pub(crate) param0_non_scalar_unscale_size: Option<u64>,
+    /// Deferred `(trampoline_name, expected_elem_size)` proofs from non-scalar scaled pointers
+    /// passed as `arg` to `__rt.js_catch_unwind(trampoline, arg)`.
+    pub(crate) catch_unwind_checks: Vec<(JsName, u64)>,
 }
 
 impl RawAllocFnSummary {
@@ -106,6 +113,8 @@ impl RawAllocFnSummary {
             && !self.has_locally_initialized_alloc
             && self.call_sites.is_empty()
             && self.addr_taken_callees.is_empty()
+            && self.param0_non_scalar_unscale_size.is_none()
+            && self.catch_unwind_checks.is_empty()
     }
 }
 
@@ -385,6 +394,29 @@ pub(super) fn scan_func_raw_allocs(
         hard_escape,
         has_candidate,
     }
+}
+
+/// Whole-program & ThinLTO shared verification for `js_catch_unwind(trampoline, scaled_arg)`.
+///
+/// Returns `true` iff every deferred `(trampoline, expected_size)` check is matched by a reachable
+/// trampoline whose parameter 0 ONLY unscales back to a non-scalar pointer of `expected_size`.
+pub(crate) fn solve_catch_unwind_trampolines<'a, I>(summaries: I) -> bool
+where
+    I: IntoIterator<Item = (&'a JsName, &'a RawAllocFnSummary)>,
+{
+    let mut unscale_sizes: BTreeMap<&'a str, u64> = BTreeMap::new();
+    let mut checks: Vec<(&'a str, u64)> = Vec::new();
+    for (name, summary) in summaries {
+        if let Some(sz) = summary.param0_non_scalar_unscale_size {
+            unscale_sizes.insert(name.as_str(), sz);
+        }
+        for (callee, expected_sz) in &summary.catch_unwind_checks {
+            checks.push((callee.as_str(), *expected_sz));
+        }
+    }
+    checks
+        .into_iter()
+        .all(|(callee, expected)| unscale_sizes.get(callee) == Some(&expected))
 }
 
 /// Whole-program & ThinLTO shared interprocedural solver.
