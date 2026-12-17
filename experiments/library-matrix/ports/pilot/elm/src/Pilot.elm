@@ -134,15 +134,26 @@ hex8 value =
         |> String.fromList
 
 
-{-| Fixed three decimals of a non-negative number; `round` rounds ties up, like JS toFixed.
+{-| Scaling by 1000 can round a value just below a midpoint onto it.
+Compare 1024x - midpoint with 16x + 8x by exact binary subtractions.
 -}
 fixed3 : Float -> String
 fixed3 value =
     let
+        product =
+            value * 1000
+
+        nearest =
+            round product
+
         scaled =
-            round (value * 1000)
+            if product == toFloat nearest - 0.5 && value * 1024 - product - value * 16 < value * 8 then
+                nearest - 1
+
+            else
+                nearest
     in
-    String.fromInt (scaled // 1000) ++ "." ++ String.padLeft 3 '0' (String.fromInt (modBy 1000 scaled))
+    String.fromInt (floor (toFloat scaled / 1000)) ++ "." ++ String.padLeft 3 '0' (String.fromInt (modBy 1000 scaled))
 
 
 compareEntries : Entry -> Entry -> Order

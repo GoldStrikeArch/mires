@@ -15,7 +15,7 @@ unsigned integer arithmetic, and fixed-decimal float formatting.
 | Output form | `string`, synchronous |
 | Normalisation | none |
 | Parity environments | node, chrome, firefox, safari |
-| Corpus | `corpus.json`, 11 cases |
+| Corpus | `corpus.json`, 13 cases |
 | Bench case | `bench` (3,577 UTF-16 units, 782 tokens) |
 | Bench variant | `bench-variant.mjs`: the k-th variant rotates the words by k and replaces a k-chosen word with `v<k in base 36>`, so every prefix and suffix changes with k (779 to 783 tokens, inside the parity domain) |
 | Caching | none: the package keeps no state between calls, so ports may not either |
@@ -46,18 +46,11 @@ unsigned integer arithmetic, and fixed-decimal float formatting.
    <word> <count> <hash of the word> <share>      one line per ranked token, the first `top` of them
    ```
 
-## Parity domain and its one restriction
+## Rounding
 
-Parity is exact string equality on every corpus case, with no normalisation.
-
-`toFixed` rounds an exact tie half-up, while several languages' own fixed-decimal formatters
-(Rust `{:.3}`, Go `strconv.FormatFloat`, C-library `printf`) round ties to even. A share or mean is a
-ratio of integers `a / tokens`; it can be an exact decimal tie at three digits only when `tokens` is
-a multiple of 16 (a tie is `(2n+1)/2000`, whose reduced denominator always holds 2^4). Away from a
-tie every correctly rounded formatter, and `round(x * 1000)` on these ratios, agrees with
-`toFixed(3)`. **The parity domain therefore excludes token counts that are multiples of 16**; every
-corpus case respects it (17, 7, 15, 13, 20, 5, 3, 6 and 782 tokens). A library whose real behaviour
-reaches ties must put tie cases in its corpus, and its ports must then reproduce half-up rounding.
+The reference formats the binary64 quotient directly with `toFixed(3)`. An exact tie
+such as 1/16 rounds up to 0.063. The binary64 value for 81/80 lies slightly below the
+decimal midpoint, so it prints as 1.012 even though multiplying by 1000 rounds to 1012.5.
 
 ## Corpus
 
@@ -73,6 +66,7 @@ reaches ties must put tie cases in its corpus, and its ports must then reproduce
 | `top-zero` | header lines only |
 | `top-large` | `top` above the number of distinct tokens |
 | `wide-top` | `top` past 32-bit range (`4294967296`), valid non-negative integer |
+| `rounding-16`, `rounding-80` | exact and near ties for means and shares |
 | `bench` | 160 phrases drawn from the others by a seeded LCG; also the timing input |
 
 ## Ports

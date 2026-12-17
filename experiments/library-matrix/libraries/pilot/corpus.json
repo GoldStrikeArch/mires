@@ -83,6 +83,22 @@
       }
     },
     {
+      "id": "rounding-80",
+      "note": "binary ratio just below the midpoint: 81/80 rounds down",
+      "input": {
+        "text": "aa b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b",
+        "top": 2
+      }
+    },
+    {
+      "id": "rounding-16",
+      "note": "exact binary tie: 1/16 rounds up",
+      "input": {
+        "text": "aa b b b b b b b b b b b b b b b",
+        "top": 2
+      }
+    },
+    {
       "id": "bench",
       "note": "deterministic 160-phrase mix (LCG seed 7) of the other cases; also the timing input",
       "input": {

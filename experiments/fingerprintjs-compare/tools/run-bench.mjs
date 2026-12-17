@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { runInPage } from '../../tools/run-in-page.mjs'
 import { validateMetrics, validatePairs } from './observations.mjs'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -10,6 +12,7 @@ import { sha256 } from '../../fingerprintjs-rust/tools/common.mjs'
 
 const options = parseArgs()
 const port = await resolvePort(options)
+const runId = options['run-id'] ?? randomUUID()
 const output = resolve(options.output || resolve(compareRoot, 'results', port.id, 'bench'))
 const browsers = String(options.browsers || options.browser || 'chrome').split(',')
 const scenarios = String(options.scenarios || 'idle').split(',')
@@ -18,12 +21,17 @@ const warmups = Number(options.warmups ?? 4)
 if (!Number.isSafeInteger(runs) || runs < 2 || runs % 2 || !Number.isSafeInteger(warmups) || warmups < 0) {
   throw Error('Choose a positive even run count and nonnegative warmups')
 }
-if (scenarios.some(s => !['idle', 'cpu', 'dom'].includes(s))) throw Error('Unknown scenario')
+if (new Set(browsers).size !== browsers.length || browsers.some(b => !['chrome', 'firefox', 'safari'].includes(b))) {
+  throw Error('Choose distinct supported browsers')
+}
+if (new Set(scenarios).size !== scenarios.length || scenarios.some(s => !['idle', 'cpu', 'dom'].includes(s))) throw Error('Unknown scenario')
 const minified = options.minified !== 'false'
 const variant = minified ? 'esmMin' : 'esm'
 const oracleRoot = resolve(compareRoot, '../fingerprintjs')
 const files = { boundary: artifactPaths(port.dist)[variant], upstream: artifactPaths(resolve(oracleRoot, 'dist'))[variant] }
 await mkdir(output, { recursive: true })
+// An interrupted run must not reuse an earlier browser's observations.
+await writeFile(resolve(output, 'selection.json'), JSON.stringify({ runId, browsers }) + '\n')
 const checks = resolve(output, 'parity')
 execFileSync(process.execPath, [resolve(rustRoot, 'tests/differential.mjs'), '--candidate', files.boundary,
   '--browsers', browsers.join(','), '--output', checks, ...(minified ? ['--minified', '--timing-gate'] : [])], { stdio: 'inherit' })
@@ -86,12 +94,7 @@ for (const browser of browsers) {
           let previous
           for (const implementation of order) {
             await driver.get(server.origin + '/index.html')
-            const capture = await driver.executeAsyncScript(`
-              const done = arguments[2]
-              const run = ${measure}
-              run(arguments[0], arguments[1]).then(done, e => done({error: String(e)}))
-            `, '/' + implementation + '.js', scenario)
-            if (capture.error) throw Error(capture.error)
+            const capture = await runInPage(driver, measure, '/' + implementation + '.js', scenario)
             const { id, components, metrics } = capture
             validateMetrics(metrics)
             if (typeof id !== 'string' || !id || !Array.isArray(components) || !components.length) {
@@ -104,7 +107,7 @@ for (const browser of browsers) {
           }
         }
       }
-      const receipt = { port: port.id, browser: identity, scenarios, minified, runs, warmups, sourceNameDifferences: parity.comparison.differences.length,
+      const receipt = { runId, port: port.id, browser: identity, scenarios, minified, runs, warmups, sourceNameDifferences: parity.comparison.differences.length,
         generatedAt: new Date().toISOString(), artifacts: parity.artifacts, records }
       validatePairs(receipt)
       await writeFile(resolve(output, browser + '.json'), JSON.stringify(receipt, null, 2) + '\n')

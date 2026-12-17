@@ -1,15 +1,11 @@
 #![deny(unsafe_code)]
 
-use mires::{JsValue, js_bindings, js_export};
+use mires::{js_bindings, js_export, JsArray, JsObject, JsValue};
 
 js_bindings! {
     #[js(call = "Reflect.get")] fn property(target: JsValue, key: JsValue) -> JsValue;
-    #[js(call = "Reflect.set")] fn assign(target: JsValue, key: JsValue, value: JsValue) -> bool;
-    #[js(new = "Array")] fn array() -> JsValue;
-    #[js(new = "Object")] fn object() -> JsValue;
     #[js(index)] fn at(target: JsValue, index: usize) -> JsValue;
     #[js(get = "length")] fn len(target: JsValue) -> usize;
-    #[js(method = "push")] fn push(target: JsValue, value: JsValue) -> usize;
     #[js(method = "join")] fn join(target: JsValue, separator: JsValue) -> JsValue;
     #[js(call = "JSON.stringify")] fn stringify(value: JsValue) -> JsValue;
     #[js(call = "JSON.parse")] fn parse(value: JsValue) -> JsValue;
@@ -21,22 +17,25 @@ fn get(o: JsValue, k: &str) -> JsValue {
     property(o, s(k))
 }
 fn obj(fields: &[(&str, JsValue)]) -> JsValue {
-    let o = object();
-    for &(k, v) in fields {
-        let _ = assign(o, s(k), v);
+    let object = JsObject::new();
+    for &(key, value) in fields {
+        assert!(
+            object.set(key, value),
+            "invariant: fresh object must be writable"
+        );
     }
-    o
+    object.into()
 }
 fn list(items: &[JsValue]) -> JsValue {
-    let a = array();
+    let mut a = JsArray::new();
     for &v in items {
-        push(a, v);
+        a.push(v);
     }
-    a
+    a.into()
 }
 /// One idb script (idb CONTRACT.md, "Input"): create the store, put every row in one
 /// readwrite transaction, then walk the store with a cursor in primary-key order.
-fn persist(rows: JsValue) -> JsValue {
+fn persist(rows: JsArray<JsValue>) -> JsValue {
     let schema = list(&[
         obj(&[
             ("op", s("createStore")),
@@ -58,22 +57,19 @@ fn persist(rows: JsValue) -> JsValue {
         ("upgrade", schema),
         ("catch", JsValue::erase(false)),
     ]);
-    let puts = array();
-    for i in 0..len(rows) {
-        push(
-            puts,
-            obj(&[
-                ("op", s("put")),
-                ("store", JsValue::null()),
-                ("index", JsValue::null()),
-                ("args", list(&[at(rows, i)])),
-                ("catch", JsValue::erase(false)),
-            ]),
-        );
+    let mut puts = JsArray::new();
+    for i in 0..rows.len() {
+        puts.push(obj(&[
+            ("op", s("put")),
+            ("store", JsValue::null()),
+            ("index", JsValue::null()),
+            ("args", list(&[rows.get(i)])),
+            ("catch", JsValue::erase(false)),
+        ]));
     }
     let write = obj(&[
         ("op", s("batch")),
-        ("requests", puts),
+        ("requests", puts.into()),
         ("abort", JsValue::erase(false)),
         ("done", JsValue::erase(true)),
     ]);
@@ -81,8 +77,8 @@ fn persist(rows: JsValue) -> JsValue {
         ("op", s("openCursor")),
         ("store", JsValue::null()),
         ("index", JsValue::null()),
-        ("args", array()),
-        ("positions", array()),
+        ("args", list(&[])),
+        ("positions", list(&[])),
         ("rest", list(&[list(&[s("continue")])])),
         ("catch", JsValue::erase(false)),
     ]);
@@ -107,15 +103,15 @@ fn transaction(mode: &str, step: JsValue) -> JsValue {
 /// The stored rows' `value` texts, from the cursor entries of the idb log.
 fn stored(history: JsValue, decode: bool) -> JsValue {
     let log = get(at(history, 0), "log");
-    let values = array();
+    let mut values = JsArray::new();
     for i in 0..len(log) {
         let entry = at(log, i);
         if at(entry, 0).strictly_equals(s("cursor")) {
             let text = get(at(entry, 3), "value");
-            push(values, if decode { parse(text) } else { text });
+            values.push(if decode { parse(text) } else { text });
         }
     }
-    values
+    values.into()
 }
 fn hits(history: JsValue) -> JsValue {
     get(at(get(at(history, 1), "results"), 1), "hits")
@@ -129,17 +125,14 @@ pub fn matrix_run(packet: JsValue) -> JsValue {
     let (name, value) = match len(history) {
         0 => {
             let docs = get(input, "records");
-            let rows = array();
+            let mut rows = JsArray::new();
             for i in 0..len(docs) {
                 let d = at(docs, i);
-                push(
-                    rows,
-                    obj(&[
-                        ("id", get(d, "id")),
-                        ("group", s("documents")),
-                        ("value", stringify(d)),
-                    ]),
-                );
+                rows.push(obj(&[
+                    ("id", get(d, "id")),
+                    ("group", s("documents")),
+                    ("value", stringify(d)),
+                ]));
             }
             (s("idb"), persist(rows))
         }
@@ -185,14 +178,14 @@ pub fn matrix_run(packet: JsValue) -> JsValue {
         5 => (s("uplot"), get(input, "chart")),
         _ => {
             let found = hits(history);
-            let ids = array();
+            let mut ids = JsArray::new();
             for i in 0..len(found) {
-                push(ids, get(at(found, i), "id"));
+                ids.push(get(at(found, i), "id"));
             }
             (
                 JsValue::null(),
                 list(&[
-                    ids,
+                    ids.into(),
                     at(history, 2),
                     at(history, 4),
                     JsValue::erase(len(at(history, 3)) as f64),

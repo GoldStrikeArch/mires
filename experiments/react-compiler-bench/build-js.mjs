@@ -55,6 +55,8 @@ for (const e of errors) {
   console.log(`  [${e.kind}]`, e.detail?.reason || e.fnName || JSON.stringify(e).slice(0, 120));
 }
 
+if (!succeeded.length || errors.length) throw Error("Incomplete React Compiler build");
+
 async function reportSize(label, code) {
   const min = await minify(code, { module: true, compress: true, mangle: true });
   const rawBytes = Buffer.byteLength(code, "utf8");

@@ -21,11 +21,9 @@ mod retry_timing;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use core::cell::Cell;
-use host::{AbortController, Request, Response, field, list, math_pow, present, s, text};
+use host::{field, list, math_pow, present, s, text, AbortController, Request, Response};
 use ky::{Callbacks, Failure, Options, RetryOptions, Shortcut};
-use mires::{
-    JsValue, await_promise, callback, future_to_promise, invoke, js_export,
-};
+use mires::{await_promise, callback, future_to_promise, invoke, js_export, JsValue};
 
 /// What the adapter aborts its controller with.
 fn cancel(controller: AbortController) {
@@ -56,7 +54,8 @@ impl Fixture {
 impl Callbacks for Fixture {
     /// The injected transport: it records what it was sent and answers with the next reply.
     fn fetch(&self, request: Request) -> JsValue {
-        let (case, trace, controller, sent) = (self.case, self.trace, self.controller, self.sent.clone());
+        let (case, trace, controller, sent) =
+            (self.case, self.trace, self.controller, self.sent.clone());
         future_to_promise(async move {
             let body = request.text().await?;
             let headers = request.headers();
@@ -83,23 +82,33 @@ impl Callbacks for Fixture {
             match text(field(reply, "kind")) {
                 "network" => Err(host::new_type_error("Failed to fetch")),
                 "stall" => {
-                    let stalled = host::promise(callback(move |_: mires::JsValue, reject: mires::JsValue| {
-                        signal.on_abort(callback(move || {
-                            invoke(reject, JsValue::undefined(), &[signal.reason()])
-                        }));
-                        JsValue::undefined()
-                    }));
+                    let stalled = host::promise(callback(
+                        move |_: mires::JsValue, reject: mires::JsValue| {
+                            signal.on_abort(callback(move || {
+                                invoke(reject, JsValue::undefined(), &[signal.reason()])
+                            }));
+                            JsValue::undefined()
+                        },
+                    ));
                     await_promise(stalled).await
                 }
-                _ => Response::new(field(reply, "body"), field(reply, "status"), field(reply, "headers"))
-                    .map(Response::as_value),
+                _ => Response::new(
+                    field(reply, "body"),
+                    field(reply, "status"),
+                    field(reply, "headers"),
+                )
+                .map(Response::as_value),
             }
         })
     }
 
     fn delay(&self, attempt_count: u32) -> f64 {
         let milliseconds = 300.0 * math_pow(2.0, f64::from(attempt_count) - 1.0);
-        self.record(&[s("backoff"), JsValue::erase(attempt_count), JsValue::erase(milliseconds)]);
+        self.record(&[
+            s("backoff"),
+            JsValue::erase(attempt_count),
+            JsValue::erase(milliseconds),
+        ]);
         milliseconds
     }
 
@@ -109,8 +118,10 @@ impl Callbacks for Fixture {
 
     fn before_request(&self, request: Request, retry_count: u32) {
         self.record(&[s("beforeRequest"), JsValue::erase(retry_count)]);
-        // A valid name and value: `set` cannot fail.
-        let _ = request.headers().set("x-matrix", s("initial"));
+        request
+            .headers()
+            .set("x-matrix", s("initial"))
+            .unwrap_or_else(|error| mires::throw_value(error));
     }
 
     fn after_response(&self, _: Request, response: Response, retry_count: u32) {
@@ -122,17 +133,28 @@ impl Callbacks for Fixture {
     }
 
     fn before_retry(&self, request: Request, error: &Failure, retry_count: u32) {
-        self.record(&[s("beforeRetry"), JsValue::erase(retry_count), s(error.name())]);
+        self.record(&[
+            s("beforeRetry"),
+            JsValue::erase(retry_count),
+            s(error.name()),
+        ]);
         let mut label = String::from("retry-");
         label.push_str(&retry_count.to_string());
-        let _ = request.headers().set("x-matrix", s(&label));
+        request
+            .headers()
+            .set("x-matrix", s(&label))
+            .unwrap_or_else(|error| mires::throw_value(error));
         if text(field(self.case, "abort")) == "retry" {
             cancel(self.controller);
         }
     }
 
     fn before_error(&self, _: Request, error: &Failure, retry_count: u32) {
-        self.record(&[s("beforeError"), JsValue::erase(retry_count), s(error.name())]);
+        self.record(&[
+            s("beforeError"),
+            JsValue::erase(retry_count),
+            s(error.name()),
+        ]);
     }
 }
 
@@ -157,9 +179,18 @@ async fn request_case(case: JsValue) -> JsValue {
         timeout: present(case, "timeout"),
         throw_http_errors: present(case, "throwHttpErrors"),
         signal: Some(controller.signal()),
-        callbacks: Fixture { case, trace, controller, sent: Rc::new(Cell::new(0)) },
+        callbacks: Fixture {
+            case,
+            trace,
+            controller,
+            sent: Rc::new(Cell::new(0)),
+        },
     };
-    let shortcut = if text(field(case, "read")) == "json" { Shortcut::Json } else { Shortcut::Text };
+    let shortcut = if text(field(case, "read")) == "json" {
+        Shortcut::Json
+    } else {
+        Shortcut::Text
+    };
     let outcome = match ky::request(text(field(case, "url")), options, shortcut).await {
         Ok(result) => list(&[s("ok"), result]),
         Err(Failure::Http { response, data, .. }) => list(&[
@@ -168,7 +199,12 @@ async fn request_case(case: JsValue) -> JsValue {
             JsValue::erase(response.status()),
             data.unwrap_or(JsValue::null()),
         ]),
-        Err(error) => list(&[s("error"), s(error.name()), JsValue::null(), JsValue::null()]),
+        Err(error) => list(&[
+            s("error"),
+            s(error.name()),
+            JsValue::null(),
+            JsValue::null(),
+        ]),
     };
     list(&[trace, outcome])
 }

@@ -5,6 +5,7 @@ package pilot
 
 import java.nio.charset.StandardCharsets
 import scala.collection.mutable
+import scala.scalajs.js.JSNumberOps.*
 
 final class Entry(val word: String, var count: Int, val length: Int)
 
@@ -47,9 +48,9 @@ object Pilot:
     // sortBy is stable; LinkedHashMap iterates in first-occurrence order.
     val ranked = entries.values.toVector.sortBy(entry => (-entry.count, -entry.length))
     val mean = if tokens == 0 then 0.0 else codePoints.toDouble / tokens
-    val header = Vector(s"tokens $tokens", s"distinct ${entries.size}", f"mean $mean%.3f", f"fnv ${fnv1a(text)}%08x")
+    val header = Vector(s"tokens $tokens", s"distinct ${entries.size}", s"mean ${mean.toFixed(3)}", f"fnv ${fnv1a(text)}%08x")
     val rows = ranked.take(top).map { entry =>
       val share = entry.count.toDouble / tokens
-      f"${entry.word} ${entry.count} ${fnv1a(entry.word)}%08x $share%.3f"
+      f"${entry.word} ${entry.count} ${fnv1a(entry.word)}%08x ${share.toFixed(3)}"
     }
     (header ++ rows).mkString("\n")

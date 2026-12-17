@@ -4,7 +4,7 @@ The matrix compares defined API subsets of 15 JavaScript libraries across nine c
 
 | Language id | Family | Production variant built here |
 | --- | --- | --- |
-| `rust` | Rust through mires (this repository) | `cargo-mires` release-speed, unwind, inline runtime, Rollup and Terser (ECMAScript 2018) |
+| `rust` | Rust through mires (this repository) | `cargo-mires` release-speed, abort, inline runtime, Rollup and Terser (ECMAScript 2020) |
 | `rescript` | ReScript 12.3.0 | ES module emit; Rollup + node-resolve over `@rescript/runtime`; common Terser |
 | `melange` | Melange 7.0.1 (OCaml 5.3.0) | `melange.emit` es6 with the emitted stdlib; Rollup + node-resolve; common Terser |
 | `jsoo` | js_of_ocaml 6.4.1 | whole program, `--opt=3 --effects=disabled --target-env=browser --no-extern-fs`; module facade; common Terser |
@@ -98,7 +98,7 @@ node tools/selftest.mjs                                  # the harness's own log
 | Tool | Options |
 | --- | --- |
 | `build.mjs` | `--library <ids\|all>` `--language <ids\|all>` (both required), `--clean` (delete the port's work directory first, so no Dune `_build`, Gradle project, `.scala-build`, `elm-stuff` or staged copy carries over; global caches such as `~/.gradle`, `~/.elm` and `GOCACHE` stay), `--timeout 1200` (seconds per port) |
-| `check.mjs` | `--library` (required), `--language`, `--environments node,chrome,firefox,safari` (default: the library's list), `--readable` (also check `dist/index.js`), `--call-timeout 30` (seconds a call may run without progress before the cell is `hang`) |
+| `check.mjs` | `--library` (required), `--language`, `--environments node,chrome,firefox,safari` (default: Node plus the library's list), `--readable` (also check `dist/index.js`), `--call-timeout 30` (seconds a call may run without progress before the cell is `hang`) |
 | `bench.mjs` | `--library` (required), `--language`, `--environments`, `--design triplet\|pairs`, `--samples 24`, `--warmups 2`, `--min-sample-ms 20`, `--seed 1`, `--call-timeout 30`, `--aa-range 0.85,1.18` (an A/A p50 outside it refuses the cell) |
 | `sizes.mjs` (partial run) | `--library` / `--language` update those rows of the shared `sizes.json` and keep every other library's rows |
 | `selftest.mjs` | `--receipts <dir>` (its scratch modules go to `<dir>/selftest`; the directory must be inside the repository, whose files the browser test serves) |
@@ -383,6 +383,11 @@ page load in a WebDriver session, running `tools/lib/check-runner.mjs`. The refe
 imported and run on every case first, then the port, so nothing the port does at import time can
 reach the reference.
 
+For a browser-only task the Node receipt is `guard-only`. Matching exceptions when
+browser APIs are unavailable give no evidence of browser parity. A timed case must
+produce a reference output in the measured environment. If selecting browsers
+explicitly, run the Node check too before timing.
+
 **Page realm.** In a browser, the page itself loads the code. WebDriver inserts the same-origin
 bootstrap `tools/lib/page.mjs` as a `<script type="module">` and waits for its result, and the
 bootstrap imports the runner, which imports the reference and the port. So all of them run in the
@@ -479,9 +484,8 @@ same digests everywhere.
 
 ## Timing
 
-`tools/bench.mjs` runs the N-arm protocol of `tools/lib/protocol.mjs`, a generalisation of
-`experiments/browser-workloads/tools/timing-protocol.mjs` (same steps, calibration rule, sink,
-seeding and order statistics; that file is not modified). A cell runs in a **fresh Node process**
+`tools/bench.mjs` runs the multi-arm protocol in `tools/lib/protocol.mjs`.
+Every timing needs a current, successful Node runtime guard. A cell runs in a **fresh Node process**
 (`tools/bench-cell.mjs`) or a **fresh browser page load**, in the page realm as in the checker (the
 input reaches the page inside the cell's JSON request, in its key order), and:
 
@@ -524,7 +528,8 @@ receipt; a port cannot predict it from the cell's identity) and the last one. Ot
 `output-mismatch` and has no ratio. Sampling can miss intermittent errors.
 
 **A/A bound.** The default `--aa-range` is 0.85 to 1.18. Cells outside that interval get
-`aa-out-of-range` and no ratio. Inspect machine load, sample spread and possible shared
+`aa-out-of-range` and no ratio. With `--design pairs`, both cells must pass in
+the same invocation. Inspect machine load, sample spread and possible shared
 state before repeating the whole workload.
 
 **Watchdog.** Cells send heartbeats (at most every 250 ms, never inside a timed batch); a cell silent
@@ -557,7 +562,7 @@ range is not a property of the protocol. Read every ratio next to its A/A and lo
 - The A/A control is a noise control, not two independent runtimes: instances share the realm's
   globals (GopherJS's `fs`, the Dart facade's global, mires's shim registry symbol).
 - Cold imports are single observations per process or page load; browser compilation caches are not
-  controlled. Iteration counts come from one calibration per arm, so runs can differ; all ratios are
+  controlled. Iteration counts come from the warm calibration per arm, so runs can differ. All ratios are
   per call.
 - The pilot is tiny (a 3.5 KB input, 0.06–1.3 ms per call), so its ratios mostly measure boundary
   and runtime overheads.
@@ -665,15 +670,16 @@ Found while writing the pilot; each one decides whether a library port reproduce
   `Int32` for portable 32-bit arithmetic. `Printf "%f"` uses JS `toFixed` up to 100 digits and
   below 1e21 (exact half-even beyond), and prints negative zero as `-0.000`, which `toFixed` does
   not. The runtime floor is 67 KB min (21 KB gzip).
-- **Scala.js.** `f"$x%.3f"`, `getBytes(UTF_8)` and Scala collections are idiomatic but large
-  (the pilot is 193 KB min, the floor 11 KB). Int arithmetic is 32-bit (`Math.imul`), `%08x` prints
+- **Scala.js.** The pilot uses `JSNumberOps.toFixed` for JS decimal formatting,
+  `getBytes(UTF_8)` and Scala collections. Int arithmetic is 32-bit (`Math.imul`), `%08x` prints
   the unsigned value, `sortBy` is stable; avoid `Long` (emulated). Strings are UTF-16.
 - **Dart.** On the web an `int` is a JS number: `hash * 0x01000193` passes 2^53 and loses bits, so
   32-bit multiplies must be split (`(x << 24) + x * 403` for FNV). `List.sort` is not stable: add an
   explicit last key. `utf8.encode`, `runes` and `toStringAsFixed` (JS `toFixed`) behave as in JS.
   dart2js cannot emit ES modules (global-exports facade).
 - **Kotlin/JS.** No fixed-decimal formatter in common Kotlin (`String.format` is JVM-only);
-  `roundToInt` rounds ties up, so `round(x * 1000)` matches `toFixed` inside the parity domain.
+  the pilot calls `toFixed` through JS interop. Scaling before rounding can lose the
+  distinction between an exact tie and the binary64 value just below it.
   `String.codePointAt` is JVM-only: code points are assembled from surrogate pairs. `UInt` gives
   32-bit unsigned arithmetic. `sortedWith` is stable; `LinkedHashMap` keeps insertion order. DCE is
   excellent (the floor is 46 bytes). The 2.4.10 IR compiler's output is reproducible only with a

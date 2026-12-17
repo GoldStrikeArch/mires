@@ -5,6 +5,7 @@ package main
 
 import (
 	"hash/fnv"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,10 @@ func hex8(value uint32) string {
 }
 
 func fixed3(value float64) string {
+	// The exact binary ties at three decimals are odd multiples of 1/16.
+	if value*16 == math.Floor(value*16) && int64(value*16)&1 == 1 {
+		value = math.Nextafter(value, math.Inf(1))
+	}
 	return strconv.FormatFloat(value, 'f', 3, 64)
 }
 

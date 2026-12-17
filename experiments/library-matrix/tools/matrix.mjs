@@ -9,6 +9,7 @@
 // receipt. A check, size or timing receipt measured on another artifact than the current build's
 // is shown as `stale` and never counted.
 
+import { verifyToolchains } from './lib/toolchains.mjs'
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -27,6 +28,7 @@ const paths = receiptPaths(receiptsRoot(options))
 const outputDir = resolve(options.output && options.output !== true ? options.output : harnessRoot)
 
 const states = registry.ports.map((port) => ({ port, state: compositeFreshness(registry, paths, port) }))
+verifyToolchains(states.map(({ state }) => state))
 const stale = states.filter(({ state }) => state.status === 'stale')
 if (stale.length) {
   process.stderr.write('matrix.mjs: refusing stale dist/ (not the output of its current build receipt):\n')
@@ -99,7 +101,7 @@ function timing(port, environment, artifact, cases, parity) {
     // measured last, so ratios from two runs are never mixed.
     const groups = new Map()
     for (const cell of current.filter((candidate) => candidate.case === item)) {
-      const group = cell.design === 'triplet' ? 'triplet' : 'pairs'
+      const group = cell.design === 'triplet' ? 'triplet' : `pairs-${cell.runId ?? cell.design}`
       if (!groups.has(group)) groups.set(group, [])
       groups.get(group).push(cell)
     }

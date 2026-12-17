@@ -1,52 +1,42 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
-import React from "react";
-import { createRoot } from "react-dom/client";
-import { flushSync } from "react-dom";
+import { balancedOrders, summarize, mulberry32 } from "../library-matrix/tools/lib/protocol.mjs";
 import { minify } from "terser";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, "dist");
 
-// Setup global DOM for React 19 client mounting & event dispatch
-const win = new Window({ url: "http://localhost:3000/" });
-globalThis.window = win;
-globalThis.document = win.document;
-globalThis.HTMLElement = win.HTMLElement;
-globalThis.Element = win.Element;
-globalThis.Node = win.Node;
-globalThis.Event = win.Event;
-globalThis.MouseEvent = win.MouseEvent;
-globalThis.CustomEvent = win.CustomEvent;
-globalThis.MutationObserver = win.MutationObserver;
-globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
-globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+// React selects its build and checks for a DOM when imported.
+process.env.NODE_ENV = "production";
+const { default: React } = await import("react");
+const { renderToString } = await import("react-dom/server");
+const renderReact = (component) => renderToString(React.createElement(component));
 
-// Load all 4 compiled ESM modules
-const plain = await import("./dist/plain-react.mjs");
-const compiler = await import("./dist/react-compiler.mjs");
-const miresSpeed = await import("./dist/mires-speed/react_compiler_bench_rust.mjs");
-const miresMemo = await import("./dist/mires-memo/react_compiler_bench_rust.mjs");
-
-const VARIANTS = [
-  { id: "plain-react", mod: plain, file: path.join(distDir, "plain-react.mjs") },
-  { id: "react-compiler", mod: compiler, file: path.join(distDir, "react-compiler.mjs") },
-  {
-    id: "mires-speed",
-    mod: miresSpeed,
-    file: path.join(distDir, "mires-speed", "react_compiler_bench_rust.mjs"),
-  },
-  {
-    id: "mires-memo",
-    mod: miresMemo,
-    file: path.join(distDir, "mires-memo", "react_compiler_bench_rust.mjs"),
-  },
+const CHECKED = [
+  { id: "plain-react", file: path.join(distDir, "plain-react.mjs") },
+  { id: "react-compiler", file: path.join(distDir, "react-compiler.mjs") },
+  ...["speed", "memo", "size"].map(profile => ({
+    id: "mires-" + profile,
+    file: path.join(distDir, "mires-" + profile, "react_compiler_bench_rust.mjs"),
+  })),
 ];
+const VARIANTS = CHECKED.filter(v => v.id !== "mires-size");
+const seed = 17;
+const order = balancedOrders(VARIANTS.length, 8, mulberry32(seed));
+
+async function loadVariants(phase) {
+  for (const variant of CHECKED) {
+    const url = pathToFileURL(variant.file);
+    url.searchParams.set("phase", phase);
+    variant.mod = await import(url.href);
+    variant.mod.setRenderCounters(null);
+  }
+}
 
 // ============================================================================
 // 1. Bundle Size Breakdown (raw, terser-min, gzip)
@@ -54,20 +44,18 @@ const VARIANTS = [
 
 console.log("\n=== 1. BUNDLE SIZE COMPARISON (all 4 scenarios combined) ===");
 const sizeRows = [];
-for (const entry of [
-  ...VARIANTS,
-  {
-    id: "mires-size",
-    file: path.join(distDir, "mires-size", "react_compiler_bench_rust.mjs"),
-  },
-]) {
+for (const entry of CHECKED) {
   const raw = fs.readFileSync(entry.file, "utf8");
   const min = await minify(raw, { module: true, compress: true, mangle: true });
   const rawB = Buffer.byteLength(raw, "utf8");
   const minB = Buffer.byteLength(min.code, "utf8");
   const gzRawB = zlib.gzipSync(raw).length;
   const gzMinB = zlib.gzipSync(min.code).length;
-  sizeRows.push({ id: entry.id, rawB, minB, gzRawB, gzMinB });
+  sizeRows.push({
+    id: entry.id, file: path.relative(distDir, entry.file),
+    sha256: createHash("sha256").update(raw).digest("hex"),
+    rawB, minB, gzRawB, gzMinB,
+  });
   console.log(
     `  ${entry.id.padEnd(16)} raw=${(rawB / 1024).toFixed(2).padStart(7)} KB  ` +
       `terser-min=${(minB / 1024).toFixed(2).padStart(7)} KB  ` +
@@ -82,31 +70,12 @@ for (const entry of [
 
 console.log("\n=== 2. SSR & CLIENT INTERACTION PARITY ===");
 
-function normalizeHtml(html) {
-  // Strip React SSR comment markers `<!-- -->` if any differ in empty slots
-  return html.replace(/<!-- -->/g, "");
-}
-
-for (const [label, fnName] of [
-  ["S1 AnalyticsDashboard", "renderS1"],
-  ["S2 FileTreeExplorer", "renderS2"],
-  ["S3 SpreadsheetGrid", "renderS3"],
-  ["S4 CheckoutValidator", "renderS4"],
-]) {
-  const refHtml = normalizeHtml(plain[fnName]());
-  for (const v of VARIANTS.slice(1)) {
-    const got = normalizeHtml(v.mod[fnName]());
-    if (got !== refHtml) {
-      // Find first differing index for quick diagnostics
-      let idx = 0;
-      while (idx < refHtml.length && idx < got.length && refHtml[idx] === got[idx]) idx++;
-      console.error(`PARITY MISMATCH in ${label} for ${v.id} at char ${idx}:`);
-      console.error(`  expected: ${JSON.stringify(refHtml.slice(Math.max(0, idx - 40), idx + 80))}`);
-      console.error(`  got     : ${JSON.stringify(got.slice(Math.max(0, idx - 40), idx + 80))}`);
-      process.exit(1);
-    }
-  }
-  console.log(`  [PASS] ${label.padEnd(24)} byte-for-byte SSR HTML parity (${refHtml.length} chars)`);
+function checkEqual(expected, actual, label) {
+  if (expected === actual) return;
+  let i = 0;
+  while (i < expected.length && expected[i] === actual[i]) i++;
+  const excerpt = (text) => JSON.stringify(text.slice(Math.max(0, i - 40), i + 80));
+  throw Error(`${label} differs at ${i}: expected ${excerpt(expected)}, got ${excerpt(actual)}`);
 }
 
 function mountComp(Comp) {
@@ -143,9 +112,14 @@ const INTERACTION_SCRIPTS = [
       '[data-action="toggle-theme"]',
       '[data-action="toggle-sidebar"]',
       '[data-action="sort-latency"]',
+      '[data-action="sort-score"]',
       '[data-action="region-us"]',
+      '[data-action="region-eu"]',
+      '[data-action="region-all"]',
+      '[data-action="sort-amount"]',
       '[data-action="query-ai"]',
       '[data-select-id]',
+      '[data-action="query-clear"]',
     ],
   },
   {
@@ -154,9 +128,12 @@ const INTERACTION_SCRIPTS = [
     steps: [
       '[data-action="tick"]',
       '[data-action="filter-mod2"]',
-      '[data-action="collapse-2"]',
+      '[data-action="filter-rs"]',
       '[data-action="filter-clear"]',
+      '[data-action="collapse-2"]',
       '[data-action="expand-all"]',
+      '[data-toggle-node="2"]',
+      '[data-toggle-node="2"]',
     ],
   },
   {
@@ -165,6 +142,7 @@ const INTERACTION_SCRIPTS = [
     steps: [
       '[data-action="move-cursor"]',
       '[data-action="recalc"]',
+      '[data-cell-id="299"]',
       '[data-action="move-cursor"]',
     ],
   },
@@ -177,33 +155,68 @@ const INTERACTION_SCRIPTS = [
       '[data-action="toggle-express"]',
       '[data-action="cycle-country"]',
       '[data-action="bump-item-0"]',
+      '[data-inc-sku="EDGE-2"]',
+      '[data-action="cycle-coupon"]',
+      '[data-action="cycle-country"]',
     ],
   },
 ];
 
-for (const script of INTERACTION_SCRIPTS) {
-  const snapshots = {};
-  for (const v of VARIANTS) {
-    v.mod.setRenderCounters(null);
-    const app = mountComp(v.mod[script.comp]);
-    for (const sel of script.steps) {
-      app.click(sel);
-    }
-    snapshots[v.id] = app.container.innerHTML;
-    app.unmount();
+// DOM capability is cached at module scope. Server and client must load independent modules.
+await loadVariants("server");
+for (const [index, { name, comp }] of INTERACTION_SCRIPTS.entries()) {
+  const render = "renderS" + (index + 1);
+  const html = renderReact(CHECKED[0].mod[comp]);
+  for (const { id, mod } of CHECKED) {
+    checkEqual(html, renderReact(mod[comp]), name + " React DOM SSR " + id);
+    checkEqual(html, mod[render](), name + " exported SSR " + id);
   }
-  const ref = snapshots["plain-react"];
-  for (const v of VARIANTS.slice(1)) {
-    if (snapshots[v.id] !== ref) {
-      let idx = 0;
-      while (idx < ref.length && idx < snapshots[v.id].length && ref[idx] === snapshots[v.id][idx]) idx++;
-      console.error(`CLIENT DOM MISMATCH in ${script.name} for ${v.id} at char ${idx}:`);
-      console.error(`  expected: ${JSON.stringify(ref.slice(Math.max(0, idx - 40), idx + 80))}`);
-      console.error(`  got     : ${JSON.stringify(snapshots[v.id].slice(Math.max(0, idx - 40), idx + 80))}`);
-      process.exit(1);
+  console.log(`  [PASS] ${name} both SSR paths`);
+}
+
+const serverResults = [
+  ...ssrBenchmarks(1, 5, 10),
+  ...ssrBenchmarks(2, 6, 15),
+  ...ssrBenchmarks(3, 6, 15),
+  ...ssrBenchmarks(4, 25, 80),
+].map(({ name, kind, runAll }) => ({ name, kind, ...runAll() }));
+
+// Setup global DOM for React 19 client mounting & event dispatch
+const win = new Window({ url: "http://localhost:3000/" });
+globalThis.window = win;
+globalThis.document = win.document;
+globalThis.HTMLElement = win.HTMLElement;
+globalThis.Element = win.Element;
+globalThis.Node = win.Node;
+globalThis.Event = win.Event;
+globalThis.MouseEvent = win.MouseEvent;
+globalThis.CustomEvent = win.CustomEvent;
+globalThis.MutationObserver = win.MutationObserver;
+globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+
+const { createRoot } = await import("react-dom/client");
+const { flushSync } = await import("react-dom");
+
+await loadVariants("client");
+for (const { name, comp, steps } of INTERACTION_SCRIPTS) {
+  const expected = [];
+  for (const variant of CHECKED) {
+    const mod = variant.mod;
+    const app = mountComp(mod[comp]);
+    try {
+      for (const [i, selector] of [null, ...steps].entries()) {
+        if (selector) app.click(selector);
+        const snapshot = app.container.innerHTML;
+        if (variant === CHECKED[0]) expected.push(snapshot);
+        else checkEqual(expected[i], snapshot, `${name} ${variant.id} step ${i} ${selector ?? "mount"}`);
+      }
+    } finally {
+      app.unmount();
     }
   }
-  console.log(`  [PASS] ${script.name.padEnd(24)} interactive client DOM parity after ${script.steps.length} clicks`);
+  console.log(`  [PASS] ${name} mount and each of ${steps.length} clicks`);
 }
 
 // ============================================================================
@@ -287,69 +300,73 @@ for (const sc of COUNT_SCENARIOS) {
 }
 
 // ============================================================================
-// 4. Runtime Performance Benchmarks (warmed-up median of 7 rounds)
+// 4. Runtime Performance Benchmarks (two balanced blocks)
 // ============================================================================
 
 for (const v of VARIANTS) v.mod.setRenderCounters(null);
 
-function median(arr) {
-  const s = arr.slice().sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
-}
-
-function measureOneSync(fn, iters) {
-  if (typeof globalThis.gc === "function") globalThis.gc();
-  const t0 = performance.now();
-  for (let i = 0; i < iters; i++) fn();
-  return (performance.now() - t0) / iters;
-}
-
-function runInterleavedSync(getFn, warmupIters, measureIters, rounds = 9) {
-  // Warm up all variants first so react/react-dom JIT is fully tiered
-  for (const v of VARIANTS) {
-    const fn = getFn(v.mod);
-    for (let i = 0; i < warmupIters; i++) fn();
+function measure(getFn, warmupIters, measureIters) {
+  const samples = Object.fromEntries(VARIANTS.map(v => [v.id, []]));
+  const operations = VARIANTS.map(v => getFn(v));
+  for (const fn of operations) {
+    for (let i = 0; i < warmupIters; i++) fn(i);
   }
-  const perVariant = Object.fromEntries(VARIANTS.map((v) => [v.id, []]));
-  for (let r = 0; r < rounds; r++) {
-    // Rotate starting order each round to cancel thermal/GC ordering bias
-    for (let k = 0; k < VARIANTS.length; k++) {
-      const v = VARIANTS[(r + k) % VARIANTS.length];
-      perVariant[v.id].push(measureOneSync(getFn(v.mod), measureIters));
+  for (const round of order) {
+    for (const index of round) {
+      const fn = operations[index];
+      globalThis.gc?.();
+      const start = performance.now();
+      for (let i = 0; i < measureIters; i++) fn(i);
+      const elapsed = performance.now() - start;
+      samples[VARIANTS[index].id].push(elapsed / measureIters);
     }
   }
-  return Object.fromEntries(VARIANTS.map((v) => [v.id, median(perVariant[v.id])]));
+  const ms = Object.fromEntries(Object.entries(samples).map(([id, values]) => [id, summarize(values).p50]));
+  return { ms, samples, warmupIters, measureIters };
 }
 
-function runInterleavedMounted(compName, stepFn, warmupIters, measureIters, rounds = 9) {
-  const apps = {};
-  for (const v of VARIANTS) {
-    apps[v.id] = mountComp(v.mod[compName]);
-    for (let i = 0; i < warmupIters; i++) stepFn(apps[v.id], i);
+function runInterleavedSync(getFn, warmupIters, measureIters) {
+  return measure(v => getFn(v.mod), warmupIters, measureIters);
+}
+
+function runInterleavedMounted(compName, stepFn, warmupIters, measureIters) {
+  const apps = new Map();
+  try {
+    const result = measure(v => {
+      const app = mountComp(v.mod[compName]);
+      apps.set(v.id, app);
+      return i => stepFn(app, i);
+    }, warmupIters, measureIters);
+    const expected = apps.get("plain-react").container.innerHTML;
+    for (const [id, app] of apps) checkEqual(expected, app.container.innerHTML, compName + " after timing " + id);
+    return result;
+  } finally {
+    for (const app of apps.values()) app.unmount();
   }
-  const perVariant = Object.fromEntries(VARIANTS.map((v) => [v.id, []]));
-  for (let r = 0; r < rounds; r++) {
-    for (let k = 0; k < VARIANTS.length; k++) {
-      const v = VARIANTS[(r + k) % VARIANTS.length];
-      if (typeof globalThis.gc === "function") globalThis.gc();
-      const t0 = performance.now();
-      for (let i = 0; i < measureIters; i++) stepFn(apps[v.id], i);
-      perVariant[v.id].push((performance.now() - t0) / measureIters);
-    }
-  }
-  for (const v of VARIANTS) apps[v.id].unmount();
-  return Object.fromEntries(VARIANTS.map((v) => [v.id, median(perVariant[v.id])]));
+}
+
+function ssrBenchmarks(index, warmup, iterations) {
+  const { name, comp } = INTERACTION_SCRIPTS[index - 1];
+  const expected = renderReact(CHECKED[0].mod[comp]);
+  return ["React DOM", "exported renderer"].map(renderer => ({
+    name: `${name} SSR (${renderer})`,
+    kind: "ssr",
+    runAll() {
+      const last = new Map();
+      const result = runInterleavedSync(mod => {
+        const render = renderer === "React DOM" ? () => renderReact(mod[comp]) : mod["renderS" + index];
+        return () => last.set(mod, render());
+      }, warmup, iterations);
+      for (const v of VARIANTS) checkEqual(expected, last.get(v.mod), name + " after timing " + v.id);
+      return result;
+    },
+  }));
 }
 
 const BENCHMARKS = [
   // Scenario 1: AnalyticsDashboard (500 rows)
   {
-    name: "S1-SSR (500 rows renderToString)",
-    kind: "cache-miss",
-    runAll: () => runInterleavedSync((mod) => () => mod.renderS1(), 5, 10),
-  },
-  {
-    name: "S1-Mount (500 rows createRoot)",
+    name: "S1-Mount+Unmount (500 rows)",
     kind: "mount",
     runAll: () =>
       runInterleavedSync(
@@ -359,12 +376,11 @@ const BENCHMARKS = [
         },
         2,
         3,
-        7,
       ),
   },
   {
-    name: "S1-ChromeToggle (theme+sidebar — CACHE HIT)",
-    kind: "cache-hit",
+    name: "S1-ChromeToggle (theme+sidebar)",
+    kind: "update",
     runAll: () =>
       runInterleavedMounted(
         "AnalyticsDashboard",
@@ -376,8 +392,8 @@ const BENCHMARKS = [
       ),
   },
   {
-    name: "S1-FilterSort (sort+region — CACHE MISS)",
-    kind: "cache-miss",
+    name: "S1-FilterSort (sort+region)",
+    kind: "update",
     runAll: () => {
       const actions = [
         '[data-action="sort-latency"]',
@@ -398,12 +414,7 @@ const BENCHMARKS = [
 
   // Scenario 2: FileTreeExplorer (341 nodes, 4 levels deep)
   {
-    name: "S2-SSR (341-node tree renderToString)",
-    kind: "cache-miss",
-    runAll: () => runInterleavedSync((mod) => () => mod.renderS2(), 6, 15),
-  },
-  {
-    name: "S2-Mount (341-node tree createRoot)",
+    name: "S2-Mount+Unmount (341-node tree)",
     kind: "mount",
     runAll: () =>
       runInterleavedSync(
@@ -413,18 +424,17 @@ const BENCHMARKS = [
         },
         2,
         3,
-        7,
       ),
   },
   {
-    name: "S2-StatusTick (tick — CACHE HIT)",
-    kind: "cache-hit",
+    name: "S2-StatusTick (tick)",
+    kind: "update",
     runAll: () =>
       runInterleavedMounted("FileTreeExplorer", (app) => app.click('[data-action="tick"]'), 8, 25),
   },
   {
-    name: "S2-SearchCollapse (filter+collapse — CACHE MISS)",
-    kind: "cache-miss",
+    name: "S2-SearchCollapse (filter+collapse)",
+    kind: "update",
     runAll: () => {
       const actions = [
         '[data-action="filter-mod2"]',
@@ -444,12 +454,7 @@ const BENCHMARKS = [
 
   // Scenario 3: SpreadsheetGrid (300 cells + formula engine)
   {
-    name: "S3-SSR (300-cell sheet renderToString)",
-    kind: "cache-miss",
-    runAll: () => runInterleavedSync((mod) => () => mod.renderS3(), 6, 15),
-  },
-  {
-    name: "S3-Mount (300-cell sheet createRoot)",
+    name: "S3-Mount+Unmount (300-cell sheet)",
     kind: "mount",
     runAll: () =>
       runInterleavedSync(
@@ -459,31 +464,25 @@ const BENCHMARKS = [
         },
         2,
         4,
-        7,
       ),
   },
   {
-    name: "S3-CursorMove (active cell — PARTIAL HIT)",
-    kind: "cache-hit",
+    name: "S3-CursorMove (active cell)",
+    kind: "update",
     runAll: () =>
       runInterleavedMounted("SpreadsheetGrid", (app) => app.click('[data-action="move-cursor"]'), 6, 20),
   },
   {
-    name: "S3-Recalc (300-cell formula eval — CACHE MISS)",
-    kind: "cache-miss",
+    name: "S3-Recalc (300-cell formula eval)",
+    kind: "update",
     runAll: () =>
       runInterleavedMounted("SpreadsheetGrid", (app) => app.click('[data-action="recalc"]'), 6, 15),
   },
 
   // Scenario 4: CheckoutValidator (rules + Context)
   {
-    name: "S4-SSR (checkout form renderToString)",
-    kind: "cache-miss",
-    runAll: () => runInterleavedSync((mod) => () => mod.renderS4(), 25, 80),
-  },
-  {
-    name: "S4-EditField (coupon/qty/country — CACHE MISS)",
-    kind: "cache-miss",
+    name: "S4-EditField (coupon/qty/country)",
+    kind: "update",
     runAll: () => {
       const actions = [
         '[data-action="cycle-coupon"]',
@@ -500,7 +499,7 @@ const BENCHMARKS = [
     },
   },
   {
-    name: "S4-ContextSwitch (USD<->EUR — CONTEXT)",
+    name: "S4-ContextSwitch (USD<->EUR)",
     kind: "context",
     runAll: () =>
       runInterleavedMounted(
@@ -512,7 +511,7 @@ const BENCHMARKS = [
   },
 ];
 
-console.log("\n=== 4. RUNTIME PERFORMANCE (interleaved + --expose-gc, ms/op, lower is faster) ===");
+console.log("\n=== 4. RUNTIME PERFORMANCE (production, balanced order, ms/op, lower is faster) ===");
 console.log(
   "  " +
     "Benchmark".padEnd(50) +
@@ -524,27 +523,28 @@ console.log(
 );
 console.log("  " + "-".repeat(104));
 
-const results = [];
-for (const b of BENCHMARKS) {
-  const ms = b.runAll();
-  const row = { name: b.name, kind: b.kind, ms };
+const results = [...serverResults, ...BENCHMARKS.map(({ name, kind, runAll }) => ({ name, kind, ...runAll() }))];
+for (const row of results) {
   const rc = row.ms["react-compiler"];
   const rMires = row.ms["mires-speed"] / rc;
   const rMemo = row.ms["mires-memo"] / rc;
   console.log(
     "  " +
-      b.name.padEnd(50) +
+      row.name.padEnd(50) +
       row.ms["plain-react"].toFixed(3).padStart(9) +
       rc.toFixed(3).padStart(9) +
       row.ms["mires-speed"].toFixed(3).padStart(9) +
       row.ms["mires-memo"].toFixed(3).padStart(9) +
       `  ${rMires.toFixed(2).padStart(6)}x   ${rMemo.toFixed(2).padStart(6)}x`,
   );
-  results.push(row);
 }
 
 fs.writeFileSync(
   path.join(distDir, "results.json"),
-  JSON.stringify({ sizes: sizeRows, counts: countReport, benchmarks: results }, null, 2),
+  JSON.stringify({
+    node: process.version, react: React.version, mode: process.env.NODE_ENV,
+    gc: !!globalThis.gc, seed, order: order.map(round => round.map(i => VARIANTS[i].id)),
+    sizes: sizeRows, counts: countReport, benchmarks: results,
+  }, null, 2),
 );
 console.log(`\nWrote detailed results to ${path.join(distDir, "results.json")}`);

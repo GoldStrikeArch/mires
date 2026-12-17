@@ -22,7 +22,9 @@
 //
 // These numbers are not a performance claim; see README "Timing" for what they can and cannot say.
 
+import { verifyToolchains } from './lib/toolchains.mjs'
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { rollup } from 'rollup'
 import { minify } from 'terser'
@@ -67,6 +69,10 @@ const ports = selectPorts(registry, { library: options.library, language: option
 if (ports.length === 0) fail('the selection names no port of a library with bench cases')
 const requested = options.environments === undefined ? null : String(options.environments).split(',').map((name) => name.trim()).filter(Boolean)
 for (const name of requested || []) if (!registry.environments[name]) fail(`unknown environment ${name}`)
+if (requested && !requested.length) fail('--environments needs at least one name')
+for (const port of ports) for (const env of requested ?? []) {
+  if (!registry.libraries[port.library].environments.includes(env)) fail(`${port.library} does not support ${env}`)
+}
 const paths = receiptPaths(receiptsRoot(options))
 const protocolPath = resolve(harnessRoot, 'tools/lib/protocol.mjs')
 
@@ -87,6 +93,7 @@ const DESIGNS = {
 }
 
 const run = {
+  runId: randomUUID(),
   schema: 1,
   tool: 'experiments/library-matrix/tools/bench.mjs',
   protocol: {
@@ -149,6 +156,7 @@ for (const id of [...new Set(ports.map((port) => port.library))]) {
 }
 
 const states = new Map(ports.map((port) => [port.key, freshness(registry, paths, port)]))
+verifyToolchains(states.values())
 
 function cellConfigs(port, context, item, environment, urlFor, normalisationUrl, variantUrl = null, referenceUrl = null, expected = null) {
   return DESIGNS[design].map((spec) => ({
@@ -208,6 +216,7 @@ function record(port, environmentKey, environment, config, result, loadAverage, 
   const artifact = artifactOf(state.receipt)
   const cell = {
     schema: 1,
+    runId: run.runId,
     benchProtocol: PROTOCOL_VERSION,
     harness: benchHarness,
     node: process.version,
@@ -234,7 +243,7 @@ function record(port, environmentKey, environment, config, result, loadAverage, 
   // A cell that is not `ok` (aa-out-of-range included) has no ratio to show.
   const ratio = (label) => (cell.status === 'ok' ? result?.comparisons?.find((comparison) => comparison.name === label) : null)
   const parts = [`${environmentKey}: ${port.key} ${cell.case ?? ''} ${cell.design ?? ''} ${cell.status}`]
-  if (ratio('port/js')) parts.push(`port/js p50 ${ratio('port/js').p50.toFixed(3)}`)
+  if (design !== 'pairs' && ratio('port/js')) parts.push(`port/js p50 ${ratio('port/js').p50.toFixed(3)}`)
   if (ratio('port/bundled-js')) parts.push(`port/bundled-js ${ratio('port/bundled-js').p50.toFixed(3)}`)
   if (ratio('A/A')) parts.push(`A/A ${ratio('A/A').p50.toFixed(3)}`)
   if (cell.status === 'aa-out-of-range') parts.push(`(A/A p50 ${result.aaOutOfRange.p50.toFixed(3)} outside [${result.aaOutOfRange.range.join(', ')}]; no ratio)`)
@@ -392,7 +401,13 @@ for (const port of ports) {
     for (const item of libraries[port.library].cases) {
       const cells = run.cells.filter((cell) => cell.port === port.id && cell.library === port.library && cell.environment === environment && cell.case === item.id)
       if (!cells.length) continue
-      const comparison = (name) => cells.filter((cell) => cell.status === 'ok').map((cell) => cell.result?.comparisons?.find((candidate) => candidate.name === name)).find(Boolean) ?? null
+      const qualified = cells.length === DESIGNS[design].length && cells.every(cell => cell.status === 'ok')
+      if (!qualified) {
+        for (const cell of cells) {
+          if (cell.result) delete cell.result.comparisons
+        }
+      }
+      const comparison = (name) => cells.map((cell) => cell.result?.comparisons?.find((candidate) => candidate.name === name)).find(Boolean) ?? null
       const arm = (key) => cells.map((cell) => cell.result?.arms?.find((candidate) => candidate.key === key)).find(Boolean) ?? null
       run.rows.push({
         library: port.library,
@@ -400,7 +415,7 @@ for (const port of ports) {
         language: port.language,
         environment,
         case: item.id,
-        status: cells.every((cell) => cell.status === 'ok') ? 'ok' : cells.map((cell) => cell.status).find((status) => status !== 'ok'),
+        status: qualified ? 'ok' : cells.find(cell => cell.status !== 'ok')?.status ?? 'incomplete',
         artifactSha256: cells[0].artifact?.sha256 ?? null,
         portP50: arm('port-a')?.perCallMs?.p50 ?? null,
         portP95: arm('port-a')?.perCallMs?.p95 ?? null,
@@ -439,5 +454,5 @@ for (const line of lines) process.stdout.write(`${line.map((value, column) => St
 for (const [name, environment] of Object.entries(run.environments)) if (environment.status !== 'ok') process.stdout.write(`${name}: ${environment.status} (${environment.reason.split('\n')[0]})\n`)
 process.stdout.write(`load average start ${run.loadAverage.start.map((value) => value.toFixed(2)).join(' ')}, end ${run.loadAverage.end.map((value) => value.toFixed(2)).join(' ')}\n`)
 process.stdout.write('These numbers are not a performance claim: read every ratio next to its A/A and the load average.\n')
-const bad = run.cells.filter((cell) => cell.status !== 'ok' && cell.status !== 'unavailable')
+const bad = run.rows.filter(row => row.status !== 'ok' && (requested || row.status !== 'unavailable'))
 process.exitCode = bad.length ? 1 : 0

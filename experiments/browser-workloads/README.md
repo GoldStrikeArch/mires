@@ -12,15 +12,16 @@ node experiments/browser-workloads/tools/run.mjs \
   --browsers chrome,firefox,safari                                     # + browser checks, lifecycle, browser timing
 ```
 
-`run.mjs` options: `--samples 9`, `--warmups 2`, `--min-sample-ms 20`, `--seed 1`,
+`run.mjs` options: `--samples 10`, `--warmups 2`, `--min-sample-ms 20`, `--seed 1`,
 `--output <path>` (default `results/runtime.json`), `--build-receipt <path>`, and `--cycles 8`
-(service-worker lifecycle, Chrome only). `--pure` behaves as before: Node correctness checks,
-`pureBenchmarks`, no browsers. It now also runs the Node timing cells described below.
+(service-worker lifecycle, Chrome only). `--pure` runs Node correctness checks,
+`pureBenchmarks` and the Node timing cells described below. The runner requires a
+passing build receipt matching every artifact. Timing requires the exact pinned references.
 
 An invalid option value is a usage error: the run exits 1 with a message, before any work and
 without writing a receipt.
 
-- `--samples` must be an integer of at least 1.
+- `--samples`, `--cycles` and the optional async worker override `--asyncCycles` must be positive integers.
 - `--warmups` must be an integer of at least 0. Zero is allowed, matching `measure.mjs`.
 - `--seed` must be an integer.
 - `--min-sample-ms` must be a positive number.
@@ -104,14 +105,18 @@ Inside the cell:
    cell records `checksum-mismatch` or `input-mismatch` and stops; it never reports timings.
 3. **Calibration.** Each arm runs until `--min-sample-ms` has elapsed. Its `iterationsPerSample`
    is the larger of the `pureBenchmarks` call count (marked 5, minisearch 4, fflate 3) and the
-   number of calls that fills `--min-sample-ms`. JavaScript arms therefore run many more calls per
-   sample than Rust arms. All comparisons are per call.
+   estimated number of calls that fills `--min-sample-ms`. All comparisons are per call.
 4. **Warmups and samples.** `--warmups` rounds, then `--samples` rounds. In each round, the two arms
    run back to back. The order is seeded random in balanced blocks of two rounds (AB+BA or BA+AB),
    so each order runs equally often, within one. The cell yields to the event loop between rounds,
-   outside the timed region. Timing uses `performance.now()`.
+   outside the timed region. Each call gets a fresh clone of the same input. The runner
+   checks a random and final raw output per batch against that arm's first output,
+   including during calibration. Cloning and digest checks stay outside the timer.
+   These fixed inputs can still benefit from content caching.
 5. **Determinism.** After the samples, each arm is called once more, and its checksum must still
    match. Otherwise the cell status is `nondeterministic`.
+6. **Noise control.** A missing or failed A/A control or a median A/A ratio outside
+   0.85–1.18 suppresses the Rust/JS ratio. Raw observations remain available.
 
 Reported per arm: per-call `p50`/`p95`/`min`/`max` in milliseconds (sample time divided by
 `iterationsPerSample`), `sampleMs` (per-sample statistics), cold import, first call and checksums.
@@ -131,9 +136,11 @@ it into `~/.cache/selenium`. The driver version is recorded. The timing page is 
 `crossOriginIsolated` and the measured timer resolution are recorded per cell; observed values are
 5 µs in Chrome and 20 µs in Firefox.
 
-The adapters and their library files are served at their repository-relative URLs. That way, the
-adapters' relative imports resolve as they do in Node. Firefox does not apply a page's import map
-to modules imported from a WebDriver script, so the page uses no import map.
+The page imports the protocol and both arms in its own JavaScript environment.
+The runner checks that `TextEncoder` returns a native page `Uint8Array` before timing.
+In Firefox, importing directly from WebDriver can add a cross-compartment cost to
+each byte access. The adapters and their library files use the same relative paths
+as in Node.
 
 Safari needs remote automation turned on once, with `safaridriver --enable` (requires an
 administrator password). If a browser's WebDriver session cannot start, its timing environment is

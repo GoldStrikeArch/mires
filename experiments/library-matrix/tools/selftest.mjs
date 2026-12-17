@@ -7,6 +7,7 @@
 //   node tools/selftest.mjs [--receipts <dir>]   (<dir> inside the repository: the browser test
 //                                                 serves its scratch modules from there)
 
+import { verifyToolchains } from './lib/toolchains.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -19,7 +20,7 @@ import { balancedOrders, runCell, williamsRows } from './lib/protocol.mjs'
 import { attributeRequest, openBrowser, runWatched, startServer } from './lib/browser.mjs'
 import { runNodeCell } from './lib/cells.mjs'
 import { componentsOf, componentSources, compositeFreshness, lockPath } from './lib/composite.mjs'
-import { currentBinding, directoryDigest, fileRecord, harnessIdentity, harnessRoot, loadRegistry, moduleGraph, readJson, receiptPaths, repositoryRoot, sourceInventory, writeJson } from './lib/registry.mjs'
+import { currentBinding, directoryDigest, fileRecord, guardProblem, harnessIdentity, harnessRoot, loadRegistry, moduleGraph, readJson, receiptPaths, repositoryRoot, sourceInventory, writeJson } from './lib/registry.mjs'
 import { codeLines, embeddedJs, moduleState, SYNTAX } from './lib/source-stats.mjs'
 
 let passed = 0
@@ -39,6 +40,22 @@ const module = (name, source) => {
   writeFileSync(path, source)
   return pathToFileURL(path).href
 }
+
+await test('one toolchain per language across fresh builds', () => {
+  const built = (language, version) => ({ fresh: true, receipt: { language, meta: { toolchain: { version } } } })
+  verifyToolchains([built('a', 1), built('b', 2), built('a', 1)])
+  assert.throws(() => verifyToolchains([built('a', 1), built('a', 2)]), /Mixed/)
+})
+
+await test('timing requires a current Node guard, including for browser-only tasks', () => {
+  const expected = { artifact: { sha256: 'binary' }, binding: { digest: 'binding' }, harness: { sha256: 'check' } }
+  const cell = { ...expected, environmentIdentity: { version: process.version }, environment: 'node', status: 'guard-only', guard: {} }
+  assert.equal(guardProblem(cell, expected), null)
+  for (const invalid of [null, { ...cell, environment: 'chrome' }, { ...cell, status: 'fail' },
+    { ...cell, guard: null }, { ...cell, artifact: {} }, { ...cell, guard: { violations: ['fetch'] } }]) {
+    assert.equal(guardProblem(invalid, expected).status, 'runtime-guard')
+  }
+})
 
 await test('string form is exact, lone surrogates included', () => {
   assert.notEqual(canonicalText('\ud800', 'string'), canonicalText('�', 'string'))
@@ -232,6 +249,9 @@ await test('protocol: bench variants give every timed call a distinct input; pic
   }
   const first = await runCell(config)
   assert.equal(first.status, 'ok', JSON.stringify(first.error ?? first.mismatch))
+  for (const arm of first.arms) {
+    assert.equal(arm.verifiedOutputs, 2 * (2 + config.warmups + config.samples))
+  }
   // Only the untimed final determinism call repeats the base input (once per port arm); no timed
   // call shares an input value with any other call.
   assert.equal(globalThis.__matrixContentHits, 2, 'no timed call may share an input value')
@@ -670,6 +690,9 @@ async function setupMatrixFixture(name, { libraryId, environments, benchCases })
   const artifact = fileRecord(distFile)
   writeJson(resolve(paths.builds, `${port.key}.json`), {
     built: true,
+    library: libraryId,
+    language: port.language,
+    meta: { toolchain: { compiler: 'fixture' } },
     seconds: 0.1,
     reproducibility: { identical: true },
     artifacts: [artifact],
@@ -682,7 +705,8 @@ async function setupMatrixFixture(name, { libraryId, environments, benchCases })
   const writeCheck = (environment, environmentIdentity) => {
     writeJson(resolve(paths.checks, `${port.key}--${environment}.json`), {
       schema: 1,
-      status: 'pass',
+      environment,
+      status: environments.includes(environment) ? 'pass' : 'guard-only',
       artifact,
       binding,
       harness: checkHarness,
@@ -694,7 +718,7 @@ async function setupMatrixFixture(name, { libraryId, environments, benchCases })
   }
 
   const writeBench = (environment, environmentIdentity, caseId, overrides = {}) => {
-    writeJson(resolve(paths.bench, libraryId, `${port.key}--${environment}--${caseId}--triplet.json`), {
+    writeJson(resolve(paths.bench, libraryId, `${port.key}--${environment}--${caseId}--${overrides.design ?? 'triplet'}.json`), {
       schema: 1,
       benchProtocol: 2,
       harness: benchHarness,
@@ -788,6 +812,21 @@ await test('matrix report: missing or stale bench-case receipt marks timing inco
   assert.equal(complete.results.rows[0].timing.node.status, 'ok')
 })
 
+await test('matrix report: separate A/A and port timings must come from the same invocation', async () => {
+  const fixture = await setupMatrixFixture('separate-controls', {
+    libraryId: 'pairs', environments: ['node'], benchCases: ['case-a'],
+  })
+  const node = { name: 'node', version: process.version }
+  fixture.writeCheck('node', node)
+  fixture.writeBench('node', node, 'case-a', { design: 'a-a', runId: 'old' })
+  fixture.writeBench('node', node, 'case-a', { design: 'port-vs-js', runId: 'new' })
+  const timing = () => fixture.runMatrix().results.rows[0].timing.node.cases['case-a']
+  assert.equal(timing().status, 'incomplete')
+  assert.equal(timing().ratioP50, null)
+  fixture.writeBench('node', node, 'case-a', { design: 'a-a', runId: 'new' })
+  assert.equal(timing().status, 'ok')
+})
+
 await test('matrix report: browser-only library omits node from timing JSON and Markdown', async () => {
   const fixture = await setupMatrixFixture('browser-only', {
     libraryId: 'browser-lib',
@@ -797,6 +836,8 @@ await test('matrix report: browser-only library omits node from timing JSON and 
   const chromeEnv = { name: 'chrome', version: '130.0.0', label: 'chrome 130.0.0' }
   fixture.writeCheck('chrome', chromeEnv)
   fixture.writeBench('chrome', chromeEnv, 'case-a')
+  assert.equal(fixture.runMatrix().results.rows[0].timing.chrome.status, 'runtime-guard')
+  fixture.writeCheck('node', { name: 'node', version: process.version })
 
   const { results, markdown } = fixture.runMatrix()
   const row = results.rows[0]

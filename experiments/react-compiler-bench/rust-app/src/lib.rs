@@ -11,38 +11,32 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
-use std::cell::Cell;
-
-use mires::{js, js_export, js_once, JsValue};
+use mires::{js_export, js_once, JsObject, JsValue};
 use mires_react::prelude::*;
 
-thread_local! {
-    static COUNTERS_ENABLED: Cell<bool> = const { Cell::new(false) };
+fn telemetry() -> JsObject {
+    js_once(JsObject::new)
 }
 
 #[js_export(name = "setRenderCounters")]
 pub fn set_render_counters(counters: JsValue) {
-    let enabled = !counters.is_null() && !counters.is_undefined();
-    COUNTERS_ENABLED.with(|c| c.set(enabled));
-    js!(globalThis.__miresBenchCounters = #{counters});
+    assert!(telemetry().set("counters", counters));
 }
 
-#[inline(never)]
-fn bump_js_counter(name: &str) {
-    js!(r#"(() => {
-  const c = globalThis.__miresBenchCounters;
-  if (c != null) {
-    const k = #{name};
-    c[k] = (c[k] || 0) + 1;
-  }
-})()"#);
-}
-
-#[inline]
 fn bump_counter(name: &str) {
-    if COUNTERS_ENABLED.with(Cell::get) {
-        bump_js_counter(name);
+    let value = telemetry().get("counters");
+    if value.is_null() || value.is_undefined() {
+        return;
     }
+    let counters = JsObject::try_from(value)
+        .unwrap_or_else(|_| panic!("invariant: render counters must be an object"));
+    let count = counters.get(name);
+    let previous = if count.is_undefined() {
+        0
+    } else {
+        count.read::<i32>()
+    };
+    assert!(counters.set(name, JsValue::erase(previous + 1)));
 }
 
 // ============================================================================
@@ -286,7 +280,7 @@ fn DataRow(row: AnalyticsRow, selected: bool, on_select: Callback<i32>) -> Eleme
 pub fn AnalyticsDashboard() -> Element {
     bump_counter("AnalyticsDashboard");
     let (dataset, _set_dataset) = use_state(build_analytics_dataset);
-    let (query, set_query) = use_state(|| String::new());
+    let (query, set_query) = use_state(String::new);
     let (region_filter, set_region_filter) = use_state(|| "ALL");
     let (sort_by, set_sort_by) = use_state(|| "amount");
     let (dark_theme, set_dark_theme) = use_state(|| false);
@@ -306,30 +300,25 @@ pub fn AnalyticsDashboard() -> Element {
 
     #[cfg(feature = "memo")]
     let (row_count, sidebar_el, stat_grid_el, table_el) = {
-        let ds_for_memo = dataset.clone();
         let q_for_memo = q_val.clone();
         let view_memo = use_memo(
-            move || {
-                ds_for_memo.with(|rows| compute_analytics(rows, &q_for_memo, reg_val, sort_val))
-            },
+            move || dataset.with(|rows| compute_analytics(rows, &q_for_memo, reg_val, sort_val)),
             (q_val.as_str(), reg_val, sort_val),
         );
         let row_count = view_memo.with(|v| v.rows.len() as i32);
 
-        let vm_side = view_memo.clone();
         let sidebar_el = use_memo(
             move || {
-                let (regions, total_rev) = vm_side.with(|v| (v.regions.clone(), v.total_revenue));
+                let (regions, total_rev) = view_memo.with(|v| (v.regions, v.total_revenue));
                 rsx! { <RegionBreakdown regions={regions} total_revenue={total_rev} /> }
             },
-            &view_memo,
+            view_memo,
         )
         .get();
 
-        let vm_stats = view_memo.clone();
         let stat_grid_el = use_memo(
             move || {
-                let (rev, active, p95, avg) = vm_stats.with(|v| {
+                let (rev, active, p95, avg) = view_memo.with(|v| {
                     (
                         format_cents(v.total_revenue),
                         format!("{}", v.active_count),
@@ -346,21 +335,19 @@ pub fn AnalyticsDashboard() -> Element {
                     </section>
                 }
             },
-            &view_memo,
+            view_memo,
         )
         .get();
 
-        let vm_tbl = view_memo.clone();
         let table_el = use_memo(
             move || {
-                let row_els: Vec<Element> = vm_tbl.with(|v| {
+                let row_els: Vec<Element> = view_memo.with(|v| {
                     v.rows
                         .iter()
                         .map(|row| {
                             let is_sel = row.id == sel_val;
-                            let cb = handle_select.clone();
                             rsx! {
-                                <DataRow key={row.id} row={row.clone()} selected={is_sel} on_select={cb} />
+                                <DataRow key={row.id} row={row.clone()} selected={is_sel} on_select={handle_select} />
                             }
                         })
                         .collect()
@@ -403,9 +390,8 @@ pub fn AnalyticsDashboard() -> Element {
             .map(|row| {
                 let id = row.id;
                 let is_sel = id == sel_val;
-                let cb = handle_select.clone();
                 rsx! {
-                    <DataRow key={id} row={row} selected={is_sel} on_select={cb} />
+                    <DataRow key={id} row={row} selected={is_sel} on_select={handle_select} />
                 }
             })
             .collect();
@@ -617,10 +603,9 @@ fn TreeNode(node: TreeSummary, depth: i32, on_toggle: Callback<i32>) -> Element 
         None
     };
     let toggle_el = if node.is_dir {
-        let toggle_cb = on_toggle.clone();
         let sym = if node.collapsed { "+" } else { "-" };
         Some(rsx! {
-            <button type="button" data-toggle-node={node_id} on_click={move |_| toggle_cb.emit(node_id)}>
+            <button type="button" data-toggle-node={node_id} on_click={move |_| on_toggle.emit(node_id)}>
                 {sym}
             </button>
         })
@@ -633,8 +618,7 @@ fn TreeNode(node: TreeSummary, depth: i32, on_toggle: Callback<i32>) -> Element 
             .into_iter()
             .map(|child| {
                 let cid = child.id;
-                let cb = on_toggle.clone();
-                rsx! { <TreeNode key={cid} node={child} depth={depth + 1} on_toggle={cb} /> }
+                rsx! { <TreeNode key={cid} node={child} depth={depth + 1} on_toggle={on_toggle} /> }
             })
             .collect();
         Some(rsx! { <ul class="tree-children">{items}</ul> })
@@ -660,7 +644,7 @@ pub fn FileTreeExplorer() -> Element {
     bump_counter("FileTreeExplorer");
     let (root, _set_root) = use_state(build_file_tree);
     let (tick, set_tick) = use_state(|| 0_i32);
-    let (filter_term, set_filter_term) = use_state(|| String::new());
+    let (filter_term, set_filter_term) = use_state(String::new);
     let (collapsed_id, set_collapsed_id) = use_state(|| -1_i32);
 
     let tick_val = tick.get();
@@ -673,12 +657,11 @@ pub fn FileTreeExplorer() -> Element {
 
     #[cfg(feature = "memo")]
     let (total_bytes, total_errors, file_count, tree_el) = {
-        let root_for_memo = root.clone();
         let filter_for_memo = filter_val.clone();
         let summary_memo = use_memo(
             move || {
                 let q = filter_for_memo.trim().to_ascii_lowercase();
-                root_for_memo.with(|r| summarize_tree(r, &q, collapsed_val))
+                root.with(|r| summarize_tree(r, &q, collapsed_val))
             },
             (filter_val.as_str(), collapsed_val),
         );
@@ -686,18 +669,16 @@ pub fn FileTreeExplorer() -> Element {
             Some(s) => (s.total_bytes, s.total_errors, s.file_count),
             None => (0, 0, 0),
         });
-        let sm_for_el = summary_memo.clone();
         let tree_el = use_memo(
             move || {
-                let inner = sm_for_el.with(|opt| {
+                let inner = summary_memo.with(|opt| {
                     opt.as_ref().map(|s| {
-                        let cb = handle_toggle.clone();
-                        rsx! { <TreeNode node={s.clone()} depth={0} on_toggle={cb} /> }
+                        rsx! { <TreeNode node={s.clone()} depth={0} on_toggle={handle_toggle} /> }
                     })
                 });
                 rsx! { <ul class="tree-root">{inner}</ul> }
             },
-            &summary_memo,
+            summary_memo,
         )
         .get();
         (tb, te, fc, tree_el)
@@ -778,21 +759,21 @@ fn evaluate_sheet(revision: i32) -> SheetData {
     for r in 0..SHEET_ROWS {
         let mut vals = [0_i32; SHEET_COLS];
         let mut row_sum = 0_i32;
-        for c in 0..8 {
+        for (c, cell) in vals[..8].iter_mut().enumerate() {
             let v = (((r as i32) * 13 + (c as i32) * 7 + revision * 3 + 5) % 97) + 10;
-            vals[c] = v * 100;
-            row_sum += vals[c];
+            *cell = v * 100;
+            row_sum += *cell;
         }
         vals[8] = row_sum;
         let row_avg = row_sum / 8;
         vals[9] = row_avg;
         let weighted = (row_sum * 115) / 100 - (vals[0] * 25) / 100;
         vals[10] = weighted;
-        let denom = if row_avg > 100 { row_avg } else { 100 };
+        let denom = row_avg.max(100);
         vals[11] = (weighted * 100) / denom;
 
-        for c in 0..SHEET_COLS {
-            col_totals[c] += vals[c];
+        for (total, value) in col_totals.iter_mut().zip(vals) {
+            *total += value;
         }
         grand_total += weighted;
         rows.push(SheetRowData {
@@ -880,7 +861,6 @@ fn SheetRow(row: SheetRowData, active_cell: i32, on_focus: Callback<i32>) -> Ele
         .enumerate()
         .map(|(c, &val)| {
             let cell_id = row_index * (SHEET_COLS as i32) + (c as i32);
-            let cb = on_focus.clone();
             rsx! {
                 <SheetCell
                     key={c as i32}
@@ -888,7 +868,7 @@ fn SheetRow(row: SheetRowData, active_cell: i32, on_focus: Callback<i32>) -> Ele
                     value={val}
                     is_formula={c >= 8}
                     active={cell_id == active_cell}
-                    on_focus={cb}
+                    on_focus={on_focus}
                 />
             }
         })
@@ -923,17 +903,15 @@ pub fn SpreadsheetGrid() -> Element {
             s.rows
                 .iter()
                 .map(|row| {
-                    let cb = handle_focus.clone();
                     rsx! {
-                        <SheetRow key={row.row_index} row={row.clone()} active_cell={active_val} on_focus={cb} />
+                        <SheetRow key={row.row_index} row={row.clone()} active_cell={active_val} on_focus={handle_focus} />
                     }
                 })
                 .collect()
         });
-        let sm_foot = sheet_memo.clone();
         let footer_el = use_memo(
             move || {
-                let cols: Vec<Element> = sm_foot.with(|s| {
+                let cols: Vec<Element> = sheet_memo.with(|s| {
                     s.col_totals
                         .iter()
                         .enumerate()
@@ -949,7 +927,7 @@ pub fn SpreadsheetGrid() -> Element {
                     </tfoot>
                 }
             },
-            &sheet_memo,
+            sheet_memo,
         )
         .get();
         (acv, gt, body_rows, footer_el)
@@ -967,9 +945,8 @@ pub fn SpreadsheetGrid() -> Element {
             .into_iter()
             .map(|row| {
                 let r = row.row_index;
-                let cb = handle_focus.clone();
                 rsx! {
-                    <SheetRow key={r} row={row} active_cell={active_val} on_focus={cb} />
+                    <SheetRow key={r} row={row} active_cell={active_val} on_focus={handle_focus} />
                 }
             })
             .collect();
@@ -1301,10 +1278,7 @@ pub fn CheckoutValidator() -> Element {
     };
 
     #[cfg(feature = "memo")]
-    let evaluation = {
-        let form_for_memo = form.clone();
-        use_memo(move || form_for_memo.with(evaluate_checkout), &form).get()
-    };
+    let evaluation = { use_memo(move || form.with(evaluate_checkout), form).get() };
     #[cfg(not(feature = "memo"))]
     let evaluation = form.with(evaluate_checkout);
 

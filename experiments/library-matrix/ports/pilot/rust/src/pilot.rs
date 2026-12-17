@@ -19,7 +19,19 @@ fn is_word_char(c: char) -> bool {
 
 /// FNV-1a 32 over the UTF-8 bytes of `text`, wrapping like JavaScript's `>>> 0`.
 fn fnv1a(text: &str) -> u32 {
-    text.bytes().fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+    text.bytes().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+// Rust formats ties to even. At three decimals the only exact binary ties
+// are odd multiples of 1/16, which JS rounds toward the larger value.
+fn round_for_fixed3(value: f64) -> f64 {
+    if (value * 16.0) % 2.0 == 1.0 {
+        value.next_up()
+    } else {
+        value
+    }
 }
 
 pub fn analyse(text: &str, top: usize) -> String {
@@ -41,7 +53,11 @@ pub fn analyse(text: &str, top: usize) -> String {
             Some(&at) => entries[at].count += 1,
             None => {
                 index.insert(word.clone(), entries.len());
-                entries.push(Entry { word: word.clone(), count: 1, length: *length });
+                entries.push(Entry {
+                    word: word.clone(),
+                    count: 1,
+                    length: *length,
+                });
             }
         }
         word.clear();
@@ -62,12 +78,28 @@ pub fn analyse(text: &str, top: usize) -> String {
     // `sort_by` is stable: equal keys keep first-occurrence order.
     entries.sort_by(|a, b| b.count.cmp(&a.count).then(b.length.cmp(&a.length)));
 
-    let mean = if tokens == 0 { 0.0 } else { code_points as f64 / tokens as f64 };
-    let mut out = String::new();
-    let _ = write!(out, "tokens {}\ndistinct {}\nmean {:.3}\nfnv {:08x}", tokens, entries.len(), mean, fnv1a(text));
+    let mean = if tokens == 0 {
+        0.0
+    } else {
+        code_points as f64 / tokens as f64
+    };
+    let mut out = format!(
+        "tokens {tokens}\ndistinct {}\nmean {:.3}\nfnv {:08x}",
+        entries.len(),
+        round_for_fixed3(mean),
+        fnv1a(text)
+    );
     for entry in entries.iter().take(top) {
         let share = entry.count as f64 / tokens as f64;
-        let _ = write!(out, "\n{} {} {:08x} {:.3}", entry.word, entry.count, fnv1a(&entry.word), share);
+        write!(
+            out,
+            "\n{} {} {:08x} {:.3}",
+            entry.word,
+            entry.count,
+            fnv1a(&entry.word),
+            round_for_fixed3(share)
+        )
+        .expect("invariant: writing to a String cannot fail");
     }
     out
 }

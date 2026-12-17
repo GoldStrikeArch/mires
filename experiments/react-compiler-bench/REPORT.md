@@ -1,4 +1,6 @@
-> Historical snapshot. See the [experiment guide](../README.md) for current commands and limitations.
+> Historical snapshot. The original server comparison used different rendering paths
+> and normalized markup. Its win counts do not establish a component performance ranking.
+> The [current experiment](../README.md#other-workloads) separates renderers and checks exact output.
 
 # Mires-React vs React Compiler 1.0.0 — Architectural Optimization Report
 

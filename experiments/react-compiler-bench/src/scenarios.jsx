@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState } from "react";
 import { renderToString } from "react-dom/server";
 
 // Optional render-count telemetry hook used by the benchmark harness to count
-// how many child component renders actually executed (zero overhead when null).
+// how many child component renders actually executed.
 let renderCounters = null;
 export function setRenderCounters(counters) {
   renderCounters = counters;
@@ -164,10 +164,6 @@ export function AnalyticsDashboard() {
 
   const view = computeAnalytics(dataset, query, regionFilter, sortBy);
 
-  const handleSelect = (id) => {
-    setSelectedId(id);
-  };
-
   const rootClass = darkTheme ? "dashboard theme-dark" : "dashboard theme-light";
   const sidebarClass = sidebarOpen ? "sidebar is-open" : "sidebar is-closed";
 
@@ -228,7 +224,7 @@ export function AnalyticsDashboard() {
               key={row.id}
               row={row}
               selected={row.id === selectedId}
-              onSelect={handleSelect}
+              onSelect={setSelectedId}
             />
           ))}
         </tbody>
@@ -270,8 +266,7 @@ function buildFileTree() {
   return makeNode("workspace", 0);
 }
 
-function summarizeTree(node, filterTerm, collapsedId) {
-  const q = filterTerm.trim().toLowerCase();
+function summarizeTree(node, q, collapsedId) {
   const selfMatch = q.length === 0 || node.name.toLowerCase().includes(q);
   if (!node.isDir) {
     if (!selfMatch) return null;
@@ -292,7 +287,7 @@ function summarizeTree(node, filterTerm, collapsedId) {
   let fileCount = 0;
   const keptChildren = [];
   for (let i = 0; i < node.children.length; i++) {
-    const sub = summarizeTree(node.children[i], filterTerm, collapsedId);
+    const sub = summarizeTree(node.children[i], q, collapsedId);
     if (sub !== null) {
       totalBytes += sub.totalBytes;
       totalErrors += sub.totalErrors;
@@ -358,7 +353,7 @@ export function FileTreeExplorer() {
   const [filterTerm, setFilterTerm] = useState("");
   const [collapsedId, setCollapsedId] = useState(-1);
 
-  const summary = summarizeTree(root, filterTerm, collapsedId);
+  const summary = summarizeTree(root, filterTerm.trim().toLowerCase(), collapsedId);
 
   const handleToggle = (id) => {
     setCollapsedId((prev) => (prev === id ? -1 : id));
@@ -511,10 +506,6 @@ export function SpreadsheetGrid() {
 
   const sheet = evaluateSheet(revision);
 
-  const handleFocus = (cellId) => {
-    setActiveCell(cellId);
-  };
-
   return (
     <div className="spreadsheet" data-testid="spreadsheet">
       <header className="sheet-controls">
@@ -533,7 +524,7 @@ export function SpreadsheetGrid() {
       <table className="sheet-table">
         <tbody>
           {sheet.rows.map((row) => (
-            <SheetRow key={row.rowIndex} row={row} activeCell={activeCell} onFocus={handleFocus} />
+            <SheetRow key={row.rowIndex} row={row} activeCell={activeCell} onFocus={setActiveCell} />
           ))}
         </tbody>
         <tfoot>
@@ -554,7 +545,9 @@ export function SpreadsheetGrid() {
 // Scenario 4: Multi-Field Validated Checkout + Live Rule Engine + Context
 // ============================================================================
 
-const CurrencyContext = createContext({ code: "USD", symbol: "$", ratePct: 100 });
+const USD = { code: "USD", symbol: "$", ratePct: 100 };
+const EUR = { code: "EUR", symbol: "E", ratePct: 92 };
+const CurrencyContext = createContext(USD);
 
 const LINE_ITEMS = [
   { sku: "CORE-1", name: "Compiler License", unitCents: 19900 },
@@ -566,7 +559,7 @@ const LINE_ITEMS = [
 function validateEmail(s) {
   const at = s.indexOf("@");
   if (at <= 0) return false;
-  const dot = s.indexOf(".", at + 2);
+  const dot = s.indexOf(".", at + 1);
   return dot > at + 1 && dot + 2 <= s.length;
 }
 
@@ -704,9 +697,7 @@ export function CheckoutValidator() {
   const [useEur, setUseEur] = useState(false);
 
   const evaluation = evaluateCheckout(form);
-  const currency = useEur
-    ? { code: "EUR", symbol: "E", ratePct: 92 }
-    : { code: "USD", symbol: "$", ratePct: 100 };
+  const currency = useEur ? EUR : USD;
 
   const bumpQty = (idx) => {
     setForm((prev) => {

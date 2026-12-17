@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { runInPage } from '../../tools/run-in-page.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
@@ -22,7 +23,7 @@ const webdriverRoot = resolve(repositoryRoot, 'experiments/fingerprintjs')
 const options = args()
 const BROWSER_NAMES = ['chrome', 'firefox', 'safari']
 const USAGE = `usage: node experiments/browser-workloads/tools/run.mjs [--pure | --browsers ${BROWSER_NAMES.join(',')}]
-  [--samples 9] [--warmups 2] [--min-sample-ms 20] [--seed 1] [--cycles 8]
+  [--samples 10] [--warmups 2] [--min-sample-ms 20] [--seed 1] [--cycles 8]
   [--output results/runtime.json] [--build-receipt results/build.json]`
 // An invalid option is a usage error before any work; it never becomes a receipt or a number.
 // An unknown browser name is a usage error too (as in measure.mjs); `unavailable` is reserved for
@@ -30,12 +31,13 @@ const USAGE = `usage: node experiments/browser-workloads/tools/run.mjs [--pure |
 const browsers = [...new Set(String(options.browsers || 'chrome').split(',').map((name) => name.trim()).filter(Boolean))]
 for (const name of browsers) if (!BROWSER_NAMES.includes(name)) usageError(`unknown browser: ${name} (expected ${BROWSER_NAMES.join(', ')})`)
 const pureOnly = options.pure === true
+if (!browsers.length || (pureOnly && options.browsers !== undefined)) usageError('choose --pure or a nonempty browser list')
 const output = resolve(options.output || resolve(root, 'results/runtime.json'))
 const buildReceiptPath = resolve(options['build-receipt'] || resolve(root, 'results/build.json'))
-const samples = integerOption('samples', 9, 1)
+const samples = integerOption('samples', 10, 1)
 const warmups = integerOption('warmups', 2, 0)
-const lifecycleCycles = Number(options.cycles || 8)
-const asyncLifecycleCycles = Number(options.asyncCycles || lifecycleCycles)
+const lifecycleCycles = integerOption('cycles', 8, 1)
+const asyncLifecycleCycles = integerOption('asyncCycles', lifecycleCycles, 1)
 const minSampleMs = positiveNumberOption('min-sample-ms', 20)
 const seed = integerOption('seed', 1, Number.MIN_SAFE_INTEGER)
 const workloads = ['minisearch', 'marked', 'fflate', 'idb', 'idb_lines', 'ky', 'uplot', 'explorer', 'workbox', 'workbox_direct']
@@ -67,17 +69,11 @@ const REFERENCE_LIBRARIES = {
 }
 const TIMING_PAGE = '/timing.html'
 const BROWSER_SCRIPT_TIMEOUT_MS = 600_000
-// Runs one cell in the freshly loaded timing page; the page imports the shared protocol itself.
-const BROWSER_CELL_SCRIPT = `
-  const done = arguments[arguments.length - 1]
-  const config = arguments[0]
-  import(config.protocolUrl)
-    .then((protocol) => protocol.runCell(config))
-    .then(done, (error) => done({
-      workload: config.workload, pair: config.pair, status: 'error',
-      error: { message: String(error), stack: String(error && error.stack) },
-    }))
-`
+async function measureCell(config) {
+  const protocol = await import(config.protocolUrl)
+  return protocol.runCell(config)
+}
+
 // Node checksums per workload, from the Node rust/js cell; every later cell must reproduce them.
 const nodeChecksums = {}
 
@@ -105,6 +101,7 @@ const receipt = {
       coldImport: 'first import() of each arm in the fresh process/page, seeded random order, timed alone; browsers fetch from a loopback server with cache-control: no-store and a unique URL per load',
       firstCall: 'the first call of each arm, also its validation call; not part of the samples',
       gate: 'arms must produce the same canonical checksum, equal to the Node rust/js cell checksum, before any timing; a cell that fails the gate has no timings',
+      validation: 'fresh clones per call, raw output digests for a random and final call per batch, comparison withheld outside A/A [0.85, 1.18]',
       calibration: `iterationsPerSample = max(base iterations of pureBenchmarks, calls needed for ${minSampleMs} ms), per arm`,
       order: 'every warmup and sample round runs the two arms back to back; orders are seeded random (mulberry32) in balanced blocks of two rounds (AB+BA or BA+AB), so each order runs equally often within one',
       unit: 'p50/p95/min/max are milliseconds per call (sample time / iterationsPerSample); sampleMs holds the per-sample times',
@@ -129,6 +126,10 @@ for (const name of workloads) {
 receipt.buildReceipt.artifactsMatch = workloads.every((name) =>
   buildReceipt.workloads?.[name]?.artifact?.sha256 === receipt.artifacts[name].sha256,
 )
+
+if (!buildReceipt.status?.passed || !receipt.buildReceipt.artifactsMatch) {
+  throw Error('Build failed or artifacts changed. Rebuild the browser workloads before running them.')
+}
 
 const timingInputs = await prepareTiming()
 await runPure()
@@ -674,7 +675,7 @@ function cellConfig(environment, workload, pairSpec, urlFor) {
 }
 
 function cellLine(environment, cell) {
-  const p50 = cell.ratio?.p50
+  const p50 = cell.pair === 'rust-vs-rust' ? cell.ratio?.p50 : null
   const ratio = typeof p50 === 'number' && Number.isFinite(p50) ? ` ${cell.ratio.of} p50 ratio ${p50.toFixed(3)}` : ''
   const error = cell.error ? ` (${cell.error.message})` : ''
   return `${environment}: timing ${cell.workload} ${cell.pair} ${cell.status}${ratio}${error}\n`
@@ -683,7 +684,7 @@ function cellLine(environment, cell) {
 function referencesUsable() {
   return TIMED.every((name) => {
     const reference = receipt.timing.references[name]
-    return !reference.error && reference.nodeResolvesSameEntry === true && reference.adapterImportsEntry === true
+    return !reference.error && reference.version === reference.pinned && reference.nodeResolvesSameEntry === true && reference.adapterImportsEntry === true
   })
 }
 
@@ -790,7 +791,7 @@ async function runBrowserTiming() {
             let cell
             try {
               await driver.get(`${server.origin}${TIMING_PAGE}?load=${load}`)
-              cell = await driver.executeAsyncScript(BROWSER_CELL_SCRIPT, config)
+              cell = await runInPage(driver, measureCell, config)
             } catch (error) {
               cell = { workload, pair: pairSpec.pair, status: 'error', error: errorRecord(error) }
             }
@@ -825,6 +826,14 @@ function finishTiming() {
       continue
     }
     for (const cell of environment.cells) {
+      if (cell.pair === 'rust-vs-js' && cell.status === 'ok') {
+        const control = environment.cells.find(other => other.pair === 'rust-vs-rust' && other.workload === cell.workload)
+        const aa = control?.ratio?.p50
+        if (control?.status !== 'ok' || !(aa >= 0.85 && aa <= 1.18)) {
+          cell.status = control?.status === 'ok' ? 'aa-out-of-range' : 'missing-control'
+          delete cell.ratio
+        }
+      }
       const pairSpec = PAIRS.find((candidate) => candidate.pair === cell.pair)
       for (const arm of cell.arms ?? []) {
         timing.rows.push({
@@ -887,7 +896,7 @@ function printTimingTable() {
       const control = cell('rust-vs-rust')
       if (!main) continue
       const arm = (name) => main.arms?.find((candidate) => candidate.key === name)
-      const agree = main.status === 'ok' && main.checksum === nodeChecksums[workload] && control?.status === 'ok'
+      const agree = ['ok', 'aa-out-of-range'].includes(main.status) && main.checksumsAgree && main.checksum === nodeChecksums[workload] && control?.status === 'ok'
       lines.push([label, workload, number(arm('rust')?.perCallMs?.p50), number(arm('rust')?.perCallMs?.p95),
         number(arm('js')?.perCallMs?.p50), number(arm('js')?.perCallMs?.p95), number(main.ratio?.p50, 2),
         number(main.ratio?.paired?.p50, 2), number(control?.ratio?.p50, 3),

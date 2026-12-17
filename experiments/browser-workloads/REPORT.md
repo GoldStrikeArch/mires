@@ -1,3 +1,7 @@
+> Historical snapshot. Firefox timings from the WebDriver sandbox can include
+> extra typed-array access costs. Use the [current runner](README.md#browsers)
+> for comparisons in the page's own JavaScript environment.
+
 # Medium browser workload report
 
 ## Verdict

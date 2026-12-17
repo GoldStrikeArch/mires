@@ -13,22 +13,21 @@ await main(async () => {
   const name = port.manifest.crateName || 'matrix_' + port.library.replaceAll('-', '_')
   const profile = 'release-speed'
   const dir = resolve(port.workDir, 'compile')
-  const { program, compiler, args } = buildMires({ dir, entry, name, profile })
+  const { program, compiler, args, settings } = buildMires({ dir, entry, name, profile })
   const facade = resolve(dir, 'facade.js')
   writeFileSync(facade, `export { matrix_run as run } from './${name}.mjs'\n`)
   const bundle = await rollupBundle(facade)
   if (bundle.warnings.length) throw Error(bundle.warnings.join('\n'))
-  const ecma = profile === 'release-size' ? 2018 : 2020
-  const settings = { ecma, module: true, safari10: true, format: { comments: false } }
-  const min = await terser(bundle.code, settings)
-  parse(min, { sourceType: 'module', ecmaVersion: ecma })
+  const minifier = { ecma: settings.ecma, module: true, safari10: true, format: { comments: false } }
+  const min = await terser(bundle.code, minifier)
+  parse(min, { sourceType: 'module', ecmaVersion: settings.ecma })
   await writeDist(port, {
     min, readable: bundle.code,
     meta: {
       family: 'rust', variant: profile,
       toolchain: { compiler: 'cargo-mires', ...compiler, rustc: versionOf('rustc', ['--version']),
         rollup: packageVersion('rollup'), terser: packageVersion('terser') },
-      settings: { panic: 'abort', ecma, profile, terser: settings, runtime: 'inline' },
+      settings: { ...settings, terser: minifier },
       attribution: { unit: 'Rollup rendered bytes, including runtime', program: bundle.modules[program] },
     },
   })

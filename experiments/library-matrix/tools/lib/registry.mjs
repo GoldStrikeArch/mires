@@ -443,8 +443,13 @@ export function checkReceiptProblem(cell, { artifact, binding, harness, environm
 // current Node check receipt records one, the port is refused timing in every environment (a
 // browser cannot see an import() of a module its page already loaded; README "Runtime guard").
 export function guardProblem(nodeCell, { artifact, binding, harness }) {
-  if (!nodeCell || checkReceiptProblem(nodeCell, { artifact, binding, harness, requirePass: false })) return null
-  const guard = nodeCell.guard ?? {}
+  const problem = checkReceiptProblem(nodeCell, {
+    artifact, binding, harness, requirePass: false, environmentMajor: majorVersion({ version: process.version }),
+  })
+  if (problem || nodeCell.environment !== 'node' || !nodeCell.guard || !['pass', 'guard-only'].includes(nodeCell.status)) {
+    return { status: 'runtime-guard', reason: 'Node check required: ' + (problem?.reason ?? nodeCell.reason ?? 'missing or failed runtime guard') }
+  }
+  const guard = nodeCell.guard
   const seen = [...(guard.violations ?? []), ...(guard.moduleLoads ?? []).map((load) => `module load ${load.specifier}`), ...(guard.unexpectedRequests ?? [])]
   return seen.length ? { status: 'runtime-guard', reason: `the Node check saw ${[...new Set(seen)].join('; ').slice(0, 300)}` } : null
 }

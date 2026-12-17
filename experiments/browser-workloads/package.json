@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node tools/build.mjs",
-    "test": "node tools/run.mjs",
+    "test": "node --test tools/timing-protocol.test.mjs && node tools/run.mjs",
     "all": "npm run build && npm test"
   }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
@@ -22,6 +23,7 @@ const browsers = String(options.browsers || options.browser || (smoke ? 'chrome'
 const scenarios = String(options.scenarios || (smoke ? 'idle' : 'idle,cpu,dom'))
 const runs = String(options.runs || (smoke ? 4 : 30))
 const warmups = String(options.warmups || (smoke ? 2 : 4))
+const runId = randomUUID()
 const runner = resolve(compareRoot, 'tools/run-bench.mjs')
 
 for (const port of ports) {
@@ -29,6 +31,8 @@ for (const port of ports) {
   const args = [
     runner,
     '--port', port.id,
+    '--run-id', runId,
+    ...(smoke ? ['--output', resolve(compareRoot, 'results/smoke', port.id, 'bench')] : []),
     '--minified', 'true',
     '--browsers', browsers,
     '--scenarios', scenarios,

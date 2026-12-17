@@ -25,3 +25,15 @@ export function validatePairs({ records, scenarios, runs }) {
     }
   }
 }
+
+export function comparisonConditions(receipts) {
+  const conditions = receipts.map(({ browser, runs, warmups, scenarios, runId }) => {
+    if (!browser?.name || !browser.version || !runId || !Number.isSafeInteger(warmups) || warmups < 0) {
+      throw Error('Missing browser timing conditions')
+    }
+    return { runId, browser: browser.name, version: browser.version, platform: browser.platform, runs, warmups, scenarios }
+  })
+  if (new Set(conditions.map(c => c.browser)).size !== conditions.length) throw Error('Duplicate browser observations')
+  if (new Set(conditions.map(c => c.runId)).size !== 1) throw Error('Mixed browser timing runs')
+  return conditions.sort((a, b) => a.browser.localeCompare(b.browser))
+}

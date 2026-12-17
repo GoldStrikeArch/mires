@@ -43,7 +43,7 @@ import { canonicalText, describeEnvironment, digestText, errorRecord, inputText,
 // and the input reaches the page as JSON text, in its key order. 6: -0-preserving cell transport
 // and pre-import builtin capture in page.mjs / browser.mjs. Receipts are bound to this code's
 // digest.
-export const PROTOCOL_VERSION = 'library-matrix/7 (rotating variants, packaged Node control)'
+export const PROTOCOL_VERSION = 'library-matrix/8 (sampled calibration, paired controls)'
 
 const MAX_ITERATIONS = 1_000_000
 // Memory for the fresh input clones of one batch of timed calls (estimated at 4 bytes per
@@ -64,7 +64,7 @@ export function cellSeed(seed, ...parts) {
   return hash
 }
 
-function mulberry32(seed) {
+export function mulberry32(seed) {
   let state = seed >>> 0
   return () => {
     state = (state + 0x6d2b79f5) >>> 0
@@ -166,13 +166,13 @@ export async function runCell(config, hooks = {}) {
     result.inputVerified = !config.expectedInputSha256 || config.expectedInputSha256 === result.inputSha256
     if (!result.inputVerified) return finish({ ...result, status: 'input-mismatch' }, arms)
 
-    arms = config.arms.map(({ key, label, kind, url }) => ({ key, label, kind, url }))
+    arms = config.arms.map(({ key, label, kind, url, sha256 }) => ({ key, label, kind, url, sha256 }))
     result.arms = arms
     result.importOrder = shuffled(arms.length, random).map((index) => arms[index].key)
     for (const key of result.importOrder) {
       const arm = arms.find((candidate) => candidate.key === key)
-      const started = now()
       beat(`import ${arm.key}`, true)
+      const started = now()
       const module = await import(arm.url)
       arm.coldImportMs = now() - started
       arm.run = module.run
@@ -258,6 +258,7 @@ export async function runCell(config, hooks = {}) {
         const started = now()
         for (let index = 0; index < count; index++) {
           const value = run(pool[index])
+          contract(arm, value)
           sink(value)
           if (index === local) picked = value
           last = value
@@ -282,7 +283,9 @@ export async function runCell(config, hooks = {}) {
         const local = pick - done
         const started = now()
         for (let index = 0; index < count; index++) {
-          const value = await run(pool[index])
+          const pending = run(pool[index])
+          contract(arm, pending)
+          const value = await pending
           sink(value)
           if (index === local) picked = value
           last = value
@@ -331,15 +334,18 @@ export async function runCell(config, hooks = {}) {
     const calibrate = async (arm, phase) => {
       let calls = 0
       let elapsed = 0
-      let kept
+      let picked
+      let last
       do {
         beat(`${arm.key} ${phase}`)
         const run = asynchronous ? await timed(arm, 1) : timed(arm, 1)
         elapsed += run.elapsed
-        kept = run.kept
         calls++
+        // Reservoir sampling keeps a uniform pick without knowing the calibration length.
+        if (pickRandom() < 1 / calls) picked = run.kept[0]
+        last = run.kept[1]
       } while (elapsed < config.minSampleMs && calls < MAX_ITERATIONS)
-      if (!(await verify(arm, kept.slice(1), phase, 0))) return null
+      if (!(await verify(arm, [picked, last], phase, 0))) return null
       const perCall = elapsed / calls
       return {
         calls,
@@ -384,6 +390,7 @@ export async function runCell(config, hooks = {}) {
         const arm = arms[index]
         beat(`${arm.key} sample ${round}`)
         const run = asynchronous ? await timed(arm, arm.iterationsPerSample) : timed(arm, arm.iterationsPerSample)
+        if (!(run.elapsed > 0 && Number.isFinite(run.elapsed))) throw Error(`${arm.key} sample below timer resolution`)
         arm.sampleMs.push(run.elapsed)
         if (!(await verify(arm, run.kept, 'sample', round))) return finish({ ...result, status: 'output-mismatch' }, arms)
       }

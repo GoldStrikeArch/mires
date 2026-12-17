@@ -5,7 +5,7 @@
 // a fresh browser page per cell. A cell is one workload and two arms (Rust vs JS, or Rust vs a
 // second Rust instance for the A/A noise control). See ../README.md for the protocol.
 
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
 // The workloads `run.mjs --pure` already benchmarks. `baseIterations` is the call count of the
 // existing pureBenchmarks; calibration only raises it, so a sample is at least `minSampleMs` long.
@@ -80,6 +80,7 @@ function toBytes(value) {
 // Without WebCrypto the digest is FNV-1a 32 and carries that prefix, so it can never compare equal
 // to a SHA-256 digest by accident.
 export async function digest(value) {
+  if (typeof value?.then === 'function') throw Error('Synchronous workload returned a Promise')
   const bytes = toBytes(value)
   const subtle = globalThis.crypto?.subtle
   if (subtle) {
@@ -171,25 +172,42 @@ function describeEnvironment() {
   }
 }
 
-function runMany(run, input, iterations) {
-  for (let index = 0; index < iterations; index++) sink(run(input))
+// Pool creation and checksum verification are outside the measured interval.
+async function batch(arm, input, iterations, random) {
+  const pick = Math.floor(random() * iterations)
+  const batchLimit = Math.max(1, Math.floor(8_388_608 / canonicalJson(input).length))
+  let elapsed = 0
+  let picked
+  let last
+  for (let offset = 0; offset < iterations; offset += batchLimit) {
+    const count = Math.min(iterations - offset, batchLimit)
+    const pool = Array.from({ length: count }, () => structuredClone(input))
+    const start = now()
+    for (let i = 0; i < count; i++) {
+      last = arm.run(pool[i])
+      if (typeof last?.then === 'function') throw Error('Synchronous workload returned a Promise')
+      sink(last)
+      if (offset + i === pick) picked = last
+    }
+    elapsed += now() - start
+  }
+  for (const output of [picked, last]) {
+    if (await digest(output) !== arm.rawChecksum) throw Error(`${arm.key} changed its output during timing`)
+  }
+  return elapsed
 }
 
-// Calls the arm until `minSampleMs` has elapsed (at least once), then sets its iterations per
-// sample so one sample lasts at least that long, never below the workload's base count.
-function calibrate(arm, input, baseIterations, minSampleMs) {
+async function calibrate(arm, input, baseIterations, minSampleMs, random) {
   let calls = 0
   let elapsed = 0
-  const started = now()
   do {
-    sink(arm.run(input))
-    calls++
-    elapsed = now() - started
+    const count = Math.min(Math.max(1, calls), MAX_ITERATIONS - calls)
+    elapsed += await batch(arm, input, count, random)
+    calls += count
   } while (elapsed < minSampleMs && calls < MAX_ITERATIONS)
-  const perCall = elapsed / calls
+  if (!elapsed) throw Error('Calibration below timer resolution')
   arm.calibration = { calls, milliseconds: elapsed }
-  arm.iterationsPerSample = Math.max(baseIterations,
-    Math.min(MAX_ITERATIONS, perCall > 0 ? Math.ceil(minSampleMs / perCall) : MAX_ITERATIONS))
+  arm.iterationsPerSample = Math.max(baseIterations, Math.min(MAX_ITERATIONS, Math.ceil(minSampleMs * calls / elapsed)))
 }
 
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -233,6 +251,8 @@ export async function runCell(config) {
     if (!(Number.isInteger(config.warmups) && config.warmups >= 0)) throw new Error(`warmups must be a non-negative integer (got ${config.warmups})`)
     if (!(Number.isFinite(config.minSampleMs) && config.minSampleMs > 0)) throw new Error(`minSampleMs must be a positive number (got ${config.minSampleMs})`)
     const random = mulberry32(config.seed)
+    result.pickSeed = crypto.getRandomValues(new Uint32Array(1))[0]
+    const pick = mulberry32(result.pickSeed)
     result.inputSha256 = await digest(canonicalJson(config.input))
     result.inputVerified = !config.expectedInputSha256 || config.expectedInputSha256 === result.inputSha256
     if (!result.inputVerified) return { ...result, status: 'input-mismatch' }
@@ -248,8 +268,9 @@ export async function runCell(config) {
       if (typeof arm.run !== 'function') throw new Error(`${arm.url} does not export run()`)
     }
     for (const arm of arms) {
+      const input = structuredClone(config.input)
       const started = now()
-      const output = arm.run(config.input)
+      const output = arm.run(input)
       arm.firstCallMs = now() - started
       arm.checksum = await digest(spec.canonicalize(output))
       arm.rawChecksum = await digest(output)
@@ -263,10 +284,10 @@ export async function runCell(config) {
       return finish(result, arms)
     }
     for (const index of shuffled(arms.length, random)) {
-      calibrate(arms[index], config.input, spec.baseIterations, config.minSampleMs)
+      await calibrate(arms[index], config.input, spec.baseIterations, config.minSampleMs, pick)
     }
     for (const order of balancedOrders(config.warmups, random)) {
-      for (const index of order) runMany(arms[index].run, config.input, arms[index].iterationsPerSample)
+      for (const index of order) await batch(arms[index], config.input, arms[index].iterationsPerSample, pick)
       await pause()
     }
     for (const arm of arms) arm.sampleMs = []
@@ -275,14 +296,14 @@ export async function runCell(config) {
       result.order.push(order.map((index) => arms[index].label).join(''))
       for (const index of order) {
         const arm = arms[index]
-        const started = now()
-        runMany(arm.run, config.input, arm.iterationsPerSample)
-        arm.sampleMs.push(now() - started)
+        const elapsed = await batch(arm, config.input, arm.iterationsPerSample, pick)
+        if (!elapsed) throw Error('Sample below timer resolution')
+        arm.sampleMs.push(elapsed)
       }
       await pause()
     }
     for (const arm of arms) {
-      arm.finalChecksum = await digest(spec.canonicalize(arm.run(config.input)))
+      arm.finalChecksum = await digest(spec.canonicalize(arm.run(structuredClone(config.input))))
       arm.sampleSummary = summarize(arm.sampleMs)
       arm.perCallMs = summarize(arm.sampleMs.map((value) => value / arm.iterationsPerSample))
     }

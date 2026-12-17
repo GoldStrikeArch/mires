@@ -11,3 +11,14 @@ build/
 
 # Subagent worktree metadata
 /.claude/worktrees/
+
+/experiments/**/dist/
+/experiments/**/_build/
+/experiments/**/results/
+/experiments/**/.scala-build/
+/experiments/**/.bsp/
+/experiments/**/.dart_tool/
+/experiments/**/elm-stuff/
+/experiments/**/.gradle/
+/experiments/**/.kotlin/
+/experiments/fingerprintjs-rescript/lib/

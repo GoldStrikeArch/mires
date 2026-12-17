@@ -2,8 +2,6 @@
 // libraries/pilot/CONTRACT.md. Kotlin strings are UTF-16; code points are assembled from
 // surrogate pairs because String.codePointAt is JVM-only.
 
-import kotlin.math.roundToInt
-
 class Entry(val word: String, val length: Int) {
     var count = 1
 }
@@ -17,11 +15,7 @@ fun fnv1a(text: String): UInt =
 
 private fun hex8(value: UInt): String = value.toString(16).padStart(8, '0')
 
-/** Fixed three decimals; `roundToInt` rounds ties towards positive infinity like JS toFixed. */
-private fun fixed3(value: Double): String {
-    val scaled = (value * 1000).roundToInt()
-    return "${scaled / 1000}.${(scaled % 1000).toString().padStart(3, '0')}"
-}
+private fun fixed3(value: Double): String = value.asDynamic().toFixed(3)
 
 fun analyse(text: String, top: Int): String {
     val entries = LinkedHashMap<String, Entry>()

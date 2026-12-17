@@ -7,11 +7,11 @@
 //   node tools/check.mjs --library <id,...|all> [--language <id,...|all>]
 //     [--environments node,chrome,firefox,safari] [--readable] [--matrix <registry>] [--receipts <dir>]
 //
-// Environments default to the library's registry list. A port whose dist/ is not the output of
+// Defaults to Node plus the registered environments. A port whose dist/ is not the output of
 // its current build receipt is `stale` (or `not-built` / `build-failed`) and is not run. A browser
 // whose WebDriver session cannot start is `unavailable` with the driver's error, never a pass.
 // --readable also checks dist/index.js. Exit status: 1 when any cell is fail, error, stale,
-// not-built or build-failed; unavailable cells are reported, not failed.
+// not-built or build-failed; explicitly requested unavailable environments fail.
 
 import os from 'node:os'
 import { existsSync } from 'node:fs'
@@ -39,6 +39,7 @@ const ports = selectPorts(registry, { library: options.library, language: option
 if (ports.length === 0) fail('the selection names no port')
 const requested = options.environments === undefined ? null : String(options.environments).split(',').map((name) => name.trim()).filter(Boolean)
 for (const name of requested || []) if (!registry.environments[name]) fail(`unknown environment ${name} (known: ${Object.keys(registry.environments).join(', ')})`)
+if (!requested?.length && requested) fail('--environments needs at least one name')
 const artifacts = options.readable ? ['index.min.js', 'index.js'] : ['index.min.js']
 const paths = receiptPaths(receiptsRoot(options))
 const runnerPath = resolve(harnessRoot, 'tools/lib/check-runner.mjs')
@@ -55,7 +56,10 @@ for (const id of [...new Set(ports.map((port) => port.library))]) {
   }
   const inputs = {}
   for (const item of corpus.cases) inputs[item.id] = await digestText(inputText(item.input))
-  const environments = requested || library.environments
+  const environments = [...new Set(requested ?? ['node', ...library.environments])]
+  for (const env of environments) {
+    if (env !== 'node' && !library.environments.includes(env)) fail(`${id} does not support ${env}`)
+  }
   libraries[id] = { library, corpus, identity, normalisation, inputs, environments, binding }
 }
 
@@ -122,6 +126,7 @@ for (const [id, context] of Object.entries(libraries)) {
   const libraryCells = cells.filter((cell) => cell.library === id)
   const referenceDigests = {}
   for (const cell of libraryCells) {
+    if (cell.status === 'guard-only') continue
     for (const item of cell.cases || []) {
       referenceDigests[item.id] ||= {}
       referenceDigests[item.id][cell.environment] = item.referenceDigest
@@ -164,13 +169,17 @@ for (const [id, summary] of Object.entries(summaries)) {
       rows.push([port.id, ...summary.environments.map((environment) => {
         const cell = summary.cells.find((candidate) => candidate.port === port.id && candidate.environment === environment && candidate.artifact === artifactName)
         if (!cell) return '-'
-        return cell.summary && cell.status !== 'unavailable' ? `${cell.status} ${cell.summary.equal}/${cell.summary.cases}` : cell.status
+        return cell.summary && !['unavailable', 'guard-only'].includes(cell.status) ? `${cell.status} ${cell.summary.equal}/${cell.summary.cases}` : cell.status
       })])
     }
     const widths = header.map((_, column) => Math.max(...rows.map((row) => String(row[column]).length)))
     for (const row of rows) process.stdout.write(`${row.map((value, column) => String(value).padEnd(widths[column])).join('  ')}\n`)
     for (const environment of summary.environments) {
       const environmentCells = summary.cells.filter((cell) => cell.environment === environment && cell.artifact === artifactName)
+      if (environmentCells.every(cell => cell.status === 'guard-only')) {
+        process.stdout.write(`${environment}: runtime guard only, parity requires a browser\n`)
+        continue
+      }
       const passed = environmentCells.filter((cell) => cell.status === 'pass').length
       const unavailable = environmentCells.filter((cell) => cell.status === 'unavailable').length
       process.stdout.write(unavailable === environmentCells.length
@@ -180,7 +189,7 @@ for (const [id, summary] of Object.entries(summaries)) {
     process.stdout.write(`reference stable across environments: ${summary.referenceStableAcrossEnvironments}\n`)
   }
 }
-const failed = cells.filter((cell) => ['fail', 'error', 'hang', 'stale', 'not-built', 'build-failed'].includes(cell.status))
+const failed = cells.filter(cell => !['pass', 'guard-only'].includes(cell.status) && (requested || cell.status !== 'unavailable'))
 process.exitCode = failed.length ? 1 : 0
 
 function cellConfig(port, context, environmentKey) {
@@ -272,7 +281,16 @@ function writeCell(port, context, environmentKey, artifactName, { result, status
       const ran = result.cases.length === context.corpus.cases.length
       const inputsMatch = result.cases.every((item, index) => item.id === context.corpus.cases[index].id)
       cellStatus = ran && inputsMatch && result.summary.equal === result.summary.cases ? 'pass' : 'fail'
-      if (cellStatus === 'fail') {
+      if (cellStatus === 'pass' && !context.library.environments.includes(environmentKey)) {
+        // Browser APIs may be absent on both sides. Keep the Node runtime guard without claiming parity.
+        cellStatus = 'guard-only'
+      } else if (cellStatus === 'pass') {
+        const missing = context.library.bench?.cases.filter(id => !result.cases.some(item => item.id === id && item.referenceDigest))
+        if (missing?.length) {
+          cellStatus = 'fail'
+          cellReason = `no reference output for benchmark cases: ${missing.join(', ')}`
+        }
+      } else {
         const bad = result.cases.filter((item) => item.status !== 'equal').map((item) => `${item.id}: ${item.status}${item.failedStep && item.failedStep !== 'first' ? ` (${item.failedStep} call: ${item.reason ?? 'output differs'})` : ''}`)
         cellReason = ran ? bad.join('; ') : `ran ${result.cases.length} of ${context.corpus.cases.length} cases`
       }
@@ -311,7 +329,7 @@ function writeCell(port, context, environmentKey, artifactName, { result, status
     cases: result?.cases ?? [],
   }
   writeJson(receiptPath, receipt)
-  const line = receipt.summary ? ` ${receipt.summary.equal}/${receipt.summary.cases} equal` : ''
+  const line = receipt.summary && cellStatus !== 'guard-only' ? ` ${receipt.summary.equal}/${receipt.summary.cases} equal` : ''
   process.stdout.write(`${environmentKey}: ${port.key}${suffix} ${cellStatus}${line}${cellReason && cellStatus !== 'pass' ? ` (${String(cellReason).split('\n')[0].slice(0, 200)})` : ''}\n`)
   return { ...receipt, receiptPath: repoPath(receiptPath) }
 }

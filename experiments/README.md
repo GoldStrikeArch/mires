@@ -55,8 +55,13 @@ Explorer pins its five component ports. If their inputs have changed, inspect th
 and verify the standalone builds before refreshing the affected lock with
 `node tools/lock-components.mjs --library explorer --language rust` and rebuilding
 `node tools/build.mjs --library explorer --language rust`. Substitute the affected language.
-The audit checks build and parity receipts, artifact hashes and seven supplemental suites
-per language. Drop the language filter on `node:bench` to time all nine.
+
+The audit checks build and parity receipts, artifact hashes and 17 supplemental suites
+per language. The audit, timing and reporting commands require one toolchain per
+language across the selected builds. Rebuild that language together after changing
+compilers. For browser-only tasks the Node run checks the runtime guard. Parity
+requires a browser where both implementations can perform the operation.
+Drop the language filter on `node:bench` to time all nine.
 
 ## Interpreting a result
 
@@ -68,8 +73,8 @@ per language. Drop the language filter on `node:bench` to time all nine.
 * Read each library's `CONTRACT.md` before comparing. MiniSearch includes indexing 400
   documents in the timed search task. Diff cost depends on edit count. uPlot exercises a
   subset of chart operations. The npm long build can use embedded Wasm. Elm ports include
-  handwritten JavaScript, including operations in JMESPath. Count this code and review
-  where the work happens.
+  handwritten JavaScript, including operations in JMESPath. Both suites patch the Elm
+  scheduler for synchronous calls. Treat those results as Elm with a custom JS host.
 * Compare each task against both the installed npm package and the bundled, minified Node
   control. A ratio below one means lower median elapsed time. Check the duplicate-port
   A/A measurement and sample spread before interpreting a small difference. Cases and
@@ -79,5 +84,19 @@ per language. Drop the language filter on `node:bench` to time all nine.
 ## Other workloads
 
 `npm run build:corpus` and `npm run test:corpus` exercise the [browser workloads](browser-workloads/README.md).
-The [React experiment](react-compiler-bench) uses server rendering and happy-dom. Its
-results do not measure real-browser rendering.
+
+After the root setup, run the [React experiment](react-compiler-bench) from the repository root.
+
+```sh
+npm ci --prefix experiments/react-compiler-bench
+npm --prefix experiments/react-compiler-bench run bench
+node experiments/react-compiler-bench/profile.mjs
+```
+
+The production run compares the same JSX with and without React Compiler against Rust
+with automatic optimization and an explicit memoization variant. It checks five builds,
+including the size build, against plain React at server render, mount and after each
+scripted click. Four builds are timed in balanced order. Use the shared React DOM server
+renderer for component comparisons. The exported renderer measures each stack's own
+server path. Client timings include synchronous React work in happy-dom and exclude
+browser layout and paint. The profiler reads the recorded run and checks module hashes.

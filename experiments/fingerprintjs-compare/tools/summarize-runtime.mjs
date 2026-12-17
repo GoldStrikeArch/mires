@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { validatePairs, phases } from './observations.mjs'
+import { comparisonConditions, validatePairs, phases } from './observations.mjs'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 import { sha256 } from '../../fingerprintjs-rust/tools/common.mjs'
@@ -22,23 +22,30 @@ const ports = registry.ports.filter((port) => requested ? requested.has(port.id)
 if (!ports.length || (requested && ports.length !== requested.size)) throw Error('Invalid port selection')
 const metricSpecs = phases.map(name => [name, record => record.metrics[name]])
 
+let conditions
 const implementations = []
 for (const port of ports) {
   const benchDir = resolve(resultRoot, port.id, 'bench')
   const cells = []
+  const receipts = []
   let smoke = false
   if (existsSync(benchDir)) {
-    const files = (await readdir(benchDir)).filter((name) => name.endsWith('.json')).sort()
-    for (const file of files) {
+    const { runId, browsers } = JSON.parse(await readFile(resolve(benchDir, 'selection.json'), 'utf8'))
+    for (const requestedBrowser of browsers) {
+      const file = requestedBrowser + '.json'
       const data = JSON.parse(await readFile(resolve(benchDir, file), 'utf8'))
+      if (data.runId !== runId || data.browser?.name?.toLowerCase() !== requestedBrowser) {
+        throw Error('Incomplete browser timing run for ' + port.id + '/' + requestedBrowser)
+      }
       if (data.port !== port.id || !data.minified || !Number.isSafeInteger(data.runs)) throw Error('Invalid production receipt: '+file)
       for (const [key, artifact] of [['candidate', port], ['upstream', registry.oracle]]) {
         const hash = sha256(await readFile(resolve(compareRoot, artifact.dist, 'fp.esm.min.js')))
         if (data.artifacts?.[key]?.sha256 !== hash || matrixById.get(artifact.id)?.artifacts?.esmMin?.sha256 !== hash) throw Error('Stale timing receipt for '+port.id)
       }
       validatePairs(data)
+      receipts.push(data)
       smoke ||= data.runs < 20
-      const browser = data.browser?.name || file.replace(/\.json$/, '')
+      const browser = data.browser.name
       for (const scenario of data.scenarios || ['idle']) {
         const candidate = data.records.filter((record) => record.implementation === 'boundary' && record.scenario === scenario)
         const oracle = data.records.filter((record) => record.implementation === 'upstream' && record.scenario === scenario)
@@ -70,6 +77,9 @@ for (const port of ports) {
   }
 
   if (!cells.length) throw Error('Missing runtime observations for ' + port.id)
+  const current = comparisonConditions(receipts)
+  conditions ??= current
+  if (JSON.stringify(conditions) !== JSON.stringify(current)) throw Error('Different browser timing conditions for ' + port.id)
   const aggregate = {}
   for (const [name] of metricSpecs) {
     aggregate[name] = {
@@ -112,6 +122,7 @@ for (const port of ports) {
 const output = {
   schema: 2,
   generatedAt: new Date().toISOString(),
+  conditions,
   methodology: {
     primary: 'geometric mean of candidate/oracle total p95 across available browser/scenario cells',
     gate: 'pass requires aggregate and every measured total p95 cell to stay within 5% of the oracle; watch is within 10%',
