@@ -418,6 +418,60 @@ impl SmiFuncScanner<'_> {
         }
     }
 
+    /// Tracks `u32` assignments from bit-31-producing operations (shifts, XOR/OR/NOT/MUL,
+    /// `i32`/`i64`/`u64` -> `u32` casts, or bit-manipulation intrinsics) so structs holding
+    /// bitbuffers, hash states, or CRCs receive signed-`Int32` Smi storage without affecting
+    /// plain counter/index structs.
+    pub(crate) fn record_bit31_assign(
+        &mut self,
+        place: &Place,
+        may_set_bit31: bool,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    ) {
+        if place.projection.is_empty() {
+            if may_set_bit31 && is_u32_ty(place.ty, self.table, global_types) {
+                self.high_bit_locals.insert(place.local);
+            } else {
+                self.high_bit_locals.remove(&place.local);
+            }
+            return;
+        }
+        if may_set_bit31 && is_u32_ty(place.ty, self.table, global_types) {
+            walk_place_struct_fields(
+                place,
+                self.locals,
+                self.table,
+                global_types,
+                |struct_ty, _| {
+                    self.state.high_bit_structs.insert(struct_ty);
+                },
+            );
+        }
+    }
+
+    /// Returns `true` when casting `from_ty -> to_ty` via `IntToInt` into `u32` can set bit 31
+    /// (signed integers or `>= 64`-bit truncations).
+    pub(crate) fn cast_may_set_bit31(
+        &self,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    ) -> bool {
+        if kind != CastKind::IntToInt || !is_u32_ty(to_ty, self.table, global_types) {
+            return false;
+        }
+        let (from_peeled, _) = peel_local_or_global(from_ty, self.table, global_types);
+        matches!(
+            lookup_desc(from_peeled, self.table, global_types).map(|d| &d.kind),
+            Some(TypeKind::Integer { signed: true, .. })
+                | Some(TypeKind::Integer {
+                    width: IntWidth::W64 | IntWidth::W128,
+                    ..
+                })
+        )
+    }
+
     /// Records structs whose field is assigned a high-bit `u32` constant (`>= 0x8000_0000`) and
     /// propagates known high-bit `u32` locals across `Copy`/`Move` within the current function.
     pub(crate) fn record_use_assign(
@@ -493,9 +547,22 @@ impl SmiFuncScanner<'_> {
         audit: &mut impl SmiEscapeSink,
     ) {
         debug_assert!(std::ptr::eq(self.table, &interns.types));
-        if call.destination.projection.is_empty() {
-            self.high_bit_locals.remove(&call.destination.local);
-        }
+        let may_set_bit31_call = matches!(
+            &call.callee,
+            Callee::Intrinsic { name, .. }
+                if matches!(
+                    interns.str(*name).unwrap_or(""),
+                    "rotate_left"
+                        | "rotate_right"
+                        | "bswap"
+                        | "bitreverse"
+                        | "wrapping_mul"
+                        | "unchecked_mul"
+                        | "unchecked_shl"
+                        | "disjoint_bitor"
+                )
+        );
+        self.record_bit31_assign(&call.destination, may_set_bit31_call, global_types);
         for arg in &call.arguments {
             self.state
                 .record_const_memory_operand(arg, self.table, global_types);
@@ -1144,6 +1211,60 @@ mod tests {
                 .select(&global, &TypeEscapeAudit::default())
                 .is_empty(),
             "high_bit_locals from function 1 must never leak into subsequent functions",
+        );
+    }
+
+    #[test]
+    fn bit31_rvalue_assign_selects_smi_fields_without_tainting_plain_counters() {
+        let (local, global) = make_types();
+        let locals = vec![
+            Local {
+                role: LocalRole::Return,
+                ty: NODE,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+        ];
+
+        let mut plain_state = SmiScanState::default();
+        {
+            let mut scanner = plain_state.for_function(&local, &locals);
+            scanner.record_bit31_assign(&local_place(1, U32), false, &global);
+            scanner.record_aggregate_operand(
+                NODE,
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Copy(local_place(1, U32)),
+                },
+                &global,
+            );
+        }
+        assert!(
+            plain_state
+                .select(&global, &TypeEscapeAudit::default())
+                .is_empty(),
+            "plain counter ops must not force smi_u32_fields"
+        );
+
+        let mut bit31_state = SmiScanState::default();
+        {
+            let mut scanner = bit31_state.for_function(&local, &locals);
+            scanner.record_bit31_assign(&local_place(1, U32), true, &global);
+            scanner.record_aggregate_operand(
+                NODE,
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Copy(local_place(1, U32)),
+                },
+                &global,
+            );
+        }
+        assert_eq!(
+            bit31_state.select(&global, &TypeEscapeAudit::default()),
+            BTreeSet::from([(NODE, 0), (NODE, 1)]),
+            "bit-31-producing u32 op stored in struct should select smi_u32_fields"
         );
     }
 }

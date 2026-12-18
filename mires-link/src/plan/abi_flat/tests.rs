@@ -6078,6 +6078,7 @@ fn bstr_abi_prunes_param_dependent_on_unmatched_cloned_callee_site() {
             ineligible: &empty_ids,
             pinned_by_tracked_caller: &empty_ids,
             fat_str: false,
+            host_str: bstr_abi::HostStrMask::None,
         },
         &mut pool,
         &mut planned,
@@ -6769,4 +6770,439 @@ fn tagged_result_shape_accepts_needs_drop_up_to_eight_variants_and_rejects_nine(
         super::shapes::tagged_result_shape_with_opaque(&interns.types, t_drop9, None).is_none(),
         "9-variant result enum must remain rejected"
     );
+}
+
+#[test]
+fn pillar3_by_value_ref_and_opt_ref_plan_rewrite_and_fail_closed() {
+    use crate::jir::repr::{PreAbi, VerifiedFunc};
+    use crate::jir::semantic::{BasicBlock, CallSemantic, Terminator};
+    use crate::jir::types::{TransparentField, VariantDescriptor};
+    use crate::jir::{Body, FnBody, ItemSummary, PhysicalSummary};
+    use std::sync::Arc;
+
+    let mut interns = interns();
+    let ref_u32 = TypeId(120);
+    let mut ref_u32_desc = descriptor(
+        ref_u32,
+        TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+    );
+    ref_u32_desc.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(ref_u32_desc);
+
+    // UnsafeCell<u32> transparent wrapper: `&UnsafeCell<u32>` MUST be rejected.
+    let uc_name = interns.intern_str("UnsafeCell");
+    let uc_ty = TypeId(121);
+    let mut uc_desc = descriptor(
+        uc_ty,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 121,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: uc_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: U32,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+    );
+    uc_desc.name = Some(uc_name);
+    uc_desc.js.transparent = Some(TransparentField { field: 0, ty: U32 });
+    uc_desc.js.peeled = U32;
+    interns.types.insert(uc_desc);
+    let ref_uc = TypeId(122);
+    let mut ref_uc_desc = descriptor(
+        ref_uc,
+        TypeKind::Reference {
+            pointee: uc_ty,
+            mutable: false,
+        },
+    );
+    ref_uc_desc.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(ref_uc_desc);
+    assert!(
+        super::shapes::by_value_ref_result_shape(&interns.types, Some(&interns), ref_uc).is_none(),
+        "&UnsafeCell<u32> must fail closed"
+    );
+
+    // Option<&u32> with NullNiche.
+    let none_name = interns.intern_str("None");
+    let some_name = interns.intern_str("Some");
+    let f0_name = interns.intern_str("0");
+    let opt_ref_u32 = TypeId(123);
+    interns.types.insert(TypeDescriptor {
+        id: opt_ref_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 123,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: ref_u32,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: opt_ref_u32,
+            unsized_tail: None,
+            enum_repr: Some(WireEnumRepr::Tag { fieldless: false }),
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.set_specialized_enum_repr(
+        opt_ref_u32,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+
+    let get_ref_id = item(500);
+    let get_ref_esc_id = item(501);
+    let get_opt_id = item(502);
+    let get_opt_esc_id = item(503);
+    let caller_id = item(504);
+    let get_ref_name = interns.intern_str("get_ref");
+    let get_ref_esc_name = interns.intern_str("get_ref_esc");
+    let get_opt_name = interns.intern_str("get_opt");
+    let get_opt_esc_name = interns.intern_str("get_opt_esc");
+
+    // fn get_ref(p: &u32) -> &u32 { p }
+    let mk_ret_ref = |id: ItemId| -> Func {
+        let mut b = FuncBuilder::new(id, signature(vec![ref_u32], ref_u32));
+        let p = b.param(ref_u32, NO_ORIGIN);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+        b.finish()
+    };
+    let get_ref_fn = mk_ret_ref(get_ref_id);
+    let get_ref_esc_fn = mk_ret_ref(get_ref_esc_id);
+
+    // fn get_opt(p: &u32) -> Option<&u32> { Some(p) }
+    let mk_ret_opt = |id: ItemId| -> Func {
+        let mut b = FuncBuilder::new(id, signature(vec![ref_u32], opt_ref_u32));
+        let p = b.param(ref_u32, NO_ORIGIN);
+        let some = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: opt_ref_u32,
+                variant: 1,
+                active_field: None,
+                fields: vec![p],
+            },
+            opt_ref_u32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(some)));
+        b.finish()
+    };
+    let get_opt_fn = mk_ret_opt(get_opt_id);
+    let get_opt_esc_fn = mk_ret_opt(get_opt_esc_id);
+
+    // Caller: derefs `get_ref` and `get_opt` (identity-free), escapes `get_ref_esc` and `get_opt_esc`
+    // by returning `get_opt_esc` directly and storing `get_ref_esc` into a cell.
+    let mut cb = FuncBuilder::new(caller_id, signature(vec![ref_u32], U32));
+    let p = cb.param(ref_u32, NO_ORIGIN);
+    let r1 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: get_ref_id,
+                link_name: get_ref_name,
+            },
+            args: vec![p],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        ref_u32,
+        NO_ORIGIN,
+    );
+    let _v1 = cb.op(FuncBuilder::ENTRY, OpKind::Deref(r1), U32, NO_ORIGIN);
+    let r2 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: get_ref_esc_id,
+                link_name: get_ref_esc_name,
+            },
+            args: vec![p],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        ref_u32,
+        NO_ORIGIN,
+    );
+    let cell = cb.cell(ref_u32, false, NO_ORIGIN);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+    cb.effect(
+        FuncBuilder::ENTRY,
+        OpKind::CellStore { cell, v: r2 },
+        NO_ORIGIN,
+    );
+    let o1 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: get_opt_id,
+                link_name: get_opt_name,
+            },
+            args: vec![p],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        opt_ref_u32,
+        NO_ORIGIN,
+    );
+    let _d = cb.op(FuncBuilder::ENTRY, OpKind::Discriminant(o1), U32, NO_ORIGIN);
+    let u1 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Field {
+            base: o1,
+            variant: Some(1),
+            field: 0,
+        },
+        ref_u32,
+        NO_ORIGIN,
+    );
+    let _v2 = cb.op(FuncBuilder::ENTRY, OpKind::Deref(u1), U32, NO_ORIGIN);
+    let o2 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: get_opt_esc_id,
+                link_name: get_opt_esc_name,
+            },
+            args: vec![p],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        opt_ref_u32,
+        NO_ORIGIN,
+    );
+    let _d2 = cb.op(FuncBuilder::ENTRY, OpKind::Discriminant(o2), U32, NO_ORIGIN);
+    let u2 = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Field {
+            base: o2,
+            variant: Some(1),
+            field: 0,
+        },
+        ref_u32,
+        NO_ORIGIN,
+    );
+    cb.effect(
+        FuncBuilder::ENTRY,
+        OpKind::CellStore { cell, v: u2 },
+        NO_ORIGIN,
+    );
+    cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(_v2)));
+    let caller_fn = cb.finish();
+
+    let shared = Arc::new(interns);
+    let mk_item = |name: &str, id: ItemId, fn_sig: Signature, exported: bool, refs: &[&str]| {
+        let mut it = link_item(name, refs);
+        if exported {
+            it.linkage = Linkage::exported(name.into());
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: fn_sig,
+        });
+        let hash = crate::jir::summary::semantic_hash(&body, &shared);
+        let physical = PhysicalSummary::of(&body, &shared.types, hash);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id))
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(it.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+        it.jir = crate::item::LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            shared.clone(),
+        );
+        it
+    };
+
+    let table = BTreeMap::from([
+        (
+            JsName::new("get_ref".to_owned()),
+            mk_item("get_ref", get_ref_id, get_ref_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("get_ref_esc".to_owned()),
+            mk_item(
+                "get_ref_esc",
+                get_ref_esc_id,
+                get_ref_esc_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("get_opt".to_owned()),
+            mk_item("get_opt", get_opt_id, get_opt_fn.sig.clone(), false, &[]),
+        ),
+        (
+            JsName::new("get_opt_esc".to_owned()),
+            mk_item(
+                "get_opt_esc",
+                get_opt_esc_id,
+                get_opt_esc_fn.sig.clone(),
+                false,
+                &[],
+            ),
+        ),
+        (
+            JsName::new("caller".to_owned()),
+            mk_item(
+                "caller",
+                caller_id,
+                caller_fn.sig.clone(),
+                true,
+                &["get_ref", "get_ref_esc", "get_opt", "get_opt_esc"],
+            ),
+        ),
+    ]);
+    let funcs = BTreeMap::from([
+        (JsName::new("get_ref".to_owned()), Ok(get_ref_fn)),
+        (JsName::new("get_ref_esc".to_owned()), Ok(get_ref_esc_fn)),
+        (JsName::new("get_opt".to_owned()), Ok(get_opt_fn)),
+        (JsName::new("get_opt_esc".to_owned()), Ok(get_opt_esc_fn)),
+        (JsName::new("caller".to_owned()), Ok(caller_fn)),
+    ]);
+    let opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        flat_abi: true,
+        ..crate::opts::Opts::default()
+    };
+    let plan = plan_excluding(&table, &funcs, &opts, &BTreeSet::new());
+
+    // 1. `get_ref` -> ByValueRef { pointee: U32 }, 0 spills.
+    let sig_ref = plan
+        .call_signature(get_ref_id)
+        .expect("identity-free get_ref must flatten to ByValueRef");
+    assert_eq!(
+        sig_ref.result.as_ref().map(|r| &r.kind),
+        Some(&FlatResultKind::ByValueRef { pointee: U32 })
+    );
+    assert_eq!(sig_ref.spill, 0);
+
+    // 2. `get_ref_esc` -> rejected (stored into cell; reference identity escaped).
+    assert!(
+        plan.call_signature(get_ref_esc_id)
+            .and_then(|s| s.result.as_ref())
+            .is_none(),
+        "escaping &u32 return must fail closed"
+    );
+
+    // 3. `get_opt` -> ByValueOptRef (1 lane, 0 spills).
+    let sig_opt = plan
+        .call_signature(get_opt_id)
+        .expect("identity-free get_opt must flatten to ByValueOptRef");
+    assert!(
+        sig_opt
+            .result
+            .as_ref()
+            .is_some_and(FlatResult::is_by_value_opt_ref),
+        "expected ByValueOptRef, got {:?}",
+        sig_opt.result
+    );
+    assert_eq!(sig_opt.spill, 0);
+
+    // 4. `get_opt_esc` -> falls back cleanly to NicheProduct (does NOT fail completely!).
+    let sig_opt_esc = plan
+        .call_signature(get_opt_esc_id)
+        .expect("escaping Option<&u32> must fall back to NicheProduct");
+    assert!(
+        sig_opt_esc
+            .result
+            .as_ref()
+            .is_some_and(|r| r.niche_product().is_some()),
+        "expected NicheProduct fallback, got {:?}",
+        sig_opt_esc.result
+    );
+
+    // 5. Full verified SSA rewrite succeeds and removes Deref in caller for `get_ref`.
+    let pre_funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = funcs
+        .into_iter()
+        .map(|(n, r)| {
+            (
+                n,
+                r.map(|f| {
+                    f.into_verified_carriers(
+                        &shared.types,
+                        crate::jir::repr::CarrierPolicy::BASELINE,
+                    )
+                    .expect("valid PreAbi test func")
+                }),
+            )
+        })
+        .collect();
+    let rewritten = plan.rewrite_verified(pre_funcs, &table);
+    let rw_get_ref = rewritten
+        .get(&JsName::new("get_ref".to_owned()))
+        .expect("get_ref")
+        .as_ref()
+        .expect("rewritten get_ref verified");
+    assert_eq!(
+        rw_get_ref.sig.result, U32,
+        "ByValueRef callee sig.result must become pointee U32"
+    );
+    let rw_caller = rewritten
+        .get(&JsName::new("caller".to_owned()))
+        .expect("caller")
+        .as_ref()
+        .expect("rewritten caller verified");
+    // Only the `get_opt` unwrap Deref remains; the `get_ref` Deref became Copy.
+    let deref_count = rw_caller.blocks[RBlockId(0)]
+        .plain_ops
+        .iter()
+        .filter(|op| matches!(op.kind, OpKind::Deref(_)))
+        .count();
+    assert_eq!(deref_count, 1, "ByValueRef caller Deref must become Copy");
 }

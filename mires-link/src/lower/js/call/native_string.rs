@@ -949,6 +949,248 @@ impl JsCx<'_> {
                 )));
                 Ok(Some(Lowered::Done(setup)))
             }
+            StandardOperation::StrFromUtf16Lossy => {
+                if !self.heap().native_string_enabled || self.is_fat_str() {
+                    return Ok(None);
+                }
+                let [slice_v] = args else {
+                    return Ok(None);
+                };
+                let mut setup = Vec::new();
+                let slice_expr = self.expr_of(*slice_v)?;
+                let sl = self.bind_atom(slice_expr, &mut setup);
+                let helper = if self.is_host_utf16() {
+                    ShimHelper::HstrFromUtf16Lossy
+                } else {
+                    ShimHelper::BstrFromUtf16Lossy
+                };
+                let call = shim_call(
+                    helper,
+                    vec![
+                        mires_jsast::ptr::slot_buf(sl.clone()),
+                        mires_jsast::ptr::slot_off(sl.clone()),
+                        mires_jsast::ptr::slot_len(sl),
+                    ],
+                );
+                let (bind_s, s_id) = self.temp(call);
+                setup.push(bind_s);
+                let nstr = jsast::object_of(vec![
+                    ("s", s_id.clone()),
+                    ("cap", jsast::member(s_id, "length")),
+                ]);
+                Ok(Some(Lowered::Value(setup, nstr)))
+            }
+            StandardOperation::StrReplace | StandardOperation::StrReplacen => {
+                if !self.heap().native_string_enabled || !self.is_host_utf16() {
+                    return Ok(None);
+                }
+                let (s_v, pat_v, to_v, limit_v) = match (operation, args) {
+                    (StandardOperation::StrReplace, [s, pat, to]) => (*s, *pat, *to, None),
+                    (StandardOperation::StrReplacen, [s, pat, to, count]) => {
+                        (*s, *pat, *to, Some(*count))
+                    }
+                    _ => return Ok(None),
+                };
+                if !self.is_str_val(s_v)?
+                    || !self.is_str_val(to_v)?
+                    || !(self.is_str_val(pat_v)? || self.is_char_val(pat_v)?)
+                {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let s = self.hold_str_val(s_v, &mut setup)?;
+                let Some(pat) = self.str_needle_expr(pat_v, &mut setup)? else {
+                    return Ok(None);
+                };
+                let to = self.hold_str_val(to_v, &mut setup)?;
+                let limit = match limit_v {
+                    Some(cnt) => self.expr_of(cnt)?,
+                    None => jsast::num(-1),
+                };
+                let (bind_out, out_id) =
+                    self.temp(shim_call(ShimHelper::HstrReplace, vec![s, pat, to, limit]));
+                setup.push(bind_out);
+                let nstr = jsast::object_of(vec![
+                    ("s", out_id.clone()),
+                    ("cap", jsast::member(out_id, "length")),
+                ]);
+                Ok(Some(Lowered::Value(setup, nstr)))
+            }
+            StandardOperation::StrChars => {
+                if !self.is_host_utf16() {
+                    return Ok(None);
+                }
+                let [s_v] = args else {
+                    return Ok(None);
+                };
+                let Some(result) = op.result else {
+                    return Ok(None);
+                };
+                let res_ty = self.ty_of(result)?;
+                if !self.table.is_indirect(res_ty) || !self.is_str_val(*s_v)? {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let s = self.hold_str_val(*s_v, &mut setup)?;
+                let chars_obj = jsast::object_of(vec![
+                    ("s", s.clone()),
+                    ("i", jsast::num(0)),
+                    ("e", jsast::member(s, "length")),
+                ]);
+                Ok(Some(Lowered::Value(setup, chars_obj)))
+            }
+            StandardOperation::CharsNext | StandardOperation::CharsNextBack => {
+                if !self.is_host_utf16() {
+                    return Ok(None);
+                }
+                let [iter_ref_v] = args else {
+                    return Ok(None);
+                };
+                let Some(result) = op.result else {
+                    return Ok(None);
+                };
+                let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
+                if !self.table.is_indirect(iter_ty) {
+                    return Ok(None);
+                }
+                let Some((none_idx, (some_idx, some_key))) = self.option_variants(result)? else {
+                    return Ok(None);
+                };
+                let res_ty = self.ty_of(result)?;
+                let mut setup = Vec::new();
+                let iter_expr = self.expr_of(*iter_ref_v)?;
+                let helper = if operation == StandardOperation::CharsNext {
+                    ShimHelper::HstrCharsNext
+                } else {
+                    ShimHelper::HstrCharsNextBack
+                };
+                let (bind_cp, cp_id) = self.temp(shim_call(helper, vec![iter_expr]));
+                setup.push(bind_cp);
+                let (Some(none_val), Some(some_val)) = (
+                    value::enum_value(self.table, self.interns, res_ty, none_idx, Vec::new()),
+                    value::enum_value(
+                        self.table,
+                        self.interns,
+                        res_ty,
+                        some_idx,
+                        vec![(some_key, cp_id.clone())],
+                    ),
+                ) else {
+                    return Ok(None);
+                };
+                let cond = jsast::cond(
+                    jsast::binary(jsast::BinOp::Lt, cp_id, jsast::num(0)),
+                    none_val,
+                    some_val,
+                );
+                Ok(Some(Lowered::Value(setup, cond)))
+            }
+            StandardOperation::CharsCount => {
+                if !self.is_host_utf16() {
+                    return Ok(None);
+                }
+                let [iter_v] = args else {
+                    return Ok(None);
+                };
+                let iter_ty = self.ty_of(*iter_v)?;
+                if !self.table.is_indirect(iter_ty) {
+                    return Ok(None);
+                }
+                let iter_expr = self.expr_of(*iter_v)?;
+                Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::HstrCharsCount,
+                    vec![iter_expr],
+                ))))
+            }
+            StandardOperation::CharsAsStr => {
+                if !self.is_host_utf16() {
+                    return Ok(None);
+                }
+                let [iter_ref_v] = args else {
+                    return Ok(None);
+                };
+                let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
+                if !self.table.is_indirect(iter_ty) {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let iter_expr = self.expr_of(*iter_ref_v)?;
+                let c_id = self.bind_atom(iter_expr, &mut setup);
+                let sliced = jsast::method_call(
+                    jsast::member(c_id.clone(), "s"),
+                    "slice",
+                    vec![jsast::member(c_id.clone(), "i"), jsast::member(c_id, "e")],
+                );
+                Ok(Some(Lowered::Value(setup, sliced)))
+            }
+            StandardOperation::CharsSizeHint => {
+                if !self.is_host_utf16() {
+                    return Ok(None);
+                }
+                let [iter_ref_v] = args else {
+                    return Ok(None);
+                };
+                let Some(result) = op.result else {
+                    return Ok(None);
+                };
+                let iter_ty = self.peel_ref_pointee(self.ty_of(*iter_ref_v)?)?;
+                if !self.table.is_indirect(iter_ty) {
+                    return Ok(None);
+                }
+                let res_ty = self.ty_of(result)?;
+                let opt_ty = match self.table.get(self.table.peeled(res_ty)).map(|d| &d.kind) {
+                    Some(mires_object::jir::types::TypeKind::Tuple(elems)) if elems.len() == 2 => {
+                        elems[1]
+                    }
+                    _ => return Ok(None),
+                };
+                let opt_variants = self.table.variants(self.table.peeled(opt_ty));
+                let Some(some_idx) = opt_variants
+                    .iter()
+                    .position(|v| value::variant_name(self.interns, v) == "Some")
+                else {
+                    return Ok(None);
+                };
+                let Some(some_key) = opt_variants[some_idx]
+                    .fields
+                    .first()
+                    .and_then(|f| value::key_name(self.interns, f.key))
+                else {
+                    return Ok(None);
+                };
+                let mut setup = Vec::new();
+                let iter_expr = self.expr_of(*iter_ref_v)?;
+                let c_id = self.bind_atom(iter_expr, &mut setup);
+                let rem_expr = jsast::binary(
+                    jsast::BinOp::BitOr,
+                    jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::member(c_id.clone(), "e"),
+                        jsast::member(c_id, "i"),
+                    ),
+                    jsast::num(0),
+                );
+                let (bind_rem, rem_id) = self.temp(rem_expr);
+                setup.push(bind_rem);
+                let lo = jsast::binary(
+                    jsast::BinOp::UShr,
+                    jsast::binary(jsast::BinOp::Add, rem_id.clone(), jsast::num(1)),
+                    jsast::num(1),
+                );
+                let Some(some_rem) = value::enum_value(
+                    self.table,
+                    self.interns,
+                    opt_ty,
+                    some_idx as u32,
+                    vec![(some_key, rem_id)],
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::array(vec![lo, some_rem]),
+                )))
+            }
             _ => Ok(None),
         }
     }

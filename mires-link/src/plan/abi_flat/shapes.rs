@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::analysis::heap::is_unsafe_cell_descriptor;
+use crate::jir::interns::Interns;
 use crate::jir::repr::{Func, Op, OpKind, RCallee, ValueId};
 use crate::jir::semantic::{ConstTree, TypeId};
 use crate::jir::types::{
@@ -837,6 +839,18 @@ impl NonEmptyFields {
     }
 }
 
+/// Identity-free `Option<&T>` flat-return shape (`null` for `None`, dereferenced `*p` directly for
+/// `Some(p)` — 1 lane, 0 spills, 0 `{ $b, $o }` allocations, 0 `$se` sentinel).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByValueOptRefResultShape {
+    pub ty: TypeId,
+    pub none_variant: u32,
+    pub some_variant: u32,
+    pub some_field: u32,
+    pub ref_ty: TypeId,
+    pub pointee: TypeId,
+}
+
 /// Exclusive physical representation of a flattened return value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlatResultKind {
@@ -862,6 +876,12 @@ pub enum FlatResultKind {
     /// Top-level slice reference (`&[T]` / `&mut [T]`) returned as `(buf, $r1=off, $r2=len)`, or
     /// `(buf, $r1=len)` when whole-program zero-offset analysis proves `off === 0`.
     Slice { zero_offset: bool },
+    /// Identity-free shared `&T` (`PointerForm::Slot`, `Freeze` + `Copy` pointee) returned directly
+    /// as `*p` by value (1 lane, 0 spills, 0 `{ $b, $o }` wrapper).
+    ByValueRef { pointee: TypeId },
+    /// Identity-free `Option<&T>` (`NullNiche`, `PointerForm::Slot`, non-null `Freeze` + `Copy`
+    /// pointee) returned directly as `null` or `*p` (1 lane, 0 spills, 0 `{ $b, $o }` wrapper).
+    ByValueOptRef(ByValueOptRefResultShape),
 }
 
 /// One aggregate/enum/scalar result the plan returns as independent physical lanes.
@@ -920,6 +940,35 @@ impl FlatResult {
         Self {
             ty,
             kind: FlatResultKind::Slice { zero_offset },
+        }
+    }
+
+    pub fn by_value_ref(ty: TypeId, pointee: TypeId) -> Self {
+        Self {
+            ty,
+            kind: FlatResultKind::ByValueRef { pointee },
+        }
+    }
+
+    pub fn by_value_opt_ref(ty: TypeId, shape: ByValueOptRefResultShape) -> Self {
+        Self {
+            ty,
+            kind: FlatResultKind::ByValueOptRef(shape),
+        }
+    }
+
+    pub fn is_by_value_ref(&self) -> bool {
+        matches!(self.kind, FlatResultKind::ByValueRef { .. })
+    }
+
+    pub fn is_by_value_opt_ref(&self) -> bool {
+        matches!(self.kind, FlatResultKind::ByValueOptRef(_))
+    }
+
+    pub fn by_value_opt_ref_shape(&self) -> Option<ByValueOptRefResultShape> {
+        match self.kind {
+            FlatResultKind::ByValueOptRef(shape) => Some(shape),
+            _ => None,
         }
     }
 
@@ -1018,6 +1067,7 @@ impl FlatResult {
                     3
                 }
             }
+            FlatResultKind::ByValueRef { .. } | FlatResultKind::ByValueOptRef(_) => 1,
         }
     }
 
@@ -1412,6 +1462,8 @@ pub(crate) fn signature_shape(sig: &FlatSig) -> String {
             FlatResultKind::Sentinel(_) => "sentinel-result",
             FlatResultKind::NicheProduct(_) => "niche-product-result",
             FlatResultKind::Slice { .. } => "slice-result",
+            FlatResultKind::ByValueRef { .. } => "by-value-ref-result",
+            FlatResultKind::ByValueOptRef(_) => "by-value-opt-ref-result",
             FlatResultKind::Tagged(_) => "tagged-result",
             FlatResultKind::Recursive(_) => "recursive-product-result",
             FlatResultKind::Aggregate { .. } => "product-result",
@@ -1892,6 +1944,159 @@ pub(super) fn niche_product_result_shape_with_opaque(
         some_variant,
         some_field,
         payload,
+    })
+}
+
+/// Checks whether `ref_ty` is an immutable `PointerForm::Slot` shared reference `&T` whose
+/// pointee `T` is `Freeze` (no `UnsafeCell` along any transparent chain), `Copy`, sized, non-ZST,
+/// and never represented as JavaScript `null`/`undefined` (so it safely travels by value in 1 lane
+/// and can also occupy the non-null payload of `Option<&T>`).
+pub(super) fn by_value_ref_pointee_ok(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    ref_ty: TypeId,
+) -> Option<TypeId> {
+    let outer = table.get(ref_ty)?;
+    if outer.boundary() != PinnedBoundary::None
+        || outer.js.transparent.is_some()
+        || outer.js.pointer_form != Some(PointerForm::Slot)
+    {
+        return None;
+    }
+    let TypeKind::Reference {
+        mutable: false,
+        pointee,
+    } = outer.kind
+    else {
+        return None;
+    };
+    let mut cur = pointee;
+    let mut leaf = None;
+    for _ in 0..16 {
+        let desc = table.get(cur)?;
+        if desc.boundary() != PinnedBoundary::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || desc.candidate().is_special_repr()
+            || desc.js.crosses_transparent_union
+            || desc.abi() == NominalAbi::C
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+            || desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
+        {
+            return None;
+        }
+        if let Some(interns) = interns {
+            if is_unsafe_cell_descriptor(desc, interns) {
+                return None;
+            }
+        } else if desc.js.transparent.is_some() {
+            return None;
+        }
+        if let Some(inner) = desc.js.transparent {
+            if inner.ty == cur {
+                return None;
+            }
+            cur = inner.ty;
+            continue;
+        }
+        if let TypeKind::Pattern(base) = desc.kind {
+            if base == cur {
+                return None;
+            }
+            cur = base;
+            continue;
+        }
+        leaf = Some(desc);
+        break;
+    }
+    let peeled = leaf?;
+    if peeled.js.is_indirect || peeled.js.needs_clone {
+        return None;
+    }
+    let ok_scalar = peeled.js.pointer_form.is_none() && is_flattenable_scalar(table, peeled.id);
+    let ok_non_null_thin_ref = peeled.js.pointer_form == Some(PointerForm::Thin)
+        && matches!(peeled.kind, TypeKind::Reference { mutable: false, .. });
+    (ok_scalar || ok_non_null_thin_ref).then_some(pointee)
+}
+
+/// Top-level identity-free shared `&T` flat-return shape.
+pub(super) fn by_value_ref_result_shape(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    ty: TypeId,
+) -> Option<FlatResult> {
+    by_value_ref_pointee_ok(table, interns, ty).map(|pointee| FlatResult::by_value_ref(ty, pointee))
+}
+
+/// Top-level identity-free `Option<&T>` (`NullNiche`) flat-return shape.
+pub(super) fn by_value_opt_ref_result_shape(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    ty: TypeId,
+) -> Option<ByValueOptRefResultShape> {
+    let descriptor = table.get(ty)?;
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
+        || descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
+        || descriptor.js.transparent.is_some()
+        || descriptor.js.unsized_tail.is_some()
+    {
+        return None;
+    }
+    let Some(EnumRepr::NullNiche {
+        none_variant,
+        some_variant,
+    }) = table.enum_repr(ty)
+    else {
+        return None;
+    };
+    let some_field = 0u32;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &descriptor.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let none_v = variants.get(none_variant as usize)?;
+    if none_v
+        .fields
+        .iter()
+        .any(|f| !table.is_zst(f.ty) || crate::lower::js::value::is_uninhabited(table, f.ty))
+    {
+        return None;
+    }
+    let some_v = variants.get(some_variant as usize)?;
+    let mut non_zst = None;
+    for (fi, field) in some_v.fields.iter().enumerate() {
+        if crate::lower::js::value::is_uninhabited(table, field.ty) {
+            return None;
+        }
+        if table.is_zst(field.ty) {
+            continue;
+        }
+        if field.key == FieldKey::Transparent || non_zst.is_some() {
+            return None;
+        }
+        non_zst = Some((fi as u32, field.ty));
+    }
+    let (found_field, ref_ty) = non_zst?;
+    if found_field != some_field {
+        return None;
+    }
+    let pointee = by_value_ref_pointee_ok(table, interns, ref_ty)?;
+    Some(ByValueOptRefResultShape {
+        ty,
+        none_variant,
+        some_variant,
+        some_field,
+        ref_ty,
+        pointee,
     })
 }
 

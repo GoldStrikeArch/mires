@@ -511,6 +511,31 @@ impl<'a> JsCx<'a> {
                         format!("field {field} on variant {vi} of virtual niche product result"),
                     ));
                 }
+                Some(super::super::SpecialValueRepr::VirtualByValueOptRef(vb)) => {
+                    if table.is_zst(result_ty) {
+                        return Ok(jsast::undefined());
+                    }
+                    let shape = vb.shape;
+                    let resolved = self.resolve_virtual_by_value_opt_ref(base);
+                    let super::super::VirtualByValueOptRefRep::Slot { val_var } = self
+                        .virtual_by_value_opt_ref(resolved)
+                        .expect("checked")
+                        .rep
+                    else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "virtual by-value opt ref field read has no backing slot",
+                        ));
+                    };
+                    let vi = variant.unwrap_or(0);
+                    if vi == shape.some_variant && field == shape.some_field {
+                        return Ok(jsast::id(val_var));
+                    }
+                    return Err(decline(
+                        OpClass::Place,
+                        format!("field {field} on variant {vi} of virtual by-value opt ref result"),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -651,9 +676,7 @@ impl<'a> JsCx<'a> {
         }
         let base_expr = self.expr_of(base)?;
         let expr = value::field_expr(self.interns, base_expr, descriptor.key);
-        if variant.is_none()
-            && self.is_smi_u32_field(base_ty, field)
-            && !self.is_strict_i32_u32(result)
+        if variant.is_none() && self.is_smi_u32_field(base_ty, field) && !self.uses_i32_wrap(result)
         {
             Ok(jsast::u32_wrap(expr))
         } else {
@@ -784,7 +807,7 @@ impl<'a> JsCx<'a> {
                 if col.scalar.is_bool() {
                     Ok(Some(super::super::soa::decode_bool(raw)))
                 } else if col.scalar == crate::plan::soa_vec::SoaScalar::SmiU32
-                    && !self.is_strict_i32_u32(result)
+                    && !self.uses_i32_wrap(result)
                 {
                     Ok(Some(jsast::u32_wrap(raw)))
                 } else {
@@ -1026,7 +1049,8 @@ impl<'a> JsCx<'a> {
     }
 
     pub(super) fn emit_deref_op(&mut self, pointer: ValueId, result: ValueId) -> Res<Expr> {
-        if self.unboxed_map_key_cell(pointer).is_some() {
+        if self.unboxed_map_key_cell(pointer).is_some() || self.is_by_value_opt_ref_unwrap(pointer)
+        {
             return self.expr_of(pointer);
         }
         if let Ok(result_ty) = self.ty_of(result) {
@@ -1037,7 +1061,11 @@ impl<'a> JsCx<'a> {
         }
         let walk = self.pointee_place(pointer)?;
         let expr = self.read_place(&walk.place);
-        if (walk.is_smi_u32() || self.is_smi_u32_ptr(pointer)) && !self.is_strict_i32_u32(result) {
+        if (walk.is_smi_u32()
+            || self.is_smi_u32_ptr(pointer)
+            || self.is_local_i32_u32_elem_ptr(pointer))
+            && !self.uses_i32_wrap(result)
+        {
             Ok(jsast::u32_wrap(expr))
         } else {
             Ok(expr)
@@ -1226,14 +1254,10 @@ impl<'a> JsCx<'a> {
                 return Ok(stmts);
             }
         }
-        let value = self.expr_of(v)?;
-        let value = if variant.is_none()
-            && self.is_smi_u32_field(base_ty, field)
-            && !self.is_strict_i32_u32(v)
-        {
-            JsCx::smi_i32_store(value)
+        let value = if variant.is_none() && self.is_smi_u32_field(base_ty, field) {
+            self.word32_of(v)?.into_expr()
         } else {
-            value
+            self.expr_of(v)?
         };
         let target = value::field_expr(self.interns, self.expr_of(base)?, descriptor.key);
         let mut stmts = if self.originates_from_raw_deref(base)? {
@@ -1301,13 +1325,13 @@ impl<'a> JsCx<'a> {
             self.emit_assign_split_i64_field_pair(&mut stmts, base, key_lo, key_hi, pair);
             return Ok(stmts);
         }
-        let value = self.expr_of(v)?;
-        let value =
-            if (walk.is_smi_u32() || self.is_smi_u32_ptr(pointer)) && !self.is_strict_i32_u32(v) {
-                JsCx::smi_i32_store(value)
-            } else {
-                value
-            };
+        let value = if walk.is_smi_u32() || self.is_smi_u32_ptr(pointer) {
+            self.word32_of(v)?.into_expr()
+        } else if self.is_u32_ta_write_ptr(pointer) {
+            self.bit32_of(v)?
+        } else {
+            self.expr_of(v)?
+        };
         if inline_whole_indirect_borrow && self.table.is_indirect(walk.ty) {
             if let super::super::place::JsPlace::Var(target) = walk.place {
                 return self.overwrite_indirect(walk.ty, target, value);
@@ -1781,7 +1805,8 @@ fn op_cannot_write_memory(kind: &OpKind) -> bool {
         | OpKind::Call { .. }
         | OpKind::Intrinsic { .. }
         | OpKind::Host { .. }
-        | OpKind::SpillWrite { .. } => false,
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_) => false,
     }
 }
 

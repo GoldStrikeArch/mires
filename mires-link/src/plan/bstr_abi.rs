@@ -42,6 +42,26 @@ use crate::opts::Opts;
 use crate::plan::abi_flat::{ByteStrParam, FlatParam, FlatReturnMode, FlatSig, PlannedAbi};
 use crate::plan::names::NamePool;
 
+/// Which items lower under `StrWireRepr::HostUtf16` (skipping `byte_view_analysis` in Phase C).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum HostStrMask<'a> {
+    #[default]
+    None,
+    WholeProgram,
+    Partition(&'a BTreeSet<JsName>),
+}
+
+impl HostStrMask<'_> {
+    #[inline]
+    pub(crate) fn is_host(self, name: &JsName) -> bool {
+        match self {
+            Self::None => false,
+            Self::WholeProgram => true,
+            Self::Partition(items) => items.contains(name),
+        }
+    }
+}
+
 /// Read-only program inputs handed to [`augment_plan`].
 pub(crate) struct BstrAugmentCx<'a, F> {
     pub table: &'a BTreeMap<JsName, LinkItem>,
@@ -51,6 +71,7 @@ pub(crate) struct BstrAugmentCx<'a, F> {
     pub ineligible: &'a BTreeSet<ItemId>,
     pub pinned_by_tracked_caller: &'a BTreeSet<ItemId>,
     pub fat_str: bool,
+    pub host_str: HostStrMask<'a>,
 }
 
 /// Which `ByteStrParam` modes a `(callee, param_idx)` parameter safely accepts in the callee body,
@@ -253,7 +274,11 @@ pub(crate) fn augment_plan<F: std::borrow::Borrow<Func> + Sync>(
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
 ) {
-    if !cx.opts.is_optimized() || cx.fat_str || crate::link::is_chunked(cx.opts, cx.table) {
+    if !cx.opts.is_optimized()
+        || cx.fat_str
+        || matches!(cx.host_str, HostStrMask::WholeProgram)
+        || crate::link::is_chunked(cx.opts, cx.table)
+    {
         return;
     }
 
@@ -330,7 +355,10 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
             let func: &'a Func = func.borrow();
-            if self.cx.excluded.contains(&func.item) || func.blocks.is_empty() {
+            if self.cx.host_str.is_host(name)
+                || self.cx.excluded.contains(&func.item)
+                || func.blocks.is_empty()
+            {
                 continue;
             }
             if func.sig.abi.spread.is_some() || func.sig.abi.caller_location {
@@ -444,9 +472,13 @@ impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
         });
         let cands = &self.cands;
         let probe_opts = &self.probe_opts;
+        let host_str = self.cx.host_str;
         let entries = crate::par::map(&work, |&(name, func, interns)| {
             let probed = probe_one_func(func, interns, probe_opts, cands);
-            let summary = summarize_probed_func(&probed, interns, cands);
+            let mut summary = summarize_probed_func(&probed, interns, cands);
+            if host_str.is_host(name) {
+                summary.canon_caller = CanonCallerSummary::Inert;
+            }
             drop(probed);
             (name.clone(), summary)
         });
@@ -2328,6 +2360,7 @@ mod tests {
             ineligible: &empty,
             pinned_by_tracked_caller: &empty,
             fat_str: false,
+            host_str: HostStrMask::None,
         };
 
         let mut planner = BstrPlanner::new(cx, &PlannedAbi::default());

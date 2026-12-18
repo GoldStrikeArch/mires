@@ -55,9 +55,13 @@ impl JsCx<'_> {
         match operation {
             StandardOperation::StrLen
             | StandardOperation::StrEq
+            | StandardOperation::StrEqIgnoreAsciiCase
             | StandardOperation::StrTrim
             | StandardOperation::StrTrimStart
-            | StandardOperation::StrTrimEnd => {
+            | StandardOperation::StrTrimEnd
+            | StandardOperation::StrTrimAscii
+            | StandardOperation::StrTrimAsciiStart
+            | StandardOperation::StrTrimAsciiEnd => {
                 self.lower_str_basic_call(operation, args, &mut prelude)
             }
             StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked if is_bstr => {
@@ -65,6 +69,13 @@ impl JsCx<'_> {
             }
             StandardOperation::StrIsAscii | StandardOperation::SliceIsAscii => {
                 self.lower_str_ascii_call(operation, args, &mut prelude)
+            }
+            StandardOperation::SliceContainsU8
+            | StandardOperation::SliceStartsWithU8
+            | StandardOperation::SliceEndsWithU8
+                if is_bstr =>
+            {
+                self.lower_byte_slice_query_call(operation, args, &mut prelude)
             }
             StandardOperation::StrIsCharBoundary if is_bstr => {
                 self.lower_str_ascii_call(operation, args, &mut prelude)
@@ -82,6 +93,9 @@ impl JsCx<'_> {
             }
             StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix => {
                 self.lower_str_strip_call(operation, args, result, &mut prelude)
+            }
+            StandardOperation::StrSplitOnce | StandardOperation::StrRsplitOnce => {
+                self.lower_str_split_once_call(operation, args, result, &mut prelude)
             }
             StandardOperation::StrGet if is_bstr => {
                 self.lower_str_get_call(args, result, &mut prelude)
@@ -129,6 +143,26 @@ impl JsCx<'_> {
                 let a = self.hold_str_val(*a, prelude)?;
                 let b = self.hold_str_val(*b, prelude)?;
                 jsast::binary(jsast::BinOp::StrictEq, a, b)
+            }
+            (StandardOperation::StrEqIgnoreAsciiCase, [a, b])
+                if self.is_str_val(*a)? && self.is_str_val(*b)? =>
+            {
+                let a = self.hold_str_val(*a, prelude)?;
+                let b = self.hold_str_val(*b, prelude)?;
+                shim_call(ShimHelper::StrEqIgnoreAsciiCase, vec![a, b])
+            }
+            (
+                StandardOperation::StrTrimAscii
+                | StandardOperation::StrTrimAsciiStart
+                | StandardOperation::StrTrimAsciiEnd,
+                [s],
+            ) if self.is_str_val(*s)? => {
+                let helper = match operation {
+                    StandardOperation::StrTrimAscii => ShimHelper::StrTrimAscii,
+                    StandardOperation::StrTrimAsciiStart => ShimHelper::StrTrimAsciiStart,
+                    _ => ShimHelper::StrTrimAsciiEnd,
+                };
+                shim_call(helper, vec![self.hold_str_val(*s, prelude)?])
             }
             (
                 StandardOperation::StrTrim
@@ -591,6 +625,223 @@ impl JsCx<'_> {
             std::mem::take(prelude),
             jsast::cond(jsast::method_call(s, method, vec![pattern]), some, none),
         )))
+    }
+
+    fn lower_str_split_once_call(
+        &mut self,
+        operation: StandardOperation,
+        args: &[ValueId],
+        result: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Lowered>> {
+        let [s, pattern] = args else {
+            return Ok(None);
+        };
+        if !self.is_str_val(*s)? || !(self.is_str_val(*pattern)? || self.is_char_val(*pattern)?) {
+            return Ok(None);
+        }
+        let Some((none, some)) = self.option_variants(result)? else {
+            return Ok(None);
+        };
+        let ty = self.ty_of(result)?;
+        let Some(pair_field) = self.table.field(ty, Some(some.0), 0) else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.table.get(self.table.peeled(pair_field.ty)).map(|d| &d.kind),
+            Some(TypeKind::Tuple(elems)) if elems.len() == 2
+        ) {
+            return Ok(None);
+        }
+        let s = self.hold_str_val(*s, prelude)?;
+        let Some(pat) = self.str_needle_expr(*pattern, prelude)? else {
+            return Ok(None);
+        };
+        let pat = self.hold_str_atom(pat, prelude);
+        let method = if operation == StandardOperation::StrSplitOnce {
+            "indexOf"
+        } else {
+            "lastIndexOf"
+        };
+        let (bind_idx, idx_id) =
+            self.temp(jsast::method_call(s.clone(), method, vec![pat.clone()]));
+        prelude.push(bind_idx);
+        let left = jsast::method_call(s.clone(), "slice", vec![jsast::num(0), idx_id.clone()]);
+        let right_start = jsast::binary(
+            jsast::BinOp::Add,
+            idx_id.clone(),
+            jsast::member(pat, "length"),
+        );
+        let right = jsast::method_call(s, "slice", vec![right_start]);
+        let pair = jsast::array(vec![left, right]);
+        let (Some(none_val), Some(some_val)) = (
+            value::enum_value(self.table, self.interns, ty, none, Vec::new()),
+            value::enum_value(self.table, self.interns, ty, some.0, vec![(some.1, pair)]),
+        ) else {
+            return Ok(None);
+        };
+        let cond = jsast::cond(
+            jsast::binary(jsast::BinOp::Lt, idx_id, jsast::num(0)),
+            none_val,
+            some_val,
+        );
+        Ok(Some(Lowered::Value(std::mem::take(prelude), cond)))
+    }
+
+    fn lower_byte_slice_query_call(
+        &mut self,
+        operation: StandardOperation,
+        args: &[ValueId],
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Lowered>> {
+        let [haystack, needle] = args else {
+            return Ok(None);
+        };
+        let h_bv = self.byte_view(*haystack);
+        let n_bv = if matches!(
+            operation,
+            StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8
+        ) {
+            self.byte_view(*needle)
+        } else {
+            None
+        };
+        if h_bv.is_none() && n_bv.is_none() {
+            return Ok(None);
+        }
+        let extract_bv = |cx: &mut Self,
+                          val: ValueId,
+                          bv: ByteView,
+                          prelude: &mut Vec<Stmt>|
+         -> Res<Option<(Expr, Expr, Expr)>> {
+            match bv {
+                ByteView::FullSlice { .. } => {
+                    let s = cx.hold_str_val(val, prelude)?;
+                    let len = jsast::member(s.clone(), "length");
+                    Ok(Some((s, jsast::num(0), len)))
+                }
+                ByteView::VarSlice { .. } => {
+                    Ok(Some(cx.extract_byte_view_var_slice(bv, val, prelude)?))
+                }
+                ByteView::ThinPtr { .. } => Ok(None),
+            }
+        };
+        let value = match operation {
+            StandardOperation::SliceContainsU8 => {
+                let Some(hbv) = h_bv else {
+                    return Ok(None);
+                };
+                let Some((h_s, h_off, h_len)) = extract_bv(self, *haystack, hbv, prelude)? else {
+                    return Ok(None);
+                };
+                let n_expr = self.expr_of(*needle)?;
+                let n_id = self.bind_atom(n_expr, prelude);
+                let byte = jsast::index(
+                    mires_jsast::ptr::slot_buf(n_id.clone()),
+                    mires_jsast::ptr::slot_off(n_id),
+                );
+                shim_call(ShimHelper::BstrSliceContains, vec![h_s, h_off, h_len, byte])
+            }
+            StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8 => {
+                let is_starts = operation == StandardOperation::SliceStartsWithU8;
+                match (h_bv, n_bv) {
+                    (Some(hbv), Some(nbv)) => {
+                        let Some((h_s, h_off, h_len)) = extract_bv(self, *haystack, hbv, prelude)?
+                        else {
+                            return Ok(None);
+                        };
+                        let (n_sub, n_len) = match nbv {
+                            ByteView::FullSlice { .. } => {
+                                let ns = self.hold_str_val(*needle, prelude)?;
+                                let nl = jsast::member(ns.clone(), "length");
+                                (ns, nl)
+                            }
+                            ByteView::VarSlice { .. } => {
+                                let (ns, no, nl) =
+                                    self.extract_byte_view_var_slice(nbv, *needle, prelude)?;
+                                let end = jsast::binary(jsast::BinOp::Add, no.clone(), nl.clone());
+                                let (bind_sub, sub_id) =
+                                    self.temp(jsast::method_call(ns, "slice", vec![no, end]));
+                                prelude.push(bind_sub);
+                                (sub_id, nl)
+                            }
+                            ByteView::ThinPtr { .. } => return Ok(None),
+                        };
+                        let check_pos = if is_starts {
+                            h_off
+                        } else {
+                            jsast::binary(
+                                jsast::BinOp::Sub,
+                                jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
+                                n_len.clone(),
+                            )
+                        };
+                        jsast::binary(
+                            jsast::BinOp::And,
+                            jsast::binary(jsast::BinOp::Le, n_len, h_len),
+                            jsast::method_call(h_s, "startsWith", vec![n_sub, check_pos]),
+                        )
+                    }
+                    (Some(hbv), None) => {
+                        let Some((h_s, h_off, h_len)) = extract_bv(self, *haystack, hbv, prelude)?
+                        else {
+                            return Ok(None);
+                        };
+                        let n_expr = self.expr_of(*needle)?;
+                        let n_id = self.bind_atom(n_expr, prelude);
+                        let helper = if is_starts {
+                            ShimHelper::BstrSliceStartsWith
+                        } else {
+                            ShimHelper::BstrSliceEndsWith
+                        };
+                        shim_call(
+                            helper,
+                            vec![
+                                h_s,
+                                h_off,
+                                h_len,
+                                mires_jsast::ptr::slot_buf(n_id.clone()),
+                                mires_jsast::ptr::slot_off(n_id.clone()),
+                                mires_jsast::ptr::slot_len(n_id),
+                            ],
+                        )
+                    }
+                    (None, Some(nbv)) => {
+                        let Some((n_s, n_off, n_len)) = extract_bv(self, *needle, nbv, prelude)?
+                        else {
+                            return Ok(None);
+                        };
+                        let h_expr = self.expr_of(*haystack)?;
+                        let h_id = self.bind_atom(h_expr, prelude);
+                        let h_buf = mires_jsast::ptr::slot_buf(h_id.clone());
+                        let h_off = mires_jsast::ptr::slot_off(h_id.clone());
+                        let h_len = mires_jsast::ptr::slot_len(h_id);
+                        let (bind_nl, nl_id) = self.temp(n_len);
+                        prelude.push(bind_nl);
+                        let cmp_off = if is_starts {
+                            h_off
+                        } else {
+                            jsast::binary(
+                                jsast::BinOp::Sub,
+                                jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
+                                nl_id.clone(),
+                            )
+                        };
+                        jsast::binary(
+                            jsast::BinOp::And,
+                            jsast::binary(jsast::BinOp::Le, nl_id.clone(), h_len),
+                            shim_call(
+                                ShimHelper::BstrSliceStartsWith,
+                                vec![n_s, n_off, nl_id.clone(), h_buf, cmp_off, nl_id],
+                            ),
+                        )
+                    }
+                    (None, None) => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Lowered::Value(std::mem::take(prelude), value)))
     }
 
     fn lower_str_get_call(

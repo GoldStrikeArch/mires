@@ -21,6 +21,9 @@ impl<'a> JsCx<'a> {
                 super::super::FlatVirtualCallShape::NicheProduct(shape) => {
                     self.niche_product_call_stmts(op, shape).map(Some)
                 }
+                super::super::FlatVirtualCallShape::ByValueOptRef(shape) => {
+                    self.by_value_opt_ref_call_stmts(op, shape).map(Some)
+                }
             };
         }
         if let OpKind::Drop {
@@ -36,6 +39,7 @@ impl<'a> JsCx<'a> {
                     Some(
                         super::super::SpecialValueRepr::VirtualSentinel(_)
                             | super::super::SpecialValueRepr::VirtualNicheProduct(_)
+                            | super::super::SpecialValueRepr::VirtualByValueOptRef(_)
                     )
                 ) {
                     return Ok(Some(Vec::new()));
@@ -97,6 +101,29 @@ impl<'a> JsCx<'a> {
                         let shape = vnp.shape.clone();
                         return self
                             .emit_construct_virtual_niche_product(&lane_vars, &shape, op)
+                            .map(Some);
+                    }
+                    _ => {}
+                },
+            },
+            Some(super::super::SpecialValueRepr::VirtualByValueOptRef(vb)) => match &vb.rep {
+                super::super::VirtualByValueOptRefRep::InlineAlias(_)
+                | super::super::VirtualByValueOptRefRep::InlineConstruct => {
+                    return Ok(Some(Vec::new()));
+                }
+                super::super::VirtualByValueOptRefRep::Slot { val_var } => match &op.kind {
+                    OpKind::Move(src) | OpKind::Copy(src) => {
+                        let val_var = val_var.clone();
+                        return self
+                            .emit_assign_virtual_by_value_opt_ref(&val_var, *src)
+                            .map(Some);
+                    }
+                    OpKind::Aggregate { .. }
+                    | OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { .. }) => {
+                        let val_var = val_var.clone();
+                        let shape = vb.shape;
+                        return self
+                            .emit_construct_virtual_by_value_opt_ref(&val_var, shape, op)
                             .map(Some);
                     }
                     _ => {}
@@ -1232,6 +1259,298 @@ impl<'a> JsCx<'a> {
                 );
                 let some_seq = self.emit_flat_lane_return_seq(None, lanes);
                 let body = jsast::cond(jsast::binary(BinOp::StrictEq, v, none_expr), se, some_seq);
+                Ok(jsast::ret(match setup {
+                    Some(setup) => jsast::seq(vec![setup, body]),
+                    None => body,
+                }))
+            }
+        }
+    }
+
+    /// Dereferences a `PointerForm::Slot` `&T` value `ref_v` for a `ByValueOptRef` callee return
+    /// or virtual construct, folding inline `BorrowView`s and wrapping `smi_u32` reads.
+    fn deref_by_value_ref_val(
+        &mut self,
+        ref_v: ValueId,
+        _pointee: mires_object::jir::semantic::TypeId,
+    ) -> Res<Expr> {
+        if self.unboxed_map_key_cell(ref_v).is_some() || self.is_by_value_opt_ref_unwrap(ref_v) {
+            return self.expr_of(ref_v);
+        }
+        let walk = self.pointee_place(ref_v)?;
+        let expr = self.read_place(&walk.place);
+        if walk.is_smi_u32() || self.is_smi_u32_ptr(ref_v) {
+            Ok(jsast::u32_wrap(expr))
+        } else {
+            Ok(expr)
+        }
+    }
+
+    /// Dereferences a canonical non-null `PointerForm::Slot` JS expression for a `ByValueOptRef`
+    /// fallback return.
+    fn deref_canonical_slot_expr(
+        &mut self,
+        slot_expr: Expr,
+        pointee: mires_object::jir::semantic::TypeId,
+    ) -> Expr {
+        let peeled = self.table.peeled(pointee);
+        if let Some((signed, 8)) = self.table.int_info(peeled) {
+            self.emit_read_byte(slot_expr, signed)
+        } else {
+            self.slot_element_read_scalar(slot_expr)
+        }
+    }
+
+    /// Asserts `val !== null` under `MIRES_WITNESS_CHECK=1` for a `ByValueOptRef` `Some` payload.
+    fn guard_by_value_opt_ref_non_null(&mut self, val: Expr, detail: &str) -> Expr {
+        if !dynamic_witness::enabled() {
+            return val;
+        }
+        let (val_expr, bind_opt) = if matches!(val, Expr::Ident(_)) {
+            (val, None)
+        } else {
+            let tmp = self.alloc_temp();
+            let assign = jsast::assign(jsast::AssignTarget::ident(tmp.clone()), val);
+            (jsast::id(tmp), Some(assign))
+        };
+        let check = dynamic_witness::js_shadow_abort_expr(
+            WitnessPass::AbiFlat,
+            detail,
+            jsast::binary(BinOp::StrictNe, val_expr.clone(), jsast::null()),
+        );
+        let mut seq = Vec::with_capacity(3);
+        if let Some(bind) = bind_opt {
+            seq.push(bind);
+        }
+        seq.push(check);
+        seq.push(val_expr);
+        jsast::seq(seq)
+    }
+
+    /// Lowers a direct call to a `ByValueOptRef` callee (`null` or dereferenced `*p`).
+    fn by_value_opt_ref_call_stmts(
+        &mut self,
+        op: &Op,
+        _shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+    ) -> Res<Vec<Stmt>> {
+        let (mut out, call_expr) = match self.lower_call_like(op)? {
+            Lowered::Done(stmts) => return Ok(stmts),
+            Lowered::Value(prelude, value) => (prelude, value),
+            _ => {
+                return Err(decline(
+                    OpClass::Call,
+                    "by-value opt ref call did not produce a JS call expression",
+                ));
+            }
+        };
+        if let Some(result) = op.result {
+            if let Some(vb) = self.virtual_by_value_opt_ref(result) {
+                let super::super::VirtualByValueOptRefRep::Slot { val_var } = vb.rep else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "virtual by-value opt ref call result has no backing slot",
+                    ));
+                };
+                out.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(val_var),
+                    call_expr,
+                ));
+                return Ok(out);
+            }
+            if !self.is_inline(result) && self.name_of(result).is_none() {
+                out.push(jsast::expr_stmt(call_expr));
+                return Ok(out);
+            }
+            return Err(decline(
+                OpClass::Call,
+                "by-value opt ref call result escaped virtual carrier",
+            ));
+        }
+        out.push(jsast::expr_stmt(call_expr));
+        Ok(out)
+    }
+
+    /// Extracts `(is_some, dereferenced_val_expr)` from a virtual `Aggregate` or `Const(Variant)`
+    /// op for a `ByValueOptRefResultShape`.
+    fn extract_by_value_opt_ref_construct(
+        &mut self,
+        shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+        op: &Op,
+    ) -> Res<Option<Expr>> {
+        match &op.kind {
+            OpKind::Aggregate {
+                variant, fields, ..
+            } => {
+                if *variant == shape.none_variant {
+                    Ok(None)
+                } else if *variant == shape.some_variant {
+                    let Some(&ref_v) = fields.get(shape.some_field as usize) else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "by-value opt ref aggregate payload field out of range",
+                        ));
+                    };
+                    let val = self.deref_by_value_ref_val(ref_v, shape.pointee)?;
+                    Ok(Some(val))
+                } else {
+                    Err(decline(
+                        OpClass::Rvalue,
+                        "by-value opt ref aggregate variant out of range",
+                    ))
+                }
+            }
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
+                if *variant == shape.none_variant {
+                    Ok(None)
+                } else if *variant == shape.some_variant {
+                    let Some(ref_tree) = fields.get(shape.some_field as usize) else {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "by-value opt ref constant payload field out of range",
+                        ));
+                    };
+                    let val = match ref_tree {
+                        mires_object::jir::semantic::ConstTree::Reference(inner) => {
+                            self.const_expr(inner, shape.pointee)?
+                        }
+                        other => {
+                            let ref_expr = self.const_expr(other, shape.ref_ty)?;
+                            self.deref_canonical_slot_expr(ref_expr, shape.pointee)
+                        }
+                    };
+                    Ok(Some(val))
+                } else {
+                    Err(decline(
+                        OpClass::Constant,
+                        "by-value opt ref constant variant out of range",
+                    ))
+                }
+            }
+            _ => Err(decline(
+                OpClass::Rvalue,
+                "expected Aggregate or Const(Variant) for virtual by-value opt ref construct",
+            )),
+        }
+    }
+
+    fn emit_construct_virtual_by_value_opt_ref(
+        &mut self,
+        dst_var: &str,
+        shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+        op: &Op,
+    ) -> Res<Vec<Stmt>> {
+        let rhs = match self.extract_by_value_opt_ref_construct(shape, op)? {
+            None => jsast::null(),
+            Some(val) => self
+                .guard_by_value_opt_ref_non_null(val, "by-value opt ref construct produced null"),
+        };
+        Ok(vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(dst_var.to_owned()),
+            rhs,
+        )])
+    }
+
+    pub(super) fn emit_assign_virtual_by_value_opt_ref(
+        &mut self,
+        dst_var: &str,
+        src: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        let resolved = self.resolve_virtual_by_value_opt_ref(src);
+        let Some(vb) = self.virtual_by_value_opt_ref(resolved) else {
+            return Err(decline(
+                OpClass::Terminator,
+                "virtual by-value opt ref assignment source is not virtual",
+            ));
+        };
+        match vb.rep {
+            super::super::VirtualByValueOptRefRep::InlineConstruct => {
+                let Some(def) = self.def_of(resolved) else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "inline virtual by-value opt ref construct has no defining op",
+                    ));
+                };
+                self.emit_construct_virtual_by_value_opt_ref(dst_var, vb.shape, def)
+            }
+            super::super::VirtualByValueOptRefRep::Slot { val_var } => {
+                if dst_var == val_var {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst_var.to_owned()),
+                        jsast::id(val_var),
+                    )])
+                }
+            }
+            super::super::VirtualByValueOptRefRep::InlineAlias(_) => {
+                unreachable!("resolved above")
+            }
+        }
+    }
+
+    pub(super) fn prepare_by_value_opt_ref_return(
+        &mut self,
+        v: ValueId,
+        shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+    ) -> Res<super::super::PendingByValueOptRefReturn> {
+        if let Some(vb) = self.virtual_by_value_opt_ref(v) {
+            if vb.shape == shape {
+                let resolved = self.resolve_virtual_by_value_opt_ref(v);
+                let vb = self.virtual_by_value_opt_ref(resolved).expect("checked");
+                return match vb.rep {
+                    super::super::VirtualByValueOptRefRep::InlineConstruct => {
+                        let Some(def) = self.def_of(resolved) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "inline by-value opt ref return construct has no defining op",
+                            ));
+                        };
+                        match self.extract_by_value_opt_ref_construct(shape, def)? {
+                            None => Ok(super::super::PendingByValueOptRefReturn::None),
+                            Some(val) => Ok(super::super::PendingByValueOptRefReturn::Some(val)),
+                        }
+                    }
+                    super::super::VirtualByValueOptRefRep::Slot { val_var } => Ok(
+                        super::super::PendingByValueOptRefReturn::Virtual(jsast::id(val_var)),
+                    ),
+                    super::super::VirtualByValueOptRefRep::InlineAlias(_) => {
+                        unreachable!("resolved above")
+                    }
+                };
+            }
+        }
+        Ok(super::super::PendingByValueOptRefReturn::Canonical {
+            value: self.expr_of(v)?,
+            shape,
+        })
+    }
+
+    pub(super) fn emit_by_value_opt_ref_return(
+        &mut self,
+        pending: super::super::PendingByValueOptRefReturn,
+    ) -> Res<Stmt> {
+        match pending {
+            super::super::PendingByValueOptRefReturn::None => Ok(jsast::ret(jsast::null())),
+            super::super::PendingByValueOptRefReturn::Some(val) => {
+                let val = self.guard_by_value_opt_ref_non_null(
+                    val,
+                    "by-value opt ref Some return produced null",
+                );
+                Ok(jsast::ret(val))
+            }
+            super::super::PendingByValueOptRefReturn::Virtual(val) => Ok(jsast::ret(val)),
+            super::super::PendingByValueOptRefReturn::Canonical { value, shape } => {
+                let (setup, v) = self.reread(value, &[]);
+                let derefed = self.deref_canonical_slot_expr(v.clone(), shape.pointee);
+                let derefed = self.guard_by_value_opt_ref_non_null(
+                    derefed,
+                    "canonical by-value opt ref Some return produced null",
+                );
+                let body = jsast::cond(
+                    jsast::binary(BinOp::StrictEq, v, jsast::null()),
+                    jsast::null(),
+                    derefed,
+                );
                 Ok(jsast::ret(match setup {
                     Some(setup) => jsast::seq(vec![setup, body]),
                     None => body,

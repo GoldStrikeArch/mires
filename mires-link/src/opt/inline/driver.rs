@@ -827,6 +827,9 @@ impl<'a> InlineCx<'a> {
         let mut seen_hard: HashSet<usize> = HashSet::new();
         let mut seen_deferred: HashSet<usize> = HashSet::new();
         let mut hard = Vec::new();
+        let caller_requires_bytes = self.config.allow_std_post_repr
+            && !self.config.fat_str
+            && crate::analysis::host_str_region::func_locally_requires_bytes(func, caller_interns);
         let collector = SiteCollector {
             config: &self.config,
             policy: self.cost.policy,
@@ -865,7 +868,13 @@ impl<'a> InlineCx<'a> {
                         continue;
                     }
                 }
-                if !collector.call_semantic_allowed(func, caller_interns, semantic, args) {
+                if !collector.call_semantic_allowed(
+                    func,
+                    caller_interns,
+                    semantic,
+                    args,
+                    caller_requires_bytes,
+                ) {
                     continue;
                 }
                 let Some(callee_str) = caller_interns.str(*link_name) else {
@@ -922,6 +931,7 @@ impl<'a> InlineCx<'a> {
                     callee_func,
                     callee_interns,
                     callee_meta.origins.is_none(),
+                    caller_requires_bytes,
                 ) || collector.is_protected_const_encode_utf8_site(
                     func,
                     block_id,

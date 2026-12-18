@@ -592,11 +592,14 @@ fn run<T: PipelineTarget>(
                             super::partial_escape::SinkPureMode::Disabled,
                         )
                     });
-                    let changed = pea.changed()
+                    let mut changed = pea.changed()
                         || (!func.cells.is_empty()
                             && crate::profile::time("opt.unbox_cells", || {
                                 super::partial_escape::unbox_cells(func, table)
                             }));
+                    if fold_native_map_slot_refs(func, table) {
+                        changed = true;
+                    }
                     if changed {
                         PassResult::Changed((pea, true))
                     } else {
@@ -1113,6 +1116,215 @@ fn verified(func: &Func, table: &TypeTable, pass: JirPass) -> Result<(), Decline
         func.verify_carriers(table, observed_carriers(func))
             .map_err(|err| verify_decline(pass, err))
     })
+}
+
+/// Rewrites `Deref(SlotReadRef)` -> `SlotReadVal` (for non-cloning values) and
+/// `StoreThrough(SlotReadRef, v)` -> `SlotWriteVal` (for in-place writable mutable slots) when
+/// no potentially rehashing map op or opaque call intervenes between `SlotReadRef` and its use.
+fn fold_native_map_slot_refs(func: &mut Func, table: &TypeTable) -> bool {
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapMeta, NativeMapOp, OpKind, RBlockId, RTerm, ValueId,
+    };
+
+    let has_slot_ref = func.blocks.iter().any(|b| {
+        b.plain_ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::NativeMap(m) if matches!(m.action, NativeMapAction::SlotReadRef { .. })
+            )
+        })
+    });
+    if !has_slot_ref {
+        return false;
+    }
+
+    #[derive(Clone, Copy)]
+    struct SlotRefInfo {
+        meta: NativeMapMeta,
+        map: ValueId,
+        slot: ValueId,
+        mutable: bool,
+        def_bb: RBlockId,
+        def_idx: usize,
+    }
+
+    let n_vals = func.values.len();
+    let mut infos: Vec<Option<SlotRefInfo>> = vec![None; n_vals];
+    let mut block_has_barrier: Vec<bool> = vec![false; func.blocks.len()];
+    let mut single_pred: Vec<Option<RBlockId>> = vec![None; func.blocks.len()];
+    let mut multi_pred: Vec<bool> = vec![false; func.blocks.len()];
+
+    let op_is_rehash_barrier = |kind: &OpKind| match kind {
+        OpKind::NativeMap(m) => m.action.may_rehash_or_remove(),
+        OpKind::Call { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. } => true,
+        _ => false,
+    };
+
+    for (bb_idx, block) in func.blocks.iter().enumerate() {
+        let bb = RBlockId(bb_idx as u32);
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if op_is_rehash_barrier(&op.kind) {
+                block_has_barrier[bb_idx] = true;
+            }
+            if let (Some(res), OpKind::NativeMap(m)) = (op.result, &op.kind) {
+                if let NativeMapAction::SlotReadRef { map, slot, mutable } = m.action {
+                    infos[res.0 as usize] = Some(SlotRefInfo {
+                        meta: m.meta,
+                        map,
+                        slot,
+                        mutable,
+                        def_bb: bb,
+                        def_idx: op_idx,
+                    });
+                }
+            }
+        }
+        if matches!(block.term, RTerm::Invoke { .. }) {
+            block_has_barrier[bb_idx] = true;
+        }
+        block.term.for_each_target(|t| {
+            let ti = t.block.0 as usize;
+            if single_pred[ti].is_none() && !multi_pred[ti] {
+                single_pred[ti] = Some(bb);
+            } else if single_pred[ti] != Some(bb) {
+                single_pred[ti] = None;
+                multi_pred[ti] = true;
+            }
+        });
+    }
+
+    // Propagate SlotRefInfo through plain Copy/Move chains.
+    for _ in 0..4 {
+        let mut prop = false;
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                if let (Some(res), OpKind::Copy(src) | OpKind::Move(src)) = (op.result, &op.kind) {
+                    if infos[res.0 as usize].is_none() {
+                        if let Some(info) = infos[src.0 as usize] {
+                            infos[res.0 as usize] = Some(info);
+                            prop = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !prop {
+            break;
+        }
+    }
+
+    let path_is_rehash_free =
+        |def_bb: RBlockId, def_idx: usize, use_bb: RBlockId, use_idx: usize, func: &Func| -> bool {
+            if def_bb == use_bb {
+                if use_idx <= def_idx {
+                    return false;
+                }
+                return !func.blocks[def_bb].plain_ops[def_idx + 1..use_idx]
+                    .iter()
+                    .any(|o| op_is_rehash_barrier(&o.kind));
+            }
+            if func.blocks[use_bb].plain_ops[..use_idx]
+                .iter()
+                .any(|o| op_is_rehash_barrier(&o.kind))
+            {
+                return false;
+            }
+            let mut cur = use_bb;
+            for _ in 0..4 {
+                let Some(pred) = single_pred[cur.0 as usize] else {
+                    return false;
+                };
+                if pred == def_bb {
+                    return !func.blocks[def_bb].plain_ops[def_idx + 1..]
+                        .iter()
+                        .any(|o| op_is_rehash_barrier(&o.kind))
+                        && !matches!(func.blocks[def_bb].term, RTerm::Invoke { .. });
+                }
+                if block_has_barrier[pred.0 as usize] {
+                    return false;
+                }
+                cur = pred;
+            }
+            false
+        };
+
+    let mut rewrites: Vec<(RBlockId, usize, OpKind)> = Vec::new();
+    for (bb_idx, block) in func.blocks.iter().enumerate() {
+        let bb = RBlockId(bb_idx as u32);
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::Deref(ptr) => {
+                    let Some(info) = infos[ptr.0 as usize] else {
+                        continue;
+                    };
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    let res_ty = func.values[res].ty;
+                    if table.needs_clone(res_ty) {
+                        continue;
+                    }
+                    if path_is_rehash_free(info.def_bb, info.def_idx, bb, op_idx, func) {
+                        rewrites.push((
+                            bb,
+                            op_idx,
+                            OpKind::NativeMap(Box::new(NativeMapOp {
+                                meta: info.meta,
+                                action: NativeMapAction::SlotReadVal {
+                                    map: info.map,
+                                    slot: info.slot,
+                                },
+                            })),
+                        ));
+                    }
+                }
+                OpKind::StoreThrough { ptr, v } => {
+                    let Some(info) = infos[ptr.0 as usize] else {
+                        continue;
+                    };
+                    if !info.mutable {
+                        continue;
+                    }
+                    let val_is_indirect = info
+                        .meta
+                        .val_ty
+                        .and_then(|t| table.get(table.peeled(t)))
+                        .is_some_and(|d| d.js.is_indirect);
+                    let writable_in_place = info.meta.kind.is_tier1()
+                        || (!val_is_indirect && !info.meta.unboxed_values);
+                    if !writable_in_place {
+                        continue;
+                    }
+                    if path_is_rehash_free(info.def_bb, info.def_idx, bb, op_idx, func) {
+                        rewrites.push((
+                            bb,
+                            op_idx,
+                            OpKind::NativeMap(Box::new(NativeMapOp {
+                                meta: info.meta,
+                                action: NativeMapAction::SlotWriteVal {
+                                    map: info.map,
+                                    slot: info.slot,
+                                    val: *v,
+                                },
+                            })),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (bb, op_idx, kind) in rewrites {
+        func.blocks[bb].plain_ops[op_idx].kind = kind;
+    }
+    true
 }
 
 /// The carriers a function's values actually use: the policy an already-committed function is

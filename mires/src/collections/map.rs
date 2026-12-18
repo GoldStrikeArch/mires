@@ -66,6 +66,9 @@ pub struct HashMap<K, V> {
 
 impl<K, V> HashMap<K, V> {
     /// Takes and drops every stored `V` value (when `V` needs drop) without clearing the map.
+    // Prevents rustc MIR inlining from tearing open `self.raw`/`MapEntry` before `mires-link`
+    // native `HostHashMap` lowering; `mires-link`'s own inliner inlines the lowered JS Map ops.
+    #[inline(never)]
     fn drop_values_only(&mut self) {
         if core::mem::needs_drop::<V>() && raw::map_len(self.raw) != 0 {
             #[expect(
@@ -81,6 +84,7 @@ impl<K, V> HashMap<K, V> {
 
     /// Takes and drops every stored `V` value (when `V` needs drop) and clears the underlying
     /// host `Map`, using a drop guard so the map is still cleared if a destructor unwinds.
+    #[inline(never)]
     fn clear_entries(&mut self) {
         if core::mem::needs_drop::<V>() {
             if raw::map_len(self.raw) == 0 {
@@ -143,11 +147,13 @@ impl<K: MapKey, V> HashMap<K, V> {
     }
 
     /// Removes every entry, dropping all stored values.
+    #[inline(never)]
     pub fn clear(&mut self) {
         self.clear_entries();
     }
 
     /// Inserts a value, returning the one the key held before.
+    #[inline(never)]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let class = key.as_class();
         #[expect(
@@ -171,6 +177,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     }
 
     /// The value a key holds.
+    #[inline(never)]
     #[must_use]
     pub fn get(&self, key: &K::Class) -> Option<&V> {
         #[expect(
@@ -195,6 +202,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     ///
     /// The reference names the place inside the host `Map`, so a write through it is what the next
     /// [`get`](HashMap::get) reads.
+    #[inline(never)]
     #[must_use]
     pub fn get_mut(&mut self, key: &K::Class) -> Option<&mut V> {
         #[expect(
@@ -208,6 +216,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     }
 
     /// Removes a key, returning the value it held.
+    #[inline(never)]
     pub fn remove(&mut self, key: &K::Class) -> Option<V> {
         #[expect(
             unsafe_code,
@@ -231,6 +240,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     ///
     /// Keys and stored entry references are snapshotted in matching insertion order so iteration
     /// performs zero per-entry `Map` lookups. The map cannot change while the iterator is alive.
+    #[inline(never)]
     #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
         #[expect(
@@ -301,6 +311,7 @@ pub struct Iter<'a, K: MapKey, V> {
 impl<'a, K: MapKey, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K::Class, &'a V);
 
+    #[inline(never)]
     fn next(&mut self) -> Option<(&'a K::Class, &'a V)> {
         let len = self.keys.len().min(self.vals.len());
         while self.index < len {
@@ -320,6 +331,7 @@ impl<'a, K: MapKey, V> Iterator for Iter<'a, K, V> {
         None
     }
 
+    #[inline(never)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.keys.len().saturating_sub(self.index);
         (remaining, Some(remaining))

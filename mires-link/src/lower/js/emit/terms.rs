@@ -1097,7 +1097,7 @@ impl<'a> JsCx<'a> {
             } => {
                 if self.is_i128_limbs_value(value) {
                     ScrutRepr::I128Limbs { ty }
-                } else if self.is_strict_i32_u32(value) {
+                } else if self.is_word32_u32(value) {
                     ScrutRepr::StrictI32 { ty }
                 } else {
                     ScrutRepr::Scalar { ty }
@@ -1125,6 +1125,8 @@ impl<'a> JsCx<'a> {
                     } else {
                         jsast::u32_wrap(addr_call)
                     }
+                } else if self.is_word32_u32(value) {
+                    self.expr_of_raw(value)?
                 } else {
                     self.expr_of(value)?
                 }
@@ -1172,6 +1174,16 @@ impl<'a> JsCx<'a> {
                     let pending = self.prepare_niche_product_return(*v, shape)?;
                     self.state.pending_return =
                         Some(super::super::PendingReturn::NicheProduct(pending));
+                    return Ok(());
+                }
+                if let Some(shape) = self
+                    .target_abi()
+                    .and_then(|sig| sig.result.as_ref())
+                    .and_then(|result| result.by_value_opt_ref_shape())
+                {
+                    let pending = self.prepare_by_value_opt_ref_return(*v, shape)?;
+                    self.state.pending_return =
+                        Some(super::super::PendingReturn::ByValueOptRef(pending));
                     return Ok(());
                 }
                 if self
@@ -1275,6 +1287,9 @@ impl<'a> JsCx<'a> {
             }
             Some(super::super::PendingReturn::NicheProduct(pending)) => {
                 self.emit_niche_product_return(pending)
+            }
+            Some(super::super::PendingReturn::ByValueOptRef(pending)) => {
+                self.emit_by_value_opt_ref_return(pending)
             }
             Some(super::super::PendingReturn::I64Pair(lo, hi)) => {
                 let spill_str = spill_name_of(self.spills(), 1);

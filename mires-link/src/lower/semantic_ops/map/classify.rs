@@ -102,13 +102,26 @@ pub(crate) fn is_supported_hasher_ty(
     is_default_random_state(table, interns, map_crate_id, hasher_ty)
 }
 
-/// True when a direct value of Rust type `raw_ty` is provably never represented as JS `undefined`
+/// True when a value of Rust type `raw_ty` is provably never represented as JS `undefined`
 /// at runtime, so `map.get(k) === undefined` unambiguously distinguishes absence from `Some(v)`.
 pub(crate) fn value_is_provably_non_undefined(
     table: &TypeTable,
     raw_ty: TypeId,
-    _fat_str: bool,
+    fat_str: bool,
 ) -> bool {
+    let _ = fat_str;
+    value_is_provably_non_undefined_rec(table, raw_ty, 8, false)
+}
+
+fn value_is_provably_non_undefined_rec(
+    table: &TypeTable,
+    raw_ty: TypeId,
+    depth: u8,
+    allow_indirect: bool,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
     let Some(raw_desc) = table.get(raw_ty) else {
         return false;
     };
@@ -134,6 +147,9 @@ pub(crate) fn value_is_provably_non_undefined(
     if !desc.layout.is_sized() || desc.layout.is_zst() || desc.js.transparent.is_some() {
         return false;
     }
+    if allow_indirect && desc.js.is_indirect {
+        return true;
+    }
     match desc.kind {
         TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_) => true,
         TypeKind::Reference {
@@ -145,14 +161,38 @@ pub(crate) fn value_is_provably_non_undefined(
         TypeKind::Adt {
             kind: AdtKind::Enum { .. },
             ..
-        } => matches!(
-            table.enum_repr(peeled),
+        } => match table.enum_repr(peeled) {
             Some(
                 EnumRepr::Number { .. }
-                    | EnumRepr::Tag { fieldless: true }
-                    | EnumRepr::IntTag { fieldless: true }
-            )
-        ),
+                | EnumRepr::Tag { fieldless: true }
+                | EnumRepr::IntTag { fieldless: true },
+            ) => true,
+            Some(repr @ (EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. })) => {
+                let Some((_, some_variant, some_field)) = repr.niche_variants() else {
+                    return false;
+                };
+                table
+                    .variants(peeled)
+                    .get(some_variant as usize)
+                    .and_then(|v| v.fields.get(some_field as usize))
+                    .is_some_and(|f| {
+                        value_is_provably_non_undefined_rec(table, f.ty, depth - 1, true)
+                    })
+            }
+            Some(repr @ EnumRepr::ErrBox { .. }) => {
+                let Some((ok_variant, ok_field, _, _)) = repr.err_box_variants() else {
+                    return false;
+                };
+                table
+                    .variants(peeled)
+                    .get(ok_variant as usize)
+                    .and_then(|v| v.fields.get(ok_field as usize))
+                    .is_some_and(|f| {
+                        value_is_provably_non_undefined_rec(table, f.ty, depth - 1, true)
+                    })
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -203,13 +243,13 @@ pub(crate) fn required_value_drop_ty(
 }
 
 /// Recorded member paths from a baseline `String` value to its `{ buf, off }` pointer and length.
-pub(super) struct BaselineStringLayout {
-    pub(super) ptr: Vec<String>,
-    pub(super) len: Vec<String>,
+pub(crate) struct BaselineStringLayout {
+    pub(crate) ptr: Vec<String>,
+    pub(crate) len: Vec<String>,
 }
 
 impl BaselineStringLayout {
-    pub(super) fn of(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Self> {
+    pub(crate) fn of(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Self> {
         let desc = table.get(ty)?;
         if desc.candidate() != RepresentationCandidate::String
             || desc.allocator() != AllocatorIdentity::Global
@@ -246,7 +286,7 @@ impl BaselineStringLayout {
         })
     }
 
-    pub(super) fn of_vec(
+    pub(crate) fn of_vec(
         table: &TypeTable,
         interns: &Interns,
         ty: TypeId,
@@ -278,7 +318,7 @@ impl BaselineStringLayout {
         })
     }
 
-    pub(super) fn member(&self, base: Expr, path: &[String]) -> Expr {
+    pub(crate) fn member(&self, base: Expr, path: &[String]) -> Expr {
         path.iter()
             .fold(base, |expr, key| jsast::member(expr, key.clone()))
     }
@@ -446,7 +486,7 @@ pub(super) enum KeyLowering {
     BaselineVecU8(BaselineStringLayout),
 }
 
-pub(super) fn native_vec_string_field(
+pub(crate) fn native_vec_string_field(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
@@ -473,7 +513,7 @@ pub(super) fn native_vec_string_field(
     }
 }
 
-pub(super) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {
+pub(crate) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         table.get(table.peeled(ty)).map(|d| &d.kind),
         Some(TypeKind::Integer {
@@ -483,7 +523,7 @@ pub(super) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-pub(super) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
+pub(crate) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         table.get(table.peeled(ty)).map(|d| &d.kind),
         Some(TypeKind::Integer {

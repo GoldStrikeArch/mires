@@ -2024,3 +2024,408 @@ fn int32_only_allows_store_through_into_local_u32_typed_array_and_rejects_short_
         "short [u32; 4] plain JS Array must NOT elide >>> 0"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SSA fixture test exercising Rules 1, 2, 3 and Phase 4C Int32Array promotion together"
+)]
+fn u32_repr_word32_rules_and_local_int32_array_promotion() {
+    use super::super::word32::U32Repr;
+    use mires_jir_ssa::repr::{
+        BlockTarget, Carrier, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, SwitchCase,
+        ValueDef, ValueId,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, BinaryOp, ConstTree, ItemId, Signature};
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let align1 = std::num::NonZeroU64::new(1).unwrap();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+
+    let mut table = TypeTable::new();
+    let t_u32 = TypeId(1);
+    let t_bool = TypeId(2);
+    let t_arr16 = TypeId(3);
+    let t_ref_u32 = TypeId(4);
+    let t_mut_u32 = TypeId(5);
+    table.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..base_js(t_u32)
+        },
+    });
+    table.insert(TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, align1),
+        js: base_js(t_bool),
+    });
+    table.insert(TypeDescriptor {
+        id: t_arr16,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_u32,
+            length: 16,
+        },
+        layout: LayoutFacts::sized(64, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..base_js(t_arr16)
+        },
+    });
+    table.insert(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: false,
+            pointee: t_u32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..base_js(t_ref_u32)
+        },
+    });
+    table.insert(TypeDescriptor {
+        id: t_mut_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            mutable: true,
+            pointee: t_u32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..base_js(t_mut_u32)
+        },
+    });
+
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_item = |hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: hash,
+        },
+        instantiation: 0,
+    };
+
+    // 1. Rule 3: Straight-line unsigned underflow guard `a - b < 259` must keep `a - b` as
+    //    canonical `Uint32` (so JS emits `(a - b) >>> 0 < 259`, never negative!).
+    let f_underflow = Func {
+        item: mk_item(501),
+        sig: Signature {
+            arguments: vec![t_u32, t_u32],
+            result: t_bool,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            vdef(t_u32),  // v0: a
+            vdef(t_u32),  // v1: b
+            vdef(t_u32),  // v2: a - b
+            vdef(t_u32),  // v3: const 259
+            vdef(t_bool), // v4: v2 < v3
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                Op {
+                    result: Some(ValueId(2)),
+                    origin: OriginId(0),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(0),
+                        r: ValueId(1),
+                        ty: t_u32,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: 259,
+                        bytes: 4,
+                    }),
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Lt,
+                        l: ValueId(2),
+                        r: ValueId(3),
+                        ty: t_u32,
+                    },
+                },
+            ],
+            term: RTerm::Return(Some(ValueId(4))),
+        }]),
+    };
+
+    // 2. Phase 4C + Rule 1: Non-escaping local `[0u32; 16]` with write + read + bitwise XOR
+    //    promotes to `Int32Array` and keeps read in `Word32`.
+    let f_local_arr = Func {
+        item: mk_item(502),
+        sig: Signature {
+            arguments: vec![t_u32],
+            result: t_u32,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            vdef(t_u32),     // v0: param
+            vdef(t_u32),     // v1: const 0
+            vdef(t_arr16),   // v2: [0u32; 16]
+            vdef(t_mut_u32), // v3: &mut v2[0]
+            vdef(t_ref_u32), // v4: &v2[0]
+            vdef(t_u32),     // v5: *v4 (read -> Word32!)
+            vdef(t_u32),     // v6: v5 ^ v0 (returned -> Uint32)
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                },
+                Op {
+                    result: Some(ValueId(2)),
+                    origin: OriginId(0),
+                    kind: OpKind::Repeat {
+                        v: ValueId(1),
+                        count: 16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(ValueId(2)),
+                        path: vec![Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        }],
+                        mutable: true,
+                    },
+                },
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::StoreThrough {
+                        ptr: ValueId(3),
+                        v: ValueId(0),
+                    },
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(ValueId(2)),
+                        path: vec![Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        }],
+                        mutable: false,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(5)),
+                    origin: OriginId(0),
+                    kind: OpKind::Deref(ValueId(4)),
+                },
+                Op {
+                    result: Some(ValueId(6)),
+                    origin: OriginId(0),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::BitXor,
+                        l: ValueId(5),
+                        r: ValueId(0),
+                        ty: t_u32,
+                    },
+                },
+            ],
+            term: RTerm::Return(Some(ValueId(6))),
+        }]),
+    };
+
+    // 3. Rule 2: Loop-carried accumulator `acc` updated by `acc + init` with `<` unsigned exit test
+    //    promotes `acc` and `next_acc` to `Word32` while paying `>>> 0` only at the `<` test.
+    let f_loop = Func {
+        item: mk_item(503),
+        sig: Signature {
+            arguments: vec![t_u32, t_u32],
+            result: t_u32,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            vdef(t_u32),  // v0: init
+            vdef(t_u32),  // v1: limit
+            vdef(t_u32),  // v2: loop param acc
+            vdef(t_u32),  // v3: next_acc = acc + init
+            vdef(t_bool), // v4: acc < limit
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: vec![ValueId(0)],
+                }),
+            },
+            RBlock {
+                params: vec![ValueId(2)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Binary {
+                            op: BinaryOp::Add,
+                            l: ValueId(2),
+                            r: ValueId(0),
+                            ty: t_u32,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Binary {
+                            op: BinaryOp::Lt,
+                            l: ValueId(2),
+                            r: ValueId(1),
+                            ty: t_u32,
+                        },
+                    },
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId(4),
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: RBlockId(1),
+                            args: vec![ValueId(3)],
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: RBlockId(2),
+                        args: vec![],
+                    },
+                },
+            },
+            RBlock {
+                params: vec![],
+                plain_ops: vec![],
+                term: RTerm::Return(Some(ValueId(1))),
+            },
+        ]),
+    };
+
+    let interns = Interns::new();
+    let run = |f: &Func| {
+        let n = f.values.len();
+        let mut defs = IndexVec::from_elem(None, n);
+        for (bi, b) in f.blocks.iter_enumerated() {
+            for (oi, op) in b.all_ops().enumerate() {
+                if let Some(r) = op.result {
+                    defs[r] = Some((bi.0, oi as u32));
+                }
+            }
+        }
+        let empty_pairs = BTreeMap::new();
+        let empty_smi = BTreeSet::new();
+        let empty_range = BTreeSet::new();
+        let empty_i64 = IndexVec::from_elem(false, n);
+        let empty_i128 = IndexVec::from_elem(false, n);
+        let empty_fused = BTreeMap::new();
+        super::compute_u32_reprs(&super::U32ReprInputs {
+            func: f,
+            table: &table,
+            interns: &interns,
+            defs: &defs,
+            carried_pairs: &empty_pairs,
+            smi_u32_fields: &empty_smi,
+            range_smi_i31: &empty_range,
+            i64_pair_values: &empty_i64,
+            i128_limb_values: &empty_i128,
+            fused_be_bytes: &empty_fused,
+            native_vec_enabled: false,
+            optimized: true,
+        })
+    };
+
+    let a1 = run(&f_underflow);
+    assert_eq!(
+        a1.reprs[ValueId(2)],
+        U32Repr::Uint32,
+        "Rule 3: single-sink unsigned underflow guard `a - b < 259` must remain Uint32"
+    );
+    assert_eq!(a1.reprs[ValueId(3)], U32Repr::SmiI31);
+
+    let a2 = run(&f_local_arr);
+    assert!(
+        a2.local_ta.i32_array_vals[ValueId(2)],
+        "non-escaping local [0u32; 16] with read should promote to Int32Array"
+    );
+    assert!(a2.local_ta.i32_elem_ptrs[ValueId(4)]);
+    assert_eq!(
+        a2.reprs[ValueId(5)],
+        U32Repr::Word32,
+        "element load feeding BitXor should stay Word32 with zero >>> 0"
+    );
+    assert_eq!(
+        a2.reprs[ValueId(6)],
+        U32Repr::Uint32,
+        "returned u32 must stay canonical Uint32"
+    );
+
+    let a3 = run(&f_loop);
+    assert_eq!(
+        a3.reprs[ValueId(2)],
+        U32Repr::Word32,
+        "Rule 2: loop-carried u32 accumulator with 1 unsigned sink should promote to Word32"
+    );
+    assert_eq!(
+        a3.reprs[ValueId(3)],
+        U32Repr::Word32,
+        "Rule 2: arithmetic backedge feeding Word32 loop param should stay Word32"
+    );
+}

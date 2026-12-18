@@ -81,7 +81,19 @@ impl FuncBuilder {
 
     /// Pushes an op that defines a value of type `ty` and returns the value.
     pub fn op(&mut self, block: RBlockId, kind: OpKind, ty: TypeId, origin: OriginId) -> ValueId {
-        let result = self.value(ty, origin);
+        self.op_with_carrier(block, kind, ty, Carrier::Baseline, origin)
+    }
+
+    /// Pushes an op that defines a value of type `ty` with an explicit [`Carrier`].
+    pub fn op_with_carrier(
+        &mut self,
+        block: RBlockId,
+        kind: OpKind,
+        ty: TypeId,
+        carrier: Carrier,
+        origin: OriginId,
+    ) -> ValueId {
+        let result = self.func.push_value(ty, carrier, origin);
         self.func.blocks[block].plain_ops.push(Op {
             result: Some(result),
             origin,

@@ -28,7 +28,7 @@ use mires_object::jir::types::{
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
 use crate::item::LinkItem;
 use crate::jir::decline::Decline;
-use crate::lower::js::host::ItemIndex;
+use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
@@ -132,6 +132,40 @@ fn is_encode_utf16_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool 
         }
         _ => false,
     }
+}
+
+/// Whether `ty` is `core::str::iter::Chars<'_>` (or a reference to it).
+fn is_str_chars_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    let mut cur = ty;
+    if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        table.get(table.peeled(cur)).map(|d| &d.kind)
+    {
+        cur = *pointee;
+    }
+    let check = |tid: TypeId| {
+        matches!(
+            table.get(tid).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { name, fields },
+                ..
+            }) if interns.str(*name) == Some("Chars")
+                && fields.len() == 1
+                && value::key_name(interns, fields[0].key).as_deref() == Some("iter")
+        )
+    };
+    check(cur) || check(table.peeled(cur))
+}
+
+/// Whether `ty` is `&mut [&str]` or `&mut [String]` (direct string slice sorted by `slice_sort_str`).
+fn is_direct_str_slice_arg(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(TypeKind::Reference { pointee, .. }) = table.get(peeled).map(|d| &d.kind) else {
+        return false;
+    };
+    let Some(TypeKind::Slice(elem)) = table.get(table.peeled(*pointee)).map(|d| &d.kind) else {
+        return false;
+    };
+    value::is_const_str_ptr(table, *elem) || is_owned_string(table, *elem)
 }
 
 /// Whether `ty` transitively carries `&str` or `String` (anything whose representation changes
@@ -432,10 +466,12 @@ fn std_op_requires_bytes(
             !result.is_some_and(|res| len_used_only_for_empty_check(func, res))
         }
 
-        // `slice::sort` on `&str`/`String` currently compares using JS `<` (UTF-8 byte order).
+        // `slice::sort` on direct `&str`/`String` slices uses `slice_sort_str` (UTF-8 `<`).
+        // Sorting structs that merely contain a string field (e.g. `Vec<Hit>::sort_by(...)`) uses
+        // the Rust comparator directly and does not require `Bytes` unless that comparator does.
         S::SliceSort => args
             .first()
-            .is_some_and(|&a| ty_carries_js_str(table, func.values[a].ty)),
+            .is_some_and(|&a| is_direct_str_slice_arg(table, func.values[a].ty)),
 
         // `BTreeMap` ordered operations on `&str`/`String` rely on UTF-8 code-unit `<`.
         S::BTreeMapNew
@@ -527,12 +563,30 @@ fn is_host_native_intercepted_op(
         | S::StrToLowercase
         | S::StrToUppercase
         | S::StrFromUtf16
+        | S::StrFromUtf16Lossy
         | S::StrEncodeUtf16
         | S::EncodeUtf16Next
         | S::EncodeUtf16SizeHint
         | S::EncodeUtf16Count
         | S::VecFromEncodeUtf16
         | S::VecExtendEncodeUtf16
+        | S::StrEqIgnoreAsciiCase
+        | S::StrTrimAscii
+        | S::StrTrimAsciiStart
+        | S::StrTrimAsciiEnd
+        | S::StrReplace
+        | S::StrReplacen
+        | S::StrSplitOnce
+        | S::StrRsplitOnce
+        | S::StrChars
+        | S::CharsNext
+        | S::CharsNextBack
+        | S::CharsCount
+        | S::CharsAsStr
+        | S::CharsSizeHint
+        | S::SliceContainsU8
+        | S::SliceStartsWithU8
+        | S::SliceEndsWithU8
         | S::BstrEq
         | S::BstrCmp
         | S::BstrStartsWith
@@ -571,6 +625,122 @@ fn is_encode_utf16_op(op: StandardOperation) -> bool {
             | StandardOperation::VecFromEncodeUtf16
             | StandardOperation::VecExtendEncodeUtf16
     )
+}
+
+fn is_str_chars_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::StrChars
+            | StandardOperation::CharsNext
+            | StandardOperation::CharsNextBack
+            | StandardOperation::CharsCount
+            | StandardOperation::CharsAsStr
+            | StandardOperation::CharsSizeHint
+    )
+}
+
+/// Fast local check for whether `func` unconditionally requires `StrWireRepr::Bytes`, used by
+/// post-repr inlining so `Bytes`-only parsers do not keep `HostUtf16`-only `str::chars`/`replace`
+/// callees outlined when their fallback bodies will run directly.
+pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> bool {
+    let types = &interns.types;
+    if is_encode_utf16_ty(types, interns, func.sig.result)
+        || is_str_chars_ty(types, interns, func.sig.result)
+        || func
+            .sig
+            .arguments
+            .iter()
+            .any(|&t| is_encode_utf16_ty(types, interns, t) || is_str_chars_ty(types, interns, t))
+    {
+        return true;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } => {
+                    let ty = func.values[*v].ty;
+                    if value::is_const_str_ptr(types, ty) || value::is_mut_str_ptr(types, ty) {
+                        let empty_only = op
+                            .result
+                            .is_some_and(|r| len_used_only_for_empty_check(func, r));
+                        if !empty_only {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. } => {
+                    let touches = ty_carries_js_str(types, *from) || ty_carries_js_str(types, *to);
+                    if touches {
+                        let same_str_kind = (value::is_const_str_ptr(types, *from)
+                            && value::is_const_str_ptr(types, *to))
+                            || (is_owned_string(types, *from) && is_owned_string(types, *to));
+                        if !matches!(kind, CastKind::Subtype) && !same_str_kind {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+                    let base_ty = func.values[*base].ty;
+                    if is_owned_string(types, base_ty)
+                        || is_encode_utf16_ty(types, interns, base_ty)
+                        || is_str_chars_ty(types, interns, base_ty)
+                    {
+                        return true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(base),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(base),
+                    path,
+                    ..
+                } if !path.is_empty() => {
+                    let base_ty = func.values[*base].ty;
+                    if is_owned_string(types, base_ty)
+                        || is_encode_utf16_ty(types, interns, base_ty)
+                        || is_str_chars_ty(types, interns, base_ty)
+                    {
+                        return true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                } if !path.is_empty() => {
+                    let cell_ty = func.cells[*cell].ty;
+                    if is_owned_string(types, cell_ty)
+                        || is_encode_utf16_ty(types, interns, cell_ty)
+                        || is_str_chars_ty(types, interns, cell_ty)
+                    {
+                        return true;
+                    }
+                }
+                OpKind::NativeMap(m) if m.meta.is_btree_str => return true,
+                OpKind::Call {
+                    args,
+                    semantic: CallSemantic::Standard(std_op),
+                    ..
+                } if std_op_requires_bytes(*std_op, args, op.result, func, types) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 struct FuncScan {
@@ -618,6 +788,7 @@ fn scan_func(
     table_map: &BTreeMap<JsName, LinkItem>,
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     item_index: &ItemIndex,
+    drop_glue: &DropGlueIndex,
 ) -> FuncScan {
     let mut scan = FuncScan {
         requires_bytes: false,
@@ -630,7 +801,6 @@ fn scan_func(
         str_fn_ptrs: BTreeSet::new(),
         str_statics: BTreeSet::new(),
     };
-    let mut direct_or_intercepted_names: BTreeSet<JsName> = BTreeSet::new();
     let Some(interns) = item.jir.interns() else {
         scan.requires_bytes = true;
         return scan;
@@ -650,18 +820,22 @@ fn scan_func(
             scan.has_host_win = true;
         }
     }
-    // Functions taking or returning `EncodeUtf16` cannot use HostUtf16's custom iterator layout
-    // across arbitrary boundaries.
+    // Functions taking or returning `EncodeUtf16` or `Chars` cannot use HostUtf16's custom
+    // iterator layout across arbitrary boundaries.
     if is_encode_utf16_ty(types, interns, func.sig.result)
+        || is_str_chars_ty(types, interns, func.sig.result)
         || func
             .sig
             .arguments
             .iter()
-            .any(|&t| is_encode_utf16_ty(types, interns, t))
+            .any(|&t| is_encode_utf16_ty(types, interns, t) || is_str_chars_ty(types, interns, t))
     {
         scan.requires_bytes = true;
     }
 
+    if func.sig.abi.caller_location {
+        scan.touches_str = true;
+    }
     for v in func.values.iter() {
         if ty_carries_js_str(types, v.ty) {
             scan.touches_str = true;
@@ -728,6 +902,7 @@ fn scan_func(
                     let base_ty = func.values[*base].ty;
                     if is_owned_string(types, base_ty)
                         || is_encode_utf16_ty(types, interns, base_ty)
+                        || is_str_chars_ty(types, interns, base_ty)
                     {
                         scan.requires_bytes = true;
                     }
@@ -744,7 +919,8 @@ fn scan_func(
                 } => {
                     let base_ty = func.values[*base].ty;
                     if (is_owned_string(types, base_ty)
-                        || is_encode_utf16_ty(types, interns, base_ty))
+                        || is_encode_utf16_ty(types, interns, base_ty)
+                        || is_str_chars_ty(types, interns, base_ty))
                         && !path.is_empty()
                     {
                         scan.requires_bytes = true;
@@ -762,7 +938,8 @@ fn scan_func(
                 } => {
                     let cell_ty = func.cells[*cell].ty;
                     if (is_owned_string(types, cell_ty)
-                        || is_encode_utf16_ty(types, interns, cell_ty))
+                        || is_encode_utf16_ty(types, interns, cell_ty)
+                        || is_str_chars_ty(types, interns, cell_ty))
                         && !path.is_empty()
                     {
                         scan.requires_bytes = true;
@@ -804,7 +981,8 @@ fn scan_func(
                         }
                     }
                     for &a in args {
-                        let peeled = types.peeled(func.values[a].ty);
+                        let raw_ty = func.values[a].ty;
+                        let peeled = types.peeled(raw_ty);
                         let def = match value::kind(types, peeled) {
                             Some(TypeKind::Closure { def, .. } | TypeKind::FnDef { def, .. }) => {
                                 Some(*def)
@@ -820,6 +998,10 @@ fn scan_func(
                                 scan.coupled_items.insert(JsName::new(entry.name.clone()));
                             }
                         }
+                        if let Some(dg) = drop_glue.get(&raw_ty).or_else(|| drop_glue.get(&peeled))
+                        {
+                            scan.coupled_items.insert(JsName::new(dg.clone()));
+                        }
                     }
                     if args
                         .iter()
@@ -830,6 +1012,14 @@ fn scan_func(
                     {
                         scan.touches_str = true;
                         scan.has_host_win = true;
+                    }
+                }
+                OpKind::NativeMap(m) => {
+                    if m.meta.is_btree_str {
+                        scan.requires_bytes = true;
+                    } else if ty_carries_js_str(types, m.meta.map_ty) {
+                        scan.touches_str = true;
+                        scan.str_repr_types.insert(m.meta.map_ty);
                     }
                 }
                 OpKind::Call {
@@ -848,7 +1038,19 @@ fn scan_func(
                         semantic,
                         CallSemantic::Standard(std_op) if is_encode_utf16_op(*std_op)
                     );
-                    if touches_encode_u16 && !is_known_encode_op {
+                    let touches_chars = args
+                        .iter()
+                        .any(|&a| is_str_chars_ty(types, interns, func.values[a].ty))
+                        || op
+                            .result
+                            .is_some_and(|r| is_str_chars_ty(types, interns, func.values[r].ty));
+                    let is_known_chars_op = matches!(
+                        semantic,
+                        CallSemantic::Standard(std_op) if is_str_chars_op(*std_op)
+                    );
+                    if (touches_encode_u16 && !is_known_encode_op)
+                        || (touches_chars && !is_known_chars_op)
+                    {
                         scan.requires_bytes = true;
                     }
 
@@ -877,26 +1079,28 @@ fn scan_func(
                                     StandardOperation::StrToLowercase
                                         | StandardOperation::StrToUppercase
                                         | StandardOperation::StrFromUtf16
+                                        | StandardOperation::StrFromUtf16Lossy
                                         | StandardOperation::VecFromEncodeUtf16
                                         | StandardOperation::VecExtendEncodeUtf16
+                                        | StandardOperation::StrReplace
+                                        | StandardOperation::StrReplacen
                                 ) {
                                     scan.has_host_win = true;
                                     scan.touches_str = true;
                                 }
                                 if is_host_native_intercepted_op(*std_op, args, op.result, func) {
-                                    direct_or_intercepted_names.insert(cname);
                                     continue;
                                 }
                             }
                             if let CallSemantic::Host(payload) = semantic {
-                                direct_or_intercepted_names.insert(cname);
                                 for (_, helper) in payload.helpers() {
                                     if let Some(hname) = interns.str(helper.link_name) {
                                         scan.coupled_items.insert(JsName::new(hname.to_owned()));
                                     }
                                 }
                                 for &a in args {
-                                    let peeled = types.peeled(func.values[a].ty);
+                                    let raw_ty = func.values[a].ty;
+                                    let peeled = types.peeled(raw_ty);
                                     let def = match value::kind(types, peeled) {
                                         Some(
                                             TypeKind::Closure { def, .. }
@@ -913,6 +1117,11 @@ fn scan_func(
                                             scan.coupled_items
                                                 .insert(JsName::new(entry.name.clone()));
                                         }
+                                    }
+                                    if let Some(dg) =
+                                        drop_glue.get(&raw_ty).or_else(|| drop_glue.get(&peeled))
+                                    {
+                                        scan.coupled_items.insert(JsName::new(dg.clone()));
                                     }
                                 }
                                 if args
@@ -996,11 +1205,9 @@ fn scan_func(
                                         scan.str_repr_callees.insert(cname.clone());
                                         scan.str_repr_types.extend(repr_str_adts);
                                     }
-                                    direct_or_intercepted_names.insert(cname);
                                     continue;
                                 }
                             }
-                            direct_or_intercepted_names.insert(cname.clone());
                             scan.direct_calls.push((cname, hot_non_div));
                         }
                         RCallee::Virtual { .. } | RCallee::Indirect { .. } => {
@@ -1041,9 +1248,19 @@ fn scan_func(
                     }
                 }
                 OpKind::Intrinsic {
-                    name: sym, args, ..
+                    name: sym,
+                    args,
+                    fallback,
+                    ..
                 } => {
                     let iname = interns.str(*sym).unwrap_or("");
+                    if let Some(fb) = fallback {
+                        if !crate::analysis::byte_views::intrinsic_never_uses_fallback(iname) {
+                            if let Some(fname) = interns.str(fb.link_name) {
+                                scan.coupled_items.insert(JsName::new(fname.to_owned()));
+                            }
+                        }
+                    }
                     let harmless = matches!(
                         iname,
                         "needs_drop" | "size_of" | "align_of" | "min_align_of"
@@ -1063,7 +1280,6 @@ fn scan_func(
                     DropGlue::Direct(target) => {
                         if let Some(dn) = interns.str(target.link_name) {
                             let dname = JsName::new(dn.to_owned());
-                            direct_or_intercepted_names.insert(dname.clone());
                             if !repr_bodies.contains_key(&dname) {
                                 scan.direct_calls.push((dname, hot_non_div));
                             }
@@ -1076,22 +1292,6 @@ fn scan_func(
                 },
                 _ => {}
             }
-        }
-    }
-
-    // Any function in `item.refs` that is NOT invoked through `RCallee::Direct` / `DropGlue::Direct`
-    // (e.g. a closure body passed to `OpKind::Host(TryCatch)` or `JsFn::from_fn`, a coroutine poll
-    // or drop glue passed to `future_to_promise`/`host_spawn`, or a non-direct callback) shares
-    // closure/coroutine representations directly with `item` and cannot be bridged by `$h2b`.
-    for ref_name in &item.refs {
-        if direct_or_intercepted_names.contains(ref_name) || repr_bodies.contains_key(ref_name) {
-            continue;
-        }
-        if table_map
-            .get(ref_name)
-            .is_some_and(|ti| ti.jir.fn_signature().is_some())
-        {
-            scan.coupled_items.insert(ref_name.clone());
         }
     }
 
@@ -1110,6 +1310,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     item_index: &ItemIndex,
+    drop_glue: &DropGlueIndex,
     _vtables: &VtableIndex,
     _extra_roots: &[String],
     native_string_enabled: bool,
@@ -1131,7 +1332,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         }
         match res {
             Ok(f) => {
-                let scan = scan_func(item, f.borrow(), table, repr_bodies, item_index);
+                let scan = scan_func(item, f.borrow(), table, repr_bodies, item_index, drop_glue);
                 if scan.requires_bytes {
                     bytes_items.insert(name.clone());
                 }
@@ -1140,6 +1341,27 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
             Err(_) => {
                 if sig_carries_js_str(item) {
                     bytes_items.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    // If a `#[track_caller]` item is called by any string-free function (which stays `Bytes`),
+    // keep that `#[track_caller]` item in `bytes_items` so `$loc.file` matches at every call site.
+    let string_free_callers: BTreeSet<JsName> = scans
+        .iter()
+        .filter(|(_, s)| !s.touches_str)
+        .map(|(n, _)| n.clone())
+        .collect();
+    for caller in &string_free_callers {
+        if let Some(scan) = scans.get(caller) {
+            for (callee, _) in &scan.direct_calls {
+                if table
+                    .get(callee)
+                    .and_then(|i| i.jir.fn_signature())
+                    .is_some_and(|sig| sig.abi.caller_location)
+                {
+                    bytes_items.insert(callee.clone());
                 }
             }
         }
@@ -1328,7 +1550,9 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     let mut host_items: BTreeSet<JsName> = BTreeSet::new();
     let mut has_any_win = false;
     for (name, scan) in &scans {
-        if !bytes_items.contains(name) {
+        // Only assign `HostUtf16` to items that actually touch strings. String-free `&[u8]`
+        // parsers must remain `Bytes` so `bstr_abi` / `byte_view_analysis` keep firing on them.
+        if scan.touches_str && !bytes_items.contains(name) {
             host_items.insert(name.clone());
             if scan.has_host_win {
                 has_any_win = true;
@@ -1375,7 +1599,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                 .is_some_and(|(sty, si)| ty_carries_js_str(&si.types, sty))
     });
 
-    if !any_bytes_str_item && h2b_adapters.is_empty() {
+    if !any_bytes_str_item && h2b_adapters.is_empty() && host_items.len() == scans.len() {
         if host_str_debug_enabled() {
             eprintln!(
                 "[host-str] whole-program HostUtf16 ({} funcs)",
@@ -1392,6 +1616,25 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
             bytes_items.len(),
             h2b_adapters.len()
         );
+        if std::env::var("MIRES_HOST_STR_DEBUG").ok().as_deref() == Some("2") {
+            for name in &host_items {
+                eprintln!("[host-str]   HOST: {}", name.as_str());
+            }
+            for (name, scan) in &scans {
+                if scan.touches_str && bytes_items.contains(name) {
+                    eprintln!(
+                        "[host-str]   BYTES: {} (req={} coupled={:?} calls={})",
+                        name.as_str(),
+                        scan.requires_bytes,
+                        scan.coupled_items
+                            .iter()
+                            .map(JsName::as_str)
+                            .collect::<Vec<_>>(),
+                        scan.direct_calls.len()
+                    );
+                }
+            }
+        }
     }
 
     HostStrRegion::Partitioned(Box::new(ActiveHostStrRegion {

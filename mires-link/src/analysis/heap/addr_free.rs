@@ -218,12 +218,30 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         S::StrToLowercase
         | S::StrToUppercase
         | S::StrFromUtf16
+        | S::StrFromUtf16Lossy
         | S::StrEncodeUtf16
         | S::EncodeUtf16Next
         | S::EncodeUtf16SizeHint
         | S::EncodeUtf16Count
         | S::VecFromEncodeUtf16
         | S::VecExtendEncodeUtf16
+        | S::StrEqIgnoreAsciiCase
+        | S::StrTrimAscii
+        | S::StrTrimAsciiStart
+        | S::StrTrimAsciiEnd
+        | S::StrReplace
+        | S::StrReplacen
+        | S::StrSplitOnce
+        | S::StrRsplitOnce
+        | S::StrChars
+        | S::CharsNext
+        | S::CharsNextBack
+        | S::CharsCount
+        | S::CharsAsStr
+        | S::CharsSizeHint
+        | S::SliceContainsU8
+        | S::SliceStartsWithU8
+        | S::SliceEndsWithU8
         | S::StrLen
         | S::StrIsCharBoundary
         | S::StrStartsWith

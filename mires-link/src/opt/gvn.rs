@@ -240,6 +240,24 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
+                OpKind::NativeMap(m)
+                    if op.result.is_some()
+                        && matches!(
+                            m.action,
+                            mires_jir_ssa::repr::NativeMapAction::Len { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::IsEmpty { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::Has { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                                | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
+                        ) =>
+                {
+                    std_reads += 1;
+                    if std_reads >= 2 {
+                        return true;
+                    }
+                }
                 OpKind::Call {
                     semantic: CallSemantic::Standard(std_op),
                     args,
@@ -829,6 +847,10 @@ enum ExprKey {
         idx: OperandKey,
         res_ty: TypeId,
     },
+    NativeMapSlotIsHit {
+        slot: ValueId,
+        res_ty: TypeId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -921,6 +943,38 @@ enum LoadKey {
     StdRead {
         op: StdReadOp,
         recv: RecvKey,
+        ty: TypeId,
+    },
+    NativeMapLen {
+        recv: RecvKey,
+        ty: TypeId,
+    },
+    NativeMapIsEmpty {
+        recv: RecvKey,
+        ty: TypeId,
+    },
+    NativeMapHas {
+        recv: RecvKey,
+        key_kind: mires_jir_ssa::repr::NativeMapKeyKind,
+        primary: OperandKey,
+        secondary: Option<OperandKey>,
+        ty: TypeId,
+    },
+    NativeMapProbe {
+        recv: RecvKey,
+        key_kind: mires_jir_ssa::repr::NativeMapKeyKind,
+        primary: OperandKey,
+        secondary: Option<OperandKey>,
+        ty: TypeId,
+    },
+    NativeMapSlotReadVal {
+        recv: RecvKey,
+        slot: ValueId,
+        ty: TypeId,
+    },
+    NativeMapTier1Field {
+        recv: RecvKey,
+        field: mires_jir_ssa::repr::Tier1ArrayField,
         ty: TypeId,
     },
 }
@@ -1296,9 +1350,15 @@ impl GvnState<'_> {
             LoadKey::Place { root, path, .. } => {
                 places_provably_disjoint(func, table, store_root, store_path, *root, path)
             }
-            LoadKey::RawPlace { .. } | LoadKey::Discriminant { .. } | LoadKey::StdRead { .. } => {
-                false
-            }
+            LoadKey::RawPlace { .. }
+            | LoadKey::Discriminant { .. }
+            | LoadKey::StdRead { .. }
+            | LoadKey::NativeMapLen { .. }
+            | LoadKey::NativeMapIsEmpty { .. }
+            | LoadKey::NativeMapHas { .. }
+            | LoadKey::NativeMapProbe { .. }
+            | LoadKey::NativeMapSlotReadVal { .. }
+            | LoadKey::NativeMapTier1Field { .. } => false,
         });
         self.deref_alias.retain(|_, (alias_root, alias_path)| {
             places_provably_disjoint(func, table, store_root, store_path, *alias_root, alias_path)
@@ -1832,6 +1892,10 @@ impl GvnState<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass per-op GVN value numbering, forwarding, and NativeMap/memory invalidation"
+    )]
     fn analyze_plain_op(
         &mut self,
         func: &mut Func,
@@ -1958,9 +2022,31 @@ impl GvnState<'_> {
             } => self.interns.is_some_and(|i| {
                 classify_pure_js_string_op(func, self.table, i, semantic, args, Some(res)).is_some()
             }),
+            OpKind::NativeMap(m) => matches!(
+                m.action,
+                mires_jir_ssa::repr::NativeMapAction::Len { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::IsEmpty { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::Has { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
+            ),
             _ => false,
         };
-        if !is_cse_op || self.is_excluded(res) || !is_cse_result_ty(self.table, res_def) {
+        let allow_native_map_carrier = matches!(
+            &op.kind,
+            OpKind::NativeMap(m)
+                if matches!(
+                    m.action,
+                    mires_jir_ssa::repr::NativeMapAction::Probe { .. }
+                        | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. }
+                )
+        ) && res_def.carrier == Carrier::NativeMap;
+        if !is_cse_op
+            || self.is_excluded(res)
+            || (!allow_native_map_carrier && !is_cse_result_ty(self.table, res_def))
+        {
             return;
         }
 
@@ -2012,6 +2098,73 @@ impl GvnState<'_> {
                     ty: res_def.ty,
                 };
                 self.record_or_subst_load(func, bb, idx, key, res);
+            }
+            OpKind::NativeMap(m) => {
+                use mires_jir_ssa::repr::NativeMapAction as A;
+                let recv_of = |map: ValueId| match self.resolve_borrow_place(func, map) {
+                    Some((root, path)) => RecvKey::Place { root, path },
+                    None => RecvKey::Val(self.key_val(func, map)),
+                };
+                match &m.action {
+                    A::Len { map } => {
+                        let key = LoadKey::NativeMapLen {
+                            recv: recv_of(*map),
+                            ty: res_def.ty,
+                        };
+                        self.record_or_subst_load(func, bb, idx, key, res);
+                    }
+                    A::IsEmpty { map } => {
+                        let key = LoadKey::NativeMapIsEmpty {
+                            recv: recv_of(*map),
+                            ty: res_def.ty,
+                        };
+                        self.record_or_subst_load(func, bb, idx, key, res);
+                    }
+                    A::Has { map, key: mk } => {
+                        let key = LoadKey::NativeMapHas {
+                            recv: recv_of(*map),
+                            key_kind: mk.kind,
+                            primary: self.operand_key(func, mk.primary),
+                            secondary: mk.secondary.map(|s| self.operand_key(func, s)),
+                            ty: res_def.ty,
+                        };
+                        self.record_or_subst_load(func, bb, idx, key, res);
+                    }
+                    A::Probe { map, key: mk } => {
+                        let key = LoadKey::NativeMapProbe {
+                            recv: recv_of(*map),
+                            key_kind: mk.kind,
+                            primary: self.operand_key(func, mk.primary),
+                            secondary: mk.secondary.map(|s| self.operand_key(func, s)),
+                            ty: res_def.ty,
+                        };
+                        self.record_or_subst_load(func, bb, idx, key, res);
+                    }
+                    A::SlotIsHit { slot } => {
+                        let key = ExprKey::NativeMapSlotIsHit {
+                            slot: self.key_val(func, *slot),
+                            res_ty: res_def.ty,
+                        };
+                        self.record_or_subst_expr(key, res);
+                    }
+                    A::SlotReadVal { map, slot } => {
+                        let key = LoadKey::NativeMapSlotReadVal {
+                            recv: recv_of(*map),
+                            slot: self.key_val(func, *slot),
+                            ty: res_def.ty,
+                        };
+                        self.record_or_subst_load(func, bb, idx, key, res);
+                    }
+                    A::Tier1Field { map, field } => {
+                        let key = LoadKey::NativeMapTier1Field {
+                            recv: recv_of(*map),
+                            field: *field,
+                            ty: res_def.ty,
+                        };
+                        self.record_or_subst_load(func, bb, idx, key, res);
+                    }
+                    _ => {}
+                }
             }
             OpKind::Call {
                 semantic: CallSemantic::Standard(std_op),
@@ -2732,6 +2885,7 @@ pub(super) fn may_mutate_memory(
         | OpKind::StoreThrough { .. }
         | OpKind::Host { .. }
         | OpKind::SpillWrite { .. } => true,
+        OpKind::NativeMap(m) => m.action.is_mutating(),
 
         OpKind::Drop { glue, .. } => match glue {
             DropGlue::None => false,

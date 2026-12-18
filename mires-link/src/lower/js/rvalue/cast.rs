@@ -801,7 +801,11 @@ impl<'a> JsCx<'a> {
                         && (from_bits < bits || (from_bits == 32 && int32_only)))
                         || (from_signed && signed && from_bits <= bits)
                         || (!from_signed && signed && from_bits < bits)
-                        || (int32_only && from_signed && !signed && from_bits == 32 && bits == 32);
+                        || ((int32_only || smi_i31)
+                            && from_signed
+                            && !signed
+                            && from_bits <= 32
+                            && bits == 32);
                     if lossless {
                         return Ok(value);
                     }
@@ -834,7 +838,8 @@ impl<'a> JsCx<'a> {
                 jsast::bigint_mask(signed, bits, value)
             }
             (IntRepr::BigInt, IntRepr::Number) => {
-                jsast::to_number(jsast::bigint_mask(signed, bits, value))
+                let mask_signed = signed || ((int32_only || smi_i31) && bits == 32);
+                jsast::to_number(jsast::bigint_mask(mask_signed, bits, value))
             }
         })
     }
@@ -925,9 +930,17 @@ impl<'a> JsCx<'a> {
                     let src = super::super::i64_pair::materialize(self, stmts, src);
                     return Ok(super::super::i64_pair::unpack_bigint_exprs(src));
                 }
-                let src = self.expr_of(operand)?;
                 let is_bool = value::is_bool(table, from_ty);
                 let (from_signed, from_bits) = table.int_info(from_ty).unwrap_or((false, 32));
+                let src = if !is_bool
+                    && !from_signed
+                    && from_bits == 32
+                    && table.int_repr(from_ty) == IntRepr::Number
+                {
+                    self.bit32_of(operand)?
+                } else {
+                    self.expr_of(operand)?
+                };
                 Ok(super::super::i64_pair::cast_to_i64_pair(
                     self,
                     stmts,
@@ -988,6 +1001,7 @@ impl<'a> JsCx<'a> {
         from_ty: TypeId,
         to_ty: TypeId,
         operand: ValueId,
+        result: ValueId,
     ) -> Res<Expr> {
         let table = self.table;
         let from_signed = super::super::i64_pair::i64_signedness(table, from_ty).unwrap_or(false);
@@ -1001,7 +1015,11 @@ impl<'a> JsCx<'a> {
                     return Err(decline(OpClass::Cast, "IntToInt into a non-integer"));
                 };
                 if table.int_repr(to_ty) == IntRepr::Number {
-                    Ok(mask(IntRepr::Number, signed, bits, lo))
+                    if !signed && bits == 32 && self.uses_i32_wrap(result) {
+                        Ok(lo)
+                    } else {
+                        Ok(mask(IntRepr::Number, signed, bits, lo))
+                    }
                 } else if bits == 64 {
                     Ok(super::super::i64_pair::pack_bigint(signed, lo, hi))
                 } else if !from_signed || signed {

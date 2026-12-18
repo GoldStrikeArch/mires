@@ -154,8 +154,8 @@ pub(crate) use shapes::{niche_payload_needs_clone, sentinel_result_shape};
     reason = "re-exported flat-ABI shape types for callers and tests"
 )]
 pub use shapes::{
-    ByteStrParam, ClosureNode, FlatParam, FlatParamKind, FlatResult, FlatResultKind,
-    FlatReturnMode, FlatReturnModeRef, FlatSig, LaneComponent, NichePayloadShape,
+    ByValueOptRefResultShape, ByteStrParam, ClosureNode, FlatParam, FlatParamKind, FlatResult,
+    FlatResultKind, FlatReturnMode, FlatReturnModeRef, FlatSig, LaneComponent, NichePayloadShape,
     NicheProductResultShape, NonEmptyFields, ParamAccess, ProductNode, RecursiveShape,
     ScalarRefAccess, SentinelResultShape, TaggedLane, TaggedShape, TaggedSubLane,
 };

@@ -223,10 +223,7 @@ impl<'a> JsCx<'a> {
                                     stmts.push(Stmt::ExprStmt(e));
                                 }
                             }
-                            let keep_signed_i32 = to_signed
-                                || self.is_int32_only(result)
-                                || self.is_smi_i31_u32(result)
-                                || self.is_strict_i32_u32(result);
+                            let keep_signed_i32 = to_signed || self.uses_i32_wrap(result);
                             let expr = match (bits, keep_signed_i32) {
                                 (32, true) => l0.into_expr(),
                                 (32, false) => l0.into_u32_expr(),

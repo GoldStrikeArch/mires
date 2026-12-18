@@ -3533,3 +3533,92 @@ fn outline_recognizes_local_int32_array_loads_as_strict_i32() {
         );
     }
 }
+
+#[test]
+fn typed_array_store_strips_narrow_bitmasks_and_ushr_collapses_zero_wrap() {
+    let mut decl = Stmt::FunctionDecl {
+        name: "ta_masks".to_owned(),
+        params: vec!["x".to_owned(), "k".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("b8".to_owned(), None),
+                ("b16".to_owned(), None),
+                ("s8".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("b8"),
+                jsast::new(jsast::id("Uint8Array"), vec![Expr::Num(8.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("b16"),
+                jsast::new(jsast::id("Uint16Array"), vec![Expr::Num(8.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("s8"),
+                jsast::new(jsast::id("Int8Array"), vec![Expr::Num(8.0)]),
+            ),
+            // 8-bit store with `& 255`: redundant.
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("b8"), Expr::Num(0.0)),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
+            ),
+            // 16-bit store with `& 65535`: redundant.
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("b16"), Expr::Num(0.0)),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(65535.0)),
+            ),
+            // 16-bit store with `& 255`: NOT redundant (clears bits 8..15), must stay!
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("b16"), Expr::Num(1.0)),
+                jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
+            ),
+            // 8-bit sign-extend `(x << 24) >> 24`: redundant on Int8Array store.
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("s8"), Expr::Num(0.0)),
+                jsast::binary(
+                    BinOp::Shr,
+                    jsast::binary(BinOp::Shl, jsast::id("x"), Expr::Num(24.0)),
+                    Expr::Num(24.0),
+                ),
+            ),
+            // `(x >>> 0) >>> k` collapses to `x >>> k`.
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("b8"),
+                jsast::id("b16"),
+                jsast::id("s8"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::UShr, jsast::id("x"), Expr::Num(0.0)),
+                    jsast::id("k"),
+                ),
+            ]))),
+        ],
+    };
+    run_speed_post_opts(&mut decl);
+    let printed = jsast::stmt_to_string(&decl);
+    assert!(
+        printed.contains("b8[0] = x;"),
+        "expected `& 255` stripped on Uint8Array store:\n{printed}"
+    );
+    assert!(
+        printed.contains("b16[0] = x;"),
+        "expected `& 65535` stripped on Uint16Array store:\n{printed}"
+    );
+    assert!(
+        printed.contains("b16[1] = x & 255;"),
+        "narrower `& 255` on Uint16Array store must be preserved:\n{printed}"
+    );
+    assert!(
+        printed.contains("s8[0] = x;"),
+        "expected `(x << 24) >> 24` stripped on Int8Array store:\n{printed}"
+    );
+    assert!(
+        printed.contains("x >>> k") && !printed.contains("x >>> 0 >>> k"),
+        "expected `(x >>> 0) >>> k` folded to `x >>> k`:\n{printed}"
+    );
+    crate::lower::js::verify_ast::verify_decl(
+        &decl,
+        &crate::lower::js::verify_ast::VerifyConfig::default(),
+    )
+    .expect("folded function must pass verify_ast");
+}

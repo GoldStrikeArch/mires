@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{
-    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use mires_jsast::jsast;
 use mires_object::item::AllocatorProvider;
@@ -72,6 +72,10 @@ pub(crate) struct ReprOutcome {
     pub touched: BTreeSet<JsName>,
     /// The standard-operation / drop-glue items phase C prints instead of their `Func`.
     pub bodies: BTreeMap<JsName, NativeBody>,
+    /// Verified typed SSA `Func` bodies for committed native collection ops (`OpKind::NativeMap`),
+    /// installed into Phase O / Phase C so `inline`, `partial_escape`, `gvn`, `licm`, and `dce`
+    /// optimize directly across collection boundaries.
+    pub ssa_bodies: BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     /// Committed collection `TypeId`s paired with their [`NativeCollectionKind`] (single source
     /// of truth for [`Self::has_native_map`]).
     committed_collections: BTreeMap<TypeId, NativeCollectionKind>,
@@ -127,6 +131,7 @@ impl ReprOutcome {
             block,
             touched: BTreeSet::new(),
             bodies: BTreeMap::new(),
+            ssa_bodies: BTreeMap::new(),
             committed_collections: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
             committed_rc_cell_types: BTreeSet::new(),
@@ -2960,8 +2965,9 @@ fn audit_func(
                 OpKind::Field { base, .. } => {
                     if let Some(ty) = val_ty(*base) {
                         let unpeeled_base = unpeeled_pointee_or_self(types, ty);
-                        let is_transparent_unwrap = res_ty
-                            .is_some_and(|r| is_transparent_unwrap_step(types, unpeeled_base, r));
+                        let is_transparent_unwrap = res_ty.is_some_and(|r| {
+                            types.is_zst(r) || is_transparent_unwrap_step(types, unpeeled_base, r)
+                        });
                         if !is_transparent_unwrap {
                             if let Some((kind, map_ty)) = map::deref_collection_kind(types, ty) {
                                 let safe_host_raw_read = kind == NativeCollectionKind::HostHashMap
@@ -3230,25 +3236,8 @@ fn audit_func(
                         }
                     }
                 }
-                OpKind::Host { args, .. } => {
-                    for &arg in args {
-                        if let Some(ty) = val_ty(arg) {
-                            disqualify_all_maps(ty, memo, audit);
-                            disqualify_all_boxes(ty, memo, audit);
-                        }
-                    }
-                    if let Some(ty) = res_ty {
-                        disqualify_all_maps(ty, memo, audit);
-                        disqualify_all_boxes(ty, memo, audit);
-                    }
-                }
-                OpKind::Call {
-                    callee,
-                    args,
-                    semantic,
-                    ..
-                } => {
-                    if semantic.is_host() {
+                OpKind::Host { payload, args, .. } => {
+                    if !is_opaque_closure_host_payload(interns, payload) {
                         for &arg in args {
                             if let Some(ty) = val_ty(arg) {
                                 disqualify_all_maps(ty, memo, audit);
@@ -3258,6 +3247,39 @@ fn audit_func(
                         if let Some(ty) = res_ty {
                             disqualify_all_maps(ty, memo, audit);
                             disqualify_all_boxes(ty, memo, audit);
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if semantic.is_host() {
+                        let is_opaque_closure_host = semantic
+                            .host_payload()
+                            .is_some_and(|p| is_opaque_closure_host_payload(interns, p));
+                        if !is_opaque_closure_host {
+                            for &arg in args {
+                                if let Some(ty) = val_ty(arg) {
+                                    disqualify_all_maps(ty, memo, audit);
+                                    disqualify_all_boxes(ty, memo, audit);
+                                }
+                            }
+                            if let Some(ty) = res_ty {
+                                disqualify_all_maps(ty, memo, audit);
+                                disqualify_all_boxes(ty, memo, audit);
+                            }
+                            if repr_debug() && audit.disqualified_maps.len() > before_op.len() {
+                                log_disqualify(
+                                    "HostCall",
+                                    item_name,
+                                    &before_op,
+                                    audit,
+                                    active_maps,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -3529,6 +3551,34 @@ fn is_alloc_u8_container_ptr_cast(
         || (is_u8(eb) && !is_direct_map_or_iter(types, ea, active_iter_types))
 }
 
+/// Host callback / task / try markers only capture a Rust closure environment behind an opaque JS
+/// arrow invoking the audited Rust body and drop glue; JS never inspects or marshals captured
+/// fields.
+fn is_opaque_closure_host_payload(interns: &Interns, payload: &HostPayload) -> bool {
+    matches!(
+        payload,
+        HostPayload::Marker { section, .. }
+            if matches!(
+                interns.str(*section),
+                Some(
+                    "mires.host.callback0"
+                        | "mires.host.callback1"
+                        | "mires.host.callback2"
+                        | "mires.host.callback3"
+                        | "mires.host.callback4"
+                        | "mires.host.callbackmut"
+                        | "mires.host.callbackonce"
+                        | "mires.host.callbackdisposable"
+                        | "mires.host.callbackscoped"
+                        | "mires.host.callbackscopedmut"
+                        | "mires.host.callbackscopedonce"
+                        | "mires.host.task"
+                        | "mires.host.try"
+                )
+            )
+    )
+}
+
 fn is_transparent_unwrap_step(types: &TypeTable, unpeeled_ty: TypeId, field_ty: TypeId) -> bool {
     let peeled = types.peeled(unpeeled_ty);
     unpeeled_ty != peeled && types.peeled(field_ty) == peeled
@@ -3670,7 +3720,7 @@ fn check_path_field_into_map(
 ) {
     for step in path {
         if let Proj::Field { ty: field_ty, .. } = step {
-            if is_transparent_unwrap_step(types, ty, *field_ty) {
+            if types.is_zst(*field_ty) || is_transparent_unwrap_step(types, ty, *field_ty) {
                 ty = *field_ty;
                 continue;
             }
@@ -3984,13 +4034,16 @@ fn hash_op_needs_preserved_key(op: CollectionItemOp) -> bool {
 
 struct ValidatedMapRewrites {
     bodies: Vec<(JsName, NativeBody)>,
+    ssa_bodies: Vec<(JsName, VerifiedFunc<PreAbi>)>,
+    noop_drops: Vec<JsName>,
     tier1: Option<Tier1Layout>,
     inline_ops: Vec<(JsName, MapInlineOp)>,
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "collection validation reads linker tables, iterator drop glues, audit flags, and repr context"
+    clippy::too_many_lines,
+    reason = "collection validation reads linker tables, iterator drop glues, audit flags, and repr context across all MapOp variants"
 )]
 fn validate_collection_items(
     table: &BTreeMap<JsName, LinkItem>,
@@ -4126,6 +4179,8 @@ fn validate_collection_items(
     };
 
     let mut rewrites: Vec<(JsName, NativeBody)> = Vec::with_capacity(items_for_map.len());
+    let mut ssa_bodies: Vec<(JsName, VerifiedFunc<PreAbi>)> = Vec::new();
+    let mut noop_drops: Vec<JsName> = Vec::new();
     let mut inline_ops: Vec<(JsName, MapInlineOp)> = Vec::new();
     for name in items_for_map {
         let Some(item) = table.get(name) else {
@@ -4173,9 +4228,27 @@ fn validate_collection_items(
             fat_str: cx.heap.fat_str,
         };
         let native_body = match info.op {
-            CollectionItemOp::Basic(_) | CollectionItemOp::BTreeOrdered(_)
-                if kind == NativeCollectionKind::BTreeMap =>
-            {
+            CollectionItemOp::Basic(map_op) if kind == NativeCollectionKind::BTreeMap => {
+                match semantic_ops::rewrite_map_with_opts(&lcx, map_cfg, opts.unboxed_values) {
+                    Ok(rewrite) => {
+                        if map_op == MapOp::Drop && element_glue.is_none() {
+                            noop_drops.push(name.clone());
+                        }
+                        if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
+                            map::try_build_ssa_op(item_id, &lcx, kind, map_op, opts, map_cfg)
+                        }) {
+                            ssa_bodies.push((name.clone(), ssa_func));
+                            continue;
+                        }
+                        NativeBody {
+                            parameters: rewrite.parameters,
+                            statements: rewrite.statements,
+                        }
+                    }
+                    Err(decline) => return Err(decline_label(decline)),
+                }
+            }
+            CollectionItemOp::BTreeOrdered(_) if kind == NativeCollectionKind::BTreeMap => {
                 match semantic_ops::rewrite_map_with_opts(&lcx, map_cfg, opts.unboxed_values) {
                     Ok(rewrite) => NativeBody {
                         parameters: rewrite.parameters,
@@ -4187,12 +4260,20 @@ fn validate_collection_items(
             CollectionItemOp::Basic(map_op) => {
                 match map::rewrite_collection_with_config(&lcx, kind, map_op, opts, map_cfg) {
                     Ok(rewrite) => {
+                        if map_op == MapOp::Drop && element_glue.is_none() {
+                            noop_drops.push(name.clone());
+                        }
                         if map_op == MapOp::Entry {
                             if let Some(meta) =
                                 map::classify_entry_meta(&lcx, kind, map_ty, opts, map_cfg)
                             {
                                 inline_ops.push((name.clone(), MapInlineOp::Entry(meta)));
                             }
+                        } else if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
+                            map::try_build_ssa_op(item_id, &lcx, kind, map_op, opts, map_cfg)
+                        }) {
+                            ssa_bodies.push((name.clone(), ssa_func));
+                            continue;
                         }
                         NativeBody {
                             parameters: rewrite.parameters,
@@ -4241,6 +4322,8 @@ fn validate_collection_items(
     }
     Ok(ValidatedMapRewrites {
         bodies: rewrites,
+        ssa_bodies,
+        noop_drops,
         tier1,
         inline_ops,
     })
@@ -4294,6 +4377,13 @@ fn commit_collections(
                         outcome.committed_native_types.insert(iter_ty);
                     }
                 }
+                if repr_debug() {
+                    eprintln!(
+                        "[repr-debug] commit {subject} as {native_label} ({} bodies, {} ssa)",
+                        validated.bodies.len(),
+                        validated.ssa_bodies.len()
+                    );
+                }
                 outcome
                     .block
                     .decisions
@@ -4306,6 +4396,13 @@ fn commit_collections(
                 for (name, body) in validated.bodies {
                     outcome.touched.insert(name.clone());
                     outcome.bodies.insert(name, body);
+                }
+                for (name, ssa_func) in validated.ssa_bodies {
+                    outcome.touched.insert(name.clone());
+                    outcome.ssa_bodies.insert(name, ssa_func);
+                }
+                for name in validated.noop_drops {
+                    outcome.noop_drop_glues.insert(name);
                 }
                 for (name, inline_op) in validated.inline_ops {
                     outcome.map_inline_ops.insert(name, inline_op);
@@ -4321,6 +4418,9 @@ fn commit_collections(
                 "legality.unreachable-map no reachable collection ops".to_owned()
             }
         };
+        if repr_debug() {
+            eprintln!("[repr-debug] decline {subject}: {reason}");
+        }
         outcome
             .block
             .decisions
@@ -4815,30 +4915,38 @@ mod tests {
             out_ok.has_native_map(),
             "ordered BTreeMap<String, u64> must commit under bstr"
         );
-        for name in [
-            "m_new",
-            "m_insert",
-            "m_iter",
-            "it_next",
-            "it_size_hint",
-            "it_len",
-            "m_clone",
-            "m_drop",
-        ] {
+        for name in ["m_new", "m_insert", "m_drop"] {
+            assert!(
+                out_ok
+                    .ssa_bodies
+                    .contains_key(&JsName::new(name.to_owned())),
+                "expected SSA native map body for {name}"
+            );
+        }
+        for name in ["m_iter", "it_next", "it_size_hint", "it_len", "m_clone"] {
             assert!(
                 out_ok.bodies.contains_key(&JsName::new(name.to_owned())),
                 "expected native body for {name}"
             );
         }
-        let insert_body = &out_ok.bodies[&JsName::new("m_insert".to_owned())];
-        let insert_js = jsast::stmt_to_string(&jsast::function(
-            "m_insert",
-            insert_body.parameters.clone(),
-            insert_body.statements.clone(),
-        ));
+        let insert_func = &out_ok.ssa_bodies[&JsName::new("m_insert".to_owned())];
+        let has_preserve_insert = insert_func.blocks.iter().any(|b| {
+            b.plain_ops.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::NativeMap(m)
+                        if m.meta.preserve_key
+                            && matches!(
+                                &m.action,
+                                mires_jir_ssa::repr::NativeMapAction::Insert { key, .. }
+                                    if key.preserve_orig.is_some()
+                            )
+                )
+            })
+        });
         assert!(
-            insert_js.contains("[$native2, $native1]"),
-            "ordered OwnedString map must preserve original key in [v, k]:\n{insert_js}"
+            has_preserve_insert,
+            "ordered OwnedString map SSA insert must set preserve_key and preserve_orig"
         );
 
         // 2. Under fat_str = true: declines cleanly!

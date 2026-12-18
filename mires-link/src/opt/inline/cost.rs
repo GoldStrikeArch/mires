@@ -3,13 +3,29 @@
 use crate::item::JsName;
 use crate::jir::repr::Func;
 
-use super::eligibility::{callee_is_inline_leaf, Criterion};
+use super::eligibility::{callee_is_inline_leaf, callee_is_single_call_wrapper, Criterion};
 use super::{
     debug_func_filter, is_speed_tiny_exempt, InlineDecline, Site, BUDGET_FLOOR, MIN_SITE_CHARGE,
     PROGRAM_BUDGET_DENOMINATOR, SIZE_CALLER_CAP, SPEED_BUDGET_FLOOR, SPEED_CALLER_CAP,
     SPEED_COLD_DIVERGING_CALLER_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_CALLEE_FOOTPRINT,
+    SPEED_MULTI_RET_LOOP_FOOTPRINT, SPEED_MULTI_RET_WRAPPER_FOOTPRINT,
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SMALL_SOLE_CALLER_CAP,
 };
+
+/// Whether a callee qualifies for the speed-first hot-loop exemption (standard leaf up to
+/// `SPEED_LOOP_CALLEE_FOOTPRINT`, or a multi-return spill-avoiding leaf/wrapper).
+pub(super) fn is_speed_hot_loop_callee(
+    callee_func: &Func,
+    callee_bytes: u64,
+    callee_has_multi_ret: bool,
+) -> bool {
+    let callee_is_leaf = callee_is_inline_leaf(callee_func);
+    (callee_is_leaf && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
+        || (callee_has_multi_ret
+            && ((callee_is_leaf && callee_bytes <= SPEED_MULTI_RET_LOOP_FOOTPRINT)
+                || (callee_is_single_call_wrapper(callee_func)
+                    && callee_bytes <= SPEED_MULTI_RET_WRAPPER_FOOTPRINT)))
+}
 
 /// Non-looping, non-recursive caller growth cap under `ReleaseSpeed`, keeping straight-line cold
 /// functions within V8 TurboFan's fast tier-up size range (~4.5 KiB) while preserving loop-nested,
@@ -56,6 +72,7 @@ pub(super) struct SiteCostInput<'a> {
     pub(super) iterator_step: bool,
     pub(super) repr_sole_exempt: bool,
     pub(super) cold_diverging: bool,
+    pub(super) callee_has_multi_ret: bool,
     pub(super) callee_func: &'a Func,
 }
 
@@ -68,6 +85,7 @@ pub(super) struct SpeedExemptQuery<'a> {
     pub(super) has_track_caller: bool,
     pub(super) trivial_leaf: bool,
     pub(super) repr_sole_exempt: bool,
+    pub(super) callee_has_multi_ret: bool,
     pub(super) caller_bytes: u64,
 }
 
@@ -131,8 +149,8 @@ impl CostModel {
         }
         let callee_is_leaf = callee_is_inline_leaf(q.callee_func);
         let speed_tiny_exempt = is_speed_tiny_exempt(q.callee_func, q.callee_bytes, q.trivial_leaf);
-        let speed_hot_loop =
-            q.in_loop && callee_is_leaf && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+        let speed_hot_loop = q.in_loop
+            && is_speed_hot_loop_callee(q.callee_func, q.callee_bytes, q.callee_has_multi_ret);
         let speed_tiny_leaf = speed_tiny_exempt
             || (callee_is_leaf
                 && (q.callee_bytes <= 180
@@ -266,6 +284,7 @@ impl CostModel {
             has_track_caller: input.site.has_track_caller,
             trivial_leaf: input.trivial_leaf,
             repr_sole_exempt: input.repr_sole_exempt,
+            callee_has_multi_ret: input.callee_has_multi_ret,
             caller_bytes: input.bytes,
         });
         // Inlining a `#[track_caller]` callee substitutes a `{filename,line,col}` literal
@@ -469,6 +488,7 @@ mod tests {
             iterator_step: false,
             repr_sole_exempt,
             cold_diverging: false,
+            callee_has_multi_ret: false,
             callee_func: &callee_func,
         };
 

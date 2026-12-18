@@ -791,6 +791,9 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                             self.ctx.global_types,
                             &mut sink,
                         );
+                        let may_bit31 =
+                            smi.cast_may_set_bit31(*kind, op.ty, *result, self.ctx.global_types);
+                        smi.record_bit31_assign(place, may_bit31, self.ctx.global_types);
                         if matches!(
                             kind,
                             CastKind::PointerCoercion
@@ -816,12 +819,35 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                         self.scan_operand_consts(op, local, interns);
                         smi.record_use_assign(place, op, self.ctx.global_types);
                     }
-                    Rvalue::Repeat { value: op, .. }
-                    | Rvalue::Unary { value: op, .. }
-                    | Rvalue::WrapUnsafeBinder(op) => self.scan_operand_consts(op, local, interns),
-                    Rvalue::Binary { left, right, .. } => {
+                    Rvalue::Repeat { value: op, .. } | Rvalue::WrapUnsafeBinder(op) => {
+                        self.scan_operand_consts(op, local, interns);
+                        smi.record_bit31_assign(place, false, self.ctx.global_types);
+                    }
+                    Rvalue::Unary { op: un, value: op } => {
+                        self.scan_operand_consts(op, local, interns);
+                        let may_bit31 = matches!(
+                            un,
+                            crate::jir::semantic::UnaryOp::Not | crate::jir::semantic::UnaryOp::Neg
+                        );
+                        smi.record_bit31_assign(place, may_bit31, self.ctx.global_types);
+                    }
+                    Rvalue::Binary {
+                        op: bin,
+                        left,
+                        right,
+                    } => {
                         self.scan_operand_consts(left, local, interns);
                         self.scan_operand_consts(right, local, interns);
+                        let may_bit31 = matches!(
+                            bin,
+                            crate::jir::semantic::BinaryOp::Shl
+                                | crate::jir::semantic::BinaryOp::ShlUnchecked
+                                | crate::jir::semantic::BinaryOp::BitXor
+                                | crate::jir::semantic::BinaryOp::BitOr
+                                | crate::jir::semantic::BinaryOp::Mul
+                                | crate::jir::semantic::BinaryOp::MulUnchecked
+                        );
+                        smi.record_bit31_assign(place, may_bit31, self.ctx.global_types);
                     }
                     Rvalue::Aggregate {
                         result, operands, ..

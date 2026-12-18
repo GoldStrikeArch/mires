@@ -111,6 +111,7 @@ impl JsCx<'_> {
             }
             OpKind::Host { .. } => host::lower_host(self, op).map(Lowered::value),
             OpKind::Drop { root, path, glue } => self.lower_drop(root, path, *glue),
+            OpKind::NativeMap(_) => self.lower_native_map_op(op),
             _ => Err(decline(OpClass::Call, "not a call")),
         }
     }
@@ -637,7 +638,10 @@ impl JsCx<'_> {
                 .and_then(|abi| abi.call_signature(*item))
                 .and_then(|sig| sig.result.as_ref())
                 .is_some_and(|result| {
-                    result.sentinel().is_some() || result.niche_product().is_some()
+                    result.sentinel().is_some()
+                        || result.niche_product().is_some()
+                        || result.is_by_value_ref()
+                        || result.is_by_value_opt_ref()
                 })
             {
                 return Ok(None);
@@ -721,16 +725,26 @@ impl JsCx<'_> {
             }
         }
 
-        // UTF-16 `String::from_utf16` and `str::encode_utf16` fast hooks.
+        // UTF-16 `String::from_utf16*`, `str::encode_utf16`, `str::replace*`, and `str::chars`
+        // fast hooks.
         if matches!(
             operation,
             StandardOperation::StrFromUtf16
+                | StandardOperation::StrFromUtf16Lossy
                 | StandardOperation::StrEncodeUtf16
                 | StandardOperation::EncodeUtf16Next
                 | StandardOperation::EncodeUtf16SizeHint
                 | StandardOperation::EncodeUtf16Count
                 | StandardOperation::VecFromEncodeUtf16
                 | StandardOperation::VecExtendEncodeUtf16
+                | StandardOperation::StrReplace
+                | StandardOperation::StrReplacen
+                | StandardOperation::StrChars
+                | StandardOperation::CharsNext
+                | StandardOperation::CharsNextBack
+                | StandardOperation::CharsCount
+                | StandardOperation::CharsAsStr
+                | StandardOperation::CharsSizeHint
         ) {
             if let Some(lowered) = self.lower_utf16_str_call(op, *operation, callee, args)? {
                 return Ok(Some(lowered));

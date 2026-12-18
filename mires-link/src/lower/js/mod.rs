@@ -41,6 +41,7 @@ pub mod soa;
 pub mod unsize;
 pub mod value;
 pub mod verify_ast;
+pub mod word32;
 
 pub(crate) use byte_view as byte_view_analysis;
 pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
@@ -138,6 +139,37 @@ pub(super) enum PendingReturn {
     Sentinel(PendingSentinelReturn),
     /// Payload for a `flat_abi` `NicheProduct` return.
     NicheProduct(PendingNicheProductReturn),
+    /// Payload for a `flat_abi` `ByValueOptRef` return (`null` or dereferenced `*p`).
+    ByValueOptRef(PendingByValueOptRefReturn),
+}
+
+/// Parked return payload for a callee returning [`crate::plan::abi_flat::ByValueOptRefResultShape`].
+pub(super) enum PendingByValueOptRefReturn {
+    None,
+    Some(Expr),
+    Virtual(Expr),
+    Canonical {
+        value: Expr,
+        shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+    },
+}
+
+/// How a virtual [`crate::plan::abi_flat::ByValueOptRefResultShape`] value is represented in [`JsCx`].
+#[derive(Clone, Debug)]
+pub(super) enum VirtualByValueOptRefRep {
+    /// Materialized in 1 scalar local variable (`null` signals `none_variant`, non-null holds `*p`).
+    Slot { val_var: String },
+    /// Inline `Move`/`Copy` alias forwarding lazily to `source`.
+    InlineAlias(ValueId),
+    /// Inline `Aggregate` or `Const(ConstTree::Variant)` emitted directly at `Return` or a
+    /// virtual `Phi` edge copy.
+    InlineConstruct,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VirtualByValueOptRef {
+    pub shape: crate::plan::abi_flat::ByValueOptRefResultShape,
+    pub rep: VirtualByValueOptRefRep,
 }
 
 /// How a virtual [`crate::plan::abi_flat::NicheProductResultShape`] value is represented in [`JsCx`].
@@ -229,6 +261,12 @@ pub(super) enum SpecialValueRepr {
     /// Non-inline `Field(v, some_variant, some_field)` unwrap of a `VirtualNicheProduct` whose
     /// uses are all unboxed and which transitions to [`Self::TaggedExpr`] when lowered.
     VirtualNichePayload,
+    /// Virtual `ByValueOptRef` (`Option<&T>` returning `null | *p`) kept unboxed across calls,
+    /// phis, and returns.
+    VirtualByValueOptRef(VirtualByValueOptRef),
+    /// Unwrapped `&T` (or `Copy`/`Move`/`&*r` alias) extracted from a `VirtualByValueOptRef`:
+    /// holds the already-dereferenced `pointee` value directly so `Deref` is an identity read.
+    VirtualByValueOptRefUnwrap,
     /// Tagged direct-call result or unwrapped niche payload kept as a virtual canonical object
     /// description backed by captured scalar locals.
     TaggedExpr(Expr),
@@ -404,6 +442,60 @@ impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
     }
 }
 
+impl VirtualCarrierShape for crate::plan::abi_flat::ByValueOptRefResultShape {
+    type Virtual = VirtualByValueOptRef;
+
+    fn ty(&self) -> TypeId {
+        self.ty
+    }
+
+    fn target_shape(env: &LowerEnv<'_>) -> Option<Self> {
+        env.target_abi()
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|result| result.by_value_opt_ref_shape())
+    }
+
+    fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
+        variant == self.none_variant
+            || (variant == self.some_variant && (self.some_field as usize) < field_count)
+    }
+
+    fn payload_needs_clone(&self, _table: &TypeTable) -> bool {
+        false
+    }
+
+    fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool {
+        (variant == self.some_variant && (field == self.some_field || res_zst))
+            || (variant == self.none_variant && res_zst)
+    }
+
+    fn build_slot(
+        self,
+        primary: String,
+        _env: &LowerEnv<'_>,
+        _state: &mut EmitState,
+    ) -> Self::Virtual {
+        VirtualByValueOptRef {
+            shape: self,
+            rep: VirtualByValueOptRefRep::Slot { val_var: primary },
+        }
+    }
+
+    fn build_inline_construct(self) -> Self::Virtual {
+        VirtualByValueOptRef {
+            shape: self,
+            rep: VirtualByValueOptRefRep::InlineConstruct,
+        }
+    }
+
+    fn build_inline_alias(self, src: ValueId) -> Self::Virtual {
+        VirtualByValueOptRef {
+            shape: self,
+            rep: VirtualByValueOptRefRep::InlineAlias(src),
+        }
+    }
+}
+
 /// Whole-program ZST-erasure facts attached to [`LowerEnv`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum ErasedCastInfo<'a> {
@@ -442,6 +534,7 @@ impl<'a> ErasedCastInfo<'a> {
 pub(super) enum FlatVirtualCallShape<'a> {
     Sentinel(crate::plan::abi_flat::SentinelResultShape),
     NicheProduct(&'a crate::plan::abi_flat::NicheProductResultShape),
+    ByValueOptRef(crate::plan::abi_flat::ByValueOptRefResultShape),
 }
 
 /// Optional whole-program driver and analysis plans passed into [`JsCx::with_plans`].
@@ -598,8 +691,10 @@ pub struct LowerEnv<'a> {
     /// (`rvalue::carried_overflow_pairs`).
     carried_pairs: BTreeMap<ValueId, rvalue::CarriedPair>,
     /// Packed per-value boolean flags (`VF_*`) unifying ZST, 64/128-bit integer, inline,
-    /// int32-only, non-negative i31, strict-i32, BigInt-native, and 128-bit limb facts.
+    /// `U32Repr` (`Uint32` / `SmiI31` / `Word32`), BigInt-native, and 128-bit limb facts.
     value_flags: IndexVec<ValueId, u16>,
+    /// Function-local `[u32; N]` TypedArray write pointers and non-escaping `Int32Array` promotions.
+    local_u32_ta: rvalue::LocalU32TypedArrays,
     /// Dense O(1) mirror of `plan.names` (empty when `plan.names` is empty).
     value_names: IndexVec<ValueId, Option<&'a str>>,
     /// Dense O(1) mirror of `plan.cell_names` (empty when `plan.cell_names` is empty).
@@ -656,9 +751,7 @@ const VF_ZST: u16 = 1 << 0;
 const VF_I64: u16 = 1 << 1;
 const VF_I64_SIGNED: u16 = 1 << 2;
 const VF_INLINE: u16 = 1 << 3;
-const VF_INT32_ONLY: u16 = 1 << 4;
-const VF_SMI_I31_U32: u16 = 1 << 5;
-const VF_STRICT_I32_U32: u16 = 1 << 6;
+// Bits 4..=5 store the 2-bit `word32::U32Repr` tag (`U32Repr::FLAG_MASK`).
 const VF_BIGINT_NATIVE: u16 = 1 << 7;
 const VF_I128: u16 = 1 << 8;
 const VF_I128_SIGNED: u16 = 1 << 9;
@@ -1392,11 +1485,18 @@ impl<'a> LowerEnv<'a> {
             .is_some_and(|pair| fields.contains(&pair))
     }
 
+    /// Algebraic JS representation of an unsigned 32-bit (`u32`/`usize`) SSA value.
     #[inline]
-    pub fn is_strict_i32_u32(&self, v: ValueId) -> bool {
+    pub fn u32_repr(&self, v: ValueId) -> word32::U32Repr {
         self.value_flags
             .get(v)
-            .is_some_and(|&f| (f & VF_STRICT_I32_U32) != 0)
+            .copied()
+            .map_or(word32::U32Repr::Uint32, word32::U32Repr::from_flag_bits)
+    }
+
+    #[inline]
+    pub fn is_word32_u32(&self, v: ValueId) -> bool {
+        self.u32_repr(v).is_word32()
     }
 
     pub fn const_u32_bits(&self, v: ValueId) -> Option<u128> {
@@ -1430,25 +1530,51 @@ impl<'a> LowerEnv<'a> {
             .unwrap_or(false)
     }
 
-    /// Whether `value` is a 32-bit unsigned SSA value whose consumers all accept signed `Int32`.
+    /// Whether producing `value` (`u32`/`usize`) may emit signed `| 0` instead of `>>> 0`.
     #[inline]
-    pub(super) fn is_int32_only(&self, value: ValueId) -> bool {
-        self.value_flags
-            .get(value)
-            .is_some_and(|&f| (f & VF_INT32_ONLY) != 0)
+    pub(super) fn uses_i32_wrap(&self, value: ValueId) -> bool {
+        self.u32_repr(value).uses_i32_wrap()
     }
 
-    /// Whether `value` is a 32-bit unsigned SSA value proven in `[0, i32::MAX]` under optimization.
+    /// Whether `value` is a 32-bit unsigned SSA value proven in `[0, i32::MAX]`.
     #[inline]
     pub(super) fn is_smi_i31_u32(&self, value: ValueId) -> bool {
-        self.value_flags
-            .get(value)
-            .is_some_and(|&f| (f & VF_SMI_I31_U32) != 0)
+        self.u32_repr(value).is_smi_i31()
     }
 
     /// Algebraic 32-bit unsigned normalization mode for `value` in binary operations.
     pub(super) fn u32_norm(&self, value: ValueId) -> rvalue::U32Norm {
-        rvalue::U32Norm::from_flags(self.is_int32_only(value), self.is_smi_i31_u32(value))
+        rvalue::U32Norm::from_repr(self.u32_repr(value))
+    }
+
+    /// Whether `ptr` targets a proven local `[u32; N]` TypedArray (`Uint32Array` or `Int32Array`).
+    #[inline]
+    pub(super) fn is_u32_ta_write_ptr(&self, ptr: ValueId) -> bool {
+        self.local_u32_ta
+            .ta_write_ptrs
+            .get(ptr)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether `value` is a strictly function-local non-escaping `[u32; N]` promoted to `Int32Array`.
+    #[inline]
+    pub(super) fn is_local_i32_u32_array(&self, value: ValueId) -> bool {
+        self.local_u32_ta
+            .i32_array_vals
+            .get(value)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether `ptr` is an element pointer into a promoted local `Int32Array` `[u32; N]`.
+    #[inline]
+    pub(super) fn is_local_i32_u32_elem_ptr(&self, ptr: ValueId) -> bool {
+        self.local_u32_ta
+            .i32_elem_ptrs
+            .get(ptr)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
@@ -1916,10 +2042,12 @@ impl<'a> LowerEnv<'a> {
         let result = self.abi_plan()?.call_signature(*item)?.result.as_ref()?;
         if let Some(shape) = result.sentinel() {
             Some(FlatVirtualCallShape::Sentinel(shape))
+        } else if let Some(shape) = result.niche_product() {
+            Some(FlatVirtualCallShape::NicheProduct(shape))
         } else {
             result
-                .niche_product()
-                .map(FlatVirtualCallShape::NicheProduct)
+                .by_value_opt_ref_shape()
+                .map(FlatVirtualCallShape::ByValueOptRef)
         }
     }
 
@@ -2467,6 +2595,69 @@ impl<'a> LowerEnv<'a> {
                 }
             };
             out.insert(v, virt);
+        }
+        out
+    }
+
+    fn compute_virtual_by_value_opt_ref_unwraps(
+        &self,
+        virtuals: &BTreeMap<ValueId, VirtualByValueOptRef>,
+    ) -> BTreeSet<ValueId> {
+        use mires_jir_ssa::repr::{Proj, Root};
+
+        let mut out = BTreeSet::new();
+        if virtuals.is_empty() {
+            return out;
+        }
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if let OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } = &op.kind
+                {
+                    if let Some(vb) = virtuals.get(base) {
+                        let vi = variant.unwrap_or(0);
+                        if vi == vb.shape.some_variant
+                            && *field == vb.shape.some_field
+                            && !self.func.ty(res).is_some_and(|t| self.table.is_zst(t))
+                        {
+                            out.insert(res);
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return out;
+        }
+        loop {
+            let before = out.len();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if out.contains(&res) {
+                        continue;
+                    }
+                    let propagates = match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) => out.contains(s),
+                        OpKind::BorrowView {
+                            root: Root::Value(s),
+                            path,
+                            mutable: false,
+                        } => out.contains(s) && path.as_slice() == [Proj::Deref],
+                        _ => false,
+                    };
+                    if propagates {
+                        out.insert(res);
+                    }
+                }
+            }
+            if out.len() == before {
+                break;
+            }
         }
         out
     }
@@ -3066,27 +3257,6 @@ impl<'a> JsCx<'a> {
         } else {
             BTreeMap::new()
         };
-        if has_u32_value {
-            let int32_only = rvalue::int32_only_values(
-                func,
-                table,
-                interns,
-                &carried_pairs,
-                opts.is_optimized(),
-            );
-            for (v, &bit) in int32_only.iter_enumerated() {
-                if bit {
-                    set_value_flag(&mut value_flags, v, VF_INT32_ONLY);
-                }
-            }
-        }
-        if opts.is_optimized() && has_u32_value {
-            let set =
-                crate::opt::range::nonneg_i31_u32_values(func, table, interns, plans.bounds_facts);
-            for v in set {
-                set_value_flag(&mut value_flags, v, VF_SMI_I31_U32);
-            }
-        }
         let effective_heap = plans
             .heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN);
@@ -3096,21 +3266,6 @@ impl<'a> JsCx<'a> {
         }
         if effective_heap.native_vec_enabled {
             nested_clone.native_vec = true;
-        }
-        if has_u32_value && !effective_heap.smi_u32_fields.is_empty() {
-            let strict_i32_u32 = rvalue::strict_i32_u32_values(
-                func,
-                table,
-                interns,
-                &defs,
-                &carried_pairs,
-                &effective_heap.smi_u32_fields,
-            );
-            for (v, &bit) in strict_i32_u32.iter_enumerated() {
-                if bit {
-                    set_value_flag(&mut value_flags, v, VF_STRICT_I32_U32);
-                }
-            }
         }
         let byte_string_views_map = if has_byte_view_seed {
             compute_byte_string_views(func, plan, table, interns, target_abi, abi_plan)
@@ -3195,6 +3350,39 @@ impl<'a> JsCx<'a> {
                 set_value_flag(&mut value_flags, v, VF_BIGINT_NATIVE);
             }
         }
+        let local_u32_ta = if has_u32_value {
+            let range_smi_i31 = if opts.is_optimized() {
+                crate::opt::range::nonneg_i31_u32_values(func, table, interns, plans.bounds_facts)
+            } else {
+                BTreeSet::new()
+            };
+            let i64_pair_values: IndexVec<ValueId, bool> = value_flags
+                .iter()
+                .map(|&f| (f & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64)
+                .collect();
+            let u32_analysis = rvalue::compute_u32_reprs(&rvalue::U32ReprInputs {
+                func,
+                table,
+                interns,
+                defs: &defs,
+                carried_pairs: &carried_pairs,
+                smi_u32_fields: &effective_heap.smi_u32_fields,
+                range_smi_i31: &range_smi_i31,
+                i64_pair_values: &i64_pair_values,
+                i128_limb_values: &i128_analysis.limb_values,
+                fused_be_bytes: &i64_analysis.fused_be_bytes,
+                native_vec_enabled: effective_heap.native_vec_enabled,
+                optimized: opts.is_optimized(),
+            });
+            for (v, &repr) in u32_analysis.reprs.iter_enumerated() {
+                if repr != word32::U32Repr::Uint32 {
+                    set_value_flag(&mut value_flags, v, repr.to_flag_bits());
+                }
+            }
+            u32_analysis.local_ta
+        } else {
+            rvalue::LocalU32TypedArrays::default()
+        };
         for &v in &plan.inline {
             set_value_flag(&mut value_flags, v, VF_INLINE);
         }
@@ -3293,6 +3481,7 @@ impl<'a> JsCx<'a> {
                 defs,
                 carried_pairs,
                 value_flags,
+                local_u32_ta,
                 value_names,
                 cell_names,
                 ptr_to_int,
@@ -3424,21 +3613,44 @@ impl<'a> JsCx<'a> {
             self.env.nested_clone.native_vec = true;
         }
         for slot in &mut self.env.value_flags {
-            *slot &= !VF_STRICT_I32_U32;
+            *slot &= !word32::U32Repr::FLAG_MASK;
         }
-        let strict = rvalue::strict_i32_u32_values(
-            self.env.func,
-            self.env.table,
-            self.env.interns,
-            &self.env.defs,
-            &self.env.carried_pairs,
-            &self.env.heap().smi_u32_fields,
-        );
-        for (v, &bit) in strict.iter_enumerated() {
-            if bit {
-                set_value_flag(&mut self.env.value_flags, v, VF_STRICT_I32_U32);
+        let range_smi_i31 = if self.env.opts.is_optimized() {
+            crate::opt::range::nonneg_i31_u32_values(
+                self.env.func,
+                self.env.table,
+                self.env.interns,
+                None,
+            )
+        } else {
+            BTreeSet::new()
+        };
+        let i64_pair_values: IndexVec<ValueId, bool> = self
+            .env
+            .value_flags
+            .iter()
+            .map(|&f| (f & (VF_I64 | VF_BIGINT_NATIVE)) == VF_I64)
+            .collect();
+        let u32_analysis = rvalue::compute_u32_reprs(&rvalue::U32ReprInputs {
+            func: self.env.func,
+            table: self.env.table,
+            interns: self.env.interns,
+            defs: &self.env.defs,
+            carried_pairs: &self.env.carried_pairs,
+            smi_u32_fields: &self.env.heap().smi_u32_fields,
+            range_smi_i31: &range_smi_i31,
+            i64_pair_values: &i64_pair_values,
+            i128_limb_values: &self.env.i128_analysis.limb_values,
+            fused_be_bytes: &self.env.i64_analysis.fused_be_bytes,
+            native_vec_enabled: self.env.heap().native_vec_enabled,
+            optimized: self.env.opts.is_optimized(),
+        });
+        for (v, &repr) in u32_analysis.reprs.iter_enumerated() {
+            if repr != word32::U32Repr::Uint32 {
+                set_value_flag(&mut self.env.value_flags, v, repr.to_flag_bits());
             }
         }
+        self.env.local_u32_ta = u32_analysis.local_ta;
         self.env.scalar_compare_eq = ptr::analyze_scalar_compare_eq(
             self.env.func,
             self.env.plan,
@@ -3907,7 +4119,44 @@ impl<'a> JsCx<'a> {
     /// in the same block, after the definition, with only commuting ops in between, so evaluating
     /// there is evaluating in order. Laziness is what lets a synthetic view be spelled as the
     /// walked place by the `Deref`/`StoreThrough` that consumes it rather than as a pointer.
+    /// Reads `v` in its canonical JS representation. For any `u32`/`usize` SSA value kept in
+    /// [`word32::U32Repr::Word32`], this automatically coerces signed `Int32` -> unsigned `Uint32`
+    /// (`>>> 0`) so unsigned sinks can never observe negative two's-complement values.
     pub fn expr_of(&mut self, v: ValueId) -> Res<Expr> {
+        let raw = self.expr_of_raw(v)?;
+        if self.env.is_word32_u32(v) {
+            Ok(word32::Word32Expr::from_raw(raw).into_uint32().into_expr())
+        } else {
+            Ok(raw)
+        }
+    }
+
+    /// Reads `v` (`u32`/`usize`) as a strictly normalized signed `Int32` (`Word32Expr`): zero-cost
+    /// for `Word32` / `SmiI31`, re-signed literal for `Const`, `| 0` for canonical `Uint32`.
+    pub(crate) fn word32_of(&mut self, v: ValueId) -> Res<word32::Word32Expr> {
+        if let Some(bits) = self.const_u32_bits(v) {
+            return Ok(word32::Word32Expr::from_const_u32(bits as u32));
+        }
+        let raw = self.expr_of_raw(v)?;
+        match self.env.u32_repr(v) {
+            word32::U32Repr::Word32 | word32::U32Repr::SmiI31 => {
+                Ok(word32::Word32Expr::from_raw(raw))
+            }
+            word32::U32Repr::Uint32 => Ok(word32::Word32Expr::coerce_from_expr(raw)),
+        }
+    }
+
+    /// Reads `v` for a consumer that only observes the low 32 bits under JS `ToInt32`/`ToUint32`
+    /// (`&`, `|`, `^`, `<<`, `>>>`, `~`, `Math.imul`, wrapped `+`/`-`, `Int32Array`/`Uint32Array`
+    /// store, narrow `u8`/`u16`/`i8`/`i16` cast, `i64_pair` widening).
+    #[inline]
+    pub(super) fn bit32_of(&mut self, v: ValueId) -> Res<Expr> {
+        self.expr_of_raw(v)
+    }
+
+    /// Evaluates `v` in its raw `U32Repr`-native form (caching inline expressions raw in
+    /// `self.state.exprs`).
+    pub(super) fn expr_of_raw(&mut self, v: ValueId) -> Res<Expr> {
         if let Some(expr) = self.state.get_expr(v) {
             return Ok(expr.clone());
         }
@@ -3918,7 +4167,7 @@ impl<'a> JsCx<'a> {
                     ShimHelper::Addr,
                     vec![ptr_expr, jsast::num(source.stride as f64)],
                 );
-                return Ok(if signed || self.env.is_int32_only(v) {
+                return Ok(if signed || self.env.uses_i32_wrap(v) {
                     jsast::i32_wrap(addr)
                 } else {
                     jsast::u32_wrap(addr)
@@ -4095,15 +4344,26 @@ impl<'a> JsCx<'a> {
             return;
         }
         self.state.virtual_carriers_initialized = true;
-        if self.env.sentinel_err_expr().is_none() {
+        if self.env.abi_plan().is_none() {
             return;
         }
-        let sentinel_target =
-            <crate::plan::abi_flat::SentinelResultShape as VirtualCarrierShape>::target_shape(
-                &self.env,
-            );
-        let niche_target =
-            <crate::plan::abi_flat::NicheProductResultShape as VirtualCarrierShape>::target_shape(
+        let has_sentinel_err = self.env.sentinel_err_expr().is_some();
+        let sentinel_target = has_sentinel_err
+            .then(|| {
+                <crate::plan::abi_flat::SentinelResultShape as VirtualCarrierShape>::target_shape(
+                    &self.env,
+                )
+            })
+            .flatten();
+        let niche_target = has_sentinel_err
+            .then(|| {
+                <crate::plan::abi_flat::NicheProductResultShape as VirtualCarrierShape>::target_shape(
+                    &self.env,
+                )
+            })
+            .flatten();
+        let by_value_opt_ref_target =
+            <crate::plan::abi_flat::ByValueOptRefResultShape as VirtualCarrierShape>::target_shape(
                 &self.env,
             );
         let mut sentinel_calls = BTreeMap::new();
@@ -4115,6 +4375,11 @@ impl<'a> JsCx<'a> {
         let mut niche_relevant = BTreeMap::new();
         if let Some(ref shape) = niche_target {
             niche_relevant.insert(shape.ty, shape.clone());
+        }
+        let mut by_value_opt_ref_calls = BTreeMap::new();
+        let mut by_value_opt_ref_relevant = BTreeMap::new();
+        if let Some(shape) = by_value_opt_ref_target {
+            by_value_opt_ref_relevant.insert(shape.ty, shape);
         }
         if self.env.has_any_call {
             if let Some(abi) = self.env.abi_plan() {
@@ -4137,15 +4402,25 @@ impl<'a> JsCx<'a> {
                         else {
                             continue;
                         };
-                        if let Some(shape) = result.sentinel() {
-                            sentinel_relevant.insert(shape.ty, shape);
-                            if let Some(res) = op.result {
-                                sentinel_calls.insert(res, shape);
+                        if has_sentinel_err {
+                            if let Some(shape) = result.sentinel() {
+                                sentinel_relevant.insert(shape.ty, shape);
+                                if let Some(res) = op.result {
+                                    sentinel_calls.insert(res, shape);
+                                }
+                                continue;
+                            } else if let Some(shape) = result.niche_product() {
+                                niche_relevant.insert(shape.ty, shape.clone());
+                                if let Some(res) = op.result {
+                                    niche_calls.insert(res, shape.clone());
+                                }
+                                continue;
                             }
-                        } else if let Some(shape) = result.niche_product() {
-                            niche_relevant.insert(shape.ty, shape.clone());
+                        }
+                        if let Some(shape) = result.by_value_opt_ref_shape() {
+                            by_value_opt_ref_relevant.insert(shape.ty, shape);
                             if let Some(res) = op.result {
-                                niche_calls.insert(res, shape.clone());
+                                by_value_opt_ref_calls.insert(res, shape);
                             }
                         }
                     }
@@ -4196,6 +4471,33 @@ impl<'a> JsCx<'a> {
                     .insert_special_value(x, SpecialValueRepr::VirtualNichePayload);
             }
         }
+        if !by_value_opt_ref_relevant.is_empty() {
+            let opt_refs = self.env.finish_virtual_carriers(
+                by_value_opt_ref_target,
+                by_value_opt_ref_calls,
+                by_value_opt_ref_relevant,
+                &mut self.state,
+            );
+            let unwraps = self.env.compute_virtual_by_value_opt_ref_unwraps(&opt_refs);
+            for (v, vb) in opt_refs {
+                debug_assert!(
+                    self.state.special_value(v).is_none(),
+                    "SSA value {:?} cannot hold both a VirtualByValueOptRef and another SpecialValueRepr",
+                    v
+                );
+                self.state
+                    .insert_special_value(v, SpecialValueRepr::VirtualByValueOptRef(vb));
+            }
+            for x in unwraps {
+                debug_assert!(
+                    self.state.special_value(x).is_none(),
+                    "SSA value {:?} cannot hold both a VirtualByValueOptRefUnwrap and another SpecialValueRepr",
+                    x
+                );
+                self.state
+                    .insert_special_value(x, SpecialValueRepr::VirtualByValueOptRefUnwrap);
+            }
+        }
     }
 
     /// Returns the unified special representation overlay for `v`, initializing virtual carriers
@@ -4235,6 +4537,38 @@ impl<'a> JsCx<'a> {
             Some(SpecialValueRepr::VirtualNicheProduct(vnp)) => Some(vnp.clone()),
             _ => None,
         }
+    }
+
+    /// Returns virtual `ByValueOptRef` metadata for `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_by_value_opt_ref(&mut self, v: ValueId) -> Option<VirtualByValueOptRef> {
+        match self.special_value(v) {
+            Some(SpecialValueRepr::VirtualByValueOptRef(vb)) => Some(vb.clone()),
+            _ => None,
+        }
+    }
+
+    /// Follows any `InlineAlias` chain for `VirtualByValueOptRef` to its backing `Slot` or `InlineConstruct`.
+    pub(super) fn resolve_virtual_by_value_opt_ref(&mut self, mut v: ValueId) -> ValueId {
+        self.ensure_virtual_carriers();
+        for _ in 0..32 {
+            match self.state.special_value(v) {
+                Some(SpecialValueRepr::VirtualByValueOptRef(VirtualByValueOptRef {
+                    rep: VirtualByValueOptRefRep::InlineAlias(src),
+                    ..
+                })) => v = *src,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Whether `v` is an unwrapped `&T` (or `Copy`/`Move`/`&*r` alias) extracted from a
+    /// `VirtualByValueOptRef` whose runtime JS value is already the dereferenced `pointee`.
+    pub(super) fn is_by_value_opt_ref_unwrap(&mut self, v: ValueId) -> bool {
+        matches!(
+            self.special_value(v),
+            Some(SpecialValueRepr::VirtualByValueOptRefUnwrap)
+        )
     }
 
     /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.

@@ -842,6 +842,368 @@ pub enum OpKind {
     /// Writes spill register `index` (preferred name `$r{index}`): how a flat callee returns its
     /// out-fields beyond the first, which the primary return carries.
     SpillWrite { index: SpillSlot, v: ValueId },
+    /// First-class typed SSA operation on a committed native collection (`HashMap`, `HashSet`,
+    /// `BTreeMap`, `HostHashMap`, Tier-1 flat TypedArray table or Tier-2 JS `Map`/`Set`).
+    ///
+    /// Lowered to physical JS collection ops in Phase C against final `HeapPlan` and `StrWireRepr`,
+    /// allowing Phase O (`inline`, `effects`, `prune_invoke`, `dce`) and Phase C (`partial_escape`,
+    /// `gvn`, `licm`, `dce`) to optimize across collection boundaries without opaque JS AST blobs.
+    NativeMap(Box<NativeMapOp>),
+}
+
+/// Backing storage family of a committed native collection SSA operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NativeMapKind {
+    JsMap,
+    JsSet,
+    Tier1Map,
+    Tier1Set,
+}
+
+impl NativeMapKind {
+    #[inline]
+    pub const fn is_tier1(self) -> bool {
+        matches!(self, Self::Tier1Map | Self::Tier1Set)
+    }
+
+    #[inline]
+    pub const fn is_set(self) -> bool {
+        matches!(self, Self::JsSet | Self::Tier1Set)
+    }
+}
+
+/// Backing array / mask projection of a Tier-1 flat TypedArray hash table (`m.c`, `m.k`, `m.v`, `m.m`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Tier1ArrayField {
+    Ctrl,
+    Keys,
+    Vals,
+    Mask,
+}
+
+/// Logical key-encoding strategy carried by [`NativeMapKey`]; physical JS extraction (e.g.
+/// `NativeString` vs `BaselineString`, `HostUtf16` vs `Bytes` vs `FatSlice`) is resolved in
+/// Phase C against the final `HeapPlan` and `StrWireRepr`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NativeMapKeyKind {
+    /// Direct primitive scalar (`i8..i32`, `u8..u32`, `usize`, `isize`, `char`, `bool`).
+    Direct { is_bool: bool },
+    /// Bijectively packed 2-tuple of scalar integers/`char`/`bool` (`<= 52` bits), passed as
+    /// two already-extracted scalar SSA values `(primary, secondary)`.
+    PackedPair {
+        a_bits: u8,
+        b_bits: u8,
+        a_bool: bool,
+        b_bool: bool,
+    },
+    /// Borrowed `&str` value (resolved in Phase C against `StrWireRepr`).
+    StrRef,
+    /// Owned `String` or `&String` value (resolved in Phase C against `native_string_enabled` /
+    /// `native_vec_enabled` / `StrWireRepr`).
+    OwnedString,
+    /// Borrowed `&[u16]` slice value.
+    U16SliceRef,
+    /// Owned `Vec<u16>` or `&Vec<u16>` value.
+    OwnedU16Vec,
+    /// Borrowed `&[u8]` slice value.
+    U8SliceRef,
+    /// Owned `Vec<u8>` or `&Vec<u8>` value.
+    OwnedU8Vec,
+}
+
+/// Key operands for a [`NativeMapOp`].
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct NativeMapKey {
+    pub kind: NativeMapKeyKind,
+    /// Primary key operand (scalar/`&str`/`String`/`Vec`/`&[u8]`/`&[u16]`, or first element for `PackedPair`).
+    pub primary: ValueId,
+    /// Second scalar element for `PackedPair`; `None` for all other key kinds.
+    pub secondary: Option<ValueId>,
+    /// Original owned key stored into `[v, orig_k]` when `NativeMapMeta::preserve_key` is true.
+    pub preserve_orig: Option<ValueId>,
+}
+
+impl NativeMapKey {
+    #[inline]
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        f(self.primary);
+        if let Some(s) = self.secondary {
+            f(s);
+        }
+        if let Some(orig) = self.preserve_orig {
+            f(orig);
+        }
+    }
+
+    #[inline]
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        f(&mut self.primary);
+        if let Some(s) = self.secondary.as_mut() {
+            f(s);
+        }
+        if let Some(orig) = self.preserve_orig.as_mut() {
+            f(orig);
+        }
+    }
+}
+
+/// Self-contained representation metadata carried on [`NativeMapOp`] (works across ThinLTO partitions).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct NativeMapMeta {
+    pub map_ty: TypeId,
+    pub key_ty: TypeId,
+    pub val_ty: Option<TypeId>,
+    pub kind: NativeMapKind,
+    /// True when direct non-`undefined` values are stored unboxed in `JsMap` (no `[v]` wrapper).
+    pub unboxed_values: bool,
+    /// True when `JsMap` entries store `[v, orig_k]` to preserve owned key identity/capacity.
+    pub preserve_key: bool,
+    /// Tier-1 key backing tag (`0 = U32`, `1 = I32`, `2 = F64`).
+    pub tier1_key_code: u8,
+    /// Tier-1 value backing tag (`-1 = None`, `0..=7 = TypedArray`, `8 = JsArray`).
+    pub tier1_val_code: i8,
+    /// True when Tier-1 key is `bool` (stored as 0/1).
+    pub tier1_key_is_bool: bool,
+    /// True when this is an ordered `BTreeMap` with `&str`/`String` keys (must stay in `Bytes`).
+    pub is_btree_str: bool,
+    /// True when `WithCapacity` / `Reserve` must check 32-bit hash capacity overflow.
+    pub checks_hash_capacity: bool,
+}
+
+/// Concrete action performed by [`OpKind::NativeMap`].
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum NativeMapAction {
+    /// Allocate an empty map/set.
+    New,
+    /// Allocate a map/set with initial capacity `cap`.
+    WithCapacity { cap: ValueId },
+    /// Element count (`usize`).
+    Len { map: ValueId },
+    /// Empty check (`bool`).
+    IsEmpty { map: ValueId },
+    /// Key membership check (`bool`).
+    Has { map: ValueId, key: NativeMapKey },
+    /// Lookup probe returning an opaque `Carrier::NativeMap` slot/entry token.
+    Probe { map: ValueId, key: NativeMapKey },
+    /// Hit test on a [`Self::Probe`] token (`bool`). Pure, reads no heap.
+    SlotIsHit { slot: ValueId },
+    /// Read stored value `V` from a proven-hit [`Self::Probe`] token.
+    SlotReadVal { map: ValueId, slot: ValueId },
+    /// Borrow `&V` or `&mut V` from a proven-hit [`Self::Probe`] token.
+    SlotReadRef {
+        map: ValueId,
+        slot: ValueId,
+        mutable: bool,
+    },
+    /// Overwrite stored value `V` in an existing hit slot without rehashing.
+    SlotWriteVal {
+        map: ValueId,
+        slot: ValueId,
+        val: ValueId,
+    },
+    /// Project a Tier-1 backing field (`m.c`, `m.k`, `m.v`, `m.m`), LICM-hoistable in read-only loops.
+    Tier1Field {
+        map: ValueId,
+        field: Tier1ArrayField,
+    },
+    /// Insert/overwrite `(key, val)`; returns `Option<V>` when `op.result.is_some()`, or void fast path when `None`.
+    Insert {
+        map: ValueId,
+        key: NativeMapKey,
+        val: ValueId,
+    },
+    /// Set insert `key`; returns `bool` when `op.result.is_some()`, or void fast path when `None`.
+    SetInsert { map: ValueId, key: NativeMapKey },
+    /// Remove `key`; returns `Option<V>`/`bool` when `op.result.is_some()`, or void fast path when `None`.
+    Remove { map: ValueId, key: NativeMapKey },
+    /// Remove all entries (only emitted when element drops are trivially nonthrowing).
+    Clear { map: ValueId },
+    /// Reserve `additional` slots.
+    Reserve { map: ValueId, additional: ValueId },
+}
+
+impl NativeMapAction {
+    #[inline]
+    pub const fn produces_value(&self) -> Option<bool> {
+        match self {
+            Self::New
+            | Self::WithCapacity { .. }
+            | Self::Len { .. }
+            | Self::IsEmpty { .. }
+            | Self::Has { .. }
+            | Self::Probe { .. }
+            | Self::SlotIsHit { .. }
+            | Self::SlotReadVal { .. }
+            | Self::SlotReadRef { .. }
+            | Self::Tier1Field { .. } => Some(true),
+            Self::SlotWriteVal { .. } | Self::Clear { .. } | Self::Reserve { .. } => Some(false),
+            Self::Insert { .. } | Self::SetInsert { .. } | Self::Remove { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_pure_no_heap(&self) -> bool {
+        matches!(self, Self::SlotIsHit { .. })
+    }
+
+    #[inline]
+    pub const fn is_alloc(&self) -> bool {
+        matches!(self, Self::New | Self::WithCapacity { .. })
+    }
+
+    #[inline]
+    pub const fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Len { .. }
+                | Self::IsEmpty { .. }
+                | Self::Has { .. }
+                | Self::Probe { .. }
+                | Self::SlotIsHit { .. }
+                | Self::SlotReadVal { .. }
+                | Self::SlotReadRef { .. }
+                | Self::Tier1Field { .. }
+        )
+    }
+
+    #[inline]
+    pub const fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::SlotWriteVal { .. }
+                | Self::Insert { .. }
+                | Self::SetInsert { .. }
+                | Self::Remove { .. }
+                | Self::Clear { .. }
+                | Self::Reserve { .. }
+        )
+    }
+
+    #[inline]
+    pub const fn may_rehash_or_remove(&self) -> bool {
+        matches!(
+            self,
+            Self::Insert { .. }
+                | Self::SetInsert { .. }
+                | Self::Remove { .. }
+                | Self::Clear { .. }
+                | Self::Reserve { .. }
+        )
+    }
+
+    #[inline]
+    pub const fn map_operand(&self) -> Option<ValueId> {
+        match *self {
+            Self::New | Self::WithCapacity { .. } | Self::SlotIsHit { .. } => None,
+            Self::Len { map }
+            | Self::IsEmpty { map }
+            | Self::Has { map, .. }
+            | Self::Probe { map, .. }
+            | Self::SlotReadVal { map, .. }
+            | Self::SlotReadRef { map, .. }
+            | Self::SlotWriteVal { map, .. }
+            | Self::Tier1Field { map, .. }
+            | Self::Insert { map, .. }
+            | Self::SetInsert { map, .. }
+            | Self::Remove { map, .. }
+            | Self::Clear { map }
+            | Self::Reserve { map, .. } => Some(map),
+        }
+    }
+
+    #[inline]
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::New => {}
+            Self::WithCapacity { cap } => f(*cap),
+            Self::Len { map }
+            | Self::IsEmpty { map }
+            | Self::Tier1Field { map, .. }
+            | Self::Clear { map } => f(*map),
+            Self::SlotIsHit { slot } => f(*slot),
+            Self::Has { map, key }
+            | Self::Probe { map, key }
+            | Self::SetInsert { map, key }
+            | Self::Remove { map, key } => {
+                f(*map);
+                key.for_each_use(f);
+            }
+            Self::SlotReadVal { map, slot } | Self::SlotReadRef { map, slot, .. } => {
+                f(*map);
+                f(*slot);
+            }
+            Self::SlotWriteVal { map, slot, val } => {
+                f(*map);
+                f(*slot);
+                f(*val);
+            }
+            Self::Insert { map, key, val } => {
+                f(*map);
+                key.for_each_use(&mut f);
+                f(*val);
+            }
+            Self::Reserve { map, additional } => {
+                f(*map);
+                f(*additional);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        match self {
+            Self::New => {}
+            Self::WithCapacity { cap } => f(cap),
+            Self::Len { map }
+            | Self::IsEmpty { map }
+            | Self::Tier1Field { map, .. }
+            | Self::Clear { map } => f(map),
+            Self::SlotIsHit { slot } => f(slot),
+            Self::Has { map, key }
+            | Self::Probe { map, key }
+            | Self::SetInsert { map, key }
+            | Self::Remove { map, key } => {
+                f(map);
+                key.visit_values_mut(f);
+            }
+            Self::SlotReadVal { map, slot } | Self::SlotReadRef { map, slot, .. } => {
+                f(map);
+                f(slot);
+            }
+            Self::SlotWriteVal { map, slot, val } => {
+                f(map);
+                f(slot);
+                f(val);
+            }
+            Self::Insert { map, key, val } => {
+                f(map);
+                key.visit_values_mut(&mut f);
+                f(val);
+            }
+            Self::Reserve { map, additional } => {
+                f(map);
+                f(additional);
+            }
+        }
+    }
+}
+
+/// Payload of [`OpKind::NativeMap`].
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct NativeMapOp {
+    pub meta: NativeMapMeta,
+    pub action: NativeMapAction,
+}
+
+impl NativeMapOp {
+    #[inline]
+    pub const fn may_abort(&self) -> bool {
+        self.meta.checks_hash_capacity
+            && matches!(
+                self.action,
+                NativeMapAction::WithCapacity { .. } | NativeMapAction::Reserve { .. }
+            )
+    }
 }
 
 impl OpKind {
@@ -990,6 +1352,7 @@ impl OpKind {
             | Self::Assert { .. }
             | Self::SpillWrite { .. } => false,
             Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => return None,
+            Self::NativeMap(op) => return op.action.produces_value(),
         })
     }
 
@@ -1065,6 +1428,7 @@ impl OpKind {
                 f(*cond);
                 msg.for_each_use(f);
             }
+            Self::NativeMap(op) => op.action.for_each_use(f),
         }
     }
 
@@ -1131,6 +1495,7 @@ impl OpKind {
                 f(cond);
                 msg.visit_values_mut(f);
             }
+            Self::NativeMap(op) => op.action.visit_values_mut(f),
         }
     }
 

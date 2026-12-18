@@ -28,6 +28,7 @@
 mod byte_view;
 mod i128;
 mod i64;
+mod native_map;
 mod ops;
 pub(in crate::lower::js) mod places;
 mod sentinel;
@@ -663,6 +664,7 @@ impl<'a> JsCx<'a> {
         }
         if let Some(edge) = payload.edge() {
             if let Some(copies) = self.plan.copies.get(&edge) {
+                let mut word32_temps: Vec<u32> = Vec::new();
                 for copy in copies {
                     // An expression fused into an edge assignment has no standalone op marker.
                     // Keep its definition's source, including an imported provider's origin.
@@ -674,7 +676,7 @@ impl<'a> JsCx<'a> {
                             }
                         }
                     }
-                    self.emit_edge_copy(*copy, out)?;
+                    self.emit_edge_copy(*copy, &mut word32_temps, out)?;
                 }
             }
         }
@@ -696,7 +698,12 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
-    fn emit_edge_copy(&mut self, copy: plan::EdgeCopy, out: &mut Vec<Stmt>) -> Res<()> {
+    fn emit_edge_copy(
+        &mut self,
+        copy: plan::EdgeCopy,
+        word32_temps: &mut Vec<u32>,
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
         if !self.plan.physical_slices.is_empty() || !self.plan.physical_slots.is_empty() {
             if let CopyOperand::Value(value) = copy.dst {
                 if !self.plan.physical_slices.is_empty()
@@ -835,8 +842,45 @@ impl<'a> JsCx<'a> {
             {
                 self.byte_view_off_expr(v)?
             }
+            (CopyOperand::Value(dst_val), CopyOperand::Value(v)) if self.is_word32_u32(dst_val) => {
+                self.word32_of(v)?.into_expr()
+            }
+            (CopyOperand::Temp(tmp_idx), CopyOperand::Value(v)) => {
+                if self.is_word32_u32(v) {
+                    if !word32_temps.contains(&tmp_idx) {
+                        word32_temps.push(tmp_idx);
+                    }
+                    self.expr_of_raw(v)?
+                } else {
+                    word32_temps.retain(|&idx| idx != tmp_idx);
+                    self.expr_of(v)?
+                }
+            }
+            (CopyOperand::Value(dst_val), CopyOperand::Temp(tmp_idx)) => {
+                let tmp_id = jsast::id(self.copy_operand_name(copy.src)?);
+                let tmp_is_w32 = word32_temps.contains(&tmp_idx);
+                let dst_is_w32 = self.is_word32_u32(dst_val);
+                match (dst_is_w32, tmp_is_w32) {
+                    (true, true) | (false, false) => tmp_id,
+                    (true, false) => {
+                        super::word32::Word32Expr::coerce_from_expr(tmp_id).into_expr()
+                    }
+                    (false, true) => super::word32::Word32Expr::from_raw(tmp_id)
+                        .into_uint32()
+                        .into_expr(),
+                }
+            }
+            (CopyOperand::Temp(dst_idx), CopyOperand::Temp(src_idx)) => {
+                if word32_temps.contains(&src_idx) {
+                    if !word32_temps.contains(&dst_idx) {
+                        word32_temps.push(dst_idx);
+                    }
+                } else {
+                    word32_temps.retain(|&idx| idx != dst_idx);
+                }
+                jsast::id(self.copy_operand_name(copy.src)?)
+            }
             (_, CopyOperand::Value(v)) => self.expr_of(v)?,
-            (_, CopyOperand::Temp(_)) => jsast::id(self.copy_operand_name(copy.src)?),
         };
         let src = if let CopyOperand::Value(dst_val) = copy.dst {
             if self.is_soa_boxed_value(dst_val) {
@@ -958,6 +1002,41 @@ impl<'a> JsCx<'a> {
                                 jsast::id(src_var),
                             ));
                         }
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                }
+            }
+            Some(super::SpecialValueRepr::VirtualByValueOptRef(vb)) => {
+                let vb = vb.clone();
+                match (copy.dst, copy.src) {
+                    (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                        let super::VirtualByValueOptRefRep::Slot { val_var } = vb.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual by-value opt ref edge copy target has no slot",
+                            ));
+                        };
+                        out.extend(self.emit_assign_virtual_by_value_opt_ref(&val_var, src_v)?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(_), CopyOperand::Value(src_v)) => {
+                        let dst_val = self.copy_operand_name(copy.dst)?;
+                        out.extend(self.emit_assign_virtual_by_value_opt_ref(&dst_val, src_v)?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Value(_), CopyOperand::Temp(_)) => {
+                        let super::VirtualByValueOptRefRep::Slot { val_var } = vb.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual by-value opt ref edge copy target has no slot",
+                            ));
+                        };
+                        let src_val = jsast::id(self.copy_operand_name(copy.src)?);
+                        out.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(val_var),
+                            src_val,
+                        ));
                         return Ok(true);
                     }
                     (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}

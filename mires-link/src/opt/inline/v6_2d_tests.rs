@@ -586,6 +586,7 @@ fn cold_diverging_callees_and_blocks_are_rejected_above_4kb_in_speed_first() {
         iterator_step: false,
         repr_sole_exempt: false,
         cold_diverging,
+        callee_has_multi_ret: false,
         callee_func: &div_func,
     };
 
@@ -685,6 +686,7 @@ fn speed_first_large_caller_allows_shrinking_inlines_up_to_size_cap() {
         iterator_step: false,
         repr_sole_exempt: false,
         cold_diverging: false,
+        callee_has_multi_ret: false,
         callee_func: &wrapper,
     };
     assert!(

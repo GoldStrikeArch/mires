@@ -654,8 +654,10 @@ impl Intrinsic<'_, '_> {
     /// constants: `amount & (bits - 1)` is then a number literal, which needs no temporary and
     /// widens to a BigInt constant (`JsCx::to_bigint`) rather than a `BigInt(..)` call per use.
     fn rotate(&mut self, left: bool, int: Int) -> Res<Outcome> {
-        let int32_only =
-            self.int32_only && int.repr == IntRepr::Number && !int.signed && int.bits == 32;
+        let int32_only = (self.int32_only || self.smi_i31)
+            && int.repr == IntRepr::Number
+            && !int.signed
+            && int.bits == 32;
         if int.repr == IntRepr::Number && int.bits == 32 {
             let raw = value::strip_32bit_wrap(self.arg(0)?);
             let value = if matches!(raw, Expr::Ident(_) | Expr::Num(_)) {
@@ -787,8 +789,19 @@ impl Intrinsic<'_, '_> {
 
     /// `ctpop`, `ctlz`, `cttz`, `bswap` and `bitreverse` on a number, as the 32 bit folklore.
     fn bit_op_number(&mut self, name: &str, int: Int) -> Res<Outcome> {
-        let value = int.zero_extend(self.arg(0)?);
-        let truncate = |value: Expr| value::mask(int.repr, int.signed, int.bits, value);
+        let value = if int.bits == 32 {
+            value::strip_32bit_wrap(self.arg(0)?)
+        } else {
+            int.zero_extend(self.arg(0)?)
+        };
+        let i32_wrap = (self.int32_only || self.smi_i31) && !int.signed && int.bits == 32;
+        let truncate = |value: Expr| {
+            if i32_wrap {
+                value::simplify_i32_wrap(value)
+            } else {
+                value::mask(int.repr, int.signed, int.bits, value)
+            }
+        };
         let and = |lhs: Expr, rhs: u32| jsast::binary(BinOp::BitAnd, lhs, jsast::num(rhs as f64));
         let ushr = |lhs: Expr, rhs: u32| jsast::binary(BinOp::UShr, lhs, jsast::num(rhs as f64));
         let shl = |lhs: Expr, rhs: u32| jsast::binary(BinOp::Shl, lhs, jsast::num(rhs as f64));

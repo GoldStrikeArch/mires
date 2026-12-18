@@ -543,20 +543,24 @@ impl Analysis {
                 Some(OpKind::SliceView { len, .. })
                     if is_slice_pointer(table, ptr_ty) && self.widths[*len] == Some(bits) =>
                 {
+                    let bound = self.metadata_bound(func, table, pointer, bits);
                     let Some(interval) = self.interval_at(*len, block) else {
-                        return self.metadata_bound(func, table, pointer, bits);
+                        return bound;
                     };
-                    return interval.saturating_sub(trim);
+                    let iv = interval.saturating_sub(trim);
+                    return iv.clamp_hi(bound.hi());
                 }
                 Some(OpKind::Aggregate { ty, fields, .. })
                     if fields.len() == 2
                         && is_slice_pointer(table, *ty)
                         && self.widths[fields[1]] == Some(bits) =>
                 {
+                    let bound = self.metadata_bound(func, table, pointer, bits);
                     let Some(interval) = self.interval_at(fields[1], block) else {
-                        return self.metadata_bound(func, table, pointer, bits);
+                        return bound;
                     };
-                    return interval.saturating_sub(trim);
+                    let iv = interval.saturating_sub(trim);
+                    return iv.clamp_hi(bound.hi());
                 }
                 Some(OpKind::Intrinsic { name, args, .. })
                     if args.len() == 2
@@ -564,10 +568,12 @@ impl Analysis {
                         && self.widths[args[1]] == Some(bits)
                         && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
                 {
+                    let bound = self.metadata_bound(func, table, pointer, bits);
                     let Some(interval) = self.interval_at(args[1], block) else {
-                        return self.metadata_bound(func, table, pointer, bits);
+                        return bound;
                     };
-                    return interval.saturating_sub(trim);
+                    let iv = interval.saturating_sub(trim);
+                    return iv.clamp_hi(bound.hi());
                 }
                 Some(OpKind::Intrinsic { name, args, .. })
                     if args.len() == 1
@@ -592,10 +598,12 @@ impl Analysis {
                     && self.widths[args[1]] == Some(bits)
                     && interns.is_none_or(|i| i.str(*member) == Some("slice_from_parts")) =>
                 {
+                    let bound = self.metadata_bound(func, table, pointer, bits);
                     let Some(interval) = self.interval_at(args[1], block) else {
-                        return self.metadata_bound(func, table, pointer, bits);
+                        return bound;
                     };
-                    return interval.saturating_sub(trim);
+                    let iv = interval.saturating_sub(trim);
+                    return iv.clamp_hi(bound.hi());
                 }
                 Some(OpKind::Call {
                     callee:

@@ -16,8 +16,8 @@ use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
 use super::super::observed_carriers;
 use super::cost::{
-    BudgetTicket, CostModel, SiteCostInput, SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP,
-    SPEED_NON_LOOP_TINY_DELTA,
+    is_speed_hot_loop_callee, BudgetTicket, CostModel, SiteCostInput, SpeedExemptQuery,
+    SPEED_NON_LOOP_GROWTH_CAP, SPEED_NON_LOOP_TINY_DELTA,
 };
 use super::driver::{
     AcceptedUpdate, CallSiteAbi, CallerState, CallerWorkResult, CurrentFunc, ImportBackend,
@@ -25,9 +25,9 @@ use super::driver::{
 };
 use super::eligibility::{
     bind_caller_location_param, bounded_iterator_step, callee_always_diverges,
-    callee_copies_bytes_from_arg, callee_has_copy, callee_is_inline_leaf,
-    callee_may_unlock_payload_merge, clean_candidate_scoped, cold_diverging_blocks,
-    count_item_refs, is_optional_assert, rewrite_forwarded_track_caller,
+    callee_copies_bytes_from_arg, callee_has_copy, callee_has_flat_multi_return,
+    callee_is_inline_leaf, callee_may_unlock_payload_merge, clean_candidate_scoped,
+    cold_diverging_blocks, count_item_refs, is_optional_assert, rewrite_forwarded_track_caller,
     site_has_str_derived_byte_arg, strip_unused_last_param, trivial_pure_leaf,
     try_import_assert_panic_dep, unused_caller_location, virtualizable, Criterion,
     SENTINEL_ASSERT_ORIGIN,
@@ -1435,10 +1435,14 @@ impl CallerWorker<'_, '_, '_> {
                 let ok_hot_leaf = !site.host_boundary
                     && !self.recursive.contains(&site.callee)
                     && !blocked_blocks[site.block.0 as usize]
-                    && cb <= SPEED_LOOP_CALLEE_FOOTPRINT
-                    && lookup
-                        .func(&site.callee)
-                        .is_some_and(|cf| callee_is_inline_leaf(cf) && !callee_always_diverges(cf))
+                    && lookup.func(&site.callee).is_some_and(|cf| {
+                        !callee_always_diverges(cf)
+                            && is_speed_hot_loop_callee(
+                                cf,
+                                cb,
+                                self.callee_has_multi_ret(lookup, &site.callee, cf),
+                            )
+                    })
                     && !self.site_is_repr_sole_exempt(state, site, lookup);
                 if ok_hot_leaf {
                     hot_leaves.push(idx);
@@ -1970,9 +1974,9 @@ impl CallerWorker<'_, '_, '_> {
             any_non_leaf |= !callee_is_leaf;
             let trivial_leaf = trivial_pure_leaf(callee_func);
             let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
+            let callee_has_multi_ret = self.callee_has_multi_ret(lookup, &site.callee, callee_func);
             let speed_hot_loop = state.is_looping(site.block)
-                && callee_is_leaf
-                && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+                && is_speed_hot_loop_callee(callee_func, callee_bytes, callee_has_multi_ret);
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (callee_bytes <= 180
@@ -2279,6 +2283,7 @@ impl CallerWorker<'_, '_, '_> {
         // Fast pre-splice cap and probe-budget check matching `evaluate_site`: reject the
         // entire same-callee batch in O(1) without cloning/lowering oversized callers.
         let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
+        let callee_has_multi_ret = self.callee_has_multi_ret(lookup, callee, callee_func);
         let blocked_by_cap = self.site_blocked_by_cap(
             state,
             &SiteCapQuery {
@@ -2290,6 +2295,7 @@ impl CallerWorker<'_, '_, '_> {
                 trivial_leaf,
                 repr_sole_exempt: false,
                 cold_diverging: all_cold_diverging,
+                callee_has_multi_ret,
             },
         );
         let caller_recursive = self.recursive.contains(state.caller);
@@ -2302,6 +2308,7 @@ impl CallerWorker<'_, '_, '_> {
             has_track_caller: all_track_caller,
             trivial_leaf,
             repr_sole_exempt: false,
+            callee_has_multi_ret,
             caller_bytes: state.bytes(),
         });
         let blocked_by_budget = self.cost.speed_budget_exceeded()
@@ -2501,8 +2508,8 @@ impl CallerWorker<'_, '_, '_> {
             let callee_is_leaf = callee_is_inline_leaf(callee_func);
             let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
             let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
-            let speed_hot_loop =
-                first_in_loop && callee_is_leaf && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+            let speed_hot_loop = first_in_loop
+                && is_speed_hot_loop_callee(callee_func, callee_bytes, callee_has_multi_ret);
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (callee_bytes <= 180
@@ -2723,6 +2730,23 @@ impl CallerWorker<'_, '_, '_> {
         ) == 1
     }
 
+    fn callee_has_multi_ret(
+        &self,
+        lookup: SiteLookup<'_, '_>,
+        callee: &JsName,
+        callee_func: &Func,
+    ) -> bool {
+        self.cost.is_speed()
+            && lookup.metadata(callee).is_some_and(|meta| {
+                callee_has_flat_multi_return(
+                    callee_func,
+                    self.backend
+                        .callee_view(meta, lookup.delta(callee))
+                        .base_types(),
+                )
+            })
+    }
+
     /// Upper bound on `size_limit` that [`CostModel::evaluate_site`] can grant for `q`, returning
     /// `None` when `q` is cap-exempt (`speed_tiny_exempt`, `small_sole_exempt`, or `repr_sole_exempt`).
     fn site_max_size_limit(
@@ -2741,6 +2765,7 @@ impl CallerWorker<'_, '_, '_> {
             has_track_caller: q.has_track_caller,
             trivial_leaf: q.trivial_leaf,
             repr_sole_exempt: q.repr_sole_exempt,
+            callee_has_multi_ret: q.callee_has_multi_ret,
             caller_bytes: current_bytes,
         });
         let small_sole_exempt = speed
@@ -2838,6 +2863,7 @@ impl CallerWorker<'_, '_, '_> {
         let cold_diverging = Self::site_is_cold_diverging(state, site, callee_func);
         let repr_sole_exempt =
             !cold_diverging && self.site_is_repr_sole_exempt(state, site, lookup);
+        let callee_has_multi_ret = self.callee_has_multi_ret(lookup, &site.callee, callee_func);
         let cap_query = SiteCapQuery {
             callee_func,
             callee_bytes,
@@ -2847,6 +2873,7 @@ impl CallerWorker<'_, '_, '_> {
             trivial_leaf,
             repr_sole_exempt,
             cold_diverging,
+            callee_has_multi_ret,
         };
         // Fast pre-splice cap and probe-budget check: if this site is over the exact
         // `size_limit` `evaluate_site` can grant (leaving 512 B headroom in case constant folding
@@ -2877,6 +2904,7 @@ impl CallerWorker<'_, '_, '_> {
             has_track_caller: site.has_track_caller,
             trivial_leaf,
             repr_sole_exempt,
+            callee_has_multi_ret,
             caller_bytes: state.bytes(),
         });
         let bounded_loop_virtualization = matches!(criterion, Criterion::LoopVirtualizable)
@@ -3118,6 +3146,7 @@ impl CallerWorker<'_, '_, '_> {
             iterator_step,
             repr_sole_exempt: repr_sole_exempt && !refs.contains(&site.callee),
             cold_diverging,
+            callee_has_multi_ret,
             callee_func: eval_callee,
         }) {
             Ok(ticket) => ticket,
@@ -3493,7 +3522,14 @@ impl CallerWorker<'_, '_, '_> {
             // `Vec::len`, `Vec::index`, `Range::into_iter`, `compare$closure_1`) receive the wider
             // `LoopVirtualizable` budget and slack instead of being shadowed by `InlineHint`.
             if looping.get(site.block).copied().unwrap_or(false)
-                && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
+                && (callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
+                    || lookup.func(callee).is_some_and(|cf| {
+                        is_speed_hot_loop_callee(
+                            cf,
+                            callee_bytes,
+                            self.callee_has_multi_ret(lookup, callee, cf),
+                        )
+                    }))
             {
                 return Some(Criterion::LoopVirtualizable);
             }

@@ -757,6 +757,7 @@ fn op_may_trap_or_diverge(
         | OpKind::SliceView { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. } => false,
+        OpKind::NativeMap(m) => m.may_abort(),
         OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path.iter().any(|step| {
             matches!(
                 step,
@@ -1193,6 +1194,24 @@ fn can_hoist_op(
             is_guaranteed_exec || cell_initialized_before(func, cfg, *cell, dom_anchor)
         }
 
+        OpKind::NativeMap(m) => {
+            use mires_jir_ssa::repr::NativeMapAction as A;
+            match &m.action {
+                A::SlotIsHit { .. } => is_cse_result_ty(table, res_def),
+                A::Len { .. } | A::IsEmpty { .. } | A::Has { .. } => {
+                    is_cse_result_ty(table, res_def) && loop_fx.is_memory_clean()
+                }
+                A::Probe { .. } | A::Tier1Field { .. } => {
+                    res_def.carrier == Carrier::NativeMap && loop_fx.is_memory_clean()
+                }
+                A::SlotReadVal { .. } => {
+                    is_guaranteed_exec
+                        && is_cse_result_ty(table, res_def)
+                        && loop_fx.is_memory_clean()
+                }
+                _ => false,
+            }
+        }
         OpKind::Call { .. } => can_hoist_call(
             func,
             table,

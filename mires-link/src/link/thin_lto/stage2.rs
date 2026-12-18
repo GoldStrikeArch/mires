@@ -1001,8 +1001,36 @@ fn run_thin_lto_misses(
         let outcome = crate::profile::time("thin_lto.b1_native_types", || {
             crate::plan::native_types::plan_and_commit(table, &built_funcs, &repr_live, &repr_cx)
         });
-        if !outcome.bodies.is_empty() {
-            eff_heap.refresh_from_partition_facts(table, &built_funcs, plan, &outcome.bodies, opts);
+        for (name, ssa_func) in &outcome.ssa_bodies {
+            built_funcs.insert(name.clone(), Ok(ssa_func.clone()));
+        }
+        if !outcome.bodies.is_empty() || !outcome.ssa_bodies.is_empty() {
+            if outcome.ssa_bodies.is_empty() {
+                eff_heap.refresh_from_partition_facts(
+                    table,
+                    &built_funcs,
+                    plan,
+                    &outcome.bodies,
+                    opts,
+                );
+            } else {
+                let mut excluded_for_facts = outcome.bodies.clone();
+                for name in outcome.ssa_bodies.keys() {
+                    excluded_for_facts.entry(name.clone()).or_insert_with(|| {
+                        crate::plan::native_types::NativeBody {
+                            parameters: Vec::new(),
+                            statements: Vec::new(),
+                        }
+                    });
+                }
+                eff_heap.refresh_from_partition_facts(
+                    table,
+                    &built_funcs,
+                    plan,
+                    &excluded_for_facts,
+                    opts,
+                );
+            }
         }
         outcome
     } else {
@@ -1155,6 +1183,7 @@ fn run_thin_lto_misses(
                 &mut miss_offered,
                 &mut extra_miss_offered,
                 &mut item_index,
+                &drop_glue_index,
                 &vtable_index,
                 &part_pre_abi,
                 &extra_pre_abi,
@@ -1318,6 +1347,7 @@ fn run_thin_lto_misses(
                 &base_abi_excluded,
                 &repr.committed_native_types,
                 &part_array_params,
+                fat_region.host_str_mask(),
             )
         })
     } else {
@@ -1685,7 +1715,9 @@ fn run_whole_program_post_o_refresh(
         // fallbacks (e.g. `hashbrown` or `from_iter_in_place` -> `shrink_impl_runtime`) and unlock
         // `native_string_enabled` / `native_vec_enabled`, re-emit `repr.bodies` against the
         // upgraded `HeapPlan` instead of clamping the upgrade back down to stale pre-repr modes.
-        if !repr.bodies.is_empty() && eff_heap.modes_upgraded_by(&analysis.plan) {
+        if (!repr.bodies.is_empty() || !repr.ssa_bodies.is_empty())
+            && eff_heap.modes_upgraded_by(&analysis.plan)
+        {
             let repr_live = crate::analysis::heap::filter_live_for_repr(
                 table,
                 &all_refs,
@@ -1732,6 +1764,20 @@ fn run_whole_program_post_o_refresh(
         }
         eff_heap.install_from_funcs(table, &all_refs, &repr.bodies, plan, byte_views, analysis);
     });
+    if !repr.ssa_bodies.is_empty() {
+        for entry in part_pre_abi.iter_mut() {
+            for (name, ssa_func) in &repr.ssa_bodies {
+                if entry.funcs.contains_key(name) {
+                    entry.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                }
+            }
+        }
+        for (name, ssa_func) in &repr.ssa_bodies {
+            if extra_pre_abi.contains_key(name) {
+                extra_pre_abi.insert(name.clone(), Ok(ssa_func.clone()));
+            }
+        }
+    }
 
     let passes = PassConfig::from_opts(opts);
     if !passes.o_group() {
@@ -1934,6 +1980,7 @@ fn run_whole_program_host_str_region(
     miss_offered: &mut Vec<JsName>,
     extra_miss_offered: &mut Vec<JsName>,
     item_index: &mut ItemIndex,
+    drop_glue_index: &DropGlueIndex,
     vtable_index: &VtableIndex,
     part_pre_abi: &[PartitionPreAbi],
     extra_pre_abi: &PreAbiFuncMap,
@@ -1950,6 +1997,7 @@ fn run_whole_program_host_str_region(
             &all_refs,
             &repr.bodies,
             item_index,
+            drop_glue_index,
             vtable_index,
             &opts.roots,
             eff_heap.heap.native_string_enabled,
@@ -3966,6 +4014,7 @@ fn plan_and_screen_miss_partitions(
     base_abi_excluded: &BTreeSet<ItemId>,
     committed_native_types: &BTreeSet<TypeId>,
     part_array_params: &[ArrayParamMaps],
+    host_str: crate::plan::bstr_abi::HostStrMask<'_>,
 ) -> Vec<AbiPlan> {
     let op_policy = crate::analysis::reach::InterceptedOpPolicy::from_heap(env.heap, env.fat_str);
     let opaque_types: Option<BTreeSet<TypeId>> = if committed_native_types.is_empty()
@@ -4032,6 +4081,7 @@ fn plan_and_screen_miss_partitions(
             op_policy,
             opaque_types.as_ref(),
             Some(&part_effects),
+            host_str,
         );
         if candidate.is_empty() {
             candidate

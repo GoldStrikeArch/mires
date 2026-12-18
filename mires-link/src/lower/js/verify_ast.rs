@@ -1978,6 +1978,19 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
             | ShimHelper::HstrCmp
             | ShimHelper::HstrFromUtf16
             | ShimHelper::BstrFromUtf16
+            | ShimHelper::HstrFromUtf16Lossy
+            | ShimHelper::BstrFromUtf16Lossy
+            | ShimHelper::StrEqIgnoreAsciiCase
+            | ShimHelper::StrTrimAscii
+            | ShimHelper::StrTrimAsciiStart
+            | ShimHelper::StrTrimAsciiEnd
+            | ShimHelper::HstrReplace
+            | ShimHelper::HstrCharsNext
+            | ShimHelper::HstrCharsNextBack
+            | ShimHelper::HstrCharsCount
+            | ShimHelper::BstrSliceContains
+            | ShimHelper::BstrSliceStartsWith
+            | ShimHelper::BstrSliceEndsWith
             | ShimHelper::HstrToU16Vec
             | ShimHelper::BstrToU16Vec
             | ShimHelper::HstrExtendU16Vec

@@ -1401,6 +1401,9 @@ where
                                 &mut sink,
                             );
                         }
+                        let may_bit31 =
+                            smi.cast_may_set_bit31(*kind, op.ty, *result, &self.empty_global);
+                        smi.record_bit31_assign(place, may_bit31, &self.empty_global);
                         if matches!(
                             kind,
                             CastKind::PointerCoercion
@@ -1435,14 +1438,35 @@ where
                         self.scan_operand_consts(op, local, interns, ref_roots);
                         smi.record_use_assign(place, op, &self.empty_global);
                     }
-                    Rvalue::Repeat { value: op, .. }
-                    | Rvalue::Unary { value: op, .. }
-                    | Rvalue::WrapUnsafeBinder(op) => {
+                    Rvalue::Repeat { value: op, .. } | Rvalue::WrapUnsafeBinder(op) => {
                         self.scan_operand_consts(op, local, interns, ref_roots);
+                        smi.record_bit31_assign(place, false, &self.empty_global);
                     }
-                    Rvalue::Binary { left, right, .. } => {
+                    Rvalue::Unary { op: un, value: op } => {
+                        self.scan_operand_consts(op, local, interns, ref_roots);
+                        let may_bit31 = matches!(
+                            un,
+                            crate::jir::semantic::UnaryOp::Not | crate::jir::semantic::UnaryOp::Neg
+                        );
+                        smi.record_bit31_assign(place, may_bit31, &self.empty_global);
+                    }
+                    Rvalue::Binary {
+                        op: bin,
+                        left,
+                        right,
+                    } => {
                         self.scan_operand_consts(left, local, interns, ref_roots);
                         self.scan_operand_consts(right, local, interns, ref_roots);
+                        let may_bit31 = matches!(
+                            bin,
+                            crate::jir::semantic::BinaryOp::Shl
+                                | crate::jir::semantic::BinaryOp::ShlUnchecked
+                                | crate::jir::semantic::BinaryOp::BitXor
+                                | crate::jir::semantic::BinaryOp::BitOr
+                                | crate::jir::semantic::BinaryOp::Mul
+                                | crate::jir::semantic::BinaryOp::MulUnchecked
+                        );
+                        smi.record_bit31_assign(place, may_bit31, &self.empty_global);
                     }
                     Rvalue::Aggregate {
                         kind,

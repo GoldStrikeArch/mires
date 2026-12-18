@@ -56,6 +56,10 @@ enum Outcome {
 }
 
 /// Lowers one `OpKind::Intrinsic`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "central intrinsic lowering dispatcher with pre-evaluation, carrier fast paths, and argument materialization"
+)]
 pub fn lower(
     cx: &mut JsCx<'_>,
     op: &Op,
@@ -90,7 +94,7 @@ pub fn lower(
         }
     }
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
-    let int32_only = op.result.is_some_and(|result| cx.is_int32_only(result));
+    let int32_only = op.result.is_some_and(|result| cx.uses_i32_wrap(result));
     let smi_i31 = op.result.is_some_and(|result| cx.is_smi_i31_u32(result));
     if cx.opts.is_optimized() {
         if let Some(lowered) =
@@ -134,9 +138,38 @@ pub fn lower(
         && !has_i64
         && !has_i128_limbs
     {
+        let table = cx.table;
+        let arg0_ty = args.first().and_then(|a| cx.ty_of(*a).ok());
+        let arg0_is_32_num = arg0_ty.is_some_and(|ty| {
+            table.int_repr(ty) == mires_object::jir::types::IntRepr::Number
+                && table.int_info(ty).is_some_and(|(_, bits)| bits == 32)
+        });
+        let arg0_is_num =
+            arg0_ty.is_some_and(|t| table.int_repr(t) == mires_object::jir::types::IntRepr::Number);
+        let is_bit32_arg = |idx: usize| -> bool {
+            match name {
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add"
+                | "unchecked_sub" | "unchecked_mul" | "disjoint_bitor" | "rotate_left"
+                | "rotate_right" | "bswap" | "bitreverse" | "ctlz" | "ctlz_nonzero" | "cttz"
+                | "cttz_nonzero" | "ctpop" => arg0_is_32_num,
+                "unchecked_shl" | "unchecked_shr" => match idx {
+                    0 => arg0_is_32_num,
+                    1 => arg0_is_num,
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
         let mut arguments = args
             .iter()
-            .map(|arg| cx.expr_of(*arg))
+            .enumerate()
+            .map(|(idx, arg)| {
+                if is_bit32_arg(idx) {
+                    cx.bit32_of(*arg)
+                } else {
+                    cx.expr_of(*arg)
+                }
+            })
             .collect::<Res<Vec<_>>>()?;
         let is_deref_intrinsic = matches!(
             name,

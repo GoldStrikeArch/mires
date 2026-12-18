@@ -12,13 +12,14 @@ use crate::jir::repr::{
     Carrier, CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId,
-    StandardOperation, TypeId,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference,
+    ItemId, StandardOperation, TypeId,
 };
 use crate::jir::types::{PointerForm, TypeKind, TypeTable};
+use crate::plan::names::NamePool;
 
 use super::plan::{func_targets_entry, refuses, FuncEntry, PartitionIndex, PlannedAbi};
-use super::shapes::{FlatParamKind, LaneComponent, ProductNode};
+use super::shapes::{FlatParam, FlatParamKind, FlatSig, LaneComponent, ProductNode};
 use super::{FastMap, FastSet};
 
 /// Read-only program context passed into [`specialize_zero_offset_slices`].
@@ -35,6 +36,9 @@ pub(super) struct ZeroOffsetContext<'a, F> {
     /// constant arrays into a shared pool buffer at non-zero `$o`, invalidating `off === 0` on
     /// small constant slices.
     pub slice_pooling_possible: bool,
+    /// True under `ReleaseSpeed` (non-chunked) to clone hot mixed-caller slice callees for sites
+    /// that provably pass `off === 0`.
+    pub allow_mixed_clones: bool,
 }
 
 /// Identifies one slice position eligible for whole-program zero-offset (`off === 0`)
@@ -78,14 +82,23 @@ enum ValuePtrClass {
 
 const UNDEF_BLOCK: RBlockId = RBlockId(u32::MAX);
 
+#[derive(Clone, Copy)]
+struct OffZeroCall<'a> {
+    block: RBlockId,
+    op_idx: usize,
+    callee: ItemId,
+    args: &'a [ValueId],
+}
+
 struct OffZeroBody<'a> {
+    name: JsName,
     item: ItemId,
     trust_own_params: bool,
     native_vec_enabled: bool,
     slice_pooling_possible: bool,
     func: &'a Func,
     types: &'a TypeTable,
-    calls: Vec<(ItemId, &'a [ValueId])>,
+    calls: Vec<OffZeroCall<'a>>,
     pure_cell_stores: FastMap<CellId, Vec<ValueId>>,
     block_param_incomings: FastMap<ValueId, Vec<ValueId>>,
     value_defs: Vec<(RBlockId, u32)>,
@@ -185,6 +198,7 @@ fn collect_recursive_slice_callees(plan: &PlannedAbi) -> (bool, FastSet<ItemId>)
 /// leaves inside `RecursiveShape` parameters) are provably called exclusively with `off === 0`.
 pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
     ctx: ZeroOffsetContext<'_, F>,
+    pool: &mut NamePool,
     plan: &mut PlannedAbi,
 ) {
     if plan.is_empty() {
@@ -196,7 +210,7 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
     }
 
     let reachable = compute_reachable_items(&ctx, plan);
-    let collected = collect_bodies(&ctx, plan, reachable.as_ref(), &recursive_callees);
+    let mut collected = collect_bodies(&ctx, plan, reachable.as_ref(), &recursive_callees);
     let (mut param_zero, mut ret_zero) = seed_fixpoint_sets(&collected, plan);
     if param_zero.is_empty() && !(plan.has_slice_result() && !ret_zero.is_empty()) {
         return;
@@ -204,6 +218,18 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
 
     solve_zero_offset_fixpoint(&collected.bodies, &mut param_zero, &mut ret_zero);
     apply_zero_offset_results(&collected, &param_zero, &ret_zero, ctx.funcs, plan);
+
+    if ctx.allow_mixed_clones && !ctx.chunked {
+        clone_mixed_zero_offset_slices(
+            &ctx,
+            &mut collected,
+            &mut param_zero,
+            &mut ret_zero,
+            &recursive_callees,
+            pool,
+            plan,
+        );
+    }
 }
 
 fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
@@ -636,8 +662,8 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
                 if let Some(item) = entry_targeted {
                     collected.entry_targeted_items.insert(item);
                 }
-                for &(callee, _) in &body.calls {
-                    collected.callee_has_sites.insert(callee);
+                for call in &body.calls {
+                    collected.callee_has_sites.insert(call.callee);
                 }
                 collected.bodies.push(*body);
             }
@@ -744,59 +770,66 @@ struct DirtyBodyRemovals {
     remove_params: Vec<(ItemId, SliceSlot)>,
 }
 
+fn compute_body_slice_bits(
+    body: &OffZeroBody<'_>,
+    param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &FastSet<ItemId>,
+) -> Vec<u64> {
+    if body.tracked_slices.is_empty() {
+        return Vec::new();
+    }
+    let words = body.func.values.len().div_ceil(64);
+    let mut slice_bits = vec![0u64; words];
+    let mut ptr_bits = vec![0u64; words];
+    for &v in &body.tracked_slices {
+        bitset_set(&mut slice_bits, v);
+    }
+    for &v in &body.tracked_ptrs {
+        bitset_set(&mut ptr_bits, v);
+    }
+    let mut live_slices = body.tracked_slices.clone();
+    let mut live_ptrs = body.tracked_ptrs.clone();
+    let mut cur_slice_bits = vec![0u64; words];
+    let mut cur_ptr_bits = vec![0u64; words];
+    loop {
+        let before_s = live_slices.len();
+        let before_p = live_ptrs.len();
+        cur_slice_bits.copy_from_slice(&slice_bits);
+        cur_ptr_bits.copy_from_slice(&ptr_bits);
+        live_slices.retain(|&v| {
+            let keep = value_is_zero_offset_slice(
+                body,
+                v,
+                &cur_slice_bits,
+                &cur_ptr_bits,
+                param_zero,
+                ret_zero,
+            );
+            if !keep {
+                bitset_clear(&mut slice_bits, v);
+            }
+            keep
+        });
+        live_ptrs.retain(|&v| {
+            let keep = value_is_zero_offset_ptr(body, v, &slice_bits, &cur_ptr_bits);
+            if !keep {
+                bitset_clear(&mut ptr_bits, v);
+            }
+            keep
+        });
+        if live_slices.len() == before_s && live_ptrs.len() == before_p {
+            break;
+        }
+    }
+    slice_bits
+}
+
 fn evaluate_dirty_body(
     body: &OffZeroBody<'_>,
     param_zero: &FastMap<ItemId, Vec<SliceSlot>>,
     ret_zero: &FastSet<ItemId>,
 ) -> DirtyBodyRemovals {
-    let slice_bits = if !body.tracked_slices.is_empty() {
-        let words = body.func.values.len().div_ceil(64);
-        let mut slice_bits = vec![0u64; words];
-        let mut ptr_bits = vec![0u64; words];
-        for &v in &body.tracked_slices {
-            bitset_set(&mut slice_bits, v);
-        }
-        for &v in &body.tracked_ptrs {
-            bitset_set(&mut ptr_bits, v);
-        }
-        let mut live_slices = body.tracked_slices.clone();
-        let mut live_ptrs = body.tracked_ptrs.clone();
-        let mut cur_slice_bits = vec![0u64; words];
-        let mut cur_ptr_bits = vec![0u64; words];
-        loop {
-            let before_s = live_slices.len();
-            let before_p = live_ptrs.len();
-            cur_slice_bits.copy_from_slice(&slice_bits);
-            cur_ptr_bits.copy_from_slice(&ptr_bits);
-            live_slices.retain(|&v| {
-                let keep = value_is_zero_offset_slice(
-                    body,
-                    v,
-                    &cur_slice_bits,
-                    &cur_ptr_bits,
-                    param_zero,
-                    ret_zero,
-                );
-                if !keep {
-                    bitset_clear(&mut slice_bits, v);
-                }
-                keep
-            });
-            live_ptrs.retain(|&v| {
-                let keep = value_is_zero_offset_ptr(body, v, &slice_bits, &cur_ptr_bits);
-                if !keep {
-                    bitset_clear(&mut ptr_bits, v);
-                }
-                keep
-            });
-            if live_slices.len() == before_s && live_ptrs.len() == before_p {
-                break;
-            }
-        }
-        slice_bits
-    } else {
-        Vec::new()
-    };
+    let slice_bits = compute_body_slice_bits(body, param_zero, ret_zero);
 
     let remove_ret = match &body.ret_zero {
         RetZeroState::CheckReturns(returns)
@@ -809,21 +842,24 @@ fn evaluate_dirty_body(
     };
 
     let mut remove_params = Vec::new();
-    for &(callee, args) in &body.calls {
-        let Some(slots) = param_zero.get(&callee) else {
+    for call in &body.calls {
+        let Some(slots) = param_zero.get(&call.callee) else {
             continue;
         };
         for &slot in slots {
             let ok = match slot {
-                SliceSlot::Top(pos) => args
+                SliceSlot::Top(pos) => call
+                    .args
                     .get(pos)
                     .is_some_and(|&arg| bitset_contains(&slice_bits, arg)),
-                SliceSlot::RecursiveField(pos, field_idx) => args.get(pos).is_some_and(|&arg| {
-                    arg_recursive_field_is_zero(body, arg, field_idx, &slice_bits, param_zero)
-                }),
+                SliceSlot::RecursiveField(pos, field_idx) => {
+                    call.args.get(pos).is_some_and(|&arg| {
+                        arg_recursive_field_is_zero(body, arg, field_idx, &slice_bits, param_zero)
+                    })
+                }
             };
             if !ok {
-                remove_params.push((callee, slot));
+                remove_params.push((call.callee, slot));
             }
         }
     }
@@ -846,9 +882,9 @@ fn solve_zero_offset_fixpoint(
             item_dependents.entry(body.item).or_default().push(bi);
             dirty[bi] = true;
         }
-        for &(callee, _) in &body.calls {
-            if param_zero.contains_key(&callee) || ret_zero.contains(&callee) {
-                item_dependents.entry(callee).or_default().push(bi);
+        for call in &body.calls {
+            if param_zero.contains_key(&call.callee) || ret_zero.contains(&call.callee) {
+                item_dependents.entry(call.callee).or_default().push(bi);
                 dirty[bi] = true;
             }
         }
@@ -962,6 +998,454 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     }
     for item in updated_items {
         plan.refresh_decision_for_item(item, funcs);
+    }
+}
+
+const MIXED_ZERO_CLONE_MAX_OPS: usize = 320;
+const MIXED_ZERO_CLONE_MAX_BLOCKS: usize = 64;
+const MIXED_ZERO_CLONE_MAX_COUNT: usize = 16;
+const MIXED_ZERO_CLONE_TOTAL_OP_CAP: usize = 4_096;
+
+fn remaining_non_zero_slice_slots(sig: &FlatSig) -> Vec<SliceSlot> {
+    let mut slots = Vec::new();
+    for (pos, param_opt) in sig.params.iter().enumerate() {
+        let Some(param) = param_opt else { continue };
+        match &param.kind {
+            FlatParamKind::Slice {
+                zero_offset: false, ..
+            } => slots.push(SliceSlot::Top(pos)),
+            FlatParamKind::Recursive(rec) => {
+                if let ProductNode::Product { fields, .. } = &rec.root {
+                    for (fi, node) in fields.iter().enumerate() {
+                        if matches!(
+                            node,
+                            ProductNode::Leaf { components, .. }
+                                if components.as_slice()
+                                    == [
+                                        LaneComponent::Buffer,
+                                        LaneComponent::Offset,
+                                        LaneComponent::Length,
+                                    ]
+                        ) {
+                            slots.push(SliceSlot::RecursiveField(pos, fi));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
+fn apply_zero_slots_to_sig(sig: &mut FlatSig, slots: &[SliceSlot]) {
+    for &slot in slots {
+        match slot {
+            SliceSlot::Top(pos) => {
+                if let Some(Some(param)) = sig.params.get_mut(pos) {
+                    let _ = FlatParam::set_off_zero_slice(param);
+                }
+            }
+            SliceSlot::RecursiveField(pos, field_idx) => {
+                if let Some(rec) = sig
+                    .params
+                    .get_mut(pos)
+                    .and_then(Option::as_mut)
+                    .and_then(FlatParam::recursive_mut)
+                {
+                    if let ProductNode::Product { fields, .. } = &mut rec.root {
+                        if let Some(ProductNode::Leaf { components, .. }) =
+                            fields.get_mut(field_idx)
+                        {
+                            if components.as_slice()
+                                == [
+                                    LaneComponent::Buffer,
+                                    LaneComponent::Offset,
+                                    LaneComponent::Length,
+                                ]
+                            {
+                                *components = vec![LaneComponent::Buffer, LaneComponent::Length];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn func_op_count(func: &Func) -> usize {
+    func.blocks.iter().map(|b| b.op_count()).sum()
+}
+
+struct MixedZeroCloneInfo {
+    synth_id: ItemId,
+    clone_name: JsName,
+    slots: Vec<SliceSlot>,
+}
+
+struct ZeroCloneCandidate<'a> {
+    remaining: Vec<SliceSlot>,
+    base_target_name: JsName,
+    canonical_source: JsName,
+    func: &'a Func,
+    types: &'a TypeTable,
+    ops: usize,
+}
+
+struct BestSubset {
+    score: usize,
+    slots: Vec<SliceSlot>,
+    matched: Vec<(usize, usize)>,
+}
+
+struct RankedZeroClone {
+    score: usize,
+    ops: usize,
+    callee: ItemId,
+    subset: Vec<SliceSlot>,
+    matched_sites: Vec<(usize, usize)>,
+}
+
+/// Phase 2 (ReleaseSpeed): two-pass top-down cloning of mixed-caller flat slice callees.
+///
+/// When a flat slice callee is called with `off === 0` at some call sites and non-zero offsets at
+/// others, Phase 1 cannot narrow it in place. This pass synthesizes at most one zero-offset clone
+/// per eligible callee for the highest-leverage `off === 0` slot subset and retargets matching
+/// call sites (including chained calls inside newly created clones on pass 2).
+#[expect(
+    clippy::too_many_lines,
+    reason = "2-pass mixed-caller zero-offset clone discovery, ranking, synthesis, and retargeting"
+)]
+fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
+    ctx: &ZeroOffsetContext<'a, F>,
+    collected: &mut CollectedBodies<'a>,
+    param_zero: &mut FastMap<ItemId, Vec<SliceSlot>>,
+    ret_zero: &mut FastSet<ItemId>,
+    recursive_callees: &FastSet<ItemId>,
+    pool: &mut NamePool,
+    plan: &mut PlannedAbi,
+) {
+    let total_program_ops: usize = collected.bodies.iter().map(|b| func_op_count(b.func)).sum();
+    let max_cloned_ops =
+        (total_program_ops / 16).clamp(MIXED_ZERO_CLONE_MAX_OPS, MIXED_ZERO_CLONE_TOTAL_OP_CAP);
+
+    let mut existing_items: FastSet<ItemId> = ctx
+        .funcs
+        .values()
+        .filter_map(|r| r.as_ref().ok().map(|f| f.borrow().item))
+        .chain(plan.flat_map().keys().copied())
+        .collect();
+    let mut next_synth_hash: u64 = 1;
+    let mut clones_created: usize = 0;
+    let mut cloned_ops: usize = 0;
+    let mut clone_by_base: BTreeMap<ItemId, MixedZeroCloneInfo> = BTreeMap::new();
+    let mut synth_clone_ids: FastSet<ItemId> = FastSet::default();
+
+    for pass in 0..2 {
+        // Compute per-body zero-offset slice bitsets under current `param_zero` / `ret_zero`.
+        let slice_bits_per_body: Vec<Vec<u64>> =
+            if collected.bodies.len() > 32 && crate::par::num_threads() > 1 {
+                crate::par::map(&collected.bodies, |body| {
+                    compute_body_slice_bits(body, param_zero, ret_zero)
+                })
+            } else {
+                collected
+                    .bodies
+                    .iter()
+                    .map(|body| compute_body_slice_bits(body, param_zero, ret_zero))
+                    .collect()
+            };
+
+        // Pass 2 fast-path: retarget calls from newly created clones (or newly-zero callers) to
+        // already-cloned `$0` callees when every required slot is provably `off === 0`.
+        if pass > 0 && !clone_by_base.is_empty() {
+            let mut reuse_retargets: Vec<(usize, usize, ItemId, JsName)> = Vec::new();
+            for (bi, body) in collected.bodies.iter().enumerate() {
+                let sbits = &slice_bits_per_body[bi];
+                if sbits.is_empty() && !body.trust_own_params {
+                    continue;
+                }
+                for (ci, call) in body.calls.iter().enumerate() {
+                    let Some(info) = clone_by_base.get(&call.callee) else {
+                        continue;
+                    };
+                    let ok = info.slots.iter().all(|&slot| match slot {
+                        SliceSlot::Top(pos) => call
+                            .args
+                            .get(pos)
+                            .is_some_and(|&arg| bitset_contains(sbits, arg)),
+                        SliceSlot::RecursiveField(pos, field_idx) => {
+                            call.args.get(pos).is_some_and(|&arg| {
+                                arg_recursive_field_is_zero(body, arg, field_idx, sbits, param_zero)
+                            })
+                        }
+                    });
+                    if ok {
+                        reuse_retargets.push((bi, ci, info.synth_id, info.clone_name.clone()));
+                    }
+                }
+            }
+            for (bi, ci, synth_id, clone_name) in reuse_retargets {
+                let caller_name = collected.bodies[bi].name.clone();
+                let call = &mut collected.bodies[bi].calls[ci];
+                plan.add_site_retarget(caller_name, call.block, call.op_idx, synth_id, clone_name);
+                call.callee = synth_id;
+            }
+        }
+
+        if clones_created >= MIXED_ZERO_CLONE_MAX_COUNT || cloned_ops >= max_cloned_ops {
+            break;
+        }
+
+        // Gather eligible candidate callees still carrying non-zero-offset slice slots.
+        let mut cand_slots: BTreeMap<ItemId, ZeroCloneCandidate<'a>> = BTreeMap::new();
+        for (&item, sig) in plan.flat_map() {
+            if clone_by_base.contains_key(&item)
+                || synth_clone_ids.contains(&item)
+                || ctx.excluded.contains(&item)
+                || ctx.pinned_by_tracked_caller.contains(&item)
+                || collected.entry_targeted_items.contains(&item)
+            {
+                continue;
+            }
+            let remaining = remaining_non_zero_slice_slots(sig);
+            if remaining.is_empty() {
+                continue;
+            }
+            let Some(base_target_name) = plan.target_name(item).cloned() else {
+                continue;
+            };
+            let canonical_source = plan
+                .clones()
+                .get(&base_target_name)
+                .cloned()
+                .unwrap_or_else(|| base_target_name.clone());
+            let Some(&entry_idx) = ctx.index.name_to_entry.get(canonical_source.as_str()) else {
+                continue;
+            };
+            let entry = &ctx.index.entries[entry_idx];
+            let Ok(func) = entry.func else { continue };
+            let Some(types) = ctx.index.entry_types(entry) else {
+                continue;
+            };
+            if ctx.excluded.contains(&func.item)
+                || ctx.pinned_by_tracked_caller.contains(&func.item)
+                || func.sig.abi.caller_location
+                || func.sig.abi.spread.is_some()
+                || func.blocks.len() > MIXED_ZERO_CLONE_MAX_BLOCKS
+            {
+                continue;
+            }
+            let ops = func_op_count(func);
+            if ops == 0 || ops > MIXED_ZERO_CLONE_MAX_OPS {
+                continue;
+            }
+            cand_slots.insert(
+                item,
+                ZeroCloneCandidate {
+                    remaining,
+                    base_target_name,
+                    canonical_source,
+                    func,
+                    types,
+                    ops,
+                },
+            );
+        }
+        if cand_slots.is_empty() {
+            break;
+        }
+
+        // Record each call site's proven zero-offset subset for each candidate callee.
+        let mut sites_by_callee: BTreeMap<ItemId, Vec<(usize, usize, Vec<SliceSlot>)>> =
+            BTreeMap::new();
+        for (bi, body) in collected.bodies.iter().enumerate() {
+            let sbits = &slice_bits_per_body[bi];
+            for (ci, call) in body.calls.iter().enumerate() {
+                let Some(cand) = cand_slots.get(&call.callee) else {
+                    continue;
+                };
+                let mut zero_here = Vec::new();
+                for &slot in &cand.remaining {
+                    let ok = match slot {
+                        SliceSlot::Top(pos) => call
+                            .args
+                            .get(pos)
+                            .is_some_and(|&arg| bitset_contains(sbits, arg)),
+                        SliceSlot::RecursiveField(pos, field_idx) => {
+                            call.args.get(pos).is_some_and(|&arg| {
+                                arg_recursive_field_is_zero(body, arg, field_idx, sbits, param_zero)
+                            })
+                        }
+                    };
+                    if ok {
+                        zero_here.push(slot);
+                    }
+                }
+                if !zero_here.is_empty() {
+                    sites_by_callee
+                        .entry(call.callee)
+                        .or_default()
+                        .push((bi, ci, zero_here));
+                }
+            }
+        }
+
+        // Rank candidate callees deterministically by (matched_sites * slots DESC, ops ASC, item ASC).
+        let mut ranked: Vec<RankedZeroClone> = Vec::new();
+        for (callee, site_list) in sites_by_callee {
+            let ops = cand_slots[&callee].ops;
+            let mut distinct_subsets: Vec<Vec<SliceSlot>> = Vec::new();
+            for (_, _, sub) in &site_list {
+                if !distinct_subsets.contains(sub) {
+                    distinct_subsets.push(sub.clone());
+                }
+            }
+            distinct_subsets.sort();
+            let mut best: Option<BestSubset> = None;
+            for sub in distinct_subsets {
+                let matched: Vec<(usize, usize)> = site_list
+                    .iter()
+                    .filter(|(_, _, s)| sub.iter().all(|slot| s.contains(slot)))
+                    .map(|&(bi, ci, _)| (bi, ci))
+                    .collect();
+                let score = matched.len().saturating_mul(sub.len());
+                let better = match &best {
+                    None => score > 0,
+                    Some(prev) => {
+                        score > prev.score || (score == prev.score && sub.len() > prev.slots.len())
+                    }
+                };
+                if better {
+                    best = Some(BestSubset {
+                        score,
+                        slots: sub,
+                        matched,
+                    });
+                }
+            }
+            if let Some(best) = best {
+                ranked.push(RankedZeroClone {
+                    score: best.score,
+                    ops,
+                    callee,
+                    subset: best.slots,
+                    matched_sites: best.matched,
+                });
+            }
+        }
+        if ranked.is_empty() {
+            break;
+        }
+        ranked.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.ops.cmp(&b.ops))
+                .then_with(|| a.callee.cmp(&b.callee))
+        });
+
+        let mut created_any = false;
+        let mut new_bodies: Vec<OffZeroBody<'a>> = Vec::new();
+        for RankedZeroClone {
+            ops,
+            callee,
+            subset,
+            matched_sites,
+            ..
+        } in ranked
+        {
+            if clones_created >= MIXED_ZERO_CLONE_MAX_COUNT
+                || cloned_ops.saturating_add(ops) > max_cloned_ops
+            {
+                continue;
+            }
+            let Some(cand) = cand_slots.get(&callee) else {
+                continue;
+            };
+            let base_target_name = &cand.base_target_name;
+            let canonical_source = &cand.canonical_source;
+            let func = cand.func;
+            let types = cand.types;
+            let Some(mut clone_sig) = plan.flat_map().get(&callee).cloned() else {
+                continue;
+            };
+            apply_zero_slots_to_sig(&mut clone_sig, &subset);
+            let Ok(clone_name) = pool.alloc_native_version(canonical_source.as_str()) else {
+                continue;
+            };
+            let synth_id = loop {
+                let id = ItemId {
+                    definition: DefinitionId {
+                        crate_id: u64::MAX - 2,
+                        local_hash: next_synth_hash,
+                    },
+                    instantiation: 0,
+                };
+                next_synth_hash += 1;
+                if existing_items.insert(id) {
+                    break id;
+                }
+            };
+            plan.register_clone_zero_offset(
+                callee,
+                base_target_name,
+                clone_name.clone(),
+                synth_id,
+                clone_sig,
+            );
+            for (bi, ci) in matched_sites {
+                let caller_name = collected.bodies[bi].name.clone();
+                let call = &mut collected.bodies[bi].calls[ci];
+                plan.add_site_retarget(
+                    caller_name,
+                    call.block,
+                    call.op_idx,
+                    synth_id,
+                    clone_name.clone(),
+                );
+                call.callee = synth_id;
+            }
+            let mut merged_slots = param_zero.get(&callee).cloned().unwrap_or_default();
+            for &slot in &subset {
+                if !merged_slots.contains(&slot) {
+                    merged_slots.push(slot);
+                }
+            }
+            param_zero.insert(synth_id, merged_slots);
+            if ret_zero.contains(&callee) {
+                ret_zero.insert(synth_id);
+            }
+            let clone_body = build_off_zero_body(
+                &clone_name,
+                synth_id,
+                true,
+                ctx.native_vec_enabled,
+                ctx.slice_pooling_possible,
+                RetZeroMode::Disallowed,
+                func,
+                types,
+                recursive_callees,
+                plan,
+            );
+            new_bodies.push(clone_body);
+            clone_by_base.insert(
+                callee,
+                MixedZeroCloneInfo {
+                    synth_id,
+                    clone_name,
+                    slots: subset,
+                },
+            );
+            synth_clone_ids.insert(synth_id);
+            clones_created += 1;
+            cloned_ops += ops;
+            created_any = true;
+        }
+        collected.bodies.extend(new_bodies);
+        if !created_any {
+            break;
+        }
     }
 }
 
@@ -1094,6 +1578,7 @@ fn may_originate_from_const_array(body: &OffZeroBody<'_>, mut v: ValueId) -> boo
             OpKind::BorrowView { .. }
             | OpKind::RawView { .. }
             | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
             | OpKind::Call { .. }
             | OpKind::SliceView { .. } => return false,
             _ => return true,
@@ -1189,7 +1674,7 @@ fn build_off_zero_body<'a>(
     }
 
     let caller_sites = plan.caller_site_retargets(name);
-    let mut calls: Vec<(ItemId, &'a [ValueId])> = Vec::new();
+    let mut calls: Vec<OffZeroCall<'a>> = Vec::new();
     let mut calls_recursive_callee = false;
     let mut returns = Vec::new();
     let mut has_void_return = false;
@@ -1211,7 +1696,12 @@ fn build_off_zero_body<'a>(
                     if !calls_recursive_callee && recursive_callees.contains(&target) {
                         calls_recursive_callee = true;
                     }
-                    calls.push((target, args.as_slice()));
+                    calls.push(OffZeroCall {
+                        block: bi,
+                        op_idx: oi,
+                        callee: target,
+                        args: args.as_slice(),
+                    });
                 }
             }
         }
@@ -1348,6 +1838,7 @@ fn build_off_zero_body<'a>(
     };
 
     OffZeroBody {
+        name: name.clone(),
         item,
         trust_own_params,
         native_vec_enabled,

@@ -89,6 +89,7 @@ impl<'a> JsCx<'a> {
                 | OpKind::Intrinsic { .. }
                 | OpKind::Host { .. }
                 | OpKind::Drop { .. }
+                | OpKind::NativeMap(_)
         ) && !self.is_byte_view_intrinsic(op)
         {
             return self.emit_call_like_op_stmts_into(op, out);
@@ -254,6 +255,10 @@ impl<'a> JsCx<'a> {
     }
 
     /// The expression of a value-producing op.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive OpKind expression dispatch across scalar, place, cast, and carrier arms"
+    )]
     pub(in crate::lower::js) fn op_expr(&mut self, op: &Op, result: ValueId) -> Res<Expr> {
         let table = self.table;
         let result_ty = self.ty_of(result)?;
@@ -279,6 +284,14 @@ impl<'a> JsCx<'a> {
         }
         match &op.kind {
             OpKind::Const(tree) => {
+                if self.is_local_i32_u32_array(result) {
+                    if let mires_object::jir::semantic::ConstTree::Aggregate(fields) = tree {
+                        return Ok(jsast::new(
+                            jsast::id("Int32Array"),
+                            vec![jsast::num(fields.len() as f64)],
+                        ));
+                    }
+                }
                 if let Some(expr) = self.soa_const_expr(tree, result_ty)? {
                     return Ok(expr);
                 }
@@ -288,7 +301,13 @@ impl<'a> JsCx<'a> {
                 Ok(self.normalize_uniform_enum_expr(result_ty, expr))
             }
             OpKind::Copy(v) => self.emit_copy_op(*v, result),
-            OpKind::Move(v) => self.expr_of(*v),
+            OpKind::Move(v) => {
+                if self.is_word32_u32(result) {
+                    Ok(self.word32_of(*v)?.into_expr())
+                } else {
+                    self.expr_of(*v)
+                }
+            }
             OpKind::Aggregate {
                 ty,
                 variant,
@@ -319,6 +338,20 @@ impl<'a> JsCx<'a> {
                     return self.soa_array_repeat_expr(layout, len, elem_expr);
                 }
                 let element_ty = self.ty_of(*v)?;
+                if self.is_local_i32_u32_array(result) {
+                    let elem_expr = self.expr_of(*v)?;
+                    let arr = jsast::new(jsast::id("Int32Array"), vec![jsast::num(*count as f64)]);
+                    if super::super::rvalue::is_typed_array_zero_elem(
+                        &elem_expr,
+                        false,
+                        self.table.crosses_transparent_union(element_ty),
+                    ) {
+                        return Ok(arr);
+                    }
+                    let fill_val =
+                        super::super::word32::Word32Expr::coerce_from_expr(elem_expr).into_expr();
+                    return Ok(jsast::method_call(arr, "fill", vec![fill_val]));
+                }
                 let is_constant = self.is_inline(*v)
                     && self
                         .def_of(*v)
@@ -351,6 +384,9 @@ impl<'a> JsCx<'a> {
                     if let (Root::Value(src), [mires_jir_ssa::repr::Proj::Deref]) =
                         (root, path.as_slice())
                     {
+                        if self.is_by_value_opt_ref_unwrap(*src) {
+                            return self.expr_of(*src);
+                        }
                         if let Some(folded) =
                             self.try_fold_const_encoded_str_materialization(*src, result_ty)
                         {
@@ -390,8 +426,19 @@ impl<'a> JsCx<'a> {
             }
             // `js-str=bytes`: closed byte-string views are handled by `byte_view_op_expr` above.
             OpKind::Unary { op: un, v, ty } => {
-                let operand = self.expr_of(*v)?;
-                let int32_only = self.is_int32_only(result);
+                let is_32_num = table.int_repr(*ty) == IntRepr::Number
+                    && table.int_info(*ty).is_some_and(|(_, bits)| bits == 32);
+                let operand = if matches!(
+                    un,
+                    mires_object::jir::semantic::UnaryOp::Not
+                        | mires_object::jir::semantic::UnaryOp::Neg
+                ) && is_32_num
+                {
+                    self.bit32_of(*v)?
+                } else {
+                    self.expr_of(*v)?
+                };
+                let int32_only = self.uses_i32_wrap(result);
                 self.unary(*un, *ty, operand, int32_only)
             }
             OpKind::Cast { kind, v, from, to } => {
@@ -426,13 +473,38 @@ impl<'a> JsCx<'a> {
                         Ok(folded)
                     } else {
                         let operand = self.expr_of(*v)?;
-                        let int32_only = self.is_int32_only(result);
+                        let int32_only = self.uses_i32_wrap(result);
                         let smi_i31 = self.is_smi_i31_u32(result);
                         self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
                     }
+                } else if *kind == mires_object::jir::semantic::CastKind::IntToInt
+                    && table.int_repr(*from) == IntRepr::Number
+                    && table.int_info(*from) == Some((false, 32))
+                    && table.int_repr(*to) == IntRepr::Number
+                    && !value::is_char(table, *to)
+                {
+                    match table.int_info(*to) {
+                        Some((false, 32)) if self.is_word32_u32(result) => {
+                            Ok(self.word32_of(*v)?.into_expr())
+                        }
+                        Some((false, 32)) if self.is_smi_i31_u32(result) => self.expr_of_raw(*v),
+                        Some((true, 32)) => Ok(self.word32_of(*v)?.into_expr()),
+                        Some((_, bits)) if bits < 32 => {
+                            let operand = self.bit32_of(*v)?;
+                            let int32_only = self.uses_i32_wrap(result);
+                            let smi_i31 = self.is_smi_i31_u32(result);
+                            self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                        }
+                        _ => {
+                            let operand = self.expr_of(*v)?;
+                            let int32_only = self.uses_i32_wrap(result);
+                            let smi_i31 = self.is_smi_i31_u32(result);
+                            self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                        }
+                    }
                 } else {
                     let operand = self.expr_of(*v)?;
-                    let int32_only = self.is_int32_only(result);
+                    let int32_only = self.uses_i32_wrap(result);
                     let smi_i31 = self.is_smi_i31_u32(result);
                     self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
                 }
@@ -440,6 +512,13 @@ impl<'a> JsCx<'a> {
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
                 self.call_expr(op)
             }
+            OpKind::NativeMap(_) => match self.lower_native_map_op(op)? {
+                Lowered::Value(prelude, value) if prelude.is_empty() => Ok(value),
+                _ => Err(decline(
+                    OpClass::Statement,
+                    "inline NativeMap op unexpectedly required prelude statements",
+                )),
+            },
             // A spill register: a module-scope `let` the flat direct-call ABI writes on the way
             // out of a callee and the caller reads back (`mires_link::plan::abi_flat`).
             OpKind::SpillRead(index) => Ok(jsast::id(spill_name_of(self.spills(), index.get()))),
@@ -457,6 +536,9 @@ impl<'a> JsCx<'a> {
     }
 
     fn emit_copy_op(&mut self, v: ValueId, result: ValueId) -> Res<Expr> {
+        if self.is_word32_u32(result) {
+            return Ok(self.word32_of(v)?.into_expr());
+        }
         let value = self.expr_of(v)?;
         // A carried overflow pair is a scalar (`rvalue::carried_overflow_pairs`), and nothing
         // mutates one: its copy is the same value.
@@ -497,6 +579,12 @@ impl<'a> JsCx<'a> {
                 return self.expr_of(src);
             }
         }
+        if self.is_local_i32_u32_array(result) {
+            return Ok(jsast::new(
+                jsast::id("Int32Array"),
+                vec![jsast::num(fields.len() as f64)],
+            ));
+        }
         if self
             .table
             .get(ty)
@@ -527,15 +615,10 @@ impl<'a> JsCx<'a> {
             .iter()
             .enumerate()
             .map(|(fi, field)| {
-                let expr = self.expr_of(*field)?;
-                if variant == 0
-                    && active_field.is_none()
-                    && self.is_smi_u32_field(ty, fi as u32)
-                    && !self.is_strict_i32_u32(*field)
-                {
-                    Ok(JsCx::smi_i32_store(expr))
+                if variant == 0 && active_field.is_none() && self.is_smi_u32_field(ty, fi as u32) {
+                    Ok(self.word32_of(*field)?.into_expr())
                 } else {
-                    Ok(expr)
+                    self.expr_of(*field)
                 }
             })
             .collect::<Res<Vec<_>>>()?;
@@ -720,6 +803,41 @@ impl<'a> JsCx<'a> {
                         ),
                     ));
                 }
+                Some(super::super::SpecialValueRepr::VirtualByValueOptRef(vb)) => {
+                    let shape = vb.shape;
+                    let resolved = self.resolve_virtual_by_value_opt_ref(base);
+                    let super::super::VirtualByValueOptRefRep::Slot { val_var } = self
+                        .virtual_by_value_opt_ref(resolved)
+                        .expect("checked")
+                        .rep
+                    else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual by-value opt ref discriminant read has no backing slot",
+                        ));
+                    };
+                    if self.plan.tag_values.contains(&result) {
+                        return Ok(jsast::id(val_var));
+                    }
+                    let discr_repr = table.int_repr(result_ty);
+                    return Ok(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id(val_var), jsast::null()),
+                        value::discriminant_literal_for(
+                            table,
+                            shape.ty,
+                            shape.none_variant,
+                            Some(result_ty),
+                            discr_repr,
+                        ),
+                        value::discriminant_literal_for(
+                            table,
+                            shape.ty,
+                            shape.some_variant,
+                            Some(result_ty),
+                            discr_repr,
+                        ),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -830,33 +948,52 @@ impl<'a> JsCx<'a> {
             }
         }
         let rhs_ty = self.ty_of(r)?;
-        let (lhs, rhs) = if matches!(bin, BinaryOp::Eq | BinaryOp::Ne)
-            && self.table.int_repr(ty) == mires_object::jir::types::IntRepr::Number
-            && self.table.int_info(ty) == Some((false, 32))
-        {
-            let l_strict = self.is_strict_i32_u32(l);
-            let r_strict = self.is_strict_i32_u32(r);
-            let lhs = if r_strict && !l_strict {
-                if let Some(bits) = self.const_u32_bits(l) {
-                    jsast::num(f64::from((bits as u32) as i32))
+        let is_num = self.table.int_repr(ty) == IntRepr::Number;
+        let is_u32 = is_num && self.table.int_info(ty) == Some((false, 32));
+        let is_32 = is_num && self.table.int_info(ty).is_some_and(|(_, bits)| bits == 32);
+        let (lhs, rhs) = match bin {
+            BinaryOp::Eq | BinaryOp::Ne
+                if is_u32 && (self.is_word32_u32(l) || self.is_word32_u32(r)) =>
+            {
+                (
+                    self.word32_of(l)?.into_expr(),
+                    self.word32_of(r)?.into_expr(),
+                )
+            }
+            BinaryOp::Add
+            | BinaryOp::AddUnchecked
+            | BinaryOp::Sub
+            | BinaryOp::SubUnchecked
+            | BinaryOp::Mul
+            | BinaryOp::MulUnchecked
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+                if is_32 =>
+            {
+                (self.bit32_of(l)?, self.bit32_of(r)?)
+            }
+            BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked => (
+                if is_32 {
+                    self.bit32_of(l)?
                 } else {
                     self.expr_of(l)?
-                }
-            } else {
-                self.expr_of(l)?
-            };
-            let rhs = if l_strict && !r_strict {
-                if let Some(bits) = self.const_u32_bits(r) {
-                    jsast::num(f64::from((bits as u32) as i32))
+                },
+                if is_num {
+                    self.bit32_of(r)?
                 } else {
                     self.expr_of(r)?
-                }
-            } else {
-                self.expr_of(r)?
-            };
-            (lhs, rhs)
-        } else {
-            (self.expr_of(l)?, self.expr_of(r)?)
+                },
+            ),
+            BinaryOp::Div | BinaryOp::Rem
+                if is_u32
+                    && self
+                        .const_u32_bits(r)
+                        .is_some_and(|c| c >= 2 && (c as u32).is_power_of_two()) =>
+            {
+                (self.bit32_of(l)?, self.expr_of(r)?)
+            }
+            _ => (self.expr_of(l)?, self.expr_of(r)?),
         };
         self.binary(super::super::rvalue::BinaryArgs {
             op: bin,

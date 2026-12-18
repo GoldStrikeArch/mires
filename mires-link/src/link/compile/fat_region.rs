@@ -150,6 +150,16 @@ impl InstalledFatRegion {
         }
     }
 
+    pub(crate) fn host_str_mask(&self) -> crate::plan::bstr_abi::HostStrMask<'_> {
+        match self {
+            Self::HostUtf16Whole => crate::plan::bstr_abi::HostStrMask::WholeProgram,
+            Self::HostUtf16Partition(active) => {
+                crate::plan::bstr_abi::HostStrMask::Partition(&active.host_items)
+            }
+            Self::Disabled | Self::Active(_) => crate::plan::bstr_abi::HostStrMask::None,
+        }
+    }
+
     pub(crate) fn is_fat(
         &self,
         name: &JsName,

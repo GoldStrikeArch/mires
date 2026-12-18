@@ -24,16 +24,13 @@ pub enum U32Norm {
 }
 
 impl U32Norm {
-    /// Projects `(int32_only, smi_i31)` onto its algebraic [`U32Norm`] (`SmiI31` dominates
-    /// `Int32Only` for binary ops).
+    /// Projects a [`crate::lower::js::word32::U32Repr`] onto its binary-op normalization mode.
     #[must_use]
-    pub const fn from_flags(int32_only: bool, smi_i31: bool) -> Self {
-        if smi_i31 {
-            Self::SmiI31
-        } else if int32_only {
-            Self::Int32Only
-        } else {
-            Self::Unsigned
+    pub const fn from_repr(repr: super::super::word32::U32Repr) -> Self {
+        match repr {
+            super::super::word32::U32Repr::Uint32 => Self::Unsigned,
+            super::super::word32::U32Repr::Word32 => Self::Int32Only,
+            super::super::word32::U32Repr::SmiI31 => Self::SmiI31,
         }
     }
 
@@ -408,6 +405,10 @@ impl<'a> JsCx<'a> {
     }
 
     /// Every other binary operator (`rvalue.rs::codegen_binop`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive BinaryOp lowering over pointer, bool, float, and integer representations"
+    )]
     fn binop(&mut self, args: BinaryArgs) -> Res<Expr> {
         let BinaryArgs {
             op,
@@ -624,10 +625,29 @@ impl<'a> JsCx<'a> {
                         return Ok(simplified);
                     }
                 }
-                mask(jsast::binary(JsBinOp::BitAnd, strip32(lhs), strip32(rhs)))
+                let expr = jsast::binary(JsBinOp::BitAnd, strip32(lhs), strip32(rhs));
+                if self.opts.is_optimized() && repr == IntRepr::Number && !signed && bits < 32 {
+                    expr
+                } else {
+                    mask(expr)
+                }
             }
-            BinaryOp::BitOr => mask(jsast::binary(JsBinOp::BitOr, strip32(lhs), strip32(rhs))),
-            BinaryOp::BitXor => mask(jsast::binary(JsBinOp::BitXor, strip32(lhs), strip32(rhs))),
+            BinaryOp::BitOr => {
+                let expr = jsast::binary(JsBinOp::BitOr, strip32(lhs), strip32(rhs));
+                if self.opts.is_optimized() && repr == IntRepr::Number && !signed && bits < 32 {
+                    expr
+                } else {
+                    mask(expr)
+                }
+            }
+            BinaryOp::BitXor => {
+                let expr = jsast::binary(JsBinOp::BitXor, strip32(lhs), strip32(rhs));
+                if self.opts.is_optimized() && repr == IntRepr::Number && !signed && bits < 32 {
+                    expr
+                } else {
+                    mask(expr)
+                }
+            }
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {
                 mask(jsast::binary(JsBinOp::Shl, strip32(lhs), shift_amount(rhs)))
             }
@@ -645,9 +665,11 @@ impl<'a> JsCx<'a> {
                 let shifted = jsast::binary(js_op, lhs, shift_amount(rhs));
                 // Every unsigned BigInt value is already normalized to `[0, 2^bits)` and the
                 // masked shift amount is non-negative, so `lhs >> k` remains in `[0, 2^bits)`
-                // without an outer `BigInt.asUintN(bits, ...)`. Likewise, an unsigned 32-bit
-                // `lhs >>> shift` proven in `[0, i32::MAX]` needs neither `>>> 0` nor `| 0`.
+                // without an outer `BigInt.asUintN(bits, ...)`. Likewise, narrow unsigned `u8`/`u16`
+                // logical right shifts and 32-bit `lhs >>> shift` proven in `[0, i32::MAX]` need
+                // no outer mask.
                 if (repr == IntRepr::Number && !signed && bits == 32 && norm.omits_shr_wrap())
+                    || (self.opts.is_optimized() && repr == IntRepr::Number && !signed && bits < 32)
                     || (self.opts.is_optimized() && repr == IntRepr::BigInt && !signed)
                 {
                     shifted

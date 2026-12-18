@@ -359,12 +359,21 @@ pub(super) fn is_inline_lowered_std_op(op: crate::jir::semantic::StandardOperati
                 | Std::VecLen
                 | Std::VecIsEmpty
                 | Std::StrFromUtf16
+                | Std::StrFromUtf16Lossy
                 | Std::StrEncodeUtf16
                 | Std::EncodeUtf16Next
                 | Std::EncodeUtf16SizeHint
                 | Std::EncodeUtf16Count
                 | Std::VecFromEncodeUtf16
                 | Std::VecExtendEncodeUtf16
+                | Std::StrReplace
+                | Std::StrReplacen
+                | Std::StrChars
+                | Std::CharsNext
+                | Std::CharsNextBack
+                | Std::CharsCount
+                | Std::CharsAsStr
+                | Std::CharsSizeHint
         )
 }
 
@@ -423,6 +432,125 @@ pub(super) fn callee_is_inline_leaf(callee_func: &Func) -> bool {
         };
         ops_leaf && term_leaf
     })
+}
+
+/// Whether `callee_func`'s return type would flatten across primary + `$r1..` spill registers
+/// (`&[T]`, `i64`/`u64`, 2–4 field struct/tuple, or 2-variant payload enum), making loop-nested
+/// calls pay module-global spill writes/reads unless inlined.
+pub(super) fn callee_has_flat_multi_return(callee_func: &Func, table: &TypeTable) -> bool {
+    let peeled = table.peeled(callee_func.sig.result);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => table
+            .get(table.peeled(*pointee))
+            .is_some_and(|pd| matches!(pd.kind, TypeKind::Slice(_))),
+        TypeKind::Integer {
+            width: IntWidth::W64,
+            ..
+        } => true,
+        TypeKind::Tuple(elems) => {
+            let non_zst = elems.iter().filter(|&&t| !table.is_zst(t)).count();
+            (2..=4).contains(&non_zst)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            let non_zst = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
+            (2..=4).contains(&non_zst)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            variants.len() == 2
+                && variants
+                    .iter()
+                    .any(|v| v.fields.iter().any(|f| !table.is_zst(f.ty)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `callee_func` is a small acyclic non-diverging wrapper with at most one non-cold call
+/// outside inline-lowered std ops (e.g. `Vec::as_slice` / `Option` accessor wrappers).
+pub(super) fn callee_is_single_call_wrapper(callee_func: &Func) -> bool {
+    let n = callee_func.blocks.len();
+    if n == 0 || n > 6 {
+        return false;
+    }
+    let mut has_return = false;
+    let mut non_leaf_calls = 0usize;
+    for b in &callee_func.blocks {
+        if matches!(b.term, RTerm::Return(_)) {
+            has_return = true;
+        }
+        if let RTerm::Invoke { unwind, .. } = &b.term {
+            if !is_noop_rethrow_block(callee_func, unwind.block) {
+                return false;
+            }
+        }
+        if matches!(b.term, RTerm::Unreachable) {
+            continue;
+        }
+        for op in b.all_ops() {
+            if let OpKind::Call { semantic, .. } = &op.kind {
+                let inline_std = matches!(
+                    semantic,
+                    CallSemantic::Standard(std_op) if is_inline_lowered_std_op(*std_op)
+                );
+                if !inline_std {
+                    non_leaf_calls += 1;
+                    if non_leaf_calls > 1 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if !has_return {
+        return false;
+    }
+    // Check CFG acyclicity on <= 6 blocks with a stack-allocated 3-color iterative DFS.
+    let mut color = [0u8; 6];
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n * 2);
+    stack.push((0, false));
+    while let Some((u, exit)) = stack.pop() {
+        if exit {
+            color[u] = 2;
+            continue;
+        }
+        if color[u] == 2 {
+            continue;
+        }
+        if color[u] == 1 {
+            return false;
+        }
+        color[u] = 1;
+        stack.push((u, true));
+        let mut has_cycle = false;
+        callee_func.blocks[RBlockId(u as u32)]
+            .term
+            .for_each_target(|t| {
+                let v = t.block.0 as usize;
+                if v < n {
+                    if color[v] == 1 {
+                        has_cycle = true;
+                    } else if color[v] == 0 {
+                        stack.push((v, false));
+                    }
+                }
+            });
+        if has_cycle {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `func` is a trivial single-block pure scalar/field wrapper (`<= 4` pure ops, no calls,

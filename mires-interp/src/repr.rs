@@ -457,6 +457,7 @@ impl<'a> ReprInterpreter<'a> {
             OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
                 Err(Trap::Unsupported("spill register"))
             }
+            OpKind::NativeMap(_) => Err(Trap::Unsupported("native map op")),
         }
     }
 

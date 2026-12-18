@@ -58,8 +58,9 @@ mod verify;
 pub use block::{BlockOps, BlockOpsMut, BlockTarget, OpMut, RBlock, RTerm, SwitchCase};
 pub use builder::{Dominators, FuncBuilder};
 pub use ops::{
-    InvokeOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root, ThrowingOpKind, ThrowingOpMut,
-    ThrowingOpRef,
+    InvokeOp, NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapKind, NativeMapMeta,
+    NativeMapOp, Op, OpKind, Proj, RAssertMessage, RCallee, Root, ThrowingOpKind, ThrowingOpMut,
+    ThrowingOpRef, Tier1ArrayField,
 };
 
 use std::num::NonZeroU32;

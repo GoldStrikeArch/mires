@@ -2082,6 +2082,15 @@ fn u8_ptr_only_flows_to_dealloc(func: &Func, interns: &Interns, root_val: Option
                     | OpKind::Intrinsic { args, .. }
                     | OpKind::Host { args, .. } => args.iter().any(|a| tracked.contains(a)),
                     OpKind::Assert { cond, .. } => tracked.contains(cond),
+                    OpKind::NativeMap(op) => {
+                        let mut hit = false;
+                        op.action.for_each_use(|u| {
+                            if tracked.contains(&u) {
+                                hit = true;
+                            }
+                        });
+                        hit
+                    }
                     _ => false,
                 };
                 if !uses_tracked {
@@ -3519,6 +3528,10 @@ fn audit_function(
                     }
                 }
                 OpKind::CellAlloc(_) | OpKind::CellLoad(_) | OpKind::SpillRead(_) => {}
+                OpKind::NativeMap(op) => {
+                    op.action
+                        .for_each_use(|val| disq_any_guard(val_guard(val), disq_cell));
+                }
                 OpKind::CellStore { cell, v } => match (cell_guard(*cell), val_guard(*v)) {
                     (GuardValClass::Guard(c1), GuardValClass::Guard(c2)) if c1 == c2 => {}
                     (GuardValClass::GuardResult(c1), GuardValClass::GuardResult(c2))

@@ -2364,18 +2364,47 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn union_call_op(&mut self, op: &Op, r: usize, res_kind: Option<ByteKind>) -> bool {
         if let OpKind::Call {
-            semantic: CallSemantic::Standard(StandardOperation::SliceIsAscii),
+            semantic: CallSemantic::Standard(std_op),
             args,
             ..
         } = &op.kind
         {
-            if args.len() == 1
-                && self
-                    .func
-                    .ty(args[0])
-                    .is_some_and(|ty| is_immutable_byte_slice(self.table, ty))
-            {
-                return true;
+            match std_op {
+                StandardOperation::SliceIsAscii
+                    if args.len() == 1
+                        && self
+                            .func
+                            .ty(args[0])
+                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
+                {
+                    return true;
+                }
+                StandardOperation::SliceContainsU8
+                    if args.len() == 2
+                        && self
+                            .func
+                            .ty(args[0])
+                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
+                {
+                    if is_byte_view_candidate(self.func, self.table, args[1]) {
+                        self.poisoned[args[1].0 as usize] = true;
+                    }
+                    return true;
+                }
+                StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8
+                    if args.len() == 2
+                        && self
+                            .func
+                            .ty(args[0])
+                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty))
+                        && self
+                            .func
+                            .ty(args[1])
+                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
+                {
+                    return true;
+                }
+                _ => {}
             }
         }
         let OpKind::Call {

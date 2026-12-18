@@ -367,7 +367,7 @@ impl<'a> JsCx<'a> {
         let lhs = self.pair_array_elem_index_expr(lhs_idx)?;
         let rhs = self.pair_array_elem_index_expr(rhs_idx)?;
         let diff = jsast::binary(jsast::BinOp::Sub, lhs, rhs);
-        let expr = if !is_unsigned || self.is_int32_only(res) || self.is_smi_i31_u32(res) {
+        let expr = if !is_unsigned || self.uses_i32_wrap(res) {
             super::super::value::simplify_i32_wrap(diff)
         } else {
             super::super::value::simplify_u32_wrap(diff)
@@ -515,17 +515,11 @@ impl<'a> JsCx<'a> {
             };
             if dead {
                 values.push(jsast::undefined());
+            } else if variant == 0 && active_field.is_none() && self.is_smi_u32_field(ty, fi as u32)
+            {
+                values.push(self.word32_of(field)?.into_expr());
             } else {
-                let expr = self.expr_of(field)?;
-                if variant == 0
-                    && active_field.is_none()
-                    && self.is_smi_u32_field(ty, fi as u32)
-                    && !self.is_strict_i32_u32(field)
-                {
-                    values.push(JsCx::smi_i32_store(expr));
-                } else {
-                    values.push(expr);
-                }
+                values.push(self.expr_of(field)?);
             }
         }
         let expr = self.aggregate(ty, variant, active_field, values, data_ty)?;
@@ -1743,7 +1737,7 @@ impl<'a> JsCx<'a> {
                         from_ty,
                         signed,
                     } => {
-                        let int32_only = self.is_int32_only(result);
+                        let int32_only = self.uses_i32_wrap(result);
                         let smi_i31 = self.is_smi_i31_u32(result);
                         let mut stmts = Vec::new();
                         let expr = self.lower_fused_be_bytes_32(
@@ -1929,7 +1923,7 @@ impl<'a> JsCx<'a> {
             }
             if self.is_i64_pair_value(*v) {
                 let mut stmts = Vec::new();
-                let expr = self.i64_cast_expr_stmts(&mut stmts, *kind, *from, *to, *v)?;
+                let expr = self.i64_cast_expr_stmts(&mut stmts, *kind, *from, *to, *v, result)?;
                 return self
                     .bind_scalar_result(result, stmts, expr, false)
                     .map(Some);
@@ -2197,10 +2191,11 @@ impl<'a> JsCx<'a> {
                 entries.push((k_lo, lo));
                 entries.push((k_hi, hi));
             } else {
-                let mut expr = self.expr_of(fv)?;
-                if self.is_smi_u32_field(peeled, fi as u32) && !self.is_strict_i32_u32(fv) {
-                    expr = JsCx::smi_i32_store(expr);
-                }
+                let expr = if self.is_smi_u32_field(peeled, fi as u32) {
+                    self.word32_of(fv)?.into_expr()
+                } else {
+                    self.expr_of(fv)?
+                };
                 entries.push((key, expr));
             }
         }

@@ -1652,7 +1652,8 @@ impl<'a> Verifier<'a> {
             | OpKind::Host { .. }
             | OpKind::Assert { .. }
             | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. } => {}
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_) => {}
         }
         Ok(())
     }
@@ -2325,5 +2326,6 @@ fn op_name(kind: &OpKind) -> &'static str {
         OpKind::Assert { .. } => "Assert",
         OpKind::SpillRead(_) => "SpillRead",
         OpKind::SpillWrite { .. } => "SpillWrite",
+        OpKind::NativeMap(_) => "NativeMap",
     }
 }

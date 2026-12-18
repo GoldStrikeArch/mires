@@ -3791,7 +3791,7 @@ impl ReprState {
             locked_modes,
         } = self
         {
-            if !outcome.bodies.is_empty() {
+            if !outcome.bodies.is_empty() || !outcome.ssa_bodies.is_empty() {
                 locked_modes.clamp_heap(heap);
             }
         }
@@ -4307,6 +4307,16 @@ impl<'a> PhaseABuilt<'a> {
                         &repr_cx,
                     )
                 });
+                if !outcome.ssa_bodies.is_empty() {
+                    let mut dirty = Vec::with_capacity(outcome.ssa_bodies.len());
+                    for (name, ssa_func) in &outcome.ssa_bodies {
+                        self.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                        dirty.push(name.clone());
+                    }
+                    if let Some(cache) = o_cache.as_mut() {
+                        cache.mark_dirty(dirty);
+                    }
+                }
                 ReprState::Applied {
                     outcome,
                     locked_modes: pre_repr_native_modes,
@@ -4426,6 +4436,9 @@ impl<'a> PhaseABuilt<'a> {
                         });
                     let upgraded_modes = NativeContainerModes::from_heap(&snapshot.heap);
                     if NativeContainerModes::from_heap(&verify_snapshot.heap) == upgraded_modes {
+                        for (name, ssa_func) in &new_repr.ssa_bodies {
+                            self.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                        }
                         repr.replace_applied(new_repr, upgraded_modes);
                         Some(verify_snapshot)
                     } else {
@@ -4793,6 +4806,7 @@ impl<'a> PhaseB1Planned<'a> {
                     self.core.indexes.op_policy(),
                     opaque_types,
                     precomputed_effects,
+                    self.stage_b1.fat_region.host_str_mask(),
                 )
             })
         };
@@ -5272,6 +5286,7 @@ impl LaneCore<'_> {
                 funcs,
                 repr_bodies,
                 &self.indexes.items,
+                &self.indexes.drop_glue,
                 &self.indexes.vtables,
                 &self.opts.roots,
                 self.indexes.heap().native_string_enabled,

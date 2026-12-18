@@ -58,6 +58,11 @@ pub(super) const BUDGET_FLOOR: u64 = 384;
 pub(super) const SPEED_SHARED_CALLEE_FOOTPRINT: u64 = 320;
 pub(super) const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
 pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_024;
+/// Wider hot-loop footprint for leaf callees whose return type flattens across `$r1..` spill
+/// registers (`&[T]`, `i64`, small structs/tuples, 2-variant enums), avoiding loop spill reads.
+pub(super) const SPEED_MULTI_RET_LOOP_FOOTPRINT: u64 = 1_536;
+/// Compact footprint for acyclic single-call wrappers returning a multi-lane flat type in a loop.
+pub(super) const SPEED_MULTI_RET_WRAPPER_FOOTPRINT: u64 = 256;
 pub(super) const SPEED_INLINE_HINT_FOOTPRINT: u64 = 448;
 pub(super) const SPEED_INLINE_ALWAYS_FOOTPRINT: u64 = 640;
 pub(super) const SPEED_STR_BYTE_COPY_FOOTPRINT: u64 = 1_024;
@@ -305,6 +310,7 @@ pub(super) struct SiteCapQuery<'a> {
     pub(super) trivial_leaf: bool,
     pub(super) repr_sole_exempt: bool,
     pub(super) cold_diverging: bool,
+    pub(super) callee_has_multi_ret: bool,
 }
 
 /// Protects candidate native map/set/iterator, `Rc`/`Arc`, and `RefCell` methods and drop glues
@@ -434,7 +440,22 @@ pub(super) fn is_pre_repr_protected_map_callee(
         .is_some_and(|cid| cid == callee_crate);
     let ret_match =
         is_candidate_desc(callee_func.sig.result).is_some_and(|cid| cid == callee_crate);
-    recv_match || ret_match
+    if recv_match || ret_match {
+        return true;
+    }
+    // Also protect auxiliary collection Entry/iterator methods during pre-repr Phase O so
+    // `OccupiedEntry`/`VacantEntry`/`Iter` bodies stay intact for `plan/native_types.rs`.
+    let name = callee.as_str();
+    (name.contains("$hash_map$")
+        || name.contains("$hash_set$")
+        || name.contains("$btree$map$")
+        || name.contains("$collections$map$"))
+        && (name.contains("Entry")
+            || name.contains("Iter")
+            || name.contains("Keys")
+            || name.contains("Values")
+            || name.contains("_next$")
+            || name.contains("_size_hint$"))
 }
 
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.

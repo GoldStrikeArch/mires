@@ -555,10 +555,29 @@ pub(super) fn remove_dead_ops(
         }
     }
 
+    // Clear unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
+    // `SetInsert`, `Remove`) so Phase C emits void fast paths (`m.set(k, v)`, `s.add(k)`,
+    // `m.delete(k)`) without pre-lookups, `Option`/`bool` boxing, or `arguments.length` guards.
+    let mut cleared_results = false;
+    for block in &mut func.blocks {
+        for op in &mut block.plain_ops {
+            if let OpKind::NativeMap(m) = &op.kind {
+                if m.action.produces_value().is_none() {
+                    if let Some(res) = op.result {
+                        if val_uses[res] == 0 {
+                            op.result = None;
+                            cleared_results = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if initial_dead.is_empty() {
         return DeadOpsOutcome {
-            changed: false,
-            all_values_alive: seen_defs == n_values,
+            changed: cleared_results,
+            all_values_alive: !cleared_results && seen_defs == n_values,
         };
     }
 

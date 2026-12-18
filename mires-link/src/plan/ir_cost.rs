@@ -1377,7 +1377,8 @@ impl EstimateCx<'_> {
             | OpKind::Deref(_)
             | OpKind::StoreThrough { .. }
             | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. } => {}
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_) => {}
         }
     }
 
@@ -1653,6 +1654,24 @@ impl EstimateCx<'_> {
             }
             OpKind::SpillRead(_) => 3,
             OpKind::SpillWrite { .. } => 6,
+            OpKind::NativeMap(op) => match &op.action {
+                mires_jir_ssa::repr::NativeMapAction::New
+                | mires_jir_ssa::repr::NativeMapAction::WithCapacity { .. } => 10,
+                mires_jir_ssa::repr::NativeMapAction::Len { .. }
+                | mires_jir_ssa::repr::NativeMapAction::IsEmpty { .. }
+                | mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
+                | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                | mires_jir_ssa::repr::NativeMapAction::Tier1Field { .. } => 6,
+                mires_jir_ssa::repr::NativeMapAction::Has { .. }
+                | mires_jir_ssa::repr::NativeMapAction::Probe { .. }
+                | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { .. }
+                | mires_jir_ssa::repr::NativeMapAction::SlotWriteVal { .. }
+                | mires_jir_ssa::repr::NativeMapAction::Clear { .. }
+                | mires_jir_ssa::repr::NativeMapAction::Reserve { .. } => 14,
+                mires_jir_ssa::repr::NativeMapAction::Insert { .. }
+                | mires_jir_ssa::repr::NativeMapAction::SetInsert { .. }
+                | mires_jir_ssa::repr::NativeMapAction::Remove { .. } => 24,
+            },
         }
     }
 

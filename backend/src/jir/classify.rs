@@ -585,6 +585,15 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 "extend_from_slice" => vec_elem_ty(tcx, owner)
                     .is_some_and(is_trivial_clone_primitive_ty)
                     .then_some(StandardOperation::VecExtendFromSlice),
+                "extend_desugared"
+                    if call.signature.inputs().len() == 2
+                        && vec_elem_ty(tcx, owner).is_some_and(|elem| {
+                            matches!(elem.kind(), ty::Uint(ty::UintTy::U16))
+                        })
+                        && is_encode_utf16_ty(tcx, call.signature.inputs()[1]) =>
+                {
+                    Some(StandardOperation::VecExtendEncodeUtf16)
+                }
                 _ => None,
             };
         }
@@ -636,16 +645,20 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         if lang.drop_trait() == call.trait_id() && name == "drop" {
             return Some(StandardOperation::VecDrop);
         }
-        if name == "extend"
+        if ((name == "extend"
+            && call
+                .trait_id()
+                .is_some_and(|tid| is_core_extend_trait(tcx, tid)))
+            || (name == "spec_extend"
+                && call
+                    .trait_id()
+                    .is_some_and(|tid| is_alloc_vec_spec_trait(tcx, tid, "SpecExtend"))))
             && call.signature.inputs().len() == 2
             && call
                 .receiver_ty
                 .and_then(|ty| vec_elem_ty(tcx, ty))
                 .is_some_and(|elem| matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
             && is_encode_utf16_ty(tcx, call.signature.inputs()[1])
-            && call
-                .trait_id()
-                .is_some_and(|tid| is_core_extend_trait(tcx, tid))
         {
             return Some(StandardOperation::VecExtendEncodeUtf16);
         }
@@ -653,8 +666,12 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
     }
 
     if call.result_owner == Some(RepresentationCandidate::Vec)
-        && call.has_trait_diag("FromIterator")
         && name == "from_iter"
+        && (call.has_trait_diag("FromIterator")
+            || call.trait_id().is_some_and(|tid| {
+                is_alloc_vec_spec_trait(tcx, tid, "SpecFromIter")
+                    || is_alloc_vec_spec_trait(tcx, tid, "SpecFromIterNested")
+            }))
         && call.signature.inputs().len() == 1
         && vec_elem_ty(tcx, call.result_ty)
             .is_some_and(|elem| matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
@@ -689,6 +706,27 @@ fn is_core_extend_trait(tcx: TyCtxt<'_>, trait_id: DefId) -> bool {
     tcx.crate_name(trait_id.krate).as_str() == "core"
         && tcx.item_name(trait_id).as_str() == "Extend"
         && top_level_mod_name(tcx, trait_id).is_some_and(|m| m.as_str() == "iter")
+}
+
+fn is_alloc_vec_spec_trait(tcx: TyCtxt<'_>, trait_id: DefId, expected: &str) -> bool {
+    tcx.crate_name(trait_id.krate).as_str() == "alloc"
+        && tcx.item_name(trait_id).as_str() == expected
+        && top_level_mod_name(tcx, trait_id).is_some_and(|m| m.as_str() == "vec")
+}
+
+fn is_str_chars_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, _) = ty.kind() else {
+        return false;
+    };
+    let did = def.did();
+    tcx.crate_name(did.krate).as_str() == "core"
+        && tcx.item_name(did).as_str() == "Chars"
+        && tcx
+            .opt_parent(did)
+            .filter(|&m| tcx.opt_item_name(m).is_some_and(|s| s.as_str() == "iter"))
+            .and_then(|m| tcx.opt_parent(m))
+            .and_then(|gp| tcx.opt_item_name(gp))
+            .is_some_and(|s| s.as_str() == "str")
 }
 
 /// `String` inherent methods, trait impls, `String::with_capacity`, `String::from_utf16`,
@@ -746,8 +784,42 @@ fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperati
         };
     }
 
+    if call
+        .receiver_ty
+        .is_some_and(|recv| is_str_chars_ty(tcx, recv))
+    {
+        if call.has_trait_diag("Iterator") {
+            return match name {
+                "next" if call.signature.inputs().len() == 1 => Some(StandardOperation::CharsNext),
+                "size_hint" if call.signature.inputs().len() == 1 => {
+                    Some(StandardOperation::CharsSizeHint)
+                }
+                "count" if call.signature.inputs().len() == 1 => {
+                    Some(StandardOperation::CharsCount)
+                }
+                _ => None,
+            };
+        }
+        if call.has_trait_diag("DoubleEndedIterator")
+            && name == "next_back"
+            && call.signature.inputs().len() == 1
+        {
+            return Some(StandardOperation::CharsNextBack);
+        }
+        if call
+            .inherent_owner()
+            .is_some_and(|o| is_str_chars_ty(tcx, o))
+            && name == "as_str"
+            && call.signature.inputs().len() == 1
+            && is_shared_str_ref(call.result_ty)
+        {
+            return Some(StandardOperation::CharsAsStr);
+        }
+        return None;
+    }
+
     if call.standard_impl() == Some(RepresentationCandidate::String)
-        && name == "from_utf16"
+        && matches!(name, "from_utf16" | "from_utf16_lossy")
         && call.signature.inputs().len() == 1
         && matches!(
             call.signature.inputs()[0].kind(),
@@ -755,7 +827,11 @@ fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperati
                 if matches!(inner.kind(), ty::Slice(elem) if matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
         )
     {
-        return Some(StandardOperation::StrFromUtf16);
+        return Some(if name == "from_utf16" {
+            StandardOperation::StrFromUtf16
+        } else {
+            StandardOperation::StrFromUtf16Lossy
+        });
     }
 
     (call.result_owner == Some(RepresentationCandidate::String)
@@ -1455,11 +1531,35 @@ pub(crate) fn str_op<'tcx>(
     let byte_slice = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Slice(element) if matches!(element.kind(), ty::Uint(ty::UintTy::U8)));
     if byte_slice(owner) {
         let byte_slice_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, pointee, Mutability::Not) if byte_slice(pointee));
-        let exact = trait_id.is_none()
-            && name == "is_ascii"
-            && matches!(signature.inputs(), [receiver] if byte_slice_ref(*receiver))
-            && signature.output().is_bool();
-        return exact.then_some(StandardOperation::SliceIsAscii);
+        let byte_ref = |ty: Ty<'tcx>| {
+            matches!(
+                ty.kind(),
+                ty::Ref(_, pointee, Mutability::Not)
+                    if matches!(pointee.kind(), ty::Uint(ty::UintTy::U8))
+            )
+        };
+        if trait_id.is_some() || !signature.output().is_bool() {
+            return None;
+        }
+        return match (name, signature.inputs()) {
+            ("is_ascii", [receiver]) if byte_slice_ref(*receiver) => {
+                Some(StandardOperation::SliceIsAscii)
+            }
+            ("contains", [receiver, needle]) if byte_slice_ref(*receiver) && byte_ref(*needle) => {
+                Some(StandardOperation::SliceContainsU8)
+            }
+            ("starts_with", [receiver, needle])
+                if byte_slice_ref(*receiver) && byte_slice_ref(*needle) =>
+            {
+                Some(StandardOperation::SliceStartsWithU8)
+            }
+            ("ends_with", [receiver, needle])
+                if byte_slice_ref(*receiver) && byte_slice_ref(*needle) =>
+            {
+                Some(StandardOperation::SliceEndsWithU8)
+            }
+            _ => None,
+        };
     }
     if !owner.is_str() {
         return None;
@@ -1481,6 +1581,52 @@ pub(crate) fn str_op<'tcx>(
         (None, "trim", []) => Some(StandardOperation::StrTrim),
         (None, "trim_start", []) => Some(StandardOperation::StrTrimStart),
         (None, "trim_end", []) => Some(StandardOperation::StrTrimEnd),
+        (None, "trim_ascii", []) if is_shared_str_ref(signature.output()) => {
+            Some(StandardOperation::StrTrimAscii)
+        }
+        (None, "trim_ascii_start", []) if is_shared_str_ref(signature.output()) => {
+            Some(StandardOperation::StrTrimAsciiStart)
+        }
+        (None, "trim_ascii_end", []) if is_shared_str_ref(signature.output()) => {
+            Some(StandardOperation::StrTrimAsciiEnd)
+        }
+        (None, "eq_ignore_ascii_case", [other])
+            if is_shared_str_ref(*other) && signature.output().is_bool() =>
+        {
+            Some(StandardOperation::StrEqIgnoreAsciiCase)
+        }
+        (None, "chars", []) if is_str_chars_ty(tcx, signature.output()) => {
+            Some(StandardOperation::StrChars)
+        }
+        (None, "replace", [pattern, to])
+            if (is_shared_str_ref(*pattern) || matches!(pattern.kind(), ty::Char))
+                && is_shared_str_ref(*to)
+                && lang.string().is_some_and(
+                    |s| matches!(signature.output().kind(), ty::Adt(def, _) if def.did() == s),
+                ) =>
+        {
+            Some(StandardOperation::StrReplace)
+        }
+        (None, "replacen", [pattern, to, count])
+            if (is_shared_str_ref(*pattern) || matches!(pattern.kind(), ty::Char))
+                && is_shared_str_ref(*to)
+                && matches!(count.kind(), ty::Uint(ty::UintTy::Usize))
+                && lang.string().is_some_and(
+                    |s| matches!(signature.output().kind(), ty::Adt(def, _) if def.did() == s),
+                ) =>
+        {
+            Some(StandardOperation::StrReplacen)
+        }
+        (None, "split_once", [pattern])
+            if is_shared_str_ref(*pattern) || matches!(pattern.kind(), ty::Char) =>
+        {
+            Some(StandardOperation::StrSplitOnce)
+        }
+        (None, "rsplit_once", [pattern])
+            if is_shared_str_ref(*pattern) || matches!(pattern.kind(), ty::Char) =>
+        {
+            Some(StandardOperation::StrRsplitOnce)
+        }
         (None, "is_ascii", []) => Some(StandardOperation::StrIsAscii),
         (
             None,

@@ -402,4 +402,48 @@ test('HostUtf16 helpers match Rust UTF-8 semantics on surrogates, White_Space, O
   const repeated = rt.bstr_in('café/bar/baz')
   assert.equal(rt.bstr_out(repeated), 'café/bar/baz')
   assert.equal(rt.bstr_out(repeated), 'café/bar/baz')
+
+  // hstr_from_utf16_lossy / bstr_from_utf16_lossy: replaces lone surrogates with U+FFFD.
+  assert.equal(rt.hstr_from_utf16_lossy(u16Valid, 0, u16Valid.length), 'café' + astral)
+  assert.equal(rt.hstr_from_utf16_lossy(u16Bad, 0, u16Bad.length), 'a\uFFFDb')
+  assert.equal(rt.bstr_out(rt.bstr_from_utf16_lossy(u16Bad, 0, u16Bad.length)), 'a\uFFFDb')
+  const u16Trail = new Uint16Array([0xdc00, 0xd83d, 0xde00, 0xd800])
+  assert.equal(rt.hstr_from_utf16_lossy(u16Trail, 0, u16Trail.length), '\uFFFD' + astral + '\uFFFD')
+
+  // str_eq_ignore_ascii_case: ASCII fold only (non-ASCII case stays distinct).
+  assert.equal(rt.str_eq_ignore_ascii_case('Hello_123', 'hELLO_123'), true)
+  assert.equal(rt.str_eq_ignore_ascii_case('cafÉ', 'café'), false)
+  assert.equal(rt.str_eq_ignore_ascii_case('abc', 'abcd'), false)
+
+  // str_trim_ascii*: trims only [\t, \n, \x0C, \r, ' '] (NOT \x0B or \u00A0).
+  assert.equal(rt.str_trim_ascii(' \t\n\f\rabc\r\f\n\t '), 'abc')
+  assert.equal(rt.str_trim_ascii('\x0Babc\u00A0'), '\x0Babc\u00A0')
+  assert.equal(rt.str_trim_ascii_start(' \tabc '), 'abc ')
+  assert.equal(rt.str_trim_ascii_end(' abc\r\n'), ' abc')
+
+  // hstr_replace: exact Rust semantics including $&, $$, empty pattern on astral scalars, and limit.
+  assert.equal(rt.hstr_replace('a-b-c', '-', '$&$1$$', -1), 'a$&$1$$b$&$1$$c')
+  assert.equal(rt.hstr_replace('a-b-c', '-', 'X', 1), 'aXb-c')
+  assert.equal(rt.hstr_replace('a-b-c', '-', 'X', 0), 'a-b-c')
+  assert.equal(rt.hstr_replace('', '', 'X', -1), 'X')
+  assert.equal(rt.hstr_replace('a' + astral + 'b', '', '-', -1), '-a-' + astral + '-b-')
+  assert.equal(rt.hstr_replace('ab', '', '-', 2), '-a-b')
+
+  // hstr_chars_{next, next_back, count}: astral surrogate pair aware.
+  const c1 = { s: 'a' + astral + 'é', i: 0, e: ('a' + astral + 'é').length }
+  assert.equal(rt.hstr_chars_next(c1), 0x61)
+  assert.equal(rt.hstr_chars_next_back(c1), 0xe9)
+  assert.equal(rt.hstr_chars_next(c1), 0x1f600)
+  assert.equal(rt.hstr_chars_next(c1), -1)
+  assert.equal(rt.hstr_chars_next_back(c1), -1)
+  const c2 = { s: 'a' + astral + 'é', i: 0, e: ('a' + astral + 'é').length }
+  assert.equal(rt.hstr_chars_count(c2), 3)
+
+  // bstr_slice_{contains, starts_with, ends_with}.
+  assert.equal(rt.bstr_slice_contains('abcdef', 1, 3, 0x63), true)
+  assert.equal(rt.bstr_slice_contains('abcdef', 1, 3, 0x65), false)
+  const needle = new Uint8Array([0x62, 0x63])
+  assert.equal(rt.bstr_slice_starts_with('abcdef', 1, 4, needle, 0, 2), true)
+  assert.equal(rt.bstr_slice_ends_with('abcdef', 1, 2, needle, 0, 2), true)
+  assert.equal(rt.bstr_slice_ends_with('abcdef', 1, 4, needle, 0, 2), false)
 })

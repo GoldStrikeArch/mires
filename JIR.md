@@ -47,7 +47,7 @@ Because the normalized form is still a valid `Body`, diagnostic tools can walk t
 - `body_hash` — hash of the raw postcard bytes for blob addressing and integrity verification in object section S3.
 - `semantic_hash` — hash of the normalized body (including `JIR_SCHEMA`), stored in the eagerly read S2 summary index so duplicate resolution never needs to inflate bodies just to compare them.
 
-## Current schema (`JIR_SCHEMA = 36`)
+## Current schema (`JIR_SCHEMA = 37`)
 
 `JIR_SCHEMA` (defined in [`mires-object/src/jir/mod.rs`](mires-object/src/jir/mod.rs)) versions every postcard-serialized JIR-S structure and is checked during object header merging (`merge_headers`) as well as hashed into `semantic_hash`. Key schema structures shared between the `rustc` encoder (`backend/src/jir/`) and the `rustc`-independent linker (`mires-link/`):
 

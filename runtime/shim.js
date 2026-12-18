@@ -11511,6 +11511,193 @@ globalThis.__rt.bstr_extend_u16_vec = (v, s, start, end, extra) => {
   globalThis.__rt.hstr_extend_u16_vec(v, host, 0, host.length, extra);
 };
 
+globalThis.__rt.hstr_from_utf16_lossy = (buf, off, len) => {
+  if (len <= 0) return "";
+  if (_u16_validate_and_ascii(buf, off, len) >= 0) return _u16_to_str(buf, off, len);
+  if (_hstr_u16_chunk === null) _hstr_u16_chunk = new Uint16Array(4096);
+  const chunk = _hstr_u16_chunk;
+  let out = "";
+  let pos = 0;
+  for (let i = 0; i < len; i++) {
+    const u = buf[off + i] & 0xffff;
+    if (u >= 0xd800 && u <= 0xdfff) {
+      if (u <= 0xdbff && i + 1 < len) {
+        const next = buf[off + i + 1] & 0xffff;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          if (pos + 2 > 4096) {
+            out += String.fromCharCode.apply(null, chunk.subarray(0, pos));
+            pos = 0;
+          }
+          chunk[pos++] = u;
+          chunk[pos++] = next;
+          i++;
+          continue;
+        }
+      }
+      if (pos >= 4096) {
+        out += String.fromCharCode.apply(null, chunk.subarray(0, pos));
+        pos = 0;
+      }
+      chunk[pos++] = 0xfffd;
+    } else {
+      if (pos >= 4096) {
+        out += String.fromCharCode.apply(null, chunk.subarray(0, pos));
+        pos = 0;
+      }
+      chunk[pos++] = u;
+    }
+  }
+  if (pos > 0) out += String.fromCharCode.apply(null, chunk.subarray(0, pos));
+  return out;
+};
+
+globalThis.__rt.bstr_from_utf16_lossy = (buf, off, len) => {
+  if (len <= 0) return "";
+  const kind = _u16_validate_and_ascii(buf, off, len);
+  if (kind === 1) return _u16_to_str(buf, off, len);
+  const s =
+    kind === 0
+      ? _u16_to_str(buf, off, len)
+      : globalThis.__rt.hstr_from_utf16_lossy(buf, off, len);
+  return globalThis.__rt.bstr_in(s);
+};
+
+globalThis.__rt.str_eq_ignore_ascii_case = (a, b) => {
+  const n = a.length;
+  if (n !== b.length) return false;
+  if (a === b) return true;
+  for (let i = 0; i < n; i++) {
+    let ca = a.charCodeAt(i);
+    let cb = b.charCodeAt(i);
+    if (ca === cb) continue;
+    if (ca >= 65 && ca <= 90) ca |= 32;
+    if (cb >= 65 && cb <= 90) cb |= 32;
+    if (ca !== cb) return false;
+  }
+  return true;
+};
+
+function _is_ascii_ws(c) {
+  return c === 32 || (c >= 9 && c <= 13 && c !== 11);
+}
+
+globalThis.__rt.str_trim_ascii_start = (s) => {
+  const n = s.length;
+  let i = 0;
+  while (i < n && _is_ascii_ws(s.charCodeAt(i))) i++;
+  return i === 0 ? s : s.slice(i);
+};
+
+globalThis.__rt.str_trim_ascii_end = (s) => {
+  let e = s.length;
+  while (e > 0 && _is_ascii_ws(s.charCodeAt(e - 1))) e--;
+  return e === s.length ? s : s.slice(0, e);
+};
+
+globalThis.__rt.str_trim_ascii = (s) => {
+  const n = s.length;
+  let i = 0;
+  while (i < n && _is_ascii_ws(s.charCodeAt(i))) i++;
+  let e = n;
+  while (e > i && _is_ascii_ws(s.charCodeAt(e - 1))) e--;
+  return i === 0 && e === n ? s : s.slice(i, e);
+};
+
+globalThis.__rt.hstr_replace = (s, pat, to, limit) => {
+  if (limit === 0) return s;
+  const plen = pat.length;
+  if (plen === 0) {
+    let out = "";
+    let i = 0;
+    const n = s.length;
+    let count = 0;
+    while (i < n) {
+      if (limit >= 0 && count >= limit) return out + s.slice(i);
+      out += to;
+      count++;
+      const u = s.charCodeAt(i);
+      const step = u >= 0xd800 && u <= 0xdbff && i + 1 < n ? 2 : 1;
+      out += s.slice(i, i + step);
+      i += step;
+    }
+    if (limit < 0 || count < limit) out += to;
+    return out;
+  }
+  let pos = s.indexOf(pat);
+  if (pos < 0) return s;
+  let out = "";
+  let last = 0;
+  let count = 0;
+  while (pos >= 0) {
+    out += s.slice(last, pos) + to;
+    last = pos + plen;
+    count++;
+    if (limit >= 0 && count >= limit) break;
+    pos = s.indexOf(pat, last);
+  }
+  return out + s.slice(last);
+};
+
+globalThis.__rt.hstr_chars_next = (c) => {
+  const i = c.i;
+  if (i >= c.e) return -1;
+  const cp = c.s.codePointAt(i);
+  c.i = (i + (cp > 0xffff ? 2 : 1)) | 0;
+  return cp;
+};
+
+globalThis.__rt.hstr_chars_next_back = (c) => {
+  let e = c.e;
+  if (e <= c.i) return -1;
+  e = (e - 1) | 0;
+  const lo = c.s.charCodeAt(e);
+  if (lo >= 0xdc00 && lo <= 0xdfff && e > c.i) {
+    e = (e - 1) | 0;
+    const hi = c.s.charCodeAt(e);
+    c.e = e;
+    return (((hi - 0xd800) << 10) + (lo - 0xdc00) + 0x10000) | 0;
+  }
+  c.e = e;
+  return lo;
+};
+
+globalThis.__rt.hstr_chars_count = (c) => {
+  const s = c.s;
+  let i = c.i;
+  const e = c.e;
+  let n = 0;
+  while (i < e) {
+    const u = s.charCodeAt(i);
+    i += u >= 0xd800 && u <= 0xdbff && i + 1 < e ? 2 : 1;
+    n++;
+  }
+  c.i = e;
+  return n;
+};
+
+globalThis.__rt.bstr_slice_contains = (s, off, len, byte) => {
+  if (len <= 0) return false;
+  const pos = s.indexOf(String.fromCharCode(byte & 255), off);
+  return pos !== -1 && pos < off + len;
+};
+
+globalThis.__rt.bstr_slice_starts_with = (s, off, len, nbuf, noff, nlen) => {
+  if (nlen > len) return false;
+  for (let i = 0; i < nlen; i++) {
+    if (s.charCodeAt(off + i) !== (nbuf[noff + i] & 255)) return false;
+  }
+  return true;
+};
+
+globalThis.__rt.bstr_slice_ends_with = (s, off, len, nbuf, noff, nlen) => {
+  if (nlen > len) return false;
+  const base = off + len - nlen;
+  for (let i = 0; i < nlen; i++) {
+    if (s.charCodeAt(base + i) !== (nbuf[noff + i] & 255)) return false;
+  }
+  return true;
+};
+
 // ---------------------------------------------------------------------------
 // Native String and Vec primitives
 // ---------------------------------------------------------------------------

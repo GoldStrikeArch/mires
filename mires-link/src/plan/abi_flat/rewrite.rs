@@ -424,6 +424,10 @@ fn emit_mut_enum_entry_rebuilds(
     func.blocks[cur_block].term = orig_term;
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles every FlatResultKind return rewrite (Lanes, Sentinel, NicheProduct, ByValueRef, ByValueOptRef) in one pass"
+)]
 fn rewrite_callee_returns(
     func: &mut Func,
     sig: &FlatSig,
@@ -466,12 +470,23 @@ fn rewrite_callee_returns(
                         })
                         .collect()
                 }
+                FlatResultKind::ByValueRef { pointee } => {
+                    let base = returned.expect("a flat by-value ref result returns a value");
+                    let derefed = define(func, *pointee, origin);
+                    func.blocks[block].plain_ops.push(Op {
+                        result: Some(derefed),
+                        origin,
+                        kind: OpKind::Deref(base),
+                    });
+                    vec![derefed]
+                }
                 FlatResultKind::I64Pair
                 | FlatResultKind::Tagged(_)
                 | FlatResultKind::Recursive(_)
                 | FlatResultKind::Sentinel(_)
                 | FlatResultKind::NicheProduct(_)
-                | FlatResultKind::Slice { .. } => Vec::new(),
+                | FlatResultKind::Slice { .. }
+                | FlatResultKind::ByValueOptRef(_) => Vec::new(),
             },
             FlatReturnModeRef::Canonical | FlatReturnModeRef::OutFieldPrimary => Vec::new(),
         };
@@ -674,11 +689,15 @@ fn rewrite_callee_returns(
     }
 
     match sig.return_mode() {
-        FlatReturnModeRef::Direct(result) => {
-            if let FlatResultKind::Aggregate { field_tys, passed } = &result.kind {
+        FlatReturnModeRef::Direct(result) => match &result.kind {
+            FlatResultKind::Aggregate { field_tys, passed } => {
                 func.sig.result = field_tys[passed.first() as usize];
             }
-        }
+            FlatResultKind::ByValueRef { pointee } => {
+                func.sig.result = *pointee;
+            }
+            _ => {}
+        },
         FlatReturnModeRef::OutFieldPrimary => {
             func.sig.result = sig.out_ty(outs[0]);
         }
@@ -953,6 +972,12 @@ fn rewrite_call_result(
                 *op_result = Some(value);
                 Some(value)
             }
+            FlatResultKind::ByValueRef { pointee } => {
+                if let Some(orig_ref) = *op_result {
+                    func.values[orig_ref].ty = *pointee;
+                }
+                None
+            }
             _ => None,
         },
         (FlatReturnModeRef::Direct(result), None) if result.is_aggregate() => {
@@ -990,6 +1015,7 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
 ) {
     let orig_blocks: Vec<RBlockId> = func.blocks.indices().collect();
     let mut invoke_posts: Vec<InvokePost> = Vec::new();
+    let mut by_value_ref_rewrites: Vec<(ValueId, TypeId)> = Vec::new();
     let mut shadow_site_id = 0u32;
     for block in orig_blocks {
         let ops = std::mem::take(&mut func.blocks[block].plain_ops);
@@ -1026,6 +1052,13 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
             let aggregate_result = op.result;
             let flat_primary = rewrite_call_result(func, &mut op.result, &sig, &outs, origin);
             let primary = op.result;
+            if let Some(FlatResultKind::ByValueRef { pointee }) =
+                sig.result.as_ref().map(|r| &r.kind)
+            {
+                if let Some(orig_ref) = aggregate_result {
+                    by_value_ref_rewrites.push((orig_ref, *pointee));
+                }
+            }
             if let OpKind::Call { args, .. } = &mut op.kind {
                 *args = flat_args;
             }
@@ -1086,6 +1119,13 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                         .expect("invoke call has result slot");
                     let flat_primary = rewrite_call_result(func, op_result, &sig, &outs, origin);
                     let primary = op.result;
+                    if let Some(FlatResultKind::ByValueRef { pointee }) =
+                        sig.result.as_ref().map(|r| &r.kind)
+                    {
+                        if let Some(orig_ref) = aggregate_result {
+                            by_value_ref_rewrites.push((orig_ref, *pointee));
+                        }
+                    }
                     if let ThrowingOpMut::Call { args, .. } = op.as_throwing_mut() {
                         *args = flat_args;
                     }
@@ -1138,6 +1178,81 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
         }
         func.blocks[cur_block].plain_ops.extend(orig_normal_ops);
         func.blocks[cur_block].term = orig_normal_term;
+    }
+
+    if !by_value_ref_rewrites.is_empty() {
+        rewrite_by_value_ref_uses(func, &by_value_ref_rewrites);
+    }
+}
+
+/// Rewrites every identity-free use of a `ByValueRef` call result (`orig_ref: &T`, whose type
+/// has already been updated in place to `pointee: T`): every `Copy`/`Move`/reborrow alias gets
+/// type `pointee` and `OpKind::Copy(orig_ref)`, every `Deref(alias)` becomes `OpKind::Copy(orig_ref)`,
+/// and no-op `Drop(None)` ops on the alias chain are removed without orphaning any `ValueId`.
+fn rewrite_by_value_ref_uses(func: &mut Func, rewrites: &[(ValueId, TypeId)]) {
+    let mut alias_info: BTreeMap<ValueId, (ValueId, TypeId)> = rewrites
+        .iter()
+        .map(|&(orig_ref, pointee)| (orig_ref, (orig_ref, pointee)))
+        .collect();
+    loop {
+        let before = alias_info.len();
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                let Some(res) = op.result else { continue };
+                if alias_info.contains_key(&res) {
+                    continue;
+                }
+                let src = match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => Some(*s),
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        path,
+                        mutable: false,
+                    } if path.as_slice() == [Proj::Deref] => Some(*s),
+                    _ => None,
+                };
+                if let Some(&info) = src.and_then(|s| alias_info.get(&s)) {
+                    alias_info.insert(res, info);
+                }
+            }
+        }
+        if alias_info.len() == before {
+            break;
+        }
+    }
+
+    for (&alias, &(_, pointee)) in &alias_info {
+        func.values[alias].ty = pointee;
+    }
+
+    for block in &mut func.blocks {
+        let old_ops = std::mem::take(&mut block.plain_ops);
+        block.plain_ops.reserve(old_ops.len());
+        for mut op in old_ops {
+            if matches!(
+                &op.kind,
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                } if path.is_empty() && alias_info.contains_key(r)
+            ) {
+                continue;
+            }
+            if let Some((root_val, _)) = op.result.and_then(|r| alias_info.get(&r)).copied() {
+                if matches!(
+                    op.kind,
+                    OpKind::Copy(_) | OpKind::Move(_) | OpKind::BorrowView { .. }
+                ) {
+                    op.kind = OpKind::Copy(root_val);
+                }
+            } else if let OpKind::Deref(ptr) = op.kind {
+                if let Some(&(root_val, _)) = alias_info.get(&ptr) {
+                    op.kind = OpKind::Copy(root_val);
+                }
+            }
+            block.plain_ops.push(op);
+        }
     }
 }
 

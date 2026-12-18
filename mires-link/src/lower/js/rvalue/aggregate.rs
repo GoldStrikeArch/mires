@@ -1369,7 +1369,7 @@ pub(in super::super) fn typed_array_ctor(
 /// For `Float32Array`/`Float64Array`, `-0.0` is NOT treated as zero because its sign bit differs
 /// from `+0.0`. For transparent unions (`MaybeUninit<T>`), `undefined` / pure `void ...` represents
 /// uninitialized storage, for which TypedArray's spec-guaranteed zero fill is sound.
-pub(super) fn is_typed_array_zero_elem(
+pub(in super::super) fn is_typed_array_zero_elem(
     element: &Expr,
     is_float: bool,
     crosses_union: bool,

@@ -1,14 +1,18 @@
-//! Overflow-pair carrier, `int32_only`, non-negative i31, and strict-i32 `u32` value analyses.
+//! Overflow-pair carrier, local `[u32; N]` TypedArray provenance, non-negative i31, and unified
+//! `U32Repr` (`Uint32` / `SmiI31` / `Word32`) value analyses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{Func, OpKind, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use mires_jsast::jsast::BinOp as JsBinOp;
 use mires_object::index_vec::IndexVec;
-use mires_object::jir::semantic::{BinaryOp, CastKind, UnaryOp};
-use mires_object::jir::types::{IntRepr, TypeId, TypeTable};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, UnaryOp};
+use mires_object::jir::types::{IntRepr, TypeId, TypeKind, TypeTable};
 
+use super::super::i64_pair::FusedBeBytesRole;
 use super::super::value;
+use super::super::word32::U32Repr;
 
 /// The JavaScript operator of an overflow-reporting operator, applied at full precision.
 pub(super) fn overflow_operator(op: BinaryOp) -> Option<JsBinOp> {
@@ -69,15 +73,6 @@ pub(in super::super) struct CarriedPair {
 }
 
 /// The overflow pairs of `func` that are never built, by every value of their family.
-///
-/// A family is a result of `AddWithOverflow` or a sibling, plus every `Move`/`Copy` of a member
-/// (a copy of a value nobody mutates is the same value). It is carried when every use of every
-/// member is a `Field` projection of `.0` or `.1` or such a `Move`/`Copy` — the
-/// `let (r, o) = a.overflowing_add(b)` and `checked_*` shape. Any other use — a block argument,
-/// a return, a call argument, an aggregate field, a store, a borrow — needs the real pair and
-/// keeps the array. A 32 bit product is carried only when one of its halves is never read.
-/// Unsigned sums usually never get here: `opt::dce` already splits a projected one into a
-/// wrapped add and a comparison.
 pub(in super::super) fn carried_overflow_pairs(
     func: &Func,
     table: &TypeTable,
@@ -178,262 +173,73 @@ pub(in super::super) fn carried_overflow_pairs(
         .collect()
 }
 
-/// Unsigned 32-bit (`u32`/`usize`) SSA values whose consumers all depend only on their low 32
-/// bits, so they may stay in signed `Int32` instead of emitting a trailing `>>> 0`.
-///
-/// When `optimized` is true, also recognizes `StoreThrough` writes into proven local `Uint32Array`
-/// (`[u32; N]` with `N >= 8` zero-/uniform-initialized) elements, because TypedArray `[[Set]]`
-/// performs `ToUint32` identically on signed `Int32` and unsigned `Uint32`.
-pub(in super::super) fn int32_only_values(
-    func: &Func,
-    table: &TypeTable,
-    interns: &mires_object::jir::interns::Interns,
-    carried_pairs: &BTreeMap<ValueId, CarriedPair>,
-    optimized: bool,
-) -> IndexVec<ValueId, bool> {
-    let n = func.values.len();
-    if n == 0 {
-        return IndexVec::new();
-    }
-    let is_u32_num = |ty: TypeId| {
-        table.int_repr(ty) == IntRepr::Number && table.int_info(ty) == Some((false, 32))
-    };
-    let is_32_num = |ty: TypeId| {
-        table.int_repr(ty) == IntRepr::Number
-            && table.int_info(ty).is_some_and(|(_, bits)| bits == 32)
-    };
-    let ta_u32_ptrs = if optimized {
-        collect_local_u32_typed_array_ptrs(func, table, interns)
-    } else {
-        IndexVec::new()
-    };
+/// Function-local `[u32; N]` (`N >= 8`) TypedArray provenance and non-escaping `Int32Array`
+/// promotion results.
+#[derive(Default)]
+pub(in super::super) struct LocalU32TypedArrays {
+    /// Element pointers (`&mut u32`) into proven local `Uint32Array`/`Int32Array` storage.
+    pub ta_write_ptrs: IndexVec<ValueId, bool>,
+    /// Strictly non-escaping local `[u32; N]` creation ops (`Repeat`, zero `Aggregate`, uninit
+    /// `Const`) promoted from `Uint32Array` to signed `Int32Array`.
+    pub i32_array_vals: IndexVec<ValueId, bool>,
+    /// Element pointers (`&u32` / `&mut u32`) targeting a promoted local `Int32Array` `[u32; N]`.
+    pub i32_elem_ptrs: IndexVec<ValueId, bool>,
+}
 
-    let mut set = IndexVec::from_elem(false, n);
-    let mut has_any = false;
-    for (block_id, block) in func.blocks.iter_enumerated() {
-        // Non-entry block parameters of type `u32`/`usize` can also be `int32_only` when every
-        // consumer only reads their low 32 bits; incoming edges may supply either signed `Int32`
-        // or unsigned `Uint32` since all bit-rep-only consumers agree on both.
-        if block_id.0 > 0 {
-            for &param in &block.params {
-                if !carried_pairs.contains_key(&param) && is_u32_num(func.values[param].ty) {
-                    set[param] = true;
-                    has_any = true;
-                }
-            }
-        }
-        for op in block.all_ops() {
-            let Some(result) = op.result else { continue };
-            if carried_pairs.contains_key(&result) {
-                continue;
-            }
-            let result_ty = func.values[result].ty;
-            if !is_u32_num(result_ty) {
-                continue;
-            }
-            let eligible = match &op.kind {
-                OpKind::Binary { op, .. } => matches!(
-                    op,
-                    BinaryOp::BitAnd
-                        | BinaryOp::BitOr
-                        | BinaryOp::BitXor
-                        | BinaryOp::Shl
-                        | BinaryOp::ShlUnchecked
-                        | BinaryOp::Shr
-                        | BinaryOp::ShrUnchecked
-                        | BinaryOp::Add
-                        | BinaryOp::AddUnchecked
-                        | BinaryOp::Sub
-                        | BinaryOp::SubUnchecked
-                        | BinaryOp::Mul
-                        | BinaryOp::MulUnchecked
-                ),
-                OpKind::Unary {
-                    op: UnaryOp::Not | UnaryOp::Neg,
-                    ..
-                } => true,
-                OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(|iname| {
-                    matches!(
-                        iname,
-                        "wrapping_add"
-                            | "wrapping_sub"
-                            | "wrapping_mul"
-                            | "unchecked_add"
-                            | "unchecked_sub"
-                            | "unchecked_mul"
-                            | "unchecked_shl"
-                            | "unchecked_shr"
-                            | "disjoint_bitor"
-                            | "rotate_left"
-                            | "rotate_right"
-                    )
-                }),
-                OpKind::Copy(_) | OpKind::Move(_) => true,
-                OpKind::Cast {
-                    kind: CastKind::IntToInt,
-                    ..
-                } => true,
-                _ => false,
-            };
-            if eligible {
-                set[result] = true;
-                has_any = true;
-            }
-        }
-    }
-    if !has_any {
-        nonneg_i31_elidable_values(func, table, interns, carried_pairs, &mut set);
-        return set;
-    }
+/// Unified per-function `u32`/`usize` representation plan.
+#[derive(Default)]
+pub(in super::super) struct U32ReprAnalysis {
+    pub reprs: IndexVec<ValueId, U32Repr>,
+    pub local_ta: LocalU32TypedArrays,
+}
 
-    // Values returned, thrown, or switched on escape to non-bit-rep-only consumers.
-    for block in &func.blocks {
-        match &block.term {
-            mires_jir_ssa::repr::RTerm::Return(Some(v))
-            | mires_jir_ssa::repr::RTerm::Throw(Some(v)) => {
-                if let Some(slot) = set.get_mut(*v) {
-                    *slot = false;
-                }
-            }
-            mires_jir_ssa::repr::RTerm::Switch { scrut, .. } => {
-                if let Some(slot) = set.get_mut(*scrut) {
-                    *slot = false;
-                }
-            }
-            _ => {}
-        }
-    }
+/// Inputs to [`compute_u32_reprs`].
+pub(in super::super) struct U32ReprInputs<'a> {
+    pub func: &'a Func,
+    pub table: &'a TypeTable,
+    pub interns: &'a Interns,
+    pub defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
+    pub carried_pairs: &'a BTreeMap<ValueId, CarriedPair>,
+    pub smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
+    pub range_smi_i31: &'a BTreeSet<ValueId>,
+    pub i64_pair_values: &'a IndexVec<ValueId, bool>,
+    pub i128_limb_values: &'a IndexVec<ValueId, bool>,
+    pub fused_be_bytes: &'a BTreeMap<ValueId, FusedBeBytesRole>,
+    pub native_vec_enabled: bool,
+    pub optimized: bool,
+}
 
-    loop {
-        let mut removed = false;
-        for block in &func.blocks {
-            // An edge argument can stay `int32_only` iff its destination block parameter is in `set`.
-            for (target, args) in block.term.edges() {
-                let params = &func.blocks[target].params;
-                for (pos, &arg) in args.iter().enumerate() {
-                    if !set.get(arg).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let param_ok = params
-                        .get(pos)
-                        .is_some_and(|&param| set.get(param).copied().unwrap_or(false));
-                    if !param_ok {
-                        set[arg] = false;
-                        removed = true;
-                    }
-                }
-            }
-            for op in block.all_ops() {
-                op.kind.for_each_use(|u| {
-                    if !set.get(u).copied().unwrap_or(false) {
-                        return;
-                    }
-                    let ok = match &op.kind {
-                        OpKind::Binary { op: bin, l, r, ty } => match bin {
-                            BinaryOp::BitAnd
-                            | BinaryOp::BitOr
-                            | BinaryOp::BitXor
-                            | BinaryOp::Add
-                            | BinaryOp::AddUnchecked
-                            | BinaryOp::Sub
-                            | BinaryOp::SubUnchecked
-                            | BinaryOp::Mul
-                            | BinaryOp::MulUnchecked => is_32_num(*ty),
-                            BinaryOp::Shl
-                            | BinaryOp::ShlUnchecked
-                            | BinaryOp::Shr
-                            | BinaryOp::ShrUnchecked => {
-                                (u != *l || is_32_num(*ty))
-                                    && (u != *r || table.int_repr(*ty) == IntRepr::Number)
-                            }
-                            _ => false,
-                        },
-                        OpKind::Unary {
-                            op: UnaryOp::Not | UnaryOp::Neg,
-                            ty,
-                            ..
-                        } => is_32_num(*ty),
-                        OpKind::Cast {
-                            kind: CastKind::IntToInt,
-                            to,
-                            ..
-                        } => {
-                            if table.int_repr(*to) != IntRepr::Number {
-                                false
-                            } else if table
-                                .int_info(*to)
-                                .is_some_and(|(s, bits)| (s && bits <= 32) || (!s && bits < 32))
-                            {
-                                true
-                            } else if table.int_info(*to) == Some((false, 32)) {
-                                op.result
-                                    .is_some_and(|res| set.get(res).copied().unwrap_or(false))
-                            } else {
-                                false
-                            }
-                        }
-                        OpKind::Copy(_) | OpKind::Move(_) => op
-                            .result
-                            .is_some_and(|res| set.get(res).copied().unwrap_or(false)),
-                        OpKind::Intrinsic { name, args, .. } => {
-                            interns.str(*name).is_some_and(|iname| {
-                                let arg0_ty = args.first().map(|a| func.values[*a].ty);
-                                match iname {
-                                    "wrapping_add" | "wrapping_sub" | "wrapping_mul"
-                                    | "unchecked_add" | "unchecked_sub" | "unchecked_mul"
-                                    | "disjoint_bitor" | "rotate_left" | "rotate_right" => {
-                                        arg0_ty.is_some_and(is_32_num)
-                                    }
-                                    "unchecked_shl" | "unchecked_shr" => {
-                                        let lhs_ok = args.first() != Some(&u)
-                                            || arg0_ty.is_some_and(is_32_num);
-                                        let rhs_ok = args.get(1) != Some(&u)
-                                            || arg0_ty.is_some_and(|t| {
-                                                table.int_repr(t) == IntRepr::Number
-                                            });
-                                        lhs_ok && rhs_ok
-                                    }
-                                    _ => false,
-                                }
-                            })
-                        }
-                        OpKind::StoreThrough { ptr, v } => {
-                            u == *v && u != *ptr && ta_u32_ptrs.get(*ptr).copied().unwrap_or(false)
-                        }
-                        _ => false,
-                    };
-                    if !ok {
-                        set[u] = false;
-                        removed = true;
-                    }
-                });
-            }
-        }
-        if !removed {
-            break;
-        }
-    }
-    nonneg_i31_elidable_values(func, table, interns, carried_pairs, &mut set);
-    set
+#[inline]
+fn is_u32_num(table: &TypeTable, ty: TypeId) -> bool {
+    table.int_repr(ty) == IntRepr::Number && table.int_info(ty) == Some((false, 32))
+}
+
+#[inline]
+fn is_32_num(table: &TypeTable, ty: TypeId) -> bool {
+    table.int_repr(ty) == IntRepr::Number && table.int_info(ty).is_some_and(|(_, bits)| bits == 32)
+}
+
+#[inline]
+fn is_signed_int_le32(table: &TypeTable, ty: TypeId) -> bool {
+    table.int_repr(ty) == IntRepr::Number
+        && table
+            .int_info(ty)
+            .is_some_and(|(signed, bits)| signed && bits <= 32)
 }
 
 /// Identifies element pointers (`&mut u32`) provably indexing a local `[u32; N]` (`N >= 8`)
-/// allocated as a JS `Uint32Array` (`OpKind::Repeat`, all-zero `OpKind::Aggregate`, or uninit
-/// `[MaybeUninit<u32>; N]` transmuted to `[u32; N]`, never overwritten by a non-TypedArray store).
-/// Writing a signed `Int32` into such a pointer invokes `Uint32Array[[Set]]` (`ToUint32`), which
-/// is bit-identical to writing `v >>> 0`.
+/// allocated as a JS TypedArray, AND identifies strictly function-local non-escaping `[u32; N]`
+/// arrays with at least one element read so they can be allocated as signed `Int32Array` instead
+/// of `Uint32Array` (eliminating V8 HeapNumber boxing on loads).
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass TypedArray provenance and cell-escape fixpoint for local [u32; N] arrays"
+    reason = "single-pass TypedArray provenance and non-escaping Int32Array promotion for local [u32; N] arrays"
 )]
-fn collect_local_u32_typed_array_ptrs(
+fn collect_local_u32_typed_arrays(
     func: &Func,
     table: &TypeTable,
-    interns: &mires_object::jir::interns::Interns,
-) -> IndexVec<ValueId, bool> {
-    use mires_jir_ssa::repr::{Proj, Root};
-    use mires_object::jir::types::TypeKind;
-
+    interns: &Interns,
+) -> LocalU32TypedArrays {
     let n_vals = func.values.len();
     let n_cells = func.cells.len();
     let is_ta_u32_array = |ty: TypeId| -> bool {
@@ -451,13 +257,11 @@ fn collect_local_u32_typed_array_ptrs(
 
     let mut const_zero = IndexVec::from_elem(false, n_vals);
     let mut ta_val = IndexVec::from_elem(false, n_vals);
+    let mut ta_origin = IndexVec::from_elem(false, n_vals);
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
-            if matches!(
-                op.kind,
-                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 0, .. })
-            ) {
+            if matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. })) {
                 const_zero[res] = true;
             }
         }
@@ -474,34 +278,35 @@ fn collect_local_u32_typed_array_ptrs(
                 OpKind::Aggregate { fields, .. } => {
                     !fields.is_empty() && fields.iter().all(|&f| const_zero[f])
                 }
-                OpKind::Const(mires_object::jir::semantic::ConstTree::Aggregate(fields)) => {
+                OpKind::Const(ConstTree::Aggregate(fields)) => {
                     !fields.is_empty()
-                        && (fields
-                            .iter()
-                            .all(|t| matches!(t, mires_object::jir::semantic::ConstTree::Unit))
-                            && table
-                                .get(table.peeled(res_ty))
-                                .is_some_and(|d| match d.kind {
-                                    TypeKind::Array { element, .. } => {
-                                        table.crosses_transparent_union(element)
-                                    }
-                                    _ => false,
-                                }))
+                        && fields.iter().all(|t| matches!(t, ConstTree::Unit))
+                        && table
+                            .get(table.peeled(res_ty))
+                            .is_some_and(|d| match d.kind {
+                                TypeKind::Array { element, .. } => {
+                                    table.crosses_transparent_union(element)
+                                }
+                                _ => false,
+                            })
                 }
                 _ => false,
             };
             if is_ta {
                 ta_val[res] = true;
+                ta_origin[res] = true;
             }
         }
     }
+    if !ta_origin.iter().any(|&b| b) {
+        return LocalU32TypedArrays::default();
+    }
+
     // Collect per-cell stores and check whether any cell has a `RawView` or an escaping mutable
-    // whole-array borrow (any use outside element indexing `BorrowView([Deref, Index|ConstIndex])`,
-    // `Copy`/`Move`, or `Deref` reads).
-    let mut cell_stores: IndexVec<mires_jir_ssa::repr::CellId, Vec<ValueId>> =
-        IndexVec::from_elem(Vec::new(), n_cells);
+    // whole-array borrow (for `ta_write_ptrs`).
+    let mut cell_stores: IndexVec<CellId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_cells);
     let mut cell_addr_tainted = IndexVec::from_elem(false, n_cells);
-    let mut whole_cell_borrows: Vec<(ValueId, mires_jir_ssa::repr::CellId)> = Vec::new();
+    let mut whole_cell_borrows: Vec<(ValueId, CellId)> = Vec::new();
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
@@ -529,8 +334,7 @@ fn collect_local_u32_typed_array_ptrs(
             }
         }
     }
-    let mut ref_owner: IndexVec<ValueId, Option<mires_jir_ssa::repr::CellId>> =
-        IndexVec::from_elem(None, n_vals);
+    let mut ref_owner: IndexVec<ValueId, Option<CellId>> = IndexVec::from_elem(None, n_vals);
     if !whole_cell_borrows.is_empty() {
         for &(v, c) in &whole_cell_borrows {
             if !cell_addr_tainted[c] {
@@ -586,9 +390,8 @@ fn collect_local_u32_typed_array_ptrs(
             }
         }
     }
-    // Joint fixpoint across `ta_val` (`Copy`/`Move`/`CellLoad`/same-layout `Transmute` e.g.
-    // `[MaybeUninit<u32>; N] -> [u32; N]`) and `cell_ta` (cells whose every `CellStore` stores a
-    // proven `ta_val` and whose address never escapes).
+
+    // Joint fixpoint across `ta_val` and `cell_ta`.
     let mut cell_ta = IndexVec::from_elem(false, n_cells);
     loop {
         let mut grew = false;
@@ -650,8 +453,10 @@ fn collect_local_u32_typed_array_ptrs(
         }
     }
 
-    let mut ptrs = IndexVec::from_elem(false, n_vals);
-    let mut has_any = false;
+    // 1. Mutable element pointers for `ta_write_ptrs` (both `Uint32Array` and `Int32Array` writes
+    //    only observe low 32 bits).
+    let mut ta_write_ptrs = IndexVec::from_elem(false, n_vals);
+    let mut has_write_ptr = false;
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
@@ -673,24 +478,24 @@ fn collect_local_u32_typed_array_ptrs(
                     [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
                 ) && matches!(*root, Root::Value(v) if ta_arr_ref.get(v).copied().unwrap_or(false));
                 if direct_elem || through_ref_elem {
-                    ptrs[res] = true;
-                    has_any = true;
+                    ta_write_ptrs[res] = true;
+                    has_write_ptr = true;
                 }
             }
         }
     }
-    if has_any {
+    if has_write_ptr {
         loop {
             let mut grew = false;
             for block in &func.blocks {
                 for op in block.all_ops() {
                     let Some(res) = op.result else { continue };
-                    if ptrs[res] {
+                    if ta_write_ptrs[res] {
                         continue;
                     }
                     if let OpKind::Copy(src) | OpKind::Move(src) = &op.kind {
-                        if ptrs.get(*src).copied().unwrap_or(false) {
-                            ptrs[res] = true;
+                        if ta_write_ptrs.get(*src).copied().unwrap_or(false) {
+                            ta_write_ptrs[res] = true;
                             grew = true;
                         }
                     }
@@ -701,32 +506,577 @@ fn collect_local_u32_typed_array_ptrs(
             }
         }
     }
-    ptrs
+
+    // 2. Strictly function-local non-escaping `[u32; N]` promotion to `Int32Array`.
+    // Track every derived whole-array reference (`&[u32; N]` / `&mut [u32; N]`) and every element
+    // pointer (`&u32` / `&mut u32`), then bidirectionally disqualify any component that escapes or
+    // mixes with non-promoted storage.
+    let i32_val = ta_val;
+    let i32_cell = cell_ta;
+    let mut whole_ref = IndexVec::from_elem(false, n_vals);
+    let mut elem_ptr = IndexVec::from_elem(false, n_vals);
+
+    // Collect all candidate whole-array borrows and element pointers (both shared and mutable).
+    loop {
+        let mut grew = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                match &op.kind {
+                    OpKind::BorrowView { root, path, .. } => {
+                        let from_arr = match *root {
+                            Root::Value(v) => i32_val[v],
+                            Root::Cell(c) => i32_cell[c],
+                        };
+                        let from_whole = matches!(*root, Root::Value(v) if whole_ref[v]);
+                        let from_elem = matches!(*root, Root::Value(v) if elem_ptr[v]);
+                        if ((from_arr && path.is_empty())
+                            || (from_whole && matches!(path.as_slice(), [Proj::Deref])))
+                            && !whole_ref[res]
+                        {
+                            whole_ref[res] = true;
+                            grew = true;
+                        } else if ((from_arr
+                            && matches!(
+                                path.as_slice(),
+                                [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                            ))
+                            || (from_whole
+                                && matches!(
+                                    path.as_slice(),
+                                    [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                                ))
+                            || (from_elem && matches!(path.as_slice(), [Proj::Deref])))
+                            && !elem_ptr[res]
+                        {
+                            elem_ptr[res] = true;
+                            grew = true;
+                        }
+                    }
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        if whole_ref[*src] && !whole_ref[res] {
+                            whole_ref[res] = true;
+                            grew = true;
+                        }
+                        if elem_ptr[*src] && !elem_ptr[res] {
+                            elem_ptr[res] = true;
+                            grew = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // Disqualify any value/cell/ref/ptr whose use escapes or crosses an untrusted boundary, and
+    // propagate disqualification bidirectionally across all value/cell/ref/ptr edges.
+    let mut bad_val = IndexVec::from_elem(false, n_vals);
+    let mut bad_cell = IndexVec::from_elem(false, n_cells);
+    for (c, &ok) in i32_cell.iter_enumerated() {
+        if !ok {
+            bad_cell[c] = true;
+        }
+    }
+    for block in &func.blocks {
+        // Any terminator use (Return, Throw, Switch, Branch edge args) disqualifies.
+        block.term.for_each_use(|u| {
+            if i32_val[u] || whole_ref[u] || elem_ptr[u] {
+                bad_val[u] = true;
+            }
+        });
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellAlloc(_) => {}
+                OpKind::CellStore { cell, v } => {
+                    if i32_val[*v] && !i32_cell[*cell] {
+                        bad_val[*v] = true;
+                    }
+                    if i32_cell[*cell] && !i32_val[*v] {
+                        bad_cell[*cell] = true;
+                    }
+                    if whole_ref[*v] || elem_ptr[*v] {
+                        bad_val[*v] = true;
+                    }
+                }
+                OpKind::CellLoad(cell) => {
+                    if i32_cell[*cell] && !op.result.is_some_and(|r| i32_val[r]) {
+                        bad_cell[*cell] = true;
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    if i32_val[*src] && !op.result.is_some_and(|r| i32_val[r]) {
+                        bad_val[*src] = true;
+                    }
+                    if whole_ref[*src] && !op.result.is_some_and(|r| whole_ref[r]) {
+                        bad_val[*src] = true;
+                    }
+                    if elem_ptr[*src] && !op.result.is_some_and(|r| elem_ptr[r]) {
+                        bad_val[*src] = true;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::Subtype,
+                    v,
+                    ..
+                } => {
+                    if i32_val[*v] && !op.result.is_some_and(|r| i32_val[r]) {
+                        bad_val[*v] = true;
+                    }
+                    if whole_ref[*v] || elem_ptr[*v] {
+                        bad_val[*v] = true;
+                    }
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 1
+                        && matches!(
+                            interns.str(*name),
+                            Some("transmute" | "transmute_unchecked")
+                        ) =>
+                {
+                    let src = args[0];
+                    if i32_val[src] && !op.result.is_some_and(|r| i32_val[r]) {
+                        bad_val[src] = true;
+                    }
+                    if whole_ref[src] || elem_ptr[src] {
+                        bad_val[src] = true;
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } => {
+                    // Index operands inside `path` are normal `usize` uses; check them separately.
+                    for proj in path {
+                        if let Proj::Index(idx) = proj {
+                            if i32_val[*idx] || whole_ref[*idx] || elem_ptr[*idx] {
+                                bad_val[*idx] = true;
+                            }
+                        }
+                    }
+                    let res_ok = op.result.is_some();
+                    match *root {
+                        Root::Cell(c) if i32_cell[c] => {
+                            let ok = res_ok
+                                && ((path.is_empty() && op.result.is_some_and(|r| whole_ref[r]))
+                                    || (matches!(
+                                        path.as_slice(),
+                                        [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                                    ) && op.result.is_some_and(|r| elem_ptr[r])));
+                            if !ok {
+                                bad_cell[c] = true;
+                            }
+                        }
+                        Root::Value(v) if i32_val[v] => {
+                            let ok = res_ok
+                                && ((path.is_empty() && op.result.is_some_and(|r| whole_ref[r]))
+                                    || (matches!(
+                                        path.as_slice(),
+                                        [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                                    ) && op.result.is_some_and(|r| elem_ptr[r])));
+                            if !ok {
+                                bad_val[v] = true;
+                            }
+                        }
+                        Root::Value(v) if whole_ref[v] => {
+                            let ok = res_ok
+                                && ((matches!(path.as_slice(), [Proj::Deref])
+                                    && op.result.is_some_and(|r| whole_ref[r]))
+                                    || (matches!(
+                                        path.as_slice(),
+                                        [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                                    ) && op.result.is_some_and(|r| elem_ptr[r])));
+                            if !ok {
+                                bad_val[v] = true;
+                            }
+                        }
+                        Root::Value(v) if elem_ptr[v] => {
+                            let ok = res_ok
+                                && matches!(path.as_slice(), [Proj::Deref])
+                                && op.result.is_some_and(|r| elem_ptr[r]);
+                            if !ok {
+                                bad_val[v] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                OpKind::Deref(ptr) => {
+                    if i32_val[*ptr] || whole_ref[*ptr] {
+                        bad_val[*ptr] = true;
+                    }
+                    // `Deref(elem_ptr)` is allowed when reading a `u32`/`usize` element.
+                    if elem_ptr[*ptr]
+                        && !op
+                            .result
+                            .is_some_and(|r| is_u32_num(table, func.values[r].ty))
+                    {
+                        bad_val[*ptr] = true;
+                    }
+                }
+                OpKind::StoreThrough { ptr, v } => {
+                    if i32_val[*ptr] || whole_ref[*ptr] {
+                        bad_val[*ptr] = true;
+                    }
+                    if i32_val[*v] || whole_ref[*v] || elem_ptr[*v] {
+                        bad_val[*v] = true;
+                    }
+                    if elem_ptr[*ptr] && !is_u32_num(table, func.values[*v].ty) {
+                        bad_val[*ptr] = true;
+                    }
+                }
+                OpKind::Drop { root, path, glue } => {
+                    for proj in path {
+                        if let Proj::Index(idx) = proj {
+                            if i32_val[*idx] || whole_ref[*idx] || elem_ptr[*idx] {
+                                bad_val[*idx] = true;
+                            }
+                        }
+                    }
+                    if !matches!(glue, mires_object::jir::semantic::DropGlue::None) {
+                        match *root {
+                            Root::Cell(c) if i32_cell[c] => bad_cell[c] = true,
+                            Root::Value(v) if i32_val[v] || whole_ref[v] || elem_ptr[v] => {
+                                bad_val[v] = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                OpKind::RawView { root, .. } => match *root {
+                    Root::Cell(c) if i32_cell[c] => bad_cell[c] = true,
+                    Root::Value(v) if i32_val[v] || whole_ref[v] || elem_ptr[v] => {
+                        bad_val[v] = true;
+                    }
+                    _ => {}
+                },
+                other => {
+                    other.for_each_use(|u| {
+                        if i32_val[u] || whole_ref[u] || elem_ptr[u] {
+                            bad_val[u] = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // Bidirectional propagation of `bad_val`/`bad_cell` across every tracked edge so no mixed
+    // `Uint32Array`/`Int32Array` component can survive.
+    loop {
+        let mut grew = false;
+        let mark_v = |bv: &mut IndexVec<ValueId, bool>, v: ValueId, g: &mut bool| {
+            if !bv[v] {
+                bv[v] = true;
+                *g = true;
+            }
+        };
+        let mark_c = |bc: &mut IndexVec<CellId, bool>, c: CellId, g: &mut bool| {
+            if !bc[c] {
+                bc[c] = true;
+                *g = true;
+            }
+        };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellStore { cell, v } => {
+                        if i32_cell[*cell] || i32_val[*v] {
+                            if bad_cell[*cell] {
+                                mark_v(&mut bad_val, *v, &mut grew);
+                            }
+                            if bad_val[*v] {
+                                mark_c(&mut bad_cell, *cell, &mut grew);
+                            }
+                        }
+                    }
+                    OpKind::CellLoad(cell) => {
+                        if let Some(res) = op.result {
+                            if i32_cell[*cell] || i32_val[res] {
+                                if bad_cell[*cell] {
+                                    mark_v(&mut bad_val, res, &mut grew);
+                                }
+                                if bad_val[res] {
+                                    mark_c(&mut bad_cell, *cell, &mut grew);
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        if let Some(res) = op.result {
+                            if i32_val[*src]
+                                || whole_ref[*src]
+                                || elem_ptr[*src]
+                                || i32_val[res]
+                                || whole_ref[res]
+                                || elem_ptr[res]
+                            {
+                                if bad_val[*src] {
+                                    mark_v(&mut bad_val, res, &mut grew);
+                                }
+                                if bad_val[res] {
+                                    mark_v(&mut bad_val, *src, &mut grew);
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Transmute | CastKind::Subtype,
+                        v,
+                        ..
+                    } => {
+                        if let Some(res) = op.result {
+                            if i32_val[*v] || i32_val[res] {
+                                if bad_val[*v] {
+                                    mark_v(&mut bad_val, res, &mut grew);
+                                }
+                                if bad_val[res] {
+                                    mark_v(&mut bad_val, *v, &mut grew);
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                interns.str(*name),
+                                Some("transmute" | "transmute_unchecked")
+                            ) =>
+                    {
+                        if let Some(res) = op.result {
+                            let src = args[0];
+                            if i32_val[src] || i32_val[res] {
+                                if bad_val[src] {
+                                    mark_v(&mut bad_val, res, &mut grew);
+                                }
+                                if bad_val[res] {
+                                    mark_v(&mut bad_val, src, &mut grew);
+                                }
+                            }
+                        }
+                    }
+                    OpKind::BorrowView { root, .. } => {
+                        if let Some(res) = op.result {
+                            if whole_ref[res] || elem_ptr[res] {
+                                match *root {
+                                    Root::Cell(c) => {
+                                        if bad_cell[c] {
+                                            mark_v(&mut bad_val, res, &mut grew);
+                                        }
+                                        if bad_val[res] {
+                                            mark_c(&mut bad_cell, c, &mut grew);
+                                        }
+                                    }
+                                    Root::Value(v) => {
+                                        if bad_val[v] {
+                                            mark_v(&mut bad_val, res, &mut grew);
+                                        }
+                                        if bad_val[res] {
+                                            mark_v(&mut bad_val, v, &mut grew);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // Require at least one `Deref(elem_ptr)` read on surviving `Int32Array` pointers; otherwise
+    // keep `Uint32Array` so write-only/unused arrays don't change allocation type needlessly.
+    let mut has_i32_read = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Deref(ptr) = &op.kind {
+                if elem_ptr[*ptr] && !bad_val[*ptr] {
+                    has_i32_read = true;
+                    break;
+                }
+            }
+        }
+        if has_i32_read {
+            break;
+        }
+    }
+
+    let mut i32_array_vals = IndexVec::from_elem(false, n_vals);
+    let mut i32_elem_ptrs = IndexVec::from_elem(false, n_vals);
+    if has_i32_read {
+        for (v, &ok) in i32_val.iter_enumerated() {
+            if ok && !bad_val[v] && ta_origin[v] {
+                i32_array_vals[v] = true;
+            }
+        }
+        for (v, &ok) in elem_ptr.iter_enumerated() {
+            if ok && !bad_val[v] {
+                i32_elem_ptrs[v] = true;
+            }
+        }
+    }
+
+    LocalU32TypedArrays {
+        ta_write_ptrs,
+        i32_array_vals,
+        i32_elem_ptrs,
+    }
 }
 
-/// Unsigned 32-bit (`u32`/`usize`) SSA values provably in `[0, 0x7fff_ffff]` (bit 31 cleared),
-/// where signed `Int32` and unsigned `Uint32` representations are bit-identical for EVERY consumer,
-/// restricted to ops whose `int32_only` lowering omits `>>> 0` without emitting `| 0`
-/// (`BitAnd`/`BitOr`/`BitXor`, lossless `u32`/`usize` casts, `Copy`/`Move`).
-fn nonneg_i31_elidable_values(
+/// Marks `&mut u32` element pointers derived from `NativeVec<u32>` (`NativeVecAsMutSlice` /
+/// `NativeVecAsMutPtr` on `Uint32Array`-backed `Vec<T, Global>`) in `ta_write_ptrs`.
+fn collect_native_vec_u32_write_ptrs(
     func: &Func,
     table: &TypeTable,
-    interns: &mires_object::jir::interns::Interns,
-    carried_pairs: &BTreeMap<ValueId, CarriedPair>,
-    out: &mut IndexVec<ValueId, bool>,
+    interns: &Interns,
+    ta_write_ptrs: &mut IndexVec<ValueId, bool>,
 ) {
+    use mires_object::item::StandardOperation;
+    use mires_object::jir::semantic::CallSemantic;
+
     let n = func.values.len();
-    let is_u32_num = |ty: TypeId| {
-        table.int_repr(ty) == IntRepr::Number && table.int_info(ty) == Some((false, 32))
-    };
+    let mut nv_u32_slice = IndexVec::from_elem(false, n);
+    let mut has_slice = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            let OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(
+                        StandardOperation::NativeVecAsMutSlice
+                        | StandardOperation::NativeVecAsMutPtr,
+                    ),
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(pointee) = table.pointee(func.values[res].ty) else {
+                continue;
+            };
+            let elem = match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+                Some(TypeKind::Slice(e)) => *e,
+                _ => pointee,
+            };
+            if crate::analysis::heap::native_vec_ta_kind(table, interns, elem) == Some(4) {
+                nv_u32_slice[res] = true;
+                has_slice = true;
+            }
+        }
+    }
+    if !has_slice {
+        return;
+    }
+    loop {
+        let mut grew = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if nv_u32_slice[res] {
+                    continue;
+                }
+                let src_ok = match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => nv_u32_slice[*src],
+                    OpKind::SliceView { ptr, .. } => nv_u32_slice[*ptr],
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        mutable: true,
+                    } if matches!(path.as_slice(), [Proj::Deref]) => nv_u32_slice[*v],
+                    _ => false,
+                };
+                if src_ok {
+                    nv_u32_slice[res] = true;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    if ta_write_ptrs.is_empty() {
+        *ta_write_ptrs = IndexVec::from_elem(false, n);
+    }
+    let mut added = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            if ta_write_ptrs[res] {
+                continue;
+            }
+            if let OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                mutable: true,
+            } = &op.kind
+            {
+                if nv_u32_slice[*v]
+                    && matches!(
+                        path.as_slice(),
+                        [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                    )
+                {
+                    ta_write_ptrs[res] = true;
+                    added = true;
+                }
+            }
+        }
+    }
+    if added {
+        loop {
+            let mut grew = false;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if ta_write_ptrs[res] {
+                        continue;
+                    }
+                    if let OpKind::Copy(src) | OpKind::Move(src) = &op.kind {
+                        if ta_write_ptrs[*src] {
+                            ta_write_ptrs[res] = true;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+}
+
+/// Computes `const_u32` (for `<= 32`-bit unsigned scalar constants) and `SmiI31` (values provably
+/// in `[0, 0x7fff_ffff]`, initialized from `range_smi_i31` plus fast local forward propagation).
+fn compute_smi_i31_and_consts(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    carried_pairs: &BTreeMap<ValueId, CarriedPair>,
+    range_smi_i31: &BTreeSet<ValueId>,
+) -> (IndexVec<ValueId, Option<u32>>, IndexVec<ValueId, bool>) {
+    let n = func.values.len();
     let mut const_u32: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n);
-    let mut nonneg_i31: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
+    let mut smi_i31: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
+
+    for &v in range_smi_i31 {
+        if let Some(slot) = smi_i31.get_mut(v) {
+            if !carried_pairs.contains_key(&v) && is_u32_num(table, func.values[v].ty) {
+                *slot = true;
+            }
+        }
+    }
+
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(result) = op.result else { continue };
-            if let OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits, .. }) =
-                &op.kind
-            {
+            if let OpKind::Const(ConstTree::Scalar { bits, .. }) = &op.kind {
                 let ty = func.values[result].ty;
                 if table.int_repr(ty) == IntRepr::Number {
                     if let Some((false, width)) = table.int_info(ty) {
@@ -737,7 +1087,7 @@ fn nonneg_i31_elidable_values(
                         };
                         const_u32[result] = Some(v);
                         if v <= 0x7fff_ffff {
-                            nonneg_i31[result] = true;
+                            smi_i31[result] = true;
                         }
                     }
                 }
@@ -750,16 +1100,16 @@ fn nonneg_i31_elidable_values(
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(result) = op.result else { continue };
-                if nonneg_i31[result] || carried_pairs.contains_key(&result) {
+                if smi_i31[result] || carried_pairs.contains_key(&result) {
                     continue;
                 }
                 let result_ty = func.values[result].ty;
-                if !is_u32_num(result_ty) {
+                if !is_u32_num(table, result_ty) {
                     continue;
                 }
                 let is_i31 = match &op.kind {
                     OpKind::Copy(src) | OpKind::Move(src) => {
-                        nonneg_i31.get(*src).copied().unwrap_or(false)
+                        smi_i31.get(*src).copied().unwrap_or(false)
                     }
                     OpKind::Cast {
                         kind: CastKind::IntToInt,
@@ -770,16 +1120,17 @@ fn nonneg_i31_elidable_values(
                         value::is_bool(table, *from)
                             || (table.int_repr(*from) == IntRepr::Number
                                 && table.int_info(*from).is_some_and(|(s, b)| !s && b < 32))
-                            || (is_u32_num(*from) && nonneg_i31.get(*src).copied().unwrap_or(false))
+                            || (is_u32_num(table, *from)
+                                && smi_i31.get(*src).copied().unwrap_or(false))
                     }
-                    OpKind::Binary { op: bin, l, r, ty } if is_u32_num(*ty) => match bin {
+                    OpKind::Binary { op: bin, l, r, ty } if is_u32_num(table, *ty) => match bin {
                         BinaryOp::BitAnd => {
-                            nonneg_i31.get(*l).copied().unwrap_or(false)
-                                || nonneg_i31.get(*r).copied().unwrap_or(false)
+                            smi_i31.get(*l).copied().unwrap_or(false)
+                                || smi_i31.get(*r).copied().unwrap_or(false)
                         }
                         BinaryOp::BitOr | BinaryOp::BitXor => {
-                            nonneg_i31.get(*l).copied().unwrap_or(false)
-                                && nonneg_i31.get(*r).copied().unwrap_or(false)
+                            smi_i31.get(*l).copied().unwrap_or(false)
+                                && smi_i31.get(*r).copied().unwrap_or(false)
                         }
                         BinaryOp::Shr | BinaryOp::ShrUnchecked => const_u32
                             .get(*r)
@@ -805,7 +1156,7 @@ fn nonneg_i31_elidable_values(
                     _ => false,
                 };
                 if is_i31 {
-                    nonneg_i31[result] = true;
+                    smi_i31[result] = true;
                     grew = true;
                 }
             }
@@ -815,156 +1166,434 @@ fn nonneg_i31_elidable_values(
         }
     }
 
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            let Some(result) = op.result else { continue };
-            if !nonneg_i31[result] {
-                continue;
-            }
-            let omit_wrap_ok = match &op.kind {
-                OpKind::Binary {
-                    op: BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor,
-                    ..
-                }
-                | OpKind::Copy(_)
-                | OpKind::Move(_) => true,
-                OpKind::Cast {
-                    kind: CastKind::IntToInt,
-                    v: src,
-                    from,
-                    ..
-                } => is_u32_num(*from) && nonneg_i31.get(*src).copied().unwrap_or(false),
-                _ => false,
-            };
-            if omit_wrap_ok {
-                out[result] = true;
-            }
-        }
-    }
+    (const_u32, smi_i31)
 }
 
-struct StrictI32Ctx<'a> {
+/// Computes blocks that are targets of at least one CFG backedge using an explicit iterative DFS
+/// (stack-safe on deeply nested CFGs).
+fn compute_loop_headers(func: &Func) -> Vec<bool> {
+    let nb = func.blocks.len();
+    let mut headers = vec![false; nb];
+    if nb == 0 {
+        return headers;
+    }
+    let mut visited = vec![false; nb];
+    let mut on_stack = vec![false; nb];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(nb.min(64));
+    visited[0] = true;
+    on_stack[0] = true;
+    stack.push((0, 0));
+
+    while let Some((b, edge_idx)) = stack.last_mut() {
+        let cur = *b;
+        let edges = func.blocks[RBlockId(cur as u32)].term.edges();
+        let next_target = edges.get(*edge_idx).map(|(t, _)| t.0 as usize);
+        if let Some(t) = next_target {
+            *edge_idx += 1;
+            if t < nb {
+                if on_stack[t] {
+                    headers[t] = true;
+                } else if !visited[t] {
+                    visited[t] = true;
+                    on_stack[t] = true;
+                    stack.push((t, 0));
+                }
+            }
+        } else {
+            on_stack[cur] = false;
+            stack.pop();
+        }
+    }
+    headers
+}
+
+struct Word32Ctx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
-    interns: &'a mires_object::jir::interns::Interns,
+    interns: &'a Interns,
     defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
     smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
-    smi_ptr_values: IndexVec<ValueId, bool>,
+    smi_ptr_values: &'a IndexVec<ValueId, bool>,
+    ta_write_ptrs: &'a IndexVec<ValueId, bool>,
+    const_u32: &'a IndexVec<ValueId, Option<u32>>,
+    smi_i31: &'a IndexVec<ValueId, bool>,
+    i64_pair_values: &'a IndexVec<ValueId, bool>,
 }
 
-fn is_u32_num(table: &TypeTable, ty: TypeId) -> bool {
-    table.int_repr(ty) == IntRepr::Number && table.int_info(ty) == Some((false, 32))
-}
+impl Word32Ctx<'_> {
+    #[inline]
+    fn is_pow2_ge2_const(&self, v: ValueId) -> bool {
+        self.const_u32
+            .get(v)
+            .copied()
+            .flatten()
+            .is_some_and(|c| c >= 2 && c.is_power_of_two())
+    }
 
-fn is_32_num(table: &TypeTable, ty: TypeId) -> bool {
-    table.int_repr(ty) == IntRepr::Number && table.int_info(ty).is_some_and(|(_, bits)| bits == 32)
-}
-
-impl StrictI32Ctx<'_> {
+    #[inline]
     fn is_const_u32(&self, v: ValueId) -> bool {
-        if !is_u32_num(self.table, self.func.values[v].ty) {
-            return false;
+        self.const_u32.get(v).copied().flatten().is_some()
+    }
+
+    /// Returns `true` when `op`'s use of `u` operates soundly and with zero extra `>>> 0` / `| 0`
+    /// coercion on a `Word32` (signed `Int32`) operand given the current `word32` membership set.
+    fn op_use_is_word32_native(
+        &self,
+        op: &Op,
+        u: ValueId,
+        word32: &IndexVec<ValueId, bool>,
+    ) -> bool {
+        let table = self.table;
+        let in_w32 = |v: ValueId| word32.get(v).copied().unwrap_or(false);
+        let in_w32_or_i31 = |v: ValueId| in_w32(v) || self.smi_i31.get(v).copied().unwrap_or(false);
+        match &op.kind {
+            OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(in_w32_or_i31),
+            OpKind::Binary { op: bin, l, r, ty } => match bin {
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Add
+                | BinaryOp::AddUnchecked
+                | BinaryOp::Sub
+                | BinaryOp::SubUnchecked
+                | BinaryOp::Mul
+                | BinaryOp::MulUnchecked => is_32_num(table, *ty),
+                BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+                    (u != *l || is_32_num(table, *ty))
+                        && (u != *r || table.int_repr(*ty) == IntRepr::Number)
+                }
+                BinaryOp::Div | BinaryOp::Rem => {
+                    is_u32_num(table, *ty) && u == *l && u != *r && self.is_pow2_ge2_const(*r)
+                }
+                BinaryOp::Eq | BinaryOp::Ne => {
+                    if !is_u32_num(table, *ty) {
+                        return false;
+                    }
+                    let other = if u == *l { *r } else { *l };
+                    in_w32_or_i31(other) || self.is_const_u32(other)
+                }
+                _ => false,
+            },
+            OpKind::Unary {
+                op: UnaryOp::Not | UnaryOp::Neg,
+                ty,
+                ..
+            } => is_32_num(table, *ty),
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                to,
+                ..
+            } => {
+                if table.int_repr(*to) == IntRepr::Number {
+                    if table
+                        .int_info(*to)
+                        .is_some_and(|(s, bits)| (s && bits <= 32) || (!s && bits < 32))
+                    {
+                        true
+                    } else if table.int_info(*to) == Some((false, 32)) {
+                        op.result.is_some_and(in_w32_or_i31)
+                    } else {
+                        false
+                    }
+                } else {
+                    // Widening `u32 -> i64/u64` into an `i64_pair` uses `(lo | 0, 0)` directly.
+                    op.result
+                        .is_some_and(|res| self.i64_pair_values.get(res).copied().unwrap_or(false))
+                }
+            }
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } => {
+                let st = table.peeled(*ty);
+                fields
+                    .iter()
+                    .enumerate()
+                    .all(|(fi, f)| *f != u || self.smi_u32_fields.contains(&(st, fi as u32)))
+            }
+            OpKind::SetField {
+                base,
+                variant: None,
+                field,
+                v,
+            } => {
+                *v == u
+                    && *base != u
+                    && self
+                        .smi_u32_fields
+                        .contains(&(table.peeled(self.func.values[*base].ty), *field))
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                *v == u
+                    && *ptr != u
+                    && (self.smi_ptr_values.get(*ptr).copied().unwrap_or(false)
+                        || self.ta_write_ptrs.get(*ptr).copied().unwrap_or(false))
+            }
+            OpKind::Intrinsic { name, args, .. } => self.interns.str(*name).is_some_and(|iname| {
+                let arg0_ty = args.first().map(|a| self.func.values[*a].ty);
+                match iname {
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add"
+                    | "unchecked_sub" | "unchecked_mul" | "disjoint_bitor" | "rotate_left"
+                    | "rotate_right" | "bswap" | "bitreverse" | "ctlz" | "ctlz_nonzero"
+                    | "cttz" | "cttz_nonzero" | "ctpop" => {
+                        arg0_ty.is_some_and(|t| is_32_num(table, t))
+                    }
+                    "unchecked_shl" | "unchecked_shr" => {
+                        let lhs_ok = args.first() != Some(&u)
+                            || arg0_ty.is_some_and(|t| is_32_num(table, t));
+                        let rhs_ok = args.get(1) != Some(&u)
+                            || arg0_ty.is_some_and(|t| table.int_repr(t) == IntRepr::Number);
+                        lhs_ok && rhs_ok
+                    }
+                    _ => false,
+                }
+            }),
+            _ => false,
         }
-        let Some((bi, oi)) = self.defs.get(v).copied().flatten() else {
-            return false;
-        };
-        self.func.blocks[mires_jir_ssa::repr::RBlockId(bi)]
-            .op(oi as usize)
-            .is_some_and(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { .. })
-                )
-            })
+    }
+
+    /// Checks whether `v` is defined by `OpKind::Copy(src) | OpKind::Move(src)` or an identity
+    /// `u32 <-> usize` `IntToInt` cast, returning its source `ValueId`.
+    fn copy_like_source(&self, v: ValueId) -> Option<ValueId> {
+        let (bi, oi) = self.defs.get(v).copied().flatten()?;
+        let op = self.func.blocks[RBlockId(bi)].op(oi as usize)?;
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => Some(*src),
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: src,
+                from,
+                ..
+            } if is_u32_num(self.table, *from) => Some(*src),
+            _ => None,
+        }
     }
 }
 
-/// Collects `BorrowView`/`RawView` pointers targeting `smi_u32_fields` and the initial candidate
-/// `u32` SSA values (field reads, derefs of those views, `Copy`/`Move`, and non-entry block
-/// parameters), pruning values that escape via returns, throws, or multi-target switches.
-///
-/// Returns `None` when no `smi_u32_fields` read occurs anywhere in `func`.
-fn collect_smi_field_sources(
-    func: &Func,
-    table: &TypeTable,
-    carried_pairs: &BTreeMap<ValueId, CarriedPair>,
-    smi_u32_fields: &BTreeSet<(TypeId, u32)>,
-) -> Option<(IndexVec<ValueId, bool>, IndexVec<ValueId, bool>)> {
+/// Computes the unified per-value [`U32Repr`] (`Uint32` / `SmiI31` / `Word32`) and local
+/// `[u32; N]` TypedArray provenance (`ta_write_ptrs` and non-escaping `Int32Array` promotion).
+#[expect(
+    clippy::too_many_lines,
+    reason = "unified SmiI31 + Rule 1 zero-coercion Word32 + Rule 2 cost-aware Word32 fixpoints"
+)]
+pub(in super::super) fn compute_u32_reprs(inputs: &U32ReprInputs<'_>) -> U32ReprAnalysis {
+    let func = inputs.func;
+    let table = inputs.table;
+    let interns = inputs.interns;
     let n = func.values.len();
+    if n == 0 {
+        return U32ReprAnalysis::default();
+    }
+
+    // 1. Local `[u32; N]` TypedArray provenance & non-escaping `Int32Array` promotion,
+    //    plus `NativeVec<u32>` mutable slice element pointers (always backed by `Uint32Array`).
+    let mut local_ta = if inputs.optimized {
+        collect_local_u32_typed_arrays(func, table, interns)
+    } else {
+        LocalU32TypedArrays::default()
+    };
+    if inputs.optimized && inputs.native_vec_enabled {
+        collect_native_vec_u32_write_ptrs(func, table, interns, &mut local_ta.ta_write_ptrs);
+    }
+
+    // 2. `smi_u32_fields` pointer tracking.
     let mut smi_ptr_values = IndexVec::from_elem(false, n);
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            let (
-                Some(res),
-                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
-            ) = (op.result, &op.kind)
-            else {
-                continue;
-            };
-            if let Some(pair) =
-                crate::analysis::heap::view_final_struct_field(func, table, root, path)
-            {
-                if smi_u32_fields.contains(&pair) {
-                    smi_ptr_values[res] = true;
+    if !inputs.smi_u32_fields.is_empty() {
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let (
+                    Some(res),
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                ) = (op.result, &op.kind)
+                else {
+                    continue;
+                };
+                if let Some(pair) =
+                    crate::analysis::heap::view_final_struct_field(func, table, root, path)
+                {
+                    if inputs.smi_u32_fields.contains(&pair) {
+                        smi_ptr_values[res] = true;
+                    }
                 }
             }
         }
     }
 
-    let mut set = IndexVec::from_elem(false, n);
-    let mut saw_field_read = false;
+    // 3. `SmiI31` (`[0, 0x7fff_ffff]`) — highest priority: 0 `>>> 0` at def AND 0 `>>> 0` at all sinks.
+    let (const_u32, smi_i31) = compute_smi_i31_and_consts(
+        func,
+        table,
+        interns,
+        inputs.carried_pairs,
+        inputs.range_smi_i31,
+    );
+
+    // 4. Identify eligible `Word32` producers (all non-`SmiI31`, non-`Const`, non-`CarriedPair`
+    //    `u32`/`usize` defs that can emit signed `Int32` directly).
+    let mut eligible = IndexVec::from_elem(false, n);
+    let mut signed_load_source = IndexVec::from_elem(false, n);
+    let mut is_block_param = IndexVec::from_elem(false, n);
+    let mut has_any_eligible = false;
+
     for (block_id, block) in func.blocks.iter_enumerated() {
         if block_id.0 > 0 {
             for &param in &block.params {
-                if !carried_pairs.contains_key(&param) && is_u32_num(table, func.values[param].ty) {
-                    set[param] = true;
+                if !smi_i31[param]
+                    && !inputs.carried_pairs.contains_key(&param)
+                    && is_u32_num(table, func.values[param].ty)
+                {
+                    eligible[param] = true;
+                    is_block_param[param] = true;
+                    has_any_eligible = true;
                 }
             }
         }
         for op in block.all_ops() {
             let Some(result) = op.result else { continue };
-            if carried_pairs.contains_key(&result) || !is_u32_num(table, func.values[result].ty) {
+            if smi_i31[result]
+                || inputs.carried_pairs.contains_key(&result)
+                || !is_u32_num(table, func.values[result].ty)
+            {
                 continue;
             }
-            match &op.kind {
+            if matches!(
+                inputs.fused_be_bytes.get(&result),
+                Some(FusedBeBytesRole::FromBe32 { .. })
+            ) {
+                eligible[result] = true;
+                signed_load_source[result] = true;
+                has_any_eligible = true;
+                continue;
+            }
+            let (ok, is_signed_load) = match &op.kind {
                 OpKind::Field {
                     base,
                     variant: None,
                     field,
                 } => {
                     let base_ty = table.peeled(func.values[*base].ty);
-                    if smi_u32_fields.contains(&(base_ty, *field)) {
-                        set[result] = true;
-                        saw_field_read = true;
-                    }
+                    let is_smi = inputs.smi_u32_fields.contains(&(base_ty, *field));
+                    (is_smi, is_smi)
                 }
-                OpKind::Deref(ptr) if smi_ptr_values.get(*ptr).copied().unwrap_or(false) => {
-                    set[result] = true;
-                    saw_field_read = true;
+                OpKind::Deref(ptr) => {
+                    let is_smi = smi_ptr_values.get(*ptr).copied().unwrap_or(false)
+                        || local_ta.i32_elem_ptrs.get(*ptr).copied().unwrap_or(false);
+                    (is_smi, is_smi)
                 }
-                OpKind::Copy(_) | OpKind::Move(_) => {
-                    set[result] = true;
+                OpKind::Binary { op: bin, .. } => (
+                    matches!(
+                        bin,
+                        BinaryOp::BitAnd
+                            | BinaryOp::BitOr
+                            | BinaryOp::BitXor
+                            | BinaryOp::Shl
+                            | BinaryOp::ShlUnchecked
+                            | BinaryOp::Shr
+                            | BinaryOp::ShrUnchecked
+                            | BinaryOp::Add
+                            | BinaryOp::AddUnchecked
+                            | BinaryOp::Sub
+                            | BinaryOp::SubUnchecked
+                            | BinaryOp::Mul
+                            | BinaryOp::MulUnchecked
+                    ),
+                    false,
+                ),
+                OpKind::Unary {
+                    op: UnaryOp::Not | UnaryOp::Neg,
+                    ..
+                } => (true, false),
+                OpKind::Intrinsic { name, .. } => (
+                    interns.str(*name).is_some_and(|iname| {
+                        matches!(
+                            iname,
+                            "wrapping_add"
+                                | "wrapping_sub"
+                                | "wrapping_mul"
+                                | "unchecked_add"
+                                | "unchecked_sub"
+                                | "unchecked_mul"
+                                | "unchecked_shl"
+                                | "unchecked_shr"
+                                | "disjoint_bitor"
+                                | "rotate_left"
+                                | "rotate_right"
+                                | "bswap"
+                                | "bitreverse"
+                        )
+                    }),
+                    false,
+                ),
+                OpKind::Copy(_) | OpKind::Move(_) => (true, false),
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: src,
+                    from,
+                    ..
+                } => {
+                    let inherently_signed = is_signed_int_le32(table, *from)
+                        || inputs.i64_pair_values.get(*src).copied().unwrap_or(false)
+                        || inputs.i128_limb_values.get(*src).copied().unwrap_or(false);
+                    (true, inherently_signed)
                 }
-                _ => {}
+                _ => (false, false),
+            };
+            if ok {
+                eligible[result] = true;
+                if is_signed_load {
+                    signed_load_source[result] = true;
+                }
+                has_any_eligible = true;
             }
         }
     }
-    if !saw_field_read {
-        return None;
+
+    let mut reprs = IndexVec::from_elem(U32Repr::Uint32, n);
+    for (v, &is_i31) in smi_i31.iter_enumerated() {
+        if is_i31 && is_u32_num(table, func.values[v].ty) {
+            reprs[v] = U32Repr::SmiI31;
+        }
+    }
+    if !has_any_eligible {
+        return U32ReprAnalysis { reprs, local_ta };
     }
 
+    let mut incoming: Vec<Vec<&[ValueId]>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            if let Some(slot) = incoming.get_mut(target.0 as usize) {
+                slot.push(args);
+            }
+        }
+    }
+
+    let ctx = Word32Ctx {
+        func,
+        table,
+        interns,
+        defs: inputs.defs,
+        smi_u32_fields: inputs.smi_u32_fields,
+        smi_ptr_values: &smi_ptr_values,
+        ta_write_ptrs: &local_ta.ta_write_ptrs,
+        const_u32: &const_u32,
+        smi_i31: &smi_i31,
+        i64_pair_values: inputs.i64_pair_values,
+    };
+
+    // 5. Rule 1 — Greatest fixpoint for zero-coercion `Word32` values (every consumer is
+    //    `Word32`-native, so staying `Word32` adds 0 `>>> 0` anywhere!).
+    let mut rule1 = eligible.clone();
     for block in &func.blocks {
         match &block.term {
-            mires_jir_ssa::repr::RTerm::Return(Some(v))
-            | mires_jir_ssa::repr::RTerm::Throw(Some(v)) => {
-                if let Some(slot) = set.get_mut(*v) {
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                if let Some(slot) = rule1.get_mut(*v) {
                     *slot = false;
                 }
             }
-            // Allow single-target equality branches (`if z === 4294967295` -> `if z === -1`);
-            // multi-target switches may fold into range tests (`Test::Lt`/`InRange`).
-            mires_jir_ssa::repr::RTerm::Switch { scrut, cases, .. } if cases.len() != 1 => {
-                if let Some(slot) = set.get_mut(*scrut) {
+            RTerm::Switch { scrut, cases, .. } if cases.len() != 1 => {
+                if let Some(slot) = rule1.get_mut(*scrut) {
                     *slot = false;
                 }
             }
@@ -972,220 +1601,263 @@ fn collect_smi_field_sources(
         }
     }
 
-    Some((smi_ptr_values, set))
-}
-
-/// Prunes non-entry block parameters whose incoming edges are not all strictly signed `Int32`,
-/// and `Copy`/`Move` results whose source left `set`.
-fn prune_strict_i32_producers(
-    func: &Func,
-    incoming: &[Vec<&[ValueId]>],
-    set: &mut IndexVec<ValueId, bool>,
-) -> bool {
-    let mut removed = false;
-    for (block_id, block) in func.blocks.iter_enumerated() {
-        if block_id.0 > 0 {
-            let preds = &incoming[block_id.0 as usize];
-            for (pos, &param) in block.params.iter().enumerate() {
-                if !set.get(param).copied().unwrap_or(false) {
-                    continue;
-                }
-                let all_strict = !preds.is_empty()
-                    && preds.iter().all(|args| {
-                        args.get(pos)
-                            .is_some_and(|&arg| set.get(arg).copied().unwrap_or(false))
-                    });
-                if !all_strict {
-                    set[param] = false;
-                    removed = true;
-                }
-            }
-        }
-        for op in block.all_ops() {
-            if let (Some(result), OpKind::Copy(src) | OpKind::Move(src)) = (op.result, &op.kind) {
-                if set.get(result).copied().unwrap_or(false)
-                    && !set.get(*src).copied().unwrap_or(false)
-                {
-                    set[result] = false;
-                    removed = true;
-                }
-            }
-        }
-    }
-    removed
-}
-
-/// Whether `op`'s use of `u` operates soundly on a strictly normalized signed `Int32`.
-fn strict_i32_op_consumer_ok(
-    ctx: &StrictI32Ctx<'_>,
-    op: &mires_jir_ssa::repr::Op,
-    u: ValueId,
-    set: &IndexVec<ValueId, bool>,
-) -> bool {
-    let table = ctx.table;
-    let in_set = |v: ValueId| set.get(v).copied().unwrap_or(false);
-    match &op.kind {
-        OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(in_set),
-        OpKind::Binary { op: bin, l, r, ty } => match bin {
-            BinaryOp::Eq | BinaryOp::Ne => {
-                is_u32_num(table, *ty)
-                    && ((in_set(*l) && in_set(*r))
-                        || (in_set(*l) && ctx.is_const_u32(*r))
-                        || (in_set(*r) && ctx.is_const_u32(*l)))
-            }
-            BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-            | BinaryOp::Add
-            | BinaryOp::AddUnchecked
-            | BinaryOp::Sub
-            | BinaryOp::SubUnchecked
-            | BinaryOp::Mul
-            | BinaryOp::MulUnchecked => is_32_num(table, *ty),
-            BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-                (u != *l || is_32_num(table, *ty))
-                    && (u != *r || table.int_repr(*ty) == IntRepr::Number)
-            }
-            _ => false,
-        },
-        OpKind::Unary {
-            op: UnaryOp::Not | UnaryOp::Neg,
-            ty,
-            ..
-        } => is_32_num(table, *ty),
-        OpKind::Cast {
-            kind: CastKind::IntToInt,
-            to,
-            ..
-        } => table.int_repr(*to) == IntRepr::Number && table.int_info(*to).is_some(),
-        OpKind::Aggregate {
-            ty,
-            variant: 0,
-            active_field: None,
-            fields,
-        } => {
-            let st = table.peeled(*ty);
-            fields
-                .iter()
-                .enumerate()
-                .all(|(fi, f)| *f != u || ctx.smi_u32_fields.contains(&(st, fi as u32)))
-        }
-        OpKind::SetField {
-            base,
-            variant: None,
-            field,
-            v,
-        } => {
-            *v == u
-                && *base != u
-                && ctx
-                    .smi_u32_fields
-                    .contains(&(table.peeled(ctx.func.values[*base].ty), *field))
-        }
-        OpKind::StoreThrough { ptr, v } => {
-            *v == u && *ptr != u && ctx.smi_ptr_values.get(*ptr).copied().unwrap_or(false)
-        }
-        OpKind::Intrinsic { name, args, .. } => ctx.interns.str(*name).is_some_and(|iname| {
-            let arg0_ty = args.first().map(|a| ctx.func.values[*a].ty);
-            match iname {
-                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add"
-                | "unchecked_sub" | "unchecked_mul" | "disjoint_bitor" | "rotate_left"
-                | "rotate_right" => arg0_ty.is_some_and(|t| is_32_num(table, t)),
-                "unchecked_shl" | "unchecked_shr" => {
-                    let lhs_ok =
-                        args.first() != Some(&u) || arg0_ty.is_some_and(|t| is_32_num(table, t));
-                    let rhs_ok = args.get(1) != Some(&u)
-                        || arg0_ty.is_some_and(|t| table.int_repr(t) == IntRepr::Number);
-                    lhs_ok && rhs_ok
-                }
-                _ => false,
-            }
-        }),
-        _ => false,
-    }
-}
-
-/// Prunes any value in `set` that flows into a branch parameter or op consumer requiring unsigned
-/// `Uint32` representation rather than strictly signed `Int32`.
-fn prune_strict_i32_consumers(ctx: &StrictI32Ctx<'_>, set: &mut IndexVec<ValueId, bool>) -> bool {
-    let mut removed = false;
-    for block in &ctx.func.blocks {
-        for (target, args) in block.term.edges() {
-            let params = &ctx.func.blocks[target].params;
-            for (pos, &arg) in args.iter().enumerate() {
-                if !set.get(arg).copied().unwrap_or(false) {
-                    continue;
-                }
-                if !params
-                    .get(pos)
-                    .is_some_and(|&p| set.get(p).copied().unwrap_or(false))
-                {
-                    set[arg] = false;
-                    removed = true;
-                }
-            }
-        }
-        for op in block.all_ops() {
-            op.kind.for_each_use(|u| {
-                if !set.get(u).copied().unwrap_or(false) {
-                    return;
-                }
-                if !strict_i32_op_consumer_ok(ctx, op, u, set) {
-                    set[u] = false;
-                    removed = true;
-                }
-            });
-        }
-    }
-    removed
-}
-
-/// Runs the greatest-fixpoint refinement over producer and consumer constraints until convergence.
-fn solve_strict_i32_fixpoint(ctx: &StrictI32Ctx<'_>, set: &mut IndexVec<ValueId, bool>) {
-    let mut incoming: Vec<Vec<&[ValueId]>> = vec![Vec::new(); ctx.func.blocks.len()];
-    for block in &ctx.func.blocks {
-        for (target, args) in block.term.edges() {
-            if let Some(slot) = incoming.get_mut(target.0 as usize) {
-                slot.push(args);
-            }
-        }
-    }
     loop {
-        let removed_producers = prune_strict_i32_producers(ctx.func, &incoming, set);
-        let removed_consumers = prune_strict_i32_consumers(ctx, set);
-        if !removed_producers && !removed_consumers {
+        let mut removed = false;
+        // Producer constraints:
+        // - Copy/Move/u32<->usize Cast stays `Word32` iff its source is `Word32`.
+        // - Non-entry BlockParam stays `Word32` iff at least one incoming edge is `Word32` or a
+        //   high-bit constant (avoiding pointless `| 0` conversions on `Uint32`-only diamond phis).
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if block_id.0 > 0 {
+                let preds = &incoming[block_id.0 as usize];
+                for (pos, &param) in block.params.iter().enumerate() {
+                    if !rule1[param] {
+                        continue;
+                    }
+                    let has_w32_in = preds.iter().any(|args| {
+                        args.get(pos).is_some_and(|&arg| {
+                            rule1.get(arg).copied().unwrap_or(false)
+                                || const_u32
+                                    .get(arg)
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(|c| c >= 0x8000_0000)
+                        })
+                    });
+                    if !has_w32_in {
+                        rule1[param] = false;
+                        removed = true;
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                let Some(result) = op.result else { continue };
+                if !rule1[result] {
+                    continue;
+                }
+                if let Some(src) = ctx.copy_like_source(result) {
+                    if !rule1.get(src).copied().unwrap_or(false) {
+                        rule1[result] = false;
+                        removed = true;
+                    }
+                }
+            }
+        }
+        // Consumer constraints:
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target].params;
+                for (pos, &arg) in args.iter().enumerate() {
+                    if !rule1.get(arg).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let param_ok = params.get(pos).is_some_and(|&p| {
+                        rule1.get(p).copied().unwrap_or(false)
+                            || smi_i31.get(p).copied().unwrap_or(false)
+                    });
+                    if !param_ok {
+                        rule1[arg] = false;
+                        removed = true;
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                op.kind.for_each_use(|u| {
+                    if !rule1.get(u).copied().unwrap_or(false) {
+                        return;
+                    }
+                    if !ctx.op_use_is_word32_native(op, u, &rule1) {
+                        rule1[u] = false;
+                        removed = true;
+                    }
+                });
+            }
+        }
+        if !removed {
             break;
         }
     }
+
+    let mut word32 = rule1;
+
+    // 6. Rule 2 (optimized builds only) — Cost-aware promotion for loop-carried `BlockParam`s,
+    //    inherently signed loads (`smi_u32_fields` / local `Int32Array` / `i32`/`i64` truncs),
+    //    and multi-use `Word32` arithmetic ops that have an occasional unsigned comparison sink
+    //    (e.g. `while (j >>> 0 < 15)`), while keeping Rule 3 straight-line single-sink ops
+    //    (`c.max - c.position < 259`) as canonical `Uint32`.
+    if inputs.optimized {
+        let loop_headers = compute_loop_headers(func);
+        let mut param_is_loop_header = IndexVec::from_elem(false, n);
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if loop_headers[bi.0 as usize] {
+                for &p in &block.params {
+                    if is_block_param[p] {
+                        param_is_loop_header[p] = true;
+                    }
+                }
+            }
+        }
+
+        for _ in 0..8 {
+            let mut w32_uses = IndexVec::from_elem(0u32, n);
+            let mut u32_uses = IndexVec::from_elem(0u32, n);
+
+            for block in &func.blocks {
+                match &block.term {
+                    RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                        if eligible[*v] {
+                            u32_uses[*v] = u32_uses[*v].saturating_add(1);
+                        }
+                    }
+                    RTerm::Switch { scrut, cases, .. } if eligible[*scrut] => {
+                        if cases.len() == 1 {
+                            w32_uses[*scrut] = w32_uses[*scrut].saturating_add(1);
+                        } else {
+                            u32_uses[*scrut] = u32_uses[*scrut].saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+                for (target, args) in block.term.edges() {
+                    let params = &func.blocks[target].params;
+                    for (pos, &arg) in args.iter().enumerate() {
+                        if !eligible[arg] {
+                            continue;
+                        }
+                        let dst_is_w32 = params.get(pos).is_some_and(|&p| {
+                            word32.get(p).copied().unwrap_or(false)
+                                || smi_i31.get(p).copied().unwrap_or(false)
+                        });
+                        if dst_is_w32 {
+                            w32_uses[arg] = w32_uses[arg].saturating_add(1);
+                        } else {
+                            u32_uses[arg] = u32_uses[arg].saturating_add(1);
+                        }
+                    }
+                }
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        if !eligible[u] {
+                            return;
+                        }
+                        if ctx.op_use_is_word32_native(op, u, &word32) {
+                            w32_uses[u] = w32_uses[u].saturating_add(1);
+                        } else {
+                            u32_uses[u] = u32_uses[u].saturating_add(1);
+                        }
+                    });
+                }
+            }
+
+            let mut promoted = false;
+            for v in (0..n).map(|i| ValueId(i as u32)) {
+                if !eligible[v] || word32[v] {
+                    continue;
+                }
+                let w = w32_uses[v];
+                let u = u32_uses[v];
+                if w == 0 {
+                    // Rule 3: straight-line single-sink unsigned ops stay canonical `Uint32`.
+                    continue;
+                }
+                if let Some(src) = ctx.copy_like_source(v) {
+                    if word32.get(src).copied().unwrap_or(false) && u == 0 {
+                        word32[v] = true;
+                        promoted = true;
+                    }
+                    continue;
+                }
+                if is_block_param[v] {
+                    if !param_is_loop_header[v] {
+                        continue;
+                    }
+                    // Require at least one incoming edge from an eligible `Word32` producer (e.g.
+                    // loop backedge) so we never convert read-only `Uint32` loop invariants.
+                    let block_idx = func
+                        .blocks
+                        .iter_enumerated()
+                        .find_map(|(bi, b)| b.params.contains(&v).then_some(bi.0 as usize));
+                    let Some(bi) = block_idx else { continue };
+                    let pos = func.blocks[RBlockId(bi as u32)]
+                        .params
+                        .iter()
+                        .position(|&p| p == v)
+                        .expect("param found above");
+                    let has_eligible_in = incoming[bi].iter().any(|args| {
+                        args.get(pos)
+                            .is_some_and(|&arg| arg != v && (word32[arg] || eligible[arg]))
+                    });
+                    if has_eligible_in && (u <= 1 || w >= u.saturating_mul(2)) {
+                        word32[v] = true;
+                        promoted = true;
+                    }
+                    continue;
+                }
+                let benefit = if signed_load_source[v] {
+                    // Load is already signed `Int32`: skipping `>>> 0` on load wins whenever
+                    // `u <= 1` or `w >= 2 * u`.
+                    u <= 1 || w >= u.saturating_mul(2)
+                } else {
+                    // Arithmetic/bitwise op: promote if all sinks are now `Word32`-native (`u == 0`,
+                    // e.g. feeding a promoted loop header) or majority `Word32` (`w >= 2 * u`).
+                    u == 0 || w >= u.saturating_mul(2)
+                };
+                if benefit {
+                    word32[v] = true;
+                    promoted = true;
+                }
+            }
+            if !promoted {
+                break;
+            }
+        }
+    }
+
+    for (v, &is_w32) in word32.iter_enumerated() {
+        if is_w32 {
+            reprs[v] = U32Repr::Word32;
+        }
+    }
+
+    U32ReprAnalysis { reprs, local_ta }
 }
 
-/// Unsigned 32-bit (`u32`) SSA values produced by reading a `smi_u32_fields` struct field (or
-/// `Copy`/`Move`/all-strict-incoming `BlockParam` of one) whose consumers all operate soundly on
-/// strictly normalized signed `Int32` (`-2^31..=2^31-1`).
-pub(in super::super) fn strict_i32_u32_values(
+/// Test-only helper mirroring the legacy `int32_only_values` signature against [`compute_u32_reprs`].
+#[cfg(test)]
+pub(in super::super) fn int32_only_values(
     func: &Func,
     table: &TypeTable,
-    interns: &mires_object::jir::interns::Interns,
-    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    interns: &Interns,
     carried_pairs: &BTreeMap<ValueId, CarriedPair>,
-    smi_u32_fields: &BTreeSet<(TypeId, u32)>,
+    optimized: bool,
 ) -> IndexVec<ValueId, bool> {
-    if smi_u32_fields.is_empty() || func.values.is_empty() {
-        return IndexVec::new();
+    let n = func.values.len();
+    let mut defs = IndexVec::from_elem(None, n);
+    for (bi, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                defs[res] = Some((bi.0, oi as u32));
+            }
+        }
     }
-    let Some((smi_ptr_values, mut set)) =
-        collect_smi_field_sources(func, table, carried_pairs, smi_u32_fields)
-    else {
-        return IndexVec::new();
-    };
-    let ctx = StrictI32Ctx {
+    let empty_smi = BTreeSet::new();
+    let empty_range = BTreeSet::new();
+    let empty_i64 = IndexVec::from_elem(false, n);
+    let empty_i128 = IndexVec::from_elem(false, n);
+    let empty_fused = BTreeMap::new();
+    let analysis = compute_u32_reprs(&U32ReprInputs {
         func,
         table,
         interns,
-        defs,
-        smi_u32_fields,
-        smi_ptr_values,
-    };
-    solve_strict_i32_fixpoint(&ctx, &mut set);
-    set
+        defs: &defs,
+        carried_pairs,
+        smi_u32_fields: &empty_smi,
+        range_smi_i31: &empty_range,
+        i64_pair_values: &empty_i64,
+        i128_limb_values: &empty_i128,
+        fused_be_bytes: &empty_fused,
+        native_vec_enabled: false,
+        optimized,
+    });
+    analysis.reprs.iter().map(|r| r.uses_i32_wrap()).collect()
 }

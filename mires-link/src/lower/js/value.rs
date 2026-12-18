@@ -828,7 +828,7 @@ fn product_field_key(table: &TypeTable, ty: TypeId, field: u32) -> Option<FieldK
     }
 }
 
-fn field_key_name(interns: &Interns, key: FieldKey) -> Option<String> {
+pub(in crate::lower::js) fn field_key_name(interns: &Interns, key: FieldKey) -> Option<String> {
     match key {
         FieldKey::Name(name) => Some(interns.str(name)?.to_owned()),
         FieldKey::Index(index) => Some(index.to_string()),

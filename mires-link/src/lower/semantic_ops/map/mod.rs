@@ -21,6 +21,7 @@ mod btree;
 mod classify;
 mod collection;
 mod key_layout;
+mod ssa;
 #[cfg(test)]
 mod tests;
 mod tier1;
@@ -45,13 +46,14 @@ pub(super) use btree::{
 };
 pub(crate) use classify::{
     classify_entry_meta, classify_tier1_layout, collection_kind_of, collection_value_ty,
-    deref_collection_kind, is_default_random_state, required_value_drop_ty,
-    value_is_provably_non_undefined, PackedTupleSpec,
+    deref_collection_kind, is_default_random_state, is_u16_ty, is_u8_ty, native_vec_string_field,
+    required_value_drop_ty, value_is_provably_non_undefined, BaselineStringLayout, PackedTupleSpec,
 };
 #[cfg(test)]
 pub(crate) use collection::rewrite_collection;
 pub(crate) use collection::{rewrite_collection_with_config, rewrite_hash_aux};
 pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple};
+pub(crate) use ssa::try_build_ssa_op;
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed
 /// `BTreeMap<K, V, Global>` family.

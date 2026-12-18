@@ -132,9 +132,11 @@ impl InterceptedOpPolicy {
             | S::NativeStrToAsciiUppercase
             | S::NativeStrRepeat => OpInterception::NativeStringHook,
 
-            S::StringAsStr | S::StrToLowercase | S::StrToUppercase | S::StrFromUtf16 => {
-                OpInterception::NativeStringCallSite
-            }
+            S::StringAsStr
+            | S::StrToLowercase
+            | S::StrToUppercase
+            | S::StrFromUtf16
+            | S::StrFromUtf16Lossy => OpInterception::NativeStringCallSite,
 
             S::NativeVecNew
             | S::NativeVecWithCapacity
@@ -296,7 +298,24 @@ impl InterceptedOpPolicy {
             | S::EncodeUtf16SizeHint
             | S::EncodeUtf16Count
             | S::VecFromEncodeUtf16
-            | S::VecExtendEncodeUtf16 => OpInterception::Ordinary,
+            | S::VecExtendEncodeUtf16
+            | S::StrEqIgnoreAsciiCase
+            | S::StrTrimAscii
+            | S::StrTrimAsciiStart
+            | S::StrTrimAsciiEnd
+            | S::StrReplace
+            | S::StrReplacen
+            | S::StrSplitOnce
+            | S::StrRsplitOnce
+            | S::StrChars
+            | S::CharsNext
+            | S::CharsNextBack
+            | S::CharsCount
+            | S::CharsAsStr
+            | S::CharsSizeHint
+            | S::SliceContainsU8
+            | S::SliceStartsWithU8
+            | S::SliceEndsWithU8 => OpInterception::Ordinary,
 
             S::RcNew
             | S::RcClone

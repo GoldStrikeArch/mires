@@ -988,6 +988,7 @@ fn compute_local_storage(
                                 LocalValState::DeepLocal
                             }
                         }
+                        OpKind::NativeMap(op) if op.action.is_alloc() => LocalValState::DeepLocal,
                         OpKind::Const(tree) => {
                             if const_has_static_global(tree) {
                                 LocalValState::Escaping
@@ -1123,6 +1124,30 @@ impl Facts {
             }
             OpKind::SpillRead(_) => self.purity(Purity::Read),
             OpKind::SpillWrite { .. } => self.purity(Purity::Effect),
+            OpKind::NativeMap(op) => {
+                if op.may_abort() {
+                    self.summary.may_abort = true;
+                }
+                if op.action.is_pure_no_heap() || op.action.is_alloc() {
+                    // Pure computation or fresh frame-local collection allocation.
+                } else if op.action.is_read_only() {
+                    let is_local = op
+                        .action
+                        .map_operand()
+                        .is_some_and(|m| scan.local_vals[m] || scan.local_ptrs[m]);
+                    if !is_local {
+                        self.purity(Purity::Read);
+                    }
+                } else {
+                    let is_local = op
+                        .action
+                        .map_operand()
+                        .is_some_and(|m| scan.local_vals[m] || scan.local_ptrs[m]);
+                    if !is_local {
+                        self.purity(Purity::Effect);
+                    }
+                }
+            }
             OpKind::Intrinsic { name, .. } => {
                 if !scan
                     .interns

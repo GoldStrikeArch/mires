@@ -8,8 +8,10 @@ mod int32_analysis;
 #[cfg(test)]
 mod tests;
 
-pub(super) use aggregate::typed_array_ctor;
+pub(super) use aggregate::{is_typed_array_zero_elem, typed_array_ctor};
 pub use binary::{BinaryArgs, U32Norm};
+#[cfg(test)]
+pub(super) use int32_analysis::int32_only_values;
 pub(super) use int32_analysis::{
-    carried_overflow_pairs, int32_only_values, strict_i32_u32_values, CarriedPair,
+    carried_overflow_pairs, compute_u32_reprs, CarriedPair, LocalU32TypedArrays, U32ReprInputs,
 };

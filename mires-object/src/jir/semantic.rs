@@ -860,6 +860,42 @@ pub enum StandardOperation {
     RwLockWriteGuardDeref,
     /// `<RwLockWriteGuard<'_, T> as DerefMut>::deref_mut(&mut self) -> &mut T`.
     RwLockWriteGuardDerefMut,
+    /// `alloc::string::String::from_utf16_lossy(v: &[u16]) -> String`.
+    StrFromUtf16Lossy,
+    /// `core::str::<impl str>::eq_ignore_ascii_case(&self, other: &str) -> bool`.
+    StrEqIgnoreAsciiCase,
+    /// `core::str::<impl str>::trim_ascii(&self) -> &str`.
+    StrTrimAscii,
+    /// `core::str::<impl str>::trim_ascii_start(&self) -> &str`.
+    StrTrimAsciiStart,
+    /// `core::str::<impl str>::trim_ascii_end(&self) -> &str`.
+    StrTrimAsciiEnd,
+    /// `alloc::str::<impl str>::replace(&self, from: &str | char, to: &str) -> String`.
+    StrReplace,
+    /// `alloc::str::<impl str>::replacen(&self, from: &str | char, to: &str, count: usize) -> String`.
+    StrReplacen,
+    /// `core::str::<impl str>::split_once(&self, pat: &str | char) -> Option<(&str, &str)>`.
+    StrSplitOnce,
+    /// `core::str::<impl str>::rsplit_once(&self, pat: &str | char) -> Option<(&str, &str)>`.
+    StrRsplitOnce,
+    /// `core::str::<impl str>::chars(&self) -> core::str::Chars<'_>`.
+    StrChars,
+    /// `<core::str::Chars<'_> as Iterator>::next(&mut self) -> Option<char>`.
+    CharsNext,
+    /// `<core::str::Chars<'_> as DoubleEndedIterator>::next_back(&mut self) -> Option<char>`.
+    CharsNextBack,
+    /// `<core::str::Chars<'_> as Iterator>::count(self) -> usize`.
+    CharsCount,
+    /// `core::str::Chars<'_>::as_str(&self) -> &str`.
+    CharsAsStr,
+    /// `<core::str::Chars<'_> as Iterator>::size_hint(&self) -> (usize, Option<usize>)`.
+    CharsSizeHint,
+    /// `core::slice::<impl [u8]>::contains(&self, x: &u8) -> bool`.
+    SliceContainsU8,
+    /// `core::slice::<impl [u8]>::starts_with(&self, needle: &[u8]) -> bool`.
+    SliceStartsWithU8,
+    /// `core::slice::<impl [u8]>::ends_with(&self, needle: &[u8]) -> bool`.
+    SliceEndsWithU8,
 }
 
 /// Intrinsics lowered natively by `mires-link` in every profile without ever calling their
@@ -1016,6 +1052,15 @@ impl StandardOperation {
                 | Self::SliceIsAscii
                 | Self::StrByteAt
                 | Self::StrSliceUnchecked
+                | Self::StrEqIgnoreAsciiCase
+                | Self::StrTrimAscii
+                | Self::StrTrimAsciiStart
+                | Self::StrTrimAsciiEnd
+                | Self::StrSplitOnce
+                | Self::StrRsplitOnce
+                | Self::SliceContainsU8
+                | Self::SliceStartsWithU8
+                | Self::SliceEndsWithU8
         )
     }
 

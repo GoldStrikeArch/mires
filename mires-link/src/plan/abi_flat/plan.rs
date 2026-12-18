@@ -33,12 +33,13 @@ use super::rewrite::{
     rewrite_callee_with_dynamic_witness, rewrite_calls_with_dynamic_witness, unbox_scalar_ref_cells,
 };
 use super::shapes::{
-    build_ref_pointees, find_u32_type, flat_param_fallback_without_closure_flat,
-    flat_param_with_opaque, flat_result_with_opaque, has_store_view_ty, niche_payload_needs_clone,
-    niche_product_result_shape_with_opaque, recursive_shape_with_opaque, scalar_leaf_op,
-    scalar_leaf_result, sentinel_result_shape, shape_agrees_with_ref_check, signature_shape,
-    slice_param_with_u32, slice_result_shape, tagged_result_shape_with_opaque, ClosureNode,
-    FlatParam, FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
+    build_ref_pointees, by_value_opt_ref_result_shape, by_value_ref_result_shape, find_u32_type,
+    flat_param_fallback_without_closure_flat, flat_param_with_opaque, flat_result_with_opaque,
+    has_store_view_ty, niche_payload_needs_clone, niche_product_result_shape_with_opaque,
+    recursive_shape_with_opaque, scalar_leaf_op, scalar_leaf_result, sentinel_result_shape,
+    shape_agrees_with_ref_check, signature_shape, slice_param_with_u32, slice_result_shape,
+    tagged_result_shape_with_opaque, ByValueOptRefResultShape, ClosureNode, FlatParam,
+    FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
     NicheProductResultShape, ParamAccess, ProductNode, SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
@@ -287,6 +288,51 @@ impl PlannedAbi {
         self.names.insert(synth_id, clone_name.clone());
         self.flat.insert(synth_id, sig);
         self.touched.insert(clone_name);
+    }
+
+    /// Transactionally registers a newly cloned zero-offset slice specialization for `base_item`,
+    /// inheriting canonical source mapping, existing per-site retargets, and caller-group coupling
+    /// from `base_target_name`.
+    pub(super) fn register_clone_zero_offset(
+        &mut self,
+        base_item: ItemId,
+        base_target_name: &JsName,
+        clone_name: JsName,
+        synth_id: ItemId,
+        mut sig: FlatSig,
+    ) {
+        sig.recompute_spill();
+        let canonical_source = self
+            .clones
+            .get(base_target_name)
+            .cloned()
+            .unwrap_or_else(|| base_target_name.clone());
+        if !self.flat.contains_key(&base_item) {
+            self.select(&canonical_source, &sig);
+        }
+        self.clones.insert(clone_name.clone(), canonical_source);
+        self.synthetic_items.insert(clone_name.clone(), synth_id);
+        self.names.insert(synth_id, clone_name.clone());
+        self.flat.insert(synth_id, sig);
+        self.touched.insert(clone_name.clone());
+        if let Some(base_sites) = self.site_retargets.get(base_target_name).cloned() {
+            for &target_item in base_sites.values() {
+                self.callers
+                    .entry(target_item)
+                    .or_default()
+                    .insert(clone_name.clone());
+            }
+            self.site_retargets.insert(clone_name.clone(), base_sites);
+        }
+        if let Some(base_retargets) = self.call_retargets.get(base_target_name).cloned() {
+            self.call_retargets
+                .insert(clone_name.clone(), base_retargets);
+        }
+        for callers in self.callers.values_mut() {
+            if callers.contains(base_target_name) {
+                callers.insert(clone_name.clone());
+            }
+        }
     }
 
     /// Records `caller` as a direct caller of an in-place flattened `callee`.
@@ -1633,15 +1679,17 @@ fn physical_evidence_for_item<'a>(
 /// Per-`TypeTable` lazy cache of whole-table scans (`u32` type and reference-pointee index),
 /// shared across all functions in the partition originating from the same CGU/interns.
 pub(super) struct CachedTypeTable<'a> {
+    pub(super) interns: &'a crate::jir::interns::Interns,
     pub(super) table: &'a TypeTable,
     u32_ty: OnceLock<Option<TypeId>>,
     ref_pointees: OnceLock<FastSet<TypeId>>,
 }
 
 impl<'a> CachedTypeTable<'a> {
-    fn new(table: &'a TypeTable) -> Self {
+    fn new(interns: &'a crate::jir::interns::Interns) -> Self {
         Self {
-            table,
+            interns,
+            table: &interns.types,
             u32_ty: OnceLock::new(),
             ref_pointees: OnceLock::new(),
         }
@@ -1696,17 +1744,14 @@ impl<'a> PartitionIndex<'a> {
             let entry_idx = entries.len();
             let func = res.as_ref().map(Borrow::borrow);
             let item = table.get(name);
-            let table_idx = item
-                .and_then(|it| it.jir.interns())
-                .map(|interns| &interns.types)
-                .map(|types| {
-                    let key = TypeTableKey::of(types);
-                    *table_key_to_idx.entry(key).or_insert_with(|| {
-                        let idx = tables.len();
-                        tables.push(CachedTypeTable::new(types));
-                        idx
-                    })
-                });
+            let table_idx = item.and_then(|it| it.jir.interns()).map(|interns| {
+                let key = TypeTableKey::of(&interns.types);
+                *table_key_to_idx.entry(key).or_insert_with(|| {
+                    let idx = tables.len();
+                    tables.push(CachedTypeTable::new(interns));
+                    idx
+                })
+            });
             if let Ok(f) = func {
                 item_to_entry.insert(f.item, entry_idx);
             }
@@ -1779,7 +1824,16 @@ pub fn plan_excluding_with_fat_str<F: Borrow<Func> + Sync>(
             ..InterceptedOpPolicy::baseline()
         },
     };
-    AbiPlan::plan_with_effects(table, funcs, opts, excluded, op_policy, opaque_types, None)
+    AbiPlan::plan_with_effects(
+        table,
+        funcs,
+        opts,
+        excluded,
+        op_policy,
+        opaque_types,
+        None,
+        bstr_abi::HostStrMask::None,
+    )
 }
 
 enum PlanScope<'a> {
@@ -1795,6 +1849,10 @@ enum PlanScope<'a> {
 impl AbiPlan {
     /// Plans the flat ABI, reusing precomputed whole-program `effects` summaries from Phase O when
     /// available instead of recomputing callgraph + effects from scratch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors plan_core with explicit precomputed effects and HostStrMask"
+    )]
     pub(crate) fn plan_with_effects<F: Borrow<Func> + Sync>(
         table: &BTreeMap<JsName, LinkItem>,
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1803,6 +1861,7 @@ impl AbiPlan {
         op_policy: InterceptedOpPolicy,
         opaque_types: Option<&BTreeSet<TypeId>>,
         precomputed_effects: Option<&Summaries>,
+        host_str: bstr_abi::HostStrMask<'_>,
     ) -> AbiPlan {
         Self::plan_core(
             table,
@@ -1812,6 +1871,7 @@ impl AbiPlan {
             op_policy,
             opaque_types,
             precomputed_effects,
+            host_str,
             PlanScope::WholeProgram,
         )
     }
@@ -1832,6 +1892,7 @@ impl AbiPlan {
         op_policy: InterceptedOpPolicy,
         opaque_types: Option<&BTreeSet<TypeId>>,
         precomputed_effects: Option<&Summaries>,
+        host_str: bstr_abi::HostStrMask<'_>,
     ) -> AbiPlan {
         if !crate::opt::pass_config::PassConfig::from_opts(opts).flat_abi() {
             return AbiPlan::default();
@@ -1856,6 +1917,7 @@ impl AbiPlan {
             op_policy,
             opaque_types,
             precomputed_effects,
+            host_str,
             PlanScope::Partition {
                 partition_owned,
                 local_only_callees,
@@ -1877,6 +1939,7 @@ impl AbiPlan {
         op_policy: InterceptedOpPolicy,
         opaque_types: Option<&BTreeSet<TypeId>>,
         precomputed_effects: Option<&Summaries>,
+        host_str: bstr_abi::HostStrMask<'_>,
         scope: PlanScope<'_>,
     ) -> AbiPlan {
         if !crate::opt::pass_config::PassConfig::from_opts(opts).flat_abi() {
@@ -1988,6 +2051,7 @@ impl AbiPlan {
                     ineligible: &call_scan.ineligible,
                     pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
                     fat_str: op_policy.fat_str,
+                    host_str,
                 },
                 &mut pool,
                 &mut plan,
@@ -2009,7 +2073,10 @@ impl AbiPlan {
                         native_vec_enabled: op_policy.native_vec,
                         slice_pooling_possible: !chunked
                             && crate::opt::pass_config::PassConfig::from_opts(opts).hoist_consts(),
+                        allow_mixed_clones: !chunked
+                            && matches!(opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
                     },
+                    &mut pool,
                     &mut plan,
                 );
             });
@@ -2760,12 +2827,11 @@ struct CandidateBuildCx<'a> {
     effects: &'a Summaries,
 }
 
-fn evaluate_result_candidate(
+fn evaluate_one_result_shape(
     cx: &CandidateBuildCx<'_>,
     func: &Func,
-    types: &TypeTable,
     callee_table_idx: usize,
-    allow_sentinel: bool,
+    candidate: FlatResult,
 ) -> EvaluatedResult {
     let mut out = EvaluatedResult {
         result: None,
@@ -2773,11 +2839,6 @@ fn evaluate_result_candidate(
         forward_sites: 0,
         hot_forward: false,
         reason: None,
-    };
-    let Some(candidate) =
-        flat_result_with_opaque(types, func.sig.result, allow_sentinel, cx.opaque_types)
-    else {
-        return out;
     };
     if !returns_baseline(func, candidate.ty) {
         out.reason = Some(AbiReason::ResultCarrier);
@@ -2835,6 +2896,52 @@ fn evaluate_result_candidate(
     }
     out.result = Some(candidate);
     out
+}
+
+fn evaluate_result_candidate(
+    cx: &CandidateBuildCx<'_>,
+    func: &Func,
+    types: &TypeTable,
+    callee_table_idx: usize,
+    allow_sentinel: bool,
+    allow_by_value_ref: bool,
+) -> EvaluatedResult {
+    let callee_interns = Some(cx.index.tables[callee_table_idx].interns);
+    // Prioritize zero-spill `ByValueOptRef` ahead of `NicheProduct` for `Option<&T>`, falling back
+    // seamlessly to `NicheProduct` if any direct caller observes pointer identity or escapes `&T`.
+    if allow_by_value_ref {
+        if let Some(opt_shape) =
+            by_value_opt_ref_result_shape(types, callee_interns, func.sig.result)
+        {
+            let opt_eval = evaluate_one_result_shape(
+                cx,
+                func,
+                callee_table_idx,
+                FlatResult::by_value_opt_ref(func.sig.result, opt_shape),
+            );
+            if opt_eval.result.is_some() {
+                return opt_eval;
+            }
+        }
+    }
+    let candidate =
+        flat_result_with_opaque(types, func.sig.result, allow_sentinel, cx.opaque_types).or_else(
+            || {
+                allow_by_value_ref
+                    .then(|| by_value_ref_result_shape(types, callee_interns, func.sig.result))
+                    .flatten()
+            },
+        );
+    let Some(candidate) = candidate else {
+        return EvaluatedResult {
+            result: None,
+            forwards: BTreeSet::new(),
+            forward_sites: 0,
+            hot_forward: false,
+            reason: None,
+        };
+    };
+    evaluate_one_result_shape(cx, func, callee_table_idx, candidate)
 }
 
 fn param_kinds_for_shapes(shapes: &[Option<FlatParam>]) -> Vec<Option<ParamKind>> {
@@ -3186,6 +3293,7 @@ fn evaluate_initial_candidate<'a>(
             types,
             table_idx,
             cx.allow_sentinel && !item_intercepted_standard,
+            cx.opts.is_optimized() && !item_intercepted_standard,
         )
     };
     let mut shapes = potential
@@ -4556,6 +4664,7 @@ enum CallerResultStatus {
 /// `TypeTable` than the callee.
 fn caller_result_shape_agrees(
     types: &TypeTable,
+    interns: Option<&crate::jir::interns::Interns>,
     result: &FlatResult,
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> bool {
@@ -4569,6 +4678,14 @@ fn caller_result_shape_agrees(
                 == Some(niche)
         }
         FlatResultKind::Slice { .. } => slice_result_shape(types, result.ty).is_some(),
+        FlatResultKind::ByValueRef { pointee } => {
+            by_value_ref_result_shape(types, interns, result.ty).is_some_and(
+                |r| matches!(r.kind, FlatResultKind::ByValueRef { pointee: p } if p == *pointee),
+            )
+        }
+        FlatResultKind::ByValueOptRef(shape) => {
+            by_value_opt_ref_result_shape(types, interns, result.ty).as_ref() == Some(shape)
+        }
         FlatResultKind::Tagged(tagged) => {
             tagged_result_shape_with_opaque(types, result.ty, opaque_types).as_ref() == Some(tagged)
         }
@@ -4601,9 +4718,10 @@ fn caller_accepts_result(
         return CallerResultStatus::Incompatible;
     };
     let types = cx.index.tables[table_idx].table;
+    let interns = Some(cx.index.tables[table_idx].interns);
 
     if verified_tables.insert(table_idx)
-        && !caller_result_shape_agrees(types, result, cx.opaque_types)
+        && !caller_result_shape_agrees(types, interns, result, cx.opaque_types)
     {
         return CallerResultStatus::Incompatible;
     }
@@ -4684,6 +4802,46 @@ fn caller_accepts_result(
                 ) {
                     use_.read = true;
                 }
+            }
+            return CallerResultStatus::Unboxed(use_);
+        }
+        FlatResultKind::ByValueRef { pointee } => {
+            let mut use_ = ResultUse::default();
+            for &(_, res_opt) in call_sites {
+                let Some(value) = res_opt else {
+                    use_.read = true;
+                    continue;
+                };
+                let Some(definition) = func.values.get(value) else {
+                    return CallerResultStatus::Incompatible;
+                };
+                if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
+                    return CallerResultStatus::Incompatible;
+                }
+                if !by_value_ref_site_ok(func, caller_index, value, result.ty, *pointee) {
+                    return CallerResultStatus::Escaping;
+                }
+                use_.read = true;
+            }
+            return CallerResultStatus::Unboxed(use_);
+        }
+        FlatResultKind::ByValueOptRef(shape) => {
+            let mut use_ = ResultUse::default();
+            for &(_, res_opt) in call_sites {
+                let Some(value) = res_opt else {
+                    use_.read = true;
+                    continue;
+                };
+                let Some(definition) = func.values.get(value) else {
+                    return CallerResultStatus::Incompatible;
+                };
+                if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
+                    return CallerResultStatus::Incompatible;
+                }
+                if !by_value_opt_ref_site_ok(func, caller_index, types, value, *shape) {
+                    return CallerResultStatus::Escaping;
+                }
+                use_.read = true;
             }
             return CallerResultStatus::Unboxed(use_);
         }
@@ -5125,8 +5283,184 @@ fn result_accepts_field(result: &FlatResult, variant: Option<u32>, field: u32) -
         FlatResultKind::I64Pair
         | FlatResultKind::Sentinel(_)
         | FlatResultKind::NicheProduct(_)
-        | FlatResultKind::Slice { .. } => false,
+        | FlatResultKind::Slice { .. }
+        | FlatResultKind::ByValueRef { .. }
+        | FlatResultKind::ByValueOptRef(_) => false,
     }
+}
+
+/// Whether `value: &T` is consumed strictly identity-free (only `Deref`, `Copy`, `Move`, `&*r`
+/// reborrows, and no-op `Drop`, never escaping into terminators, calls, aggregates, or cells).
+fn by_value_ref_site_ok(
+    func: &Func,
+    caller_index: &CallerResultIndex,
+    value: ValueId,
+    ref_ty: TypeId,
+    pointee: TypeId,
+) -> bool {
+    let mut aliases = AliasSet::singleton(value);
+    let mut queue = Vec::with_capacity(4);
+    queue.push(value);
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        for &(bi, site) in caller_index.uses_of(cur) {
+            if site == TERM_SITE {
+                return false;
+            }
+            let Some(op) = func.blocks[bi].op(site as usize) else {
+                continue;
+            };
+            let propagates = match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == cur => true,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if *src == cur && path.as_slice() == [Proj::Deref] => true,
+                _ => false,
+            };
+            if propagates {
+                let Some(res) = op.result else {
+                    return false;
+                };
+                if aliases.insert(res) {
+                    queue.push(res);
+                }
+            }
+        }
+    }
+    if queue.iter().any(|&alias| {
+        func.values
+            .get(alias)
+            .is_none_or(|d| d.ty != ref_ty || d.carrier != Carrier::Baseline)
+    }) {
+        return false;
+    }
+    for &alias in &queue {
+        for &(bi, site) in caller_index.uses_of(alias) {
+            if site == TERM_SITE {
+                return false;
+            }
+            let Some(op) = func.blocks[bi].op(site as usize) else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Deref(p) if aliases.contains(p) => {
+                    if let Some(res) = op.result {
+                        if func.values.get(res).is_none_or(|d| d.ty != pointee) {
+                            return false;
+                        }
+                    }
+                }
+                OpKind::Copy(s) | OpKind::Move(s) if aliases.contains(s) => {}
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path,
+                    mutable: false,
+                } if aliases.contains(s) && path.as_slice() == [Proj::Deref] => {}
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if aliases.contains(r) && path.is_empty() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether `value: Option<&T>` (returned by a `ByValueOptRef` call) is consumed strictly without
+/// escaping or observing reference identity (`Discriminant`, `Field(some_variant, some_field)`
+/// whose unwrapped `&T` passes [`by_value_ref_site_ok`], `Copy`, `Move`, and no-op `Drop`).
+fn by_value_opt_ref_site_ok(
+    func: &Func,
+    caller_index: &CallerResultIndex,
+    types: &TypeTable,
+    value: ValueId,
+    shape: ByValueOptRefResultShape,
+) -> bool {
+    let mut aliases = AliasSet::singleton(value);
+    let mut queue = Vec::with_capacity(4);
+    queue.push(value);
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        for &(bi, site) in caller_index.uses_of(cur) {
+            if site == TERM_SITE {
+                return false;
+            }
+            let Some(op) = func.blocks[bi].op(site as usize) else {
+                continue;
+            };
+            if matches!(&op.kind, OpKind::Copy(s) | OpKind::Move(s) if *s == cur) {
+                let Some(res) = op.result else {
+                    return false;
+                };
+                if aliases.insert(res) {
+                    queue.push(res);
+                }
+            }
+        }
+    }
+    if queue.iter().any(|&alias| {
+        func.values
+            .get(alias)
+            .is_none_or(|d| d.ty != shape.ty || d.carrier != Carrier::Baseline)
+    }) {
+        return false;
+    }
+    for &alias in &queue {
+        for &(bi, site) in caller_index.uses_of(alias) {
+            if site == TERM_SITE {
+                return false;
+            }
+            let Some(op) = func.blocks[bi].op(site as usize) else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Discriminant(base) if aliases.contains(base) => {}
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } if aliases.contains(base) => {
+                    let v = variant.unwrap_or(0);
+                    let res_zst = op
+                        .result
+                        .and_then(|r| func.ty(r))
+                        .is_some_and(|t| types.is_zst(t));
+                    if v == shape.some_variant && *field == shape.some_field && !res_zst {
+                        let Some(unwrapped) = op.result else {
+                            return false;
+                        };
+                        if !by_value_ref_site_ok(
+                            func,
+                            caller_index,
+                            unwrapped,
+                            shape.ref_ty,
+                            shape.pointee,
+                        ) {
+                            return false;
+                        }
+                    } else if !((v == shape.some_variant || v == shape.none_variant) && res_zst) {
+                        return false;
+                    }
+                }
+                OpKind::Copy(s) | OpKind::Move(s) if aliases.contains(s) => {}
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if aliases.contains(r) && path.is_empty() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Whether `value` (returned by a `NicheProduct` direct call) is consumed without escaping.
@@ -6270,6 +6604,7 @@ mod partition_local_tests {
             InterceptedOpPolicy::baseline(),
             None,
             None,
+            bstr_abi::HostStrMask::None,
         );
 
         // 1. Local-only callee is rewritten in-place (not cloned).

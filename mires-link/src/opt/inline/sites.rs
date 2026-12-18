@@ -68,6 +68,9 @@ impl SiteCollector<'_> {
                 })
             })
         });
+        let caller_requires_bytes = self.config.allow_std_post_repr
+            && !self.config.fat_str
+            && crate::analysis::host_str_region::func_locally_requires_bytes(func, caller_interns);
         let cx = CollectSiteCx {
             caller,
             func,
@@ -81,6 +84,7 @@ impl SiteCollector<'_> {
                 BTreeMap::new()
             },
             caller_has_c0_anchor,
+            caller_requires_bytes,
         };
         let mut sites = Vec::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
@@ -139,8 +143,13 @@ impl SiteCollector<'_> {
                 return Some(Err(InlineDecline::ExceptionalControlFlow));
             }
         }
-        if !self.call_semantic_allowed(cx.func, cx.caller_interns, semantic, args)
-            || semantic.is_host()
+        if !self.call_semantic_allowed(
+            cx.func,
+            cx.caller_interns,
+            semantic,
+            args,
+            cx.caller_requires_bytes,
+        ) || semantic.is_host()
         {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
@@ -195,6 +204,7 @@ impl SiteCollector<'_> {
             callee_func,
             callee_interns,
             callee_metadata.origins.is_none(),
+            cx.caller_requires_bytes,
         ) || self.is_protected_const_encode_utf8_site(
             cx.func,
             block_id,
@@ -246,6 +256,7 @@ impl SiteCollector<'_> {
         caller_interns: &Interns,
         semantic: &CallSemantic,
         args: &[ValueId],
+        caller_requires_bytes: bool,
     ) -> bool {
         let speed = self.is_speed();
         match semantic {
@@ -280,12 +291,26 @@ impl SiteCollector<'_> {
                                 | crate::jir::semantic::StandardOperation::StrToLowercase
                                 | crate::jir::semantic::StandardOperation::StrToUppercase
                                 | crate::jir::semantic::StandardOperation::StrFromUtf16
+                                | crate::jir::semantic::StandardOperation::StrFromUtf16Lossy
                                 | crate::jir::semantic::StandardOperation::StrEncodeUtf16
                                 | crate::jir::semantic::StandardOperation::EncodeUtf16Next
                                 | crate::jir::semantic::StandardOperation::EncodeUtf16SizeHint
                                 | crate::jir::semantic::StandardOperation::EncodeUtf16Count
                                 | crate::jir::semantic::StandardOperation::VecFromEncodeUtf16
                                 | crate::jir::semantic::StandardOperation::VecExtendEncodeUtf16
+                        ))
+                    && !(!self.config.fat_str
+                        && !caller_requires_bytes
+                        && matches!(
+                            std_op,
+                            crate::jir::semantic::StandardOperation::StrReplace
+                                | crate::jir::semantic::StandardOperation::StrReplacen
+                                | crate::jir::semantic::StandardOperation::StrChars
+                                | crate::jir::semantic::StandardOperation::CharsNext
+                                | crate::jir::semantic::StandardOperation::CharsNextBack
+                                | crate::jir::semantic::StandardOperation::CharsCount
+                                | crate::jir::semantic::StandardOperation::CharsAsStr
+                                | crate::jir::semantic::StandardOperation::CharsSizeHint
                         ))
                     && !(speed
                         && *std_op == crate::jir::semantic::StandardOperation::VecResize
@@ -327,6 +352,7 @@ impl SiteCollector<'_> {
         callee_func: &Func,
         callee_interns: InternsView<'_>,
         origins_omitted: bool,
+        caller_requires_bytes: bool,
     ) -> bool {
         let speed = self.is_speed();
         let is_nonempty_drop_glue = speed
@@ -376,7 +402,11 @@ impl SiteCollector<'_> {
         is_protected_drop_glue
             || is_pre_repr_map_callee
             || is_origin_sensitive_align_to
-            || self.is_static_protected_standard_callee(callee_func, callee_interns)
+            || self.is_static_protected_standard_callee(
+                callee_func,
+                callee_interns,
+                caller_requires_bytes,
+            )
             || self.is_protected_core_slice_op(callee.as_str(), callee_func, callee_interns)
     }
 
@@ -436,6 +466,7 @@ impl SiteCollector<'_> {
         &self,
         callee_func: &Func,
         callee_interns: InternsView<'_>,
+        caller_requires_bytes: bool,
     ) -> bool {
         let speed = self.is_speed();
         self.config
@@ -460,12 +491,26 @@ impl SiteCollector<'_> {
                             crate::jir::semantic::StandardOperation::StrToLowercase
                                 | crate::jir::semantic::StandardOperation::StrToUppercase
                                 | crate::jir::semantic::StandardOperation::StrFromUtf16
+                                | crate::jir::semantic::StandardOperation::StrFromUtf16Lossy
                                 | crate::jir::semantic::StandardOperation::StrEncodeUtf16
                                 | crate::jir::semantic::StandardOperation::EncodeUtf16Next
                                 | crate::jir::semantic::StandardOperation::EncodeUtf16SizeHint
                                 | crate::jir::semantic::StandardOperation::EncodeUtf16Count
                                 | crate::jir::semantic::StandardOperation::VecFromEncodeUtf16
                                 | crate::jir::semantic::StandardOperation::VecExtendEncodeUtf16
+                        ))
+                    || (!self.config.fat_str
+                        && !caller_requires_bytes
+                        && matches!(
+                            op,
+                            crate::jir::semantic::StandardOperation::StrReplace
+                                | crate::jir::semantic::StandardOperation::StrReplacen
+                                | crate::jir::semantic::StandardOperation::StrChars
+                                | crate::jir::semantic::StandardOperation::CharsNext
+                                | crate::jir::semantic::StandardOperation::CharsNextBack
+                                | crate::jir::semantic::StandardOperation::CharsCount
+                                | crate::jir::semantic::StandardOperation::CharsAsStr
+                                | crate::jir::semantic::StandardOperation::CharsSizeHint
                         ))
                     || (speed
                         && op == crate::jir::semantic::StandardOperation::VecResize
@@ -857,4 +902,5 @@ pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller_retargets: Option<&'a crate::lower::CallRetargets>,
     pub(super) direct_site_counts: BTreeMap<&'a str, usize>,
     pub(super) caller_has_c0_anchor: bool,
+    pub(super) caller_requires_bytes: bool,
 }
