@@ -27,6 +27,9 @@ use super::{decline, shim_call, JsCx, Res};
 pub enum SlotAccess {
     /// Regular direct scalar element access (`pointer.$b[pointer.$o]`).
     DirectScalar,
+    /// Read-only `u16` slot under `Utf16StrPlan`: `$b` may be either a bare JS `string`
+    /// (`$b.charCodeAt($o)`) or a JS/TypedArray buffer (`$b[$o]`).
+    DirectU16,
     /// Aliasing 1-byte read/write (`__rt.read_byte(p[, true])` / `__rt.write_byte(p, v)`).
     DirectByte { signed: bool },
     /// Indirect aggregate element stored at `pointer.$b[pointer.$o]` (writes go through
@@ -202,6 +205,9 @@ pub enum JsPlace {
         key_hi: String,
         signed: bool,
     },
+    /// One UTF-16 code unit read out of an immutable `&[u16]` backed by a bare JS `string`
+    /// (`Utf16StrPlan`): reads as `str_expr.charCodeAt(idx_expr)`.
+    Utf16CodeUnit { str_expr: Expr, idx_expr: Expr },
     /// A place with no storage (`place.rs::JsPlace::Unit`): a zero-sized element of an array or
     /// slice, or anything projected out of a zero-sized array. Reading it is `undefined` and a
     /// write to it stores nothing. The expression is the pointer every reference or raw pointer to
@@ -756,6 +762,10 @@ impl<'a> JsCx<'a> {
                     }
                 } else if indirect {
                     SlotAccess::IndirectAggregate
+                } else if self.utf16_str_enabled()
+                    && crate::analysis::utf16_str::is_u16_ty(table, pointee)
+                {
+                    SlotAccess::DirectU16
                 } else {
                     SlotAccess::DirectScalar
                 };
@@ -1368,6 +1378,11 @@ impl<'a> JsCx<'a> {
                             index,
                             signed: info.signed,
                         }
+                    } else if self.is_utf16_str_slice_ty(state.ty) {
+                        JsPlace::Utf16CodeUnit {
+                            str_expr: base,
+                            idx_expr: index,
+                        }
                     } else {
                         JsPlace::Var(self.element_expr(state.ty, base, index))
                     }
@@ -1483,6 +1498,24 @@ impl<'a> JsCx<'a> {
                             off: total_off,
                             elem_ty: element,
                             sub_path: Vec::new(),
+                        }
+                    } else if self.is_utf16_str_slice_ty(state.ty) {
+                        if from_end {
+                            let (setup, s) = self.reread(base, &[]);
+                            let idx = jsast::binary(
+                                BinOp::Sub,
+                                jsast::member(s.clone(), "length"),
+                                jsast::num(idx_offset as f64),
+                            );
+                            JsPlace::Utf16CodeUnit {
+                                str_expr: super::ptr::sequenced(setup, s),
+                                idx_expr: idx,
+                            }
+                        } else {
+                            JsPlace::Utf16CodeUnit {
+                                str_expr: base,
+                                idx_expr: jsast::num(idx_offset as f64),
+                            }
                         }
                     } else if from_end
                         && matches!(value::kind(self.table, state.ty), Some(TypeKind::Slice(_)))
@@ -2279,13 +2312,40 @@ impl<'a> JsCx<'a> {
 
     /// A `Subslice` projection (`place.rs::subslice`).
     fn subslice(
-        &self,
+        &mut self,
         base_ty: TypeId,
         base: Expr,
         from: u64,
         to: u64,
         from_end: bool,
     ) -> Res<(Expr, TypeId)> {
+        if self.is_utf16_str_slice_ty(base_ty) {
+            let value = if !from_end {
+                jsast::method_call(
+                    base,
+                    "slice",
+                    vec![jsast::num(from as f64), jsast::num(to as f64)],
+                )
+            } else if to == 0 {
+                if from == 0 {
+                    base
+                } else {
+                    jsast::method_call(base, "slice", vec![jsast::num(from as f64)])
+                }
+            } else {
+                let (setup, s) = self.reread(base, &[]);
+                let end = jsast::binary(
+                    BinOp::Sub,
+                    jsast::member(s.clone(), "length"),
+                    jsast::num(to as f64),
+                );
+                super::ptr::sequenced(
+                    setup,
+                    jsast::method_call(s, "slice", vec![jsast::num(from as f64), end]),
+                )
+            };
+            return Ok((value, base_ty));
+        }
         match value::kind(self.table, base_ty) {
             Some(TypeKind::Slice(_)) => {
                 let len = ptr::slot_len(base.clone());
@@ -2343,6 +2403,10 @@ impl<'a> JsCx<'a> {
                 pointer,
                 access: SlotAccess::DirectByte { signed },
             } => self.emit_read_byte(pointer.clone(), *signed),
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::DirectU16,
+            } => self.emit_read_u16_slot(pointer.clone()),
             JsPlace::Slot {
                 pointer,
                 access: SlotAccess::DirectScalar | SlotAccess::IndirectAggregate,
@@ -2416,6 +2480,9 @@ impl<'a> JsCx<'a> {
                 key_hi,
                 signed,
             } => self.read_split_i64_field(base.clone(), key_lo, key_hi, *signed),
+            JsPlace::Utf16CodeUnit { str_expr, idx_expr } => {
+                jsast::method_call(str_expr.clone(), "charCodeAt", vec![idx_expr.clone()])
+            }
             JsPlace::Unit(_) => jsast::undefined(),
         }
     }
@@ -2514,6 +2581,13 @@ impl<'a> JsCx<'a> {
                     _ => self.write_indirect(ty, target, value),
                 }
             }
+            JsPlace::Slot {
+                access: SlotAccess::DirectU16,
+                ..
+            } => Err(decline(
+                OpClass::Place,
+                "write through read-only DirectU16 slot under Utf16StrPlan",
+            )),
             JsPlace::Slot {
                 pointer,
                 access: SlotAccess::DirectByte { .. },
@@ -2664,6 +2738,10 @@ impl<'a> JsCx<'a> {
                 self.emit_assign_split_i64_field_pair(&mut stmts, base, key_lo, key_hi, pair);
                 Ok(stmts)
             }
+            JsPlace::Utf16CodeUnit { .. } => Err(decline(
+                OpClass::Place,
+                "write to immutable Utf16Str &[u16] code unit",
+            )),
             // Nothing to store. A value with effects of its own is still evaluated.
             JsPlace::Unit(_) => Ok(match value {
                 Expr::Undefined => Vec::new(),
@@ -3440,6 +3518,14 @@ impl<'a> JsCx<'a> {
                 OpClass::Place,
                 "escaping slot pointer to split i64 struct field",
             )),
+            JsPlace::Utf16CodeUnit { str_expr, idx_expr } => Ok(ptr::slot(
+                jsast::array(vec![jsast::method_call(
+                    str_expr,
+                    "charCodeAt",
+                    vec![idx_expr],
+                )]),
+                jsast::num(0),
+            )),
             // No storage, so no slot either: the pointer is the address the run shares.
             JsPlace::Unit(address) => Ok(address),
             JsPlace::Deref(value) if self.table.is_zst(ty) => Ok(value),
@@ -3520,7 +3606,13 @@ impl<'a> JsCx<'a> {
             return Err(decline(OpClass::Rvalue, "PtrMetadata of a non-pointer"));
         };
         match value::kind(table, pointee) {
-            Some(TypeKind::Slice(_)) => Ok(self.slice_len(value)),
+            Some(TypeKind::Slice(_)) => {
+                if self.is_utf16_str_slice_ty(pointee) {
+                    Ok(jsast::member(value, "length"))
+                } else {
+                    Ok(self.slice_len(value))
+                }
+            }
             Some(TypeKind::Dynamic { .. }) => Ok(jsast::member(value, META)),
             Some(TypeKind::Str) => Ok(if self.is_fat_str_ptr(pointer_ty) {
                 self.slice_len(value)

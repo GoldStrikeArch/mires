@@ -1422,6 +1422,7 @@ pub(super) struct FlatPlans<'a> {
     pub(super) flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     pub(super) split_i64_fields: Option<&'a BTreeSet<(TypeId, u32)>>,
     pub(super) soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    pub(super) native_map_iters: Option<&'a BTreeSet<TypeId>>,
 }
 
 impl<'a> FlatPlans<'a> {
@@ -1879,6 +1880,7 @@ pub fn clone_expr_with_plans(
             flat_i64_array,
             split_i64_fields,
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -1908,6 +1910,7 @@ pub fn clone_expr_with_pod_flat(
             flat_i64_array: None,
             split_i64_fields: None,
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -2315,17 +2318,32 @@ fn clone_struct_inline(
             })
         }
         _ if nested_clone.map
+            && plans
+                .native_map_iters
+                .is_some_and(|iters| iters.contains(&peeled_ty)) =>
+        {
+            shallow_clone(value)
+        }
+        _ if nested_clone.map
             && matches!(
                 descriptor.boundary_kind(),
-                BoundaryKind::StdHashMap | BoundaryKind::StdHashSet
+                BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
             ) =>
         {
             clone_once(value, "$cm", |v| {
                 jsast::cond(
                     jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(v.clone(), "size"),
-                        jsast::undefined(),
+                        BinOp::Or,
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(v.clone(), "size"),
+                            jsast::undefined(),
+                        ),
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(v.clone(), "c"),
+                            jsast::undefined(),
+                        ),
                     ),
                     v.clone(),
                     struct_clone(v),
@@ -2940,6 +2958,7 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
             flat_i64_array: None,
             split_i64_fields: None,
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -2947,6 +2966,10 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
 /// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
 /// referenced by `referenced` that is not already present in `work_table`, checking
 /// `work_table.contains_key` directly so callers never have to clone all `work_table.keys()`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "table-wide enum-clone synthesis forwards lowering flags alongside plan metadata"
+)]
 pub fn needed_enum_clone_lowerings_for_table<'a>(
     work_table: &BTreeMap<JsName, LinkItem>,
     candidate_items: impl IntoIterator<Item = &'a JsName>,
@@ -2955,6 +2978,7 @@ pub fn needed_enum_clone_lowerings_for_table<'a>(
     flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     split_i64_fields: Option<&BTreeSet<(TypeId, u32)>>,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
+    native_map_iters: Option<&BTreeSet<TypeId>>,
 ) -> Vec<(JsName, crate::lower::LoweredItem)> {
     needed_enum_clone_lowerings_inner(
         work_table,
@@ -2966,6 +2990,7 @@ pub fn needed_enum_clone_lowerings_for_table<'a>(
             flat_i64_array,
             split_i64_fields,
             soa,
+            native_map_iters,
         },
     )
 }
@@ -3156,6 +3181,7 @@ pub fn fresh_container_for_with_plans(
             flat_i64_array,
             split_i64_fields,
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -3308,6 +3334,7 @@ pub fn uninit_with_plans(
             flat_i64_array,
             split_i64_fields: None,
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -3557,6 +3584,12 @@ pub fn empty_native_vec_expr_for_heap(
     vec_ty: TypeId,
     heap: &crate::analysis::heap::HeapPlan,
 ) -> Option<Expr> {
+    if heap.utf16_str_enabled && crate::analysis::utf16_str::is_u16_vec_ty(table, vec_ty) {
+        return Some(jsast::object_of(vec![
+            ("buf", jsast::string("")),
+            ("len", jsast::num(0)),
+        ]));
+    }
     if heap.is_packed_arr_vec(table, vec_ty) {
         return Some(jsast::object_of(vec![
             ("buf", jsast::array(Vec::new())),
@@ -3632,6 +3665,7 @@ pub fn zero_value_for_heap_with_plans(
             flat_i64_array,
             split_i64_fields,
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -3658,6 +3692,7 @@ pub fn zero_value_for_heap_plan_with_plans(
             flat_i64_array,
             split_i64_fields: Some(&heap.split_i64_fields),
             soa: None,
+            native_map_iters: None,
         },
     )
 }
@@ -5579,6 +5614,7 @@ mod tests {
                 flat_i64_array: None,
                 split_i64_fields: None,
                 soa: None,
+                native_map_iters: None,
             },
         )
         .expect("enum helper");
@@ -5955,6 +5991,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(
             actual.len(),
@@ -6003,6 +6040,7 @@ mod tests {
             &table,
             &candidates,
             &referenced,
+            None,
             None,
             None,
             None,
@@ -6150,6 +6188,7 @@ mod tests {
             &table,
             candidates.iter().chain(extra.iter()),
             &referenced,
+            None,
             None,
             None,
             None,

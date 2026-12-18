@@ -39,6 +39,8 @@ pub struct LowerCx<'a> {
     pub native_vec_enabled: bool,
     /// Whether selective `&str` provenance promoted `&str` to `{ $b, $o, $l }` fat slices.
     pub fat_str: bool,
+    /// Whether whole-program lossless UTF-16 JS-string carrier (`Utf16StrPlan`) is active.
+    pub utf16_str_enabled: bool,
 }
 
 /// One registry entry: the complete contract and lowering of one standard operation.
@@ -718,6 +720,7 @@ pub fn validate(cx: &LowerCx<'_>) -> Result<&'static SemanticOp, SemanticDecline
         native_string_enabled: cx.native_string_enabled,
         native_vec_enabled: cx.native_vec_enabled,
         fat_str: cx.fat_str,
+        utf16_str_enabled: cx.utf16_str_enabled,
     };
     match slots.first() {
         None => {

@@ -253,8 +253,8 @@ impl Emitter<'_, '_> {
         out: &mut Vec<Stmt>,
     ) -> Res<()> {
         let loc = self.scrutinee_loc(&scrut);
-        let then_ = self.region(then_)?;
-        let else_ = self.region(else_)?;
+        let mut then_ = self.region(then_)?;
+        let mut else_ = self.region(else_)?;
         let inline = matches!(scrut, Scrut::Payload(_));
         if let Some((pair, scrut_ty)) = self.scrutinee_i64_pair(&scrut)? {
             let before = out.len();
@@ -321,6 +321,45 @@ impl Emitter<'_, '_> {
             return Ok(());
         }
         let (value, scrut_ty) = self.scrutinee(scrut)?;
+        if let ScrutRepr::SentinelNiche {
+            ty,
+            enum_ty,
+            sentinel_variant,
+            payload_variant,
+            deferred_err: Some(def_v),
+        } = scrut_ty
+        {
+            if !matches!(test, Test::IsTrue) {
+                let variants = value::enum_variants(self.cx.table, enum_ty);
+                let none_d = variants
+                    .get(sentinel_variant as usize)
+                    .map(|v| self.encoded_variant_discr(ty, v));
+                let some_d = variants
+                    .get(payload_variant as usize)
+                    .map(|v| self.encoded_variant_discr(ty, v));
+                let matches_d = |d: Option<u128>| -> bool {
+                    let Some(d) = d else {
+                        return false;
+                    };
+                    match test {
+                        Test::Eq(v) => d == v,
+                        Test::Lt(v) => d > v,
+                        Test::Le(v) => d >= v,
+                        Test::InRange(range) => d >= range.lo() && d <= range.hi_inclusive(),
+                        Test::IsTrue => false,
+                    }
+                };
+                match (matches_d(none_d), matches_d(some_d)) {
+                    (true, false) => {
+                        self.cx.apply_deferred_sentinel_err_arm(def_v, &mut then_)?;
+                    }
+                    (false, true) => {
+                        self.cx.apply_deferred_sentinel_err_arm(def_v, &mut else_)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let stmt = match (then_.is_empty(), else_.is_empty()) {
             (false, true) => Some(jsast::if_(self.test(value, scrut_ty, test, false), then_)),
             (true, false) => Some(jsast::if_(self.test(value, scrut_ty, test, true), else_)),
@@ -416,6 +455,10 @@ impl Emitter<'_, '_> {
         if let Some((enum_ty, none_variant, some_variant, none_expr)) =
             self.two_variant_niche_info(scrut_repr)
         {
+            let deferred_err_v = match scrut_repr {
+                ScrutRepr::SentinelNiche { deferred_err, .. } => deferred_err,
+                _ => None,
+            };
             let before = out.len();
             let (value, _) = self.scrutinee(scrut)?;
             let variants = value::enum_variants(self.cx.table, enum_ty);
@@ -446,7 +489,12 @@ impl Emitter<'_, '_> {
                 if !eff_none && !eff_some {
                     continue;
                 }
-                let body = self.region(arm.body)?;
+                let mut body = self.region(arm.body)?;
+                if eff_none && !eff_some {
+                    if let Some(def_v) = deferred_err_v {
+                        self.cx.apply_deferred_sentinel_err_arm(def_v, &mut body)?;
+                    }
+                }
                 seen_none |= eff_none;
                 seen_some |= eff_some;
                 // `value === none_expr` and `value !== none_expr` partition every JS value, so
@@ -483,7 +531,16 @@ impl Emitter<'_, '_> {
             }
             let mut chain = match exhaustive_tail {
                 Some(tail) => tail,
-                None => self.region(default)?,
+                None => {
+                    let mut def_body = self.region(default)?;
+                    if !seen_none {
+                        if let Some(def_v) = deferred_err_v {
+                            self.cx
+                                .apply_deferred_sentinel_err_arm(def_v, &mut def_body)?;
+                        }
+                    }
+                    def_body
+                }
             };
             for (cond, body) in compiled_arms.into_iter().rev() {
                 chain = if chain.is_empty() {
@@ -1069,11 +1126,20 @@ impl<'a> JsCx<'a> {
                         }
                         match self.special_value(*base) {
                             Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                                let deferred_err = matches!(
+                                    vs.rep,
+                                    super::super::VirtualSentinelRep::Slot {
+                                        deferred_err: true,
+                                        ..
+                                    }
+                                )
+                                .then_some(*base);
                                 return ScrutRepr::SentinelNiche {
                                     ty,
                                     enum_ty: vs.shape.ty,
                                     sentinel_variant: vs.shape.err_variant,
                                     payload_variant: vs.shape.ok_variant,
+                                    deferred_err,
                                 };
                             }
                             Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
@@ -1082,6 +1148,7 @@ impl<'a> JsCx<'a> {
                                     enum_ty: vnp.shape.ty,
                                     sentinel_variant: vnp.shape.none_variant,
                                     payload_variant: vnp.shape.some_variant,
+                                    deferred_err: None,
                                 };
                             }
                             _ => {}
@@ -1159,6 +1226,7 @@ impl<'a> JsCx<'a> {
                     .target_abi()
                     .and_then(|sig| sig.result.as_ref())
                     .and_then(|result| result.sentinel())
+                    .cloned()
                 {
                     let pending = self.prepare_sentinel_return(*v, shape)?;
                     self.state.pending_return =

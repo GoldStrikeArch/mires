@@ -426,6 +426,10 @@ impl<'a> JsCx<'a> {
         Ok(out)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches Field projection across virtual sentinel/niche/opt-ref carriers, typed arrays, PodFlat, and canonical JS objects"
+    )]
     pub(super) fn emit_field_op(
         &mut self,
         base: ValueId,
@@ -447,10 +451,11 @@ impl<'a> JsCx<'a> {
                     if table.is_zst(result_ty) {
                         return Ok(jsast::undefined());
                     }
-                    let shape = vs.shape;
+                    let shape = vs.shape.clone();
                     let resolved = self.resolve_virtual_sentinel(base);
-                    let super::super::VirtualSentinelRep::Slot { val_var, err_var } =
-                        self.virtual_sentinel(resolved).expect("checked").rep
+                    let super::super::VirtualSentinelRep::Slot {
+                        lane_vars, err_var, ..
+                    } = self.virtual_sentinel(resolved).expect("checked").rep
                     else {
                         return Err(decline(
                             OpClass::Place,
@@ -458,8 +463,34 @@ impl<'a> JsCx<'a> {
                         ));
                     };
                     let vi = variant.unwrap_or(0);
-                    if vi == shape.ok_variant && shape.ok_field.is_some_and(|(f, _)| f == field) {
-                        return Ok(jsast::id(val_var));
+                    if vi == shape.ok_variant {
+                        match &shape.ok_payload {
+                            crate::plan::abi_flat::SentinelOkPayload::Single {
+                                field: f, ..
+                            } if *f == field => {
+                                return Ok(jsast::id(lane_vars[0].clone()));
+                            }
+                            crate::plan::abi_flat::SentinelOkPayload::Multi {
+                                field: f,
+                                payload,
+                            } if *f == field => {
+                                let lanes = lane_vars.into_iter().map(jsast::id).collect();
+                                let Some(expr) = value::niche_payload_canonical_value(
+                                    self.table,
+                                    self.interns,
+                                    payload,
+                                    lanes,
+                                    self.opts.is_optimized(),
+                                ) else {
+                                    return Err(decline(
+                                        OpClass::Place,
+                                        "virtual sentinel multi-lane ok payload reconstruction failed",
+                                    ));
+                                };
+                                return Ok(expr);
+                            }
+                            _ => {}
+                        }
                     }
                     if vi == shape.err_variant && shape.err_field.is_some_and(|(f, _)| f == field) {
                         let Some(ev) = err_var else {
@@ -961,6 +992,36 @@ impl<'a> JsCx<'a> {
         result: ValueId,
         result_ty: TypeId,
     ) -> Res<Expr> {
+        if let Some(chain) = self.utf16_chains.subslice_chains.get(&result).copied() {
+            let root_expr = self.expr_of(chain.root)?;
+            let len_expr = self.expr_of(chain.len)?;
+            return Ok(match chain.start {
+                None => jsast::method_call(root_expr, "slice", vec![jsast::num(0), len_expr]),
+                Some(start_v) => {
+                    let start_expr = self.expr_of(start_v)?;
+                    let (root_setup, root_id) = if matches!(root_expr, Expr::Ident(_)) {
+                        (None, root_expr)
+                    } else {
+                        self.reread(root_expr, &[])
+                    };
+                    let (start_setup, start_id) = self.reread(start_expr, &[]);
+                    let end = jsast::binary(
+                        BinOp::BitOr,
+                        jsast::binary(BinOp::Add, start_id.clone(), len_expr),
+                        jsast::num(0),
+                    );
+                    let slice = jsast::method_call(root_id, "slice", vec![start_id, end]);
+                    let mut seq = Vec::new();
+                    if let Some(s) = root_setup {
+                        seq.push(s);
+                    }
+                    if let Some(s) = start_setup {
+                        seq.push(s);
+                    }
+                    super::super::ptr::sequenced_vec(seq, slice)
+                }
+            });
+        }
         let table = self.table;
         let pointer_ty = self.ty_of(pointer)?;
         let data = self.expr_of(pointer)?;
@@ -968,6 +1029,51 @@ impl<'a> JsCx<'a> {
         let Some(pointee) = value::pointee_of(table, result_ty) else {
             return Err(decline(OpClass::Rvalue, "SliceView at a non-pointer type"));
         };
+        if self.utf16_str_enabled()
+            && crate::analysis::utf16_str::is_u16_slice_ty(table, pointee)
+            && !crate::analysis::utf16_str::is_u16_mut_slice_ref(table, result_ty)
+        {
+            let (p_setup, p) = self.reread(data, &[ptr::BUF, ptr::OFF]);
+            let (l_setup, l) = self.reread(len, &[]);
+            let (b_setup, b) = self.reread(ptr::slot_buf(p.clone()), &[]);
+            let (o_setup, o) = self.reread(ptr::slot_off(p), &[]);
+            let end = jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::Add, o.clone(), l.clone()),
+                jsast::num(0),
+            );
+            let is_str = jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, b.clone()),
+                jsast::string("string"),
+            );
+            let non_empty_body = jsast::cond(
+                is_str,
+                jsast::method_call(b.clone(), "slice", vec![o.clone(), end]),
+                shim_call(ShimHelper::U16Key, vec![b, o, l.clone()]),
+            );
+            let mut inner_seq = Vec::new();
+            if let Some(s) = b_setup {
+                inner_seq.push(s);
+            }
+            if let Some(s) = o_setup {
+                inner_seq.push(s);
+            }
+            let non_empty = super::super::ptr::sequenced_vec(inner_seq, non_empty_body);
+            let res = jsast::cond(
+                jsast::binary(BinOp::StrictEq, l, jsast::num(0)),
+                jsast::string(""),
+                non_empty,
+            );
+            let mut outer_seq = Vec::new();
+            if let Some(s) = p_setup {
+                outer_seq.push(s);
+            }
+            if let Some(s) = l_setup {
+                outer_seq.push(s);
+            }
+            return Ok(super::super::ptr::sequenced_vec(outer_seq, res));
+        }
         // A reference to an array: the array object is the buffer when the slice's element type
         // matches the array's element type. The test is on the pointee as well as the form,
         // because a thin form says only that the pointer is its pointee's reference form.
@@ -1327,8 +1433,8 @@ impl<'a> JsCx<'a> {
         }
         let value = if walk.is_smi_u32() || self.is_smi_u32_ptr(pointer) {
             self.word32_of(v)?.into_expr()
-        } else if self.is_u32_ta_write_ptr(pointer) {
-            self.bit32_of(v)?
+        } else if let Some(bits) = self.modular_ta_write_bits(pointer) {
+            self.expr_for_modular_ta_store(v, bits)?
         } else {
             self.expr_of(v)?
         };

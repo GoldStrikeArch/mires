@@ -132,7 +132,14 @@ fn lower_func_with_flat_and_erased_info<S>(
         }
     }
     let plan = crate::profile::time("lower.fuse", || {
-        crate::lower::fuse::plan(func, input.origins, input.table, input.interns, input.opts)
+        crate::lower::fuse::plan_with_utf16_str(
+            func,
+            input.origins,
+            input.table,
+            input.interns,
+            input.opts,
+            input.heap.is_some_and(|h| h.utf16_str_enabled),
+        )
     });
     let structured = crate::profile::time("lower.structure", || {
         crate::lower::structure::structure(func, &plan, input.table)
@@ -493,6 +500,7 @@ fn build_js_cx<'a>(
             pod_flat: pass_plans.pod_flat,
             rc_cell_ops: pass_plans.rc_cell_ops,
             map_inline_ops: pass_plans.map_inline_ops,
+            native_map_iters: pass_plans.native_map_iters,
             bounds_facts: pass_plans.bounds_facts,
             flat_i64_array,
             nested_clone: input.nested_clone,
@@ -1009,6 +1017,34 @@ fn build_function_decl(
         body, declarations, ..
     } = lowered_body;
     let mut out = Vec::new();
+    if cx.utf16_str_enabled()
+        && params.len() == 1
+        && input.opts.is_optimized()
+        && crate::analysis::utf16_str::is_host_string_code_units_collect(
+            func,
+            input.table,
+            input.interns,
+        )
+    {
+        let p0 = jsast::id(params[0].clone());
+        let len = jsast::member(p0.clone(), "length");
+        let cond = jsast::binary(
+            jsast::BinOp::And,
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::type_of(p0.clone()),
+                jsast::string("string"),
+            ),
+            jsast::binary(jsast::BinOp::Le, len.clone(), jsast::num(1_073_741_823.0)),
+        );
+        out.push(jsast::if_(
+            cond,
+            vec![jsast::ret(jsast::object_of(vec![
+                ("buf", p0),
+                ("len", len),
+            ]))],
+        ));
+    }
     if !declarations.is_empty() {
         out.push(jsast::lets(declarations));
     }
@@ -1050,6 +1086,11 @@ fn build_function_decl(
             let Ok(ty) = cx.ty_of(param) else { continue };
             if input.table.pointer_form(ty) != Some(mires_object::jir::types::PointerForm::FatSlice)
                 && !(input.str_repr.is_fat() && value::is_const_str_ptr(input.table, ty))
+            {
+                continue;
+            }
+            if cx.utf16_str_enabled()
+                && crate::analysis::utf16_str::is_utf16_str_slice_carrier(input.table, ty)
             {
                 continue;
             }
@@ -2694,9 +2735,10 @@ fn finish(
             && !is_size_profile
         {
             crate::profile::time("post_opt.outline_switch", || {
-                super::post_opt::outline_large_switch_arms(
+                super::post_opt::outline_large_switch_arms_with_spills(
                     &mut decl,
                     input.name.as_str(),
+                    input.phase.spills(),
                     &mut hoisted_consts,
                 );
             });

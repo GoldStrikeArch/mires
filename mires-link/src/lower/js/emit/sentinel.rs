@@ -11,7 +11,71 @@ use super::super::value;
 use super::super::{decline, JsCx, Res};
 use super::spill_name_of;
 
+fn err_ty_may_hold_object(
+    table: &mires_object::jir::types::TypeTable,
+    ty: mires_object::jir::semantic::TypeId,
+) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return true;
+    };
+    !(matches!(
+        desc.kind,
+        mires_object::jir::types::TypeKind::Bool
+            | mires_object::jir::types::TypeKind::Char
+            | mires_object::jir::types::TypeKind::Integer { .. }
+            | mires_object::jir::types::TypeKind::Float(..)
+    ) || table.is_primitive_enum(peeled))
+}
+
+/// Matches an `Err` arm whose sole observable action is forwarding `ev` straight to
+/// `return ($r1 = ev, $se);` (optionally through pure local `ident = cur` copies and `Stmt::Loc`
+/// markers), returning the preserved `Stmt::Loc` markers when `$r1` can pass through untouched.
+fn match_pure_sentinel_passthrough(
+    stmts: &[Stmt],
+    ev: &str,
+    spill1: &str,
+    se_str: &str,
+    globals: &std::collections::BTreeSet<String>,
+) -> Option<Vec<Stmt>> {
+    let mut locs = Vec::new();
+    let mut cur: &str = ev;
+    let mut seen_return = false;
+    for stmt in stmts {
+        match stmt {
+            Stmt::Loc(loc) => locs.push(Stmt::Loc(loc.clone())),
+            _ if seen_return => return None,
+            Stmt::ExprStmt(Expr::Assign(jsast::AssignTarget::Ident(lhs), rhs))
+                if matches!(rhs.as_ref(), Expr::Ident(r) if r == cur)
+                    && lhs != spill1
+                    && !globals.contains(lhs) =>
+            {
+                cur = lhs.as_str();
+            }
+            Stmt::Return(Some(Expr::Seq(items))) if items.len() == 2 => {
+                let first_ok = matches!(
+                    &items[0],
+                    Expr::Assign(jsast::AssignTarget::Ident(lhs), rhs)
+                        if lhs == spill1 && matches!(rhs.as_ref(), Expr::Ident(r) if r == cur)
+                );
+                let second_ok = matches!(&items[1], Expr::Ident(s) if s == se_str);
+                if first_ok && second_ok {
+                    seen_return = true;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    seen_return.then_some(locs)
+}
+
 impl<'a> JsCx<'a> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches virtual SentinelResult, NicheProduct, ByValueOptRef, VirtualNichePayload, TaggedExpr, and overflow-pair op lowering"
+    )]
     pub(super) fn try_sentinel_or_virtual_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if let Some(call_shape) = self.flat_virtual_call_shape(op) {
             return match call_shape {
@@ -58,24 +122,32 @@ impl<'a> JsCx<'a> {
             Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => match &vs.rep {
                 super::super::VirtualSentinelRep::InlineAlias(_)
                 | super::super::VirtualSentinelRep::InlineConstruct => return Ok(Some(Vec::new())),
-                super::super::VirtualSentinelRep::Slot { val_var, err_var } => match &op.kind {
+                super::super::VirtualSentinelRep::Slot {
+                    lane_vars, err_var, ..
+                } => match &op.kind {
                     OpKind::Move(src) | OpKind::Copy(src) => {
-                        let val_var = val_var.clone();
+                        let lane_vars = lane_vars.clone();
                         let err_var = err_var.clone();
+                        let shares_err = vs.shape.shares_err_slot();
                         return self
-                            .emit_assign_virtual_sentinel(&val_var, err_var.as_deref(), *src)
+                            .emit_assign_virtual_sentinel(
+                                &lane_vars,
+                                err_var.as_deref(),
+                                shares_err,
+                                *src,
+                            )
                             .map(Some);
                     }
                     OpKind::Aggregate { .. }
                     | OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { .. }) => {
-                        let val_var = val_var.clone();
+                        let lane_vars = lane_vars.clone();
                         let err_var = err_var.clone();
-                        let shape = vs.shape;
+                        let shape = vs.shape.clone();
                         return self
                             .emit_construct_virtual_sentinel(
-                                &val_var,
+                                &lane_vars,
                                 err_var.as_deref(),
-                                shape,
+                                &shape,
                                 op,
                             )
                             .map(Some);
@@ -131,45 +203,63 @@ impl<'a> JsCx<'a> {
             },
             Some(super::super::SpecialValueRepr::VirtualNichePayload) => {
                 if let OpKind::Field { base, .. } = &op.kind {
-                    let resolved = self.resolve_virtual_niche_product(*base);
-                    if let Some(vnp) = self.virtual_niche_product(resolved) {
+                    let resolved_np = self.resolve_virtual_niche_product(*base);
+                    let source = if let Some(vnp) = self.virtual_niche_product(resolved_np) {
                         if let super::super::VirtualNicheProductRep::Slot { lane_vars } = vnp.rep {
-                            let primary = self
-                                .name_of(result)
-                                .ok_or_else(|| {
-                                    decline(
-                                        OpClass::Place,
-                                        "virtual niche payload unwrap has no local name",
-                                    )
-                                })?
-                                .to_owned();
-                            let mut dst_lanes = Vec::with_capacity(lane_vars.len());
-                            dst_lanes.push(primary);
-                            for _ in 1..lane_vars.len() {
-                                dst_lanes.push(self.alloc_temp());
-                            }
-                            let mut stmts = Vec::with_capacity(lane_vars.len());
-                            for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
-                                stmts.push(jsast::assign_stmt(
-                                    jsast::AssignTarget::ident(dst.clone()),
-                                    jsast::id(src.clone()),
-                                ));
-                            }
-                            let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
-                            let Some(virt_expr) = value::niche_payload_value(
-                                self.table,
-                                self.interns,
-                                &vnp.shape.payload,
-                                lane_exprs,
-                            ) else {
-                                return Err(decline(
-                                    OpClass::Place,
-                                    "virtual niche payload rebuild failed",
-                                ));
-                            };
-                            self.bind_tagged_expr(result, virt_expr);
-                            return Ok(Some(stmts));
+                            Some((lane_vars, vnp.shape.payload))
+                        } else {
+                            None
                         }
+                    } else {
+                        let resolved_s = self.resolve_virtual_sentinel(*base);
+                        self.virtual_sentinel(resolved_s).and_then(|vs| {
+                            if let (
+                                crate::plan::abi_flat::SentinelOkPayload::Multi { payload, .. },
+                                super::super::VirtualSentinelRep::Slot { lane_vars, .. },
+                            ) = (vs.shape.ok_payload, vs.rep)
+                            {
+                                Some((lane_vars, payload))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some((lane_vars, payload)) = source {
+                        let primary = self
+                            .name_of(result)
+                            .ok_or_else(|| {
+                                decline(
+                                    OpClass::Place,
+                                    "virtual niche payload unwrap has no local name",
+                                )
+                            })?
+                            .to_owned();
+                        let mut dst_lanes = Vec::with_capacity(lane_vars.len());
+                        dst_lanes.push(primary);
+                        for _ in 1..lane_vars.len() {
+                            dst_lanes.push(self.alloc_temp());
+                        }
+                        let mut stmts = Vec::with_capacity(lane_vars.len());
+                        for (dst, src) in dst_lanes.iter().zip(lane_vars.iter()) {
+                            stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(dst.clone()),
+                                jsast::id(src.clone()),
+                            ));
+                        }
+                        let lane_exprs = dst_lanes.into_iter().map(jsast::id).collect();
+                        let Some(virt_expr) = value::niche_payload_value(
+                            self.table,
+                            self.interns,
+                            &payload,
+                            lane_exprs,
+                        ) else {
+                            return Err(decline(
+                                OpClass::Place,
+                                "virtual niche payload rebuild failed",
+                            ));
+                        };
+                        self.bind_tagged_expr(result, virt_expr);
+                        return Ok(Some(stmts));
                     }
                 }
             }
@@ -249,14 +339,21 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    /// Lowers a direct call to a `SentinelResult` callee: captures into a virtual `(val, err)`
-    /// pair on the fast unboxed path, materializes canonical `{ TAG, ... }` at escaping call
-    /// sites, or clears `$r1` when the result is discarded.
+    /// Lowers a direct call to a `SentinelResult` callee: captures into a virtual `(lanes..., err)`
+    /// slot on the fast unboxed path (or defers `$r1` capture to the switch `Err` branch),
+    /// materializes canonical `{ TAG, ... }` at escaping call sites, or clears object-holding
+    /// spill registers when the result is discarded.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles virtual (deferred, single, shared-2-lane, multi-lane), escaping, and discarded SentinelResult call sites"
+    )]
     fn sentinel_call_stmts(
         &mut self,
         op: &Op,
-        shape: crate::plan::abi_flat::SentinelResultShape,
+        shape: &crate::plan::abi_flat::SentinelResultShape,
     ) -> Res<Vec<Stmt>> {
+        use crate::plan::abi_flat::SentinelOkPayload;
+
         let (mut out, call_expr) = match self.lower_call_like(op)? {
             Lowered::Done(stmts) => return Ok(stmts),
             Lowered::Value(prelude, value) => (prelude, value),
@@ -275,33 +372,123 @@ impl<'a> JsCx<'a> {
         };
         if let Some(result) = op.result {
             if let Some(vs) = self.virtual_sentinel(result) {
-                let super::super::VirtualSentinelRep::Slot { val_var, err_var } = &vs.rep else {
+                let super::super::VirtualSentinelRep::Slot {
+                    lane_vars,
+                    err_var,
+                    deferred_err,
+                } = &vs.rep
+                else {
                     return Err(decline(
                         OpClass::Call,
                         "virtual sentinel call result has no backing slot",
                     ));
                 };
                 out.push(jsast::assign_stmt(
-                    jsast::AssignTarget::ident(val_var.clone()),
+                    jsast::AssignTarget::ident(lane_vars[0].clone()),
                     call_expr,
                 ));
-                if shape.err_field.is_some() {
-                    let spill_name = spill_name_of(self.spills(), 1);
-                    let mut err_stmts = Vec::with_capacity(2);
-                    if let Some(ev) = err_var {
-                        err_stmts.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(ev.clone()),
-                            jsast::id(spill_name.clone()),
-                        ));
+                if *deferred_err {
+                    return Ok(out);
+                }
+                match &shape.ok_payload {
+                    SentinelOkPayload::Zst | SentinelOkPayload::Single { .. } => {
+                        if shape.err_field.is_some() {
+                            let spill_name = spill_name_of(self.spills(), 1);
+                            let mut err_stmts = Vec::with_capacity(2);
+                            if let Some(ev) = err_var {
+                                err_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(ev.clone()),
+                                    jsast::id(spill_name.clone()),
+                                ));
+                            }
+                            err_stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(spill_name),
+                                jsast::undefined(),
+                            ));
+                            out.push(jsast::if_(
+                                jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
+                                err_stmts,
+                            ));
+                        }
                     }
-                    err_stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(spill_name),
-                        jsast::undefined(),
-                    ));
-                    out.push(jsast::if_(
-                        jsast::binary(BinOp::StrictEq, jsast::id(val_var.clone()), se),
-                        err_stmts,
-                    ));
+                    SentinelOkPayload::Multi { payload, .. } => {
+                        let k = payload.fields();
+                        let ok_may_hold =
+                            value::niche_payload_lane_may_hold_object(self.table, payload);
+                        let err_may_hold = shape
+                            .err_field
+                            .is_some_and(|(_, ty)| err_ty_may_hold_object(self.table, ty));
+                        if shape.shares_err_slot() {
+                            let spill1 = spill_name_of(self.spills(), 1);
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(lane_vars[1].clone()),
+                                jsast::id(spill1.clone()),
+                            ));
+                            if ok_may_hold.get(1).copied().unwrap_or(false) || err_may_hold {
+                                out.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(spill1),
+                                    jsast::undefined(),
+                                ));
+                            }
+                        } else if shape.err_field.is_some() {
+                            let spill1 = spill_name_of(self.spills(), 1);
+                            let mut err_stmts = Vec::with_capacity(2);
+                            if let Some(ev) = err_var {
+                                err_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(ev.clone()),
+                                    jsast::id(spill1.clone()),
+                                ));
+                            }
+                            err_stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(spill1),
+                                jsast::undefined(),
+                            ));
+                            let mut ok_stmts = Vec::with_capacity((k as usize - 1) * 2);
+                            for idx in 1..k {
+                                let sp = spill_name_of(self.spills(), idx);
+                                ok_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(lane_vars[idx as usize].clone()),
+                                    jsast::id(sp.clone()),
+                                ));
+                                if ok_may_hold.get(idx as usize).copied().unwrap_or(false) {
+                                    ok_stmts.push(jsast::assign_stmt(
+                                        jsast::AssignTarget::ident(sp),
+                                        jsast::undefined(),
+                                    ));
+                                }
+                            }
+                            out.push(jsast::if_else(
+                                jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
+                                err_stmts,
+                                ok_stmts,
+                            ));
+                        } else {
+                            let mut ok_stmts = Vec::with_capacity((k as usize - 1) * 2);
+                            for idx in 1..k {
+                                let sp = spill_name_of(self.spills(), idx);
+                                ok_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(lane_vars[idx as usize].clone()),
+                                    jsast::id(sp.clone()),
+                                ));
+                                if ok_may_hold.get(idx as usize).copied().unwrap_or(false) {
+                                    ok_stmts.push(jsast::assign_stmt(
+                                        jsast::AssignTarget::ident(sp),
+                                        jsast::undefined(),
+                                    ));
+                                }
+                            }
+                            if !ok_stmts.is_empty() {
+                                out.push(jsast::if_(
+                                    jsast::binary(
+                                        BinOp::StrictNe,
+                                        jsast::id(lane_vars[0].clone()),
+                                        se,
+                                    ),
+                                    ok_stmts,
+                                ));
+                            }
+                        }
+                    }
                 }
                 return Ok(out);
             }
@@ -313,81 +500,192 @@ impl<'a> JsCx<'a> {
                 self.name_of(result).map(str::to_owned)
             };
             if let Some(dst) = dst {
-                let is_err_box = matches!(
-                    self.table.enum_repr(self.table.peeled(shape.ty)),
-                    Some(mires_object::jir::types::EnumRepr::ErrBox { .. })
-                );
-                if is_err_box {
-                    out.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(dst.clone()),
-                        call_expr,
-                    ));
-                    let spill_name = shape.err_field.map(|_| spill_name_of(self.spills(), 1));
-                    let err_obj = self.build_canonical_sentinel_variant(
-                        shape,
-                        shape.err_variant,
-                        spill_name.as_deref().map(jsast::id),
-                    )?;
-                    let mut then_stmts = vec![jsast::assign_stmt(
-                        jsast::AssignTarget::ident(dst.clone()),
-                        err_obj,
-                    )];
-                    if let Some(spill_name) = spill_name {
-                        then_stmts.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(spill_name),
-                            jsast::undefined(),
+                match &shape.ok_payload {
+                    SentinelOkPayload::Zst | SentinelOkPayload::Single { .. } => {
+                        let is_err_box = matches!(
+                            self.table.enum_repr(self.table.peeled(shape.ty)),
+                            Some(mires_object::jir::types::EnumRepr::ErrBox { .. })
+                        );
+                        if is_err_box {
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(dst.clone()),
+                                call_expr,
+                            ));
+                            let spill_name =
+                                shape.err_field.map(|_| spill_name_of(self.spills(), 1));
+                            let err_obj = self.build_canonical_sentinel_variant(
+                                shape,
+                                shape.err_variant,
+                                spill_name.as_deref().map(jsast::id),
+                            )?;
+                            let mut then_stmts = vec![jsast::assign_stmt(
+                                jsast::AssignTarget::ident(dst.clone()),
+                                err_obj,
+                            )];
+                            if let Some(spill_name) = spill_name {
+                                then_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(spill_name),
+                                    jsast::undefined(),
+                                ));
+                            }
+                            out.push(jsast::if_(
+                                jsast::binary(BinOp::StrictEq, jsast::id(dst), se),
+                                then_stmts,
+                            ));
+                            return Ok(out);
+                        }
+                        let (bind, raw_id) = self.temp(call_expr);
+                        out.push(bind);
+                        let ok_obj = self.build_canonical_sentinel_variant(
+                            shape,
+                            shape.ok_variant,
+                            shape.ok_payload.field().map(|_| raw_id.clone()),
+                        )?;
+                        let spill_name = shape.err_field.map(|_| spill_name_of(self.spills(), 1));
+                        let err_obj = self.build_canonical_sentinel_variant(
+                            shape,
+                            shape.err_variant,
+                            spill_name.as_deref().map(jsast::id),
+                        )?;
+                        let mut then_stmts = vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(dst.clone()),
+                            err_obj,
+                        )];
+                        if let Some(spill_name) = spill_name {
+                            then_stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(spill_name),
+                                jsast::undefined(),
+                            ));
+                        }
+                        let else_stmts =
+                            vec![jsast::assign_stmt(jsast::AssignTarget::ident(dst), ok_obj)];
+                        out.push(jsast::if_else(
+                            jsast::binary(BinOp::StrictEq, raw_id, se),
+                            then_stmts,
+                            else_stmts,
                         ));
+                        return Ok(out);
                     }
-                    out.push(jsast::if_(
-                        jsast::binary(BinOp::StrictEq, jsast::id(dst), se),
-                        then_stmts,
-                    ));
-                    return Ok(out);
+                    SentinelOkPayload::Multi { payload, .. } => {
+                        let k = payload.fields();
+                        let ok_may_hold =
+                            value::niche_payload_lane_may_hold_object(self.table, payload);
+                        let (bind, raw_id) = self.temp(call_expr);
+                        out.push(bind);
+                        let spill1 = shape.err_field.map(|_| spill_name_of(self.spills(), 1));
+                        let err_obj = self.build_canonical_sentinel_variant(
+                            shape,
+                            shape.err_variant,
+                            spill1.as_deref().map(jsast::id),
+                        )?;
+                        let mut then_stmts = vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(dst.clone()),
+                            err_obj,
+                        )];
+                        if let Some(sp) = spill1 {
+                            then_stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(sp),
+                                jsast::undefined(),
+                            ));
+                        }
+                        let mut else_stmts = Vec::with_capacity((k as usize) * 2);
+                        let mut lanes = Vec::with_capacity(k as usize);
+                        lanes.push(raw_id.clone());
+                        for idx in 1..k {
+                            let sp = spill_name_of(self.spills(), idx);
+                            let (bind_lane, lane_id) = self.temp(jsast::id(sp.clone()));
+                            else_stmts.push(bind_lane);
+                            if ok_may_hold.get(idx as usize).copied().unwrap_or(false) {
+                                else_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(sp),
+                                    jsast::undefined(),
+                                ));
+                            }
+                            lanes.push(lane_id);
+                        }
+                        let Some(ok_payload_expr) = value::niche_payload_canonical_value(
+                            self.table,
+                            self.interns,
+                            payload,
+                            lanes,
+                            self.opts.is_optimized(),
+                        ) else {
+                            return Err(decline(
+                                OpClass::Call,
+                                "sentinel multi-lane canonical ok payload materialization failed",
+                            ));
+                        };
+                        let ok_obj = self.build_canonical_sentinel_variant(
+                            shape,
+                            shape.ok_variant,
+                            Some(ok_payload_expr),
+                        )?;
+                        else_stmts
+                            .push(jsast::assign_stmt(jsast::AssignTarget::ident(dst), ok_obj));
+                        out.push(jsast::if_else(
+                            jsast::binary(BinOp::StrictEq, raw_id, se),
+                            then_stmts,
+                            else_stmts,
+                        ));
+                        return Ok(out);
+                    }
                 }
-                let (bind, raw_id) = self.temp(call_expr);
-                out.push(bind);
-                let ok_obj = self.build_canonical_sentinel_variant(
-                    shape,
-                    shape.ok_variant,
-                    shape.ok_field.map(|_| raw_id.clone()),
-                )?;
-                let spill_name = shape.err_field.map(|_| spill_name_of(self.spills(), 1));
-                let err_obj = self.build_canonical_sentinel_variant(
-                    shape,
-                    shape.err_variant,
-                    spill_name.as_deref().map(jsast::id),
-                )?;
-                let mut then_stmts = vec![jsast::assign_stmt(
-                    jsast::AssignTarget::ident(dst.clone()),
-                    err_obj,
-                )];
-                if let Some(spill_name) = spill_name {
-                    then_stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(spill_name),
-                        jsast::undefined(),
-                    ));
-                }
-                let else_stmts = vec![jsast::assign_stmt(jsast::AssignTarget::ident(dst), ok_obj)];
-                out.push(jsast::if_else(
-                    jsast::binary(BinOp::StrictEq, raw_id, se),
-                    then_stmts,
-                    else_stmts,
-                ));
-                return Ok(out);
             }
         }
-        // Discarded result: still clear `$r1` on `Err` so GC does not retain the error value.
-        if shape.err_field.is_some() {
-            let spill_name = spill_name_of(self.spills(), 1);
-            out.push(jsast::if_(
-                jsast::binary(BinOp::StrictEq, call_expr, se),
-                vec![jsast::assign_stmt(
-                    jsast::AssignTarget::ident(spill_name),
-                    jsast::undefined(),
-                )],
-            ));
-        } else {
-            out.push(jsast::expr_stmt(call_expr));
+        // Discarded result: clear any object-holding spill registers so GC does not retain values.
+        match &shape.ok_payload {
+            SentinelOkPayload::Zst | SentinelOkPayload::Single { .. } => {
+                if shape.err_field.is_some() {
+                    let spill_name = spill_name_of(self.spills(), 1);
+                    out.push(jsast::if_(
+                        jsast::binary(BinOp::StrictEq, call_expr, se),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(spill_name),
+                            jsast::undefined(),
+                        )],
+                    ));
+                } else {
+                    out.push(jsast::expr_stmt(call_expr));
+                }
+            }
+            SentinelOkPayload::Multi { payload, .. } => {
+                let k = payload.fields();
+                let ok_may_hold = value::niche_payload_lane_may_hold_object(self.table, payload);
+                let err_may_hold = shape
+                    .err_field
+                    .is_some_and(|(_, ty)| err_ty_may_hold_object(self.table, ty));
+                if shape.err_field.is_some() {
+                    out.push(jsast::expr_stmt(call_expr));
+                    for idx in 1..k {
+                        let needs_clear = ok_may_hold.get(idx as usize).copied().unwrap_or(false)
+                            || (idx == 1 && err_may_hold);
+                        if needs_clear {
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(spill_name_of(self.spills(), idx)),
+                                jsast::undefined(),
+                            ));
+                        }
+                    }
+                } else {
+                    let clear_stmts: Vec<Stmt> = (1..k)
+                        .filter(|idx| ok_may_hold.get(*idx as usize).copied().unwrap_or(false))
+                        .map(|idx| {
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident(spill_name_of(self.spills(), idx)),
+                                jsast::undefined(),
+                            )
+                        })
+                        .collect();
+                    if clear_stmts.is_empty() {
+                        out.push(jsast::expr_stmt(call_expr));
+                    } else {
+                        out.push(jsast::if_(
+                            jsast::binary(BinOp::StrictNe, call_expr, se),
+                            clear_stmts,
+                        ));
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -396,7 +694,7 @@ impl<'a> JsCx<'a> {
     /// at an escaping call site.
     fn build_canonical_sentinel_variant(
         &self,
-        shape: crate::plan::abi_flat::SentinelResultShape,
+        shape: &crate::plan::abi_flat::SentinelResultShape,
         variant: u32,
         payload: Option<Expr>,
     ) -> Res<Expr> {
@@ -408,7 +706,7 @@ impl<'a> JsCx<'a> {
             ));
         };
         let active_field = if variant == shape.ok_variant {
-            shape.ok_field.map(|(f, _)| f)
+            shape.ok_payload.field()
         } else {
             shape.err_field.map(|(f, _)| f)
         };
@@ -454,7 +752,7 @@ impl<'a> JsCx<'a> {
     /// Extracts `(is_ok, payload_expr)` from a virtual `Aggregate` or `Const(Variant)` op.
     fn extract_sentinel_construct(
         &mut self,
-        shape: crate::plan::abi_flat::SentinelResultShape,
+        shape: &crate::plan::abi_flat::SentinelResultShape,
         op: &Op,
     ) -> Res<(bool, Option<Expr>)> {
         match &op.kind {
@@ -462,8 +760,8 @@ impl<'a> JsCx<'a> {
                 variant, fields, ..
             } => {
                 if *variant == shape.ok_variant {
-                    let expr = match shape.ok_field {
-                        Some((fi, _)) => Some(self.expr_of(fields[fi as usize])?),
+                    let expr = match shape.ok_payload.field() {
+                        Some(fi) => Some(self.expr_of(fields[fi as usize])?),
                         None => None,
                     };
                     Ok((true, expr))
@@ -482,8 +780,18 @@ impl<'a> JsCx<'a> {
             }
             OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
                 if *variant == shape.ok_variant {
-                    let expr = match shape.ok_field {
-                        Some((fi, fty)) => Some(self.const_expr(&fields[fi as usize], fty)?),
+                    let expr = match shape.ok_payload.field() {
+                        Some(fi) => {
+                            let Some(fdesc) =
+                                self.table.field(shape.ty, Some(shape.ok_variant), fi)
+                            else {
+                                return Err(decline(
+                                    OpClass::Constant,
+                                    "sentinel result constant ok field descriptor missing",
+                                ));
+                            };
+                            Some(self.const_expr(&fields[fi as usize], fdesc.ty)?)
+                        }
                         None => None,
                     };
                     Ok((true, expr))
@@ -507,20 +815,86 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Writes a constructed `Ok(v)` / `Err(e)` directly into virtual sentinel slot `(dst_val, dst_err)`.
+    /// Writes a constructed `Ok(v)` / `Err(e)` directly into virtual sentinel slot `(dst_lanes, dst_err)`.
     fn emit_construct_virtual_sentinel(
         &mut self,
-        dst_val: &str,
+        dst_lanes: &[String],
         dst_err: Option<&str>,
-        shape: crate::plan::abi_flat::SentinelResultShape,
+        shape: &crate::plan::abi_flat::SentinelResultShape,
         op: &Op,
     ) -> Res<Vec<Stmt>> {
+        use crate::plan::abi_flat::SentinelOkPayload;
+
         let (is_ok, payload) = self.extract_sentinel_construct(shape, op)?;
         if is_ok {
-            Ok(vec![jsast::assign_stmt(
-                jsast::AssignTarget::ident(dst_val),
-                payload.unwrap_or_else(jsast::undefined),
-            )])
+            match &shape.ok_payload {
+                SentinelOkPayload::Zst | SentinelOkPayload::Single { .. } => {
+                    Ok(vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst_lanes[0].clone()),
+                        payload.unwrap_or_else(jsast::undefined),
+                    )])
+                }
+                SentinelOkPayload::Multi {
+                    payload: niche_payload,
+                    ..
+                } => {
+                    let Some(payload_expr) = payload else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual sentinel multi-lane Ok construct missing payload",
+                        ));
+                    };
+                    let Some(keys) =
+                        value::niche_payload_keys(self.table, self.interns, niche_payload)
+                    else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual sentinel multi-lane construct has an unprintable payload shape",
+                        ));
+                    };
+                    let reads: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    let (setup, payload_expr) = self.reread(payload_expr, &reads);
+                    let Some(mut lanes) = value::niche_payload_lanes(
+                        self.table,
+                        self.interns,
+                        niche_payload,
+                        payload_expr,
+                    ) else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual sentinel multi-lane construct lanes do not agree with its type",
+                        ));
+                    };
+                    if lanes.len() != dst_lanes.len() {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual sentinel multi-lane count mismatch",
+                        ));
+                    }
+                    let mut stmts =
+                        Vec::with_capacity(usize::from(setup.is_some()) + lanes.len() * 2);
+                    if let Some(setup) = setup {
+                        stmts.push(jsast::expr_stmt(setup));
+                    }
+                    for j in 1..lanes.len() {
+                        if dst_lanes[..j]
+                            .iter()
+                            .any(|d| super::super::ast_util::expr_mentions_ident(&lanes[j], d))
+                        {
+                            let tmp = self.alloc_temp();
+                            let expr = std::mem::replace(&mut lanes[j], jsast::id(tmp.clone()));
+                            stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(tmp), expr));
+                        }
+                    }
+                    for (dst, lane) in dst_lanes.iter().zip(lanes) {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(dst.clone()),
+                            lane,
+                        ));
+                    }
+                    Ok(stmts)
+                }
+            }
         } else {
             let Some(se) = self.sentinel_err_expr() else {
                 return Err(decline(
@@ -528,19 +902,26 @@ impl<'a> JsCx<'a> {
                     "virtual sentinel construct missing sentinel error binding",
                 ));
             };
-            let mut stmts = vec![jsast::assign_stmt(jsast::AssignTarget::ident(dst_val), se)];
+            let mut stmts = Vec::with_capacity(2);
+            // Write `dst_err` before setting `dst_lanes[0] = $se` so `err_expr` can safely read
+            // `dst_lanes[0]` without clobbering.
             if let (Some(de), Some(err_expr)) = (dst_err, payload) {
                 stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(de), err_expr));
             }
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(dst_lanes[0].clone()),
+                se,
+            ));
             Ok(stmts)
         }
     }
 
-    /// Copies a virtual sentinel value `src` into `(dst_val, dst_err)`.
+    /// Copies a virtual sentinel value `src` into `(dst_lanes, dst_err)`.
     pub(super) fn emit_assign_virtual_sentinel(
         &mut self,
-        dst_val: &str,
+        dst_lanes: &[String],
         dst_err: Option<&str>,
+        shares_err_slot: bool,
         src: ValueId,
     ) -> Res<Vec<Stmt>> {
         let resolved = self.resolve_virtual_sentinel(src);
@@ -558,22 +939,28 @@ impl<'a> JsCx<'a> {
                         "inline virtual sentinel construct has no defining op",
                     ));
                 };
-                self.emit_construct_virtual_sentinel(dst_val, dst_err, vs.shape, def)
+                self.emit_construct_virtual_sentinel(dst_lanes, dst_err, &vs.shape, def)
             }
-            super::super::VirtualSentinelRep::Slot { val_var, err_var } => {
-                let mut stmts = Vec::with_capacity(2);
-                if dst_val != val_var {
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(dst_val),
-                        jsast::id(val_var),
-                    ));
-                }
-                if let (Some(de), Some(se)) = (dst_err, err_var.as_deref()) {
-                    if de != se {
+            super::super::VirtualSentinelRep::Slot {
+                lane_vars, err_var, ..
+            } => {
+                let mut stmts = Vec::with_capacity(dst_lanes.len() + 1);
+                for (dst, src_var) in dst_lanes.iter().zip(lane_vars.iter()) {
+                    if dst != src_var {
                         stmts.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(de),
-                            jsast::id(se),
+                            jsast::AssignTarget::ident(dst.clone()),
+                            jsast::id(src_var.clone()),
                         ));
+                    }
+                }
+                if !shares_err_slot {
+                    if let (Some(de), Some(se)) = (dst_err, err_var.as_deref()) {
+                        if de != se {
+                            stmts.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(de),
+                                jsast::id(se),
+                            ));
+                        }
                     }
                 }
                 Ok(stmts)
@@ -588,6 +975,8 @@ impl<'a> JsCx<'a> {
         v: ValueId,
         shape: crate::plan::abi_flat::SentinelResultShape,
     ) -> Res<super::super::PendingSentinelReturn> {
+        use crate::plan::abi_flat::SentinelOkPayload;
+
         if let Some(vs) = self.virtual_sentinel(v) {
             if vs.shape == shape {
                 let resolved = self.resolve_virtual_sentinel(v);
@@ -600,21 +989,41 @@ impl<'a> JsCx<'a> {
                                 "inline sentinel return construct has no defining op",
                             ));
                         };
-                        let (is_ok, payload) = self.extract_sentinel_construct(shape, def)?;
+                        let (is_ok, payload) = self.extract_sentinel_construct(&shape, def)?;
                         if is_ok {
-                            Ok(super::super::PendingSentinelReturn::Ok(
-                                payload.unwrap_or_else(jsast::undefined),
-                            ))
+                            match shape.ok_payload {
+                                SentinelOkPayload::Zst | SentinelOkPayload::Single { .. } => {
+                                    Ok(super::super::PendingSentinelReturn::OkSingle(
+                                        payload.unwrap_or_else(jsast::undefined),
+                                    ))
+                                }
+                                SentinelOkPayload::Multi {
+                                    payload: niche_payload,
+                                    ..
+                                } => {
+                                    let Some(expr) = payload else {
+                                        return Err(decline(
+                                            OpClass::Terminator,
+                                            "multi-lane sentinel Ok return missing payload",
+                                        ));
+                                    };
+                                    Ok(super::super::PendingSentinelReturn::OkMulti {
+                                        expr,
+                                        payload: niche_payload,
+                                    })
+                                }
+                            }
                         } else {
                             Ok(super::super::PendingSentinelReturn::Err(payload))
                         }
                     }
-                    super::super::VirtualSentinelRep::Slot { val_var, err_var } => {
-                        Ok(super::super::PendingSentinelReturn::Virtual {
-                            val: jsast::id(val_var),
-                            err: err_var.map(jsast::id),
-                        })
-                    }
+                    super::super::VirtualSentinelRep::Slot {
+                        lane_vars, err_var, ..
+                    } => Ok(super::super::PendingSentinelReturn::Virtual {
+                        lanes: lane_vars.into_iter().map(jsast::id).collect(),
+                        err: err_var.map(jsast::id),
+                        shares_err_slot: shape.shares_err_slot(),
+                    }),
                     super::super::VirtualSentinelRep::InlineAlias(_) => {
                         unreachable!("resolved above")
                     }
@@ -632,6 +1041,8 @@ impl<'a> JsCx<'a> {
         &mut self,
         pending: super::super::PendingSentinelReturn,
     ) -> Res<Stmt> {
+        use crate::plan::abi_flat::SentinelOkPayload;
+
         let Some(se) = self.sentinel_err_expr() else {
             return Err(decline(
                 OpClass::Terminator,
@@ -663,7 +1074,7 @@ impl<'a> JsCx<'a> {
             jsast::seq(seq)
         };
         match pending {
-            super::super::PendingSentinelReturn::Ok(expr) => {
+            super::super::PendingSentinelReturn::OkSingle(expr) => {
                 if matches!(expr, Expr::Undefined) {
                     Ok(jsast::ret_void())
                 } else {
@@ -675,6 +1086,39 @@ impl<'a> JsCx<'a> {
                     Ok(jsast::ret(checked))
                 }
             }
+            super::super::PendingSentinelReturn::OkMulti { expr, payload } => {
+                let Some(keys) = value::niche_payload_keys(self.table, self.interns, &payload)
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "multi-lane sentinel Ok return has an unprintable payload shape",
+                    ));
+                };
+                let reads: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let (setup, expr) = self.reread(expr, &reads);
+                let Some(mut lanes) =
+                    value::niche_payload_lanes(self.table, self.interns, &payload, expr)
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "multi-lane sentinel Ok return lanes do not agree with its type",
+                    ));
+                };
+                if !lanes.is_empty()
+                    && matches!(
+                        payload,
+                        crate::plan::abi_flat::NichePayloadShape::Product(_)
+                    )
+                {
+                    let lane0 = std::mem::replace(&mut lanes[0], Expr::Undefined);
+                    lanes[0] = guard_not_sentinel(
+                        self,
+                        lane0,
+                        "multi-lane sentinel Ok lane0 collided with error sentinel",
+                    );
+                }
+                Ok(jsast::ret(self.emit_flat_lane_return_seq(setup, lanes)))
+            }
             super::super::PendingSentinelReturn::Err(Some(err_expr)) => {
                 let spill = jsast::AssignTarget::ident(spill_name_of(self.spills(), 1));
                 Ok(jsast::ret(jsast::seq(vec![
@@ -683,17 +1127,42 @@ impl<'a> JsCx<'a> {
                 ])))
             }
             super::super::PendingSentinelReturn::Err(None) => Ok(jsast::ret(se)),
-            super::super::PendingSentinelReturn::Virtual { val, err: None } => Ok(jsast::ret(val)),
             super::super::PendingSentinelReturn::Virtual {
-                val,
-                err: Some(err_expr),
+                lanes,
+                err,
+                shares_err_slot,
             } => {
-                let spill = jsast::AssignTarget::ident(spill_name_of(self.spills(), 1));
-                Ok(jsast::ret(jsast::cond(
-                    jsast::binary(BinOp::StrictEq, val.clone(), se.clone()),
-                    jsast::seq(vec![jsast::assign(spill, err_expr), se]),
-                    val,
-                )))
+                if shares_err_slot {
+                    Ok(jsast::ret(self.emit_flat_lane_return_seq(None, lanes)))
+                } else if lanes.len() == 1 {
+                    let val = lanes.into_iter().next().expect("len == 1");
+                    match err {
+                        None => Ok(jsast::ret(val)),
+                        Some(err_expr) => {
+                            let spill = jsast::AssignTarget::ident(spill_name_of(self.spills(), 1));
+                            Ok(jsast::ret(jsast::cond(
+                                jsast::binary(BinOp::StrictEq, val.clone(), se.clone()),
+                                jsast::seq(vec![jsast::assign(spill, err_expr), se]),
+                                val,
+                            )))
+                        }
+                    }
+                } else {
+                    let l0 = lanes[0].clone();
+                    let ok_seq = self.emit_flat_lane_return_seq(None, lanes);
+                    let err_seq = match err {
+                        Some(err_expr) => {
+                            let spill = jsast::AssignTarget::ident(spill_name_of(self.spills(), 1));
+                            jsast::seq(vec![jsast::assign(spill, err_expr), se.clone()])
+                        }
+                        None => se.clone(),
+                    };
+                    Ok(jsast::ret(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, l0, se),
+                        err_seq,
+                        ok_seq,
+                    )))
+                }
             }
             super::super::PendingSentinelReturn::Canonical { value, shape } => {
                 let peeled = self.table.peeled(shape.ty);
@@ -723,8 +1192,9 @@ impl<'a> JsCx<'a> {
                     (None, Some(err_tag))
                 };
                 let ok_key = shape
-                    .ok_field
-                    .and_then(|(f, _)| self.table.field(shape.ty, Some(shape.ok_variant), f))
+                    .ok_payload
+                    .field()
+                    .and_then(|f| self.table.field(shape.ty, Some(shape.ok_variant), f))
                     .map(|fd| fd.key);
                 let err_key = shape
                     .err_field
@@ -761,8 +1231,9 @@ impl<'a> JsCx<'a> {
                     }
                     None => se.clone(),
                 };
-                let ok_branch = match ok_key {
-                    Some(key) => {
+                let ok_branch = match (&shape.ok_payload, ok_key) {
+                    (SentinelOkPayload::Zst, _) | (_, None) => jsast::undefined(),
+                    (SentinelOkPayload::Single { .. }, Some(key)) => {
                         let raw_ok = value::field_expr(self.interns, v, key);
                         guard_not_sentinel(
                             self,
@@ -770,7 +1241,41 @@ impl<'a> JsCx<'a> {
                             "canonical sentinel Ok payload collided with error sentinel",
                         )
                     }
-                    None => jsast::undefined(),
+                    (SentinelOkPayload::Multi { payload, .. }, Some(key)) => {
+                        let raw_ok = value::field_expr(self.interns, v, key);
+                        let Some(ok_keys) =
+                            value::niche_payload_keys(self.table, self.interns, payload)
+                        else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "canonical multi-lane sentinel return has an unprintable payload",
+                            ));
+                        };
+                        let ok_reads: Vec<&str> = ok_keys.iter().map(String::as_str).collect();
+                        let (ok_setup, ok_val) = self.reread(raw_ok, &ok_reads);
+                        let Some(mut lanes) =
+                            value::niche_payload_lanes(self.table, self.interns, payload, ok_val)
+                        else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "canonical multi-lane sentinel return lanes mismatch",
+                            ));
+                        };
+                        if !lanes.is_empty()
+                            && matches!(
+                                payload,
+                                crate::plan::abi_flat::NichePayloadShape::Product(_)
+                            )
+                        {
+                            let lane0 = std::mem::replace(&mut lanes[0], Expr::Undefined);
+                            lanes[0] = guard_not_sentinel(
+                                self,
+                                lane0,
+                                "canonical multi-lane sentinel Ok lane0 collided with error sentinel",
+                            );
+                        }
+                        self.emit_flat_lane_return_seq(ok_setup, lanes)
+                    }
                 };
                 let body = jsast::cond(is_err, err_branch, ok_branch);
                 Ok(jsast::ret(match setup {
@@ -779,6 +1284,145 @@ impl<'a> JsCx<'a> {
                 }))
             }
         }
+    }
+
+    /// Injects deferred `$r1` capture/clear at the top of a `Switch` `Err` arm for a
+    /// `DeferredErrCapture` sentinel call, or collapses a pure `?` pass-through arm (`return ($r1 =
+    /// err, $se)`) directly into `return $se;` since `$r1` already holds the error.
+    pub(super) fn apply_deferred_sentinel_err_arm(
+        &mut self,
+        v: ValueId,
+        err_body: &mut Vec<Stmt>,
+    ) -> Res<()> {
+        let Some(vs) = self.virtual_sentinel(v) else {
+            return Ok(());
+        };
+        let super::super::VirtualSentinelRep::Slot {
+            err_var,
+            deferred_err: true,
+            ..
+        } = vs.rep
+        else {
+            return Ok(());
+        };
+        let spill1 = spill_name_of(self.spills(), 1);
+        let outer_has_sentinel_err = self
+            .target_abi()
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|r| r.sentinel())
+            .is_some_and(|s| s.err_field.is_some());
+        let se_name = self
+            .active_abi
+            .and_then(crate::lower::ActiveAbi::sentinel_err_name)
+            .map(mires_object::item::JsName::as_str)
+            .map(str::to_owned);
+
+        if outer_has_sentinel_err {
+            if let (Some(ev), Some(se_str)) = (err_var.as_deref(), se_name.as_deref()) {
+                if let Some(locs) = match_pure_sentinel_passthrough(
+                    err_body,
+                    ev,
+                    &spill1,
+                    se_str,
+                    &self.plan.globals,
+                ) {
+                    err_body.clear();
+                    err_body.extend(locs);
+                    err_body.push(jsast::ret(jsast::id(se_str)));
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut prefix = Vec::with_capacity(2);
+        if let Some(ev) = err_var {
+            prefix.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(ev),
+                jsast::id(spill1.clone()),
+            ));
+        }
+        prefix.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(spill1),
+            jsast::undefined(),
+        ));
+        err_body.splice(0..0, prefix);
+        Ok(())
+    }
+
+    /// Emits a direct `return` statement when `edge` transfers a virtual sentinel (`InlineConstruct`
+    /// or any incoming edge of an eliminated trivial `Return(phi)` sentinel block) straight to a
+    /// trivial `Return(phi)` block, bypassing the `phi` slot and merge ternary.
+    pub(super) fn try_emit_trivial_sentinel_return_edge(
+        &mut self,
+        edge: crate::lower::plan::EdgeKey,
+    ) -> Res<Option<Stmt>> {
+        use crate::lower::plan::CopyOperand;
+        use mires_jir_ssa::repr::{RBlockId, RTerm};
+
+        let Some(target_shape) = self
+            .target_abi()
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|r| r.sentinel())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(from_blk) = self.func.blocks.get(edge.from) else {
+            return Ok(None);
+        };
+        let Some(&(to_blk, _)) = from_blk.term.edges().get(edge.edge as usize) else {
+            return Ok(None);
+        };
+        if to_blk == RBlockId(0) {
+            return Ok(None);
+        }
+        let Some(tb) = self.func.blocks.get(to_blk) else {
+            return Ok(None);
+        };
+        if !tb.plain_ops.is_empty() || tb.params.len() != 1 {
+            return Ok(None);
+        }
+        let phi = tb.params[0];
+        if !matches!(tb.term, RTerm::Return(Some(v)) if v == phi) {
+            return Ok(None);
+        }
+        let Some(copies) = self.plan.copies.get(&edge) else {
+            return Ok(None);
+        };
+        let [copy] = copies.as_slice() else {
+            return Ok(None);
+        };
+        let (CopyOperand::Value(dst), CopyOperand::Value(src_v)) = (copy.dst, copy.src) else {
+            return Ok(None);
+        };
+        if dst != phi {
+            return Ok(None);
+        }
+        if !self
+            .virtual_sentinel(phi)
+            .is_some_and(|vs| vs.shape == target_shape)
+        {
+            return Ok(None);
+        }
+        let resolved_src = self.resolve_virtual_sentinel(src_v);
+        let Some(src_vs) = self.virtual_sentinel(resolved_src) else {
+            return Ok(None);
+        };
+        if src_vs.shape != target_shape {
+            return Ok(None);
+        }
+        let should_direct = matches!(
+            src_vs.rep,
+            super::super::VirtualSentinelRep::InlineConstruct
+        ) || self
+            .state
+            .eliminated_sentinel_return_blocks
+            .contains(&to_blk);
+        if !should_direct {
+            return Ok(None);
+        }
+        let pending = self.prepare_sentinel_return(src_v, target_shape)?;
+        Ok(Some(self.emit_sentinel_return(pending)?))
     }
 
     /// Lowers a direct call to a `NicheProduct` callee: captures lanes into a virtual slot on the

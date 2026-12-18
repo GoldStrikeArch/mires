@@ -252,9 +252,17 @@ pub(super) fn owned_key_lowering_for(
                 Ok(KeyLowering::BaselineString(layout))
             }
         }
-        KeyKind::U16SliceRef => Ok(KeyLowering::U16SliceRef),
+        KeyKind::U16SliceRef => {
+            if cx.utf16_str_enabled {
+                Ok(KeyLowering::Direct)
+            } else {
+                Ok(KeyLowering::U16SliceRef)
+            }
+        }
         KeyKind::OwnedU16Vec => {
-            if cx.native_vec_enabled {
+            if cx.utf16_str_enabled && cx.native_vec_enabled {
+                Ok(KeyLowering::NativeUtf16StrVec)
+            } else if cx.native_vec_enabled {
                 Ok(KeyLowering::NativeVecU16)
             } else {
                 let layout =
@@ -361,7 +369,11 @@ pub(super) fn lookup_key_lowering_for(
         }
         KeyKind::U16SliceRef => {
             if matches!(q_desc.kind, TypeKind::Slice(e) if is_u16_ty(cx.table, e)) {
-                Ok(KeyLowering::U16SliceRef)
+                if cx.utf16_str_enabled {
+                    Ok(KeyLowering::Direct)
+                } else {
+                    Ok(KeyLowering::U16SliceRef)
+                }
             } else if matches!(
                 q_desc.kind,
                 TypeKind::Reference { pointee: p, mutable: false }
@@ -370,16 +382,26 @@ pub(super) fn lookup_key_lowering_for(
                         Some(TypeKind::Slice(e)) if is_u16_ty(cx.table, *e)
                     )
             ) {
-                Ok(KeyLowering::U16SliceSlotDeref)
+                if cx.utf16_str_enabled {
+                    Ok(KeyLowering::SlotDeref)
+                } else {
+                    Ok(KeyLowering::U16SliceSlotDeref)
+                }
             } else {
                 Err(SemanticDecline::WrongArgumentType(1))
             }
         }
         KeyKind::OwnedU16Vec => {
             if matches!(q_desc.kind, TypeKind::Slice(e) if is_u16_ty(cx.table, e)) {
-                Ok(KeyLowering::U16SliceRef)
+                if cx.utf16_str_enabled {
+                    Ok(KeyLowering::Direct)
+                } else {
+                    Ok(KeyLowering::U16SliceRef)
+                }
             } else if q_ty == k_desc.id {
-                if cx.native_vec_enabled {
+                if cx.utf16_str_enabled && cx.native_vec_enabled {
+                    Ok(KeyLowering::NativeUtf16StrVec)
+                } else if cx.native_vec_enabled {
                     Ok(KeyLowering::NativeVecU16)
                 } else {
                     let layout =
@@ -519,6 +541,7 @@ pub(super) fn emit_key(
             );
             (Some(setup), expr)
         }
+        KeyLowering::NativeUtf16StrVec => (None, jsast::member(arg, "buf")),
         KeyLowering::NativeVecU16 => (
             None,
             emit_rt_call(

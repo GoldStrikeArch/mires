@@ -3882,6 +3882,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                             || reach.native_str_into_bytes_reachable
                             || reach.has_fallback_fn,
                         native_vec_enabled: next_vec,
+                        utf16_str_enabled: false,
                         rc_retype_reachable: reach.rc_retype_reachable || reach.has_fallback_fn,
                         raw_alloc_reachable: effective_raw_alloc.any(),
                         non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),
@@ -4037,6 +4038,7 @@ pub(crate) fn hash_partition_heap_slice(
         native_string_enabled,
         string_capacity_observed,
         native_vec_enabled,
+        utf16_str_enabled,
         rc_retype_reachable,
         raw_alloc_reachable,
         non_rc_raw_alloc_reachable,
@@ -4078,6 +4080,7 @@ pub(crate) fn hash_partition_heap_slice(
         u8::from(*native_string_enabled),
         u8::from(*string_capacity_observed),
         u8::from(*native_vec_enabled),
+        u8::from(*utf16_str_enabled),
         u8::from(*rc_retype_reachable),
         u8::from(*raw_alloc_reachable),
         u8::from(*non_rc_raw_alloc_reachable),

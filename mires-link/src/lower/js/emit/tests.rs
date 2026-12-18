@@ -22,7 +22,7 @@ use mires_object::opts::{OptimizerConfig, Opts, Profile};
 
 use crate::lower::fuse;
 use crate::lower::js::JsCx;
-use crate::plan::abi_flat::{AbiPlan, FlatResult, FlatSig, SentinelResultShape};
+use crate::plan::abi_flat::{AbiPlan, FlatResult, FlatSig, SentinelOkPayload, SentinelResultShape};
 
 fn render_func(
     name: &str,
@@ -339,7 +339,10 @@ fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_
     let shape = SentinelResultShape {
         ty: t_res,
         ok_variant: 0,
-        ok_field: Some((0, t_u32)),
+        ok_payload: SentinelOkPayload::Single {
+            field: 0,
+            ty: t_u32,
+        },
         err_variant: 1,
         err_field: Some((0, t_u32)),
     };
@@ -489,8 +492,10 @@ fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_
         "must test against $se:\n{eval_js}"
     );
     assert!(
-        eval_js.contains("$r1 = void 0") || eval_js.contains("$r1 = undefined"),
-        "must clear $r1 after capturing err:\n{eval_js}"
+        eval_js.contains("return $se;")
+            || eval_js.contains("$r1 = void 0")
+            || eval_js.contains("$r1 = undefined"),
+        "must pass through $r1 via `return $se` or clear $r1 after capturing err:\n{eval_js}"
     );
     assert!(
         !eval_js.contains("TAG"),
@@ -1228,7 +1233,7 @@ fn track_b_all_zst_sentinel_lowers_with_zero_spills_and_passes_verify_ast() {
     let shape = SentinelResultShape {
         ty: t_res,
         ok_variant: 0,
-        ok_field: None,
+        ok_payload: SentinelOkPayload::Zst,
         err_variant: 1,
         err_field: None,
     };
@@ -2359,5 +2364,867 @@ fn boxed_cell_inits_sinks_cold_panic_and_branch_cells_while_hoisting_loop_carrie
         js.matches("= [$v1]").count(),
         2,
         "cold_cell and raw_store_cell must both sink and fold into `= [$v1]`:\n{js}"
+    );
+}
+
+#[test]
+fn sentinel_deferred_err_capture_and_passthrough_and_trivial_return_phi() {
+    let mut interns = Interns::new();
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+    let s_callee = interns.intern_str("try_step");
+    let s_sink = interns.intern_str("use_err");
+
+    let t_u32 = TypeId(1);
+    let t_str = TypeId(2);
+    let t_ref_str = TypeId(3);
+    let t_res = TypeId(4);
+    let t_unit = TypeId(5);
+
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: mires_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    let mut str_d = TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unknown(false),
+        js: base_facts(t_str),
+    };
+    str_d.js.is_indirect = true;
+    interns.types.insert(str_d);
+    let mut ref_str_d = TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_str,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_ref_str),
+    };
+    ref_str_d.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(ref_str_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+
+    let mut res_d = TypeDescriptor {
+        id: t_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            args: vec![t_u32, t_ref_str],
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_ref_str,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
+                    mires_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_res),
+    };
+    res_d.js.is_indirect = true;
+    res_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(res_d);
+
+    let shape = SentinelResultShape {
+        ty: t_res,
+        ok_variant: 0,
+        ok_payload: SentinelOkPayload::Single {
+            field: 0,
+            ty: t_u32,
+        },
+        err_variant: 1,
+        err_field: Some((0, t_ref_str)),
+    };
+    let callee_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 11,
+        },
+        instantiation: 0,
+    };
+    let sink_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 12,
+        },
+        instantiation: 0,
+    };
+    let sig = FlatSig {
+        params: vec![None],
+        result: Some(FlatResult::sentinel_result(t_res, shape)),
+        spill: 1,
+        returns_out_field: false,
+    };
+    let abi = AbiPlan::for_target_test(callee_id, JsName::new("try_step".to_owned()), sig.clone())
+        .with_sentinel_err_test(JsName::new("$se".to_owned()));
+
+    // 1. Non-passthrough match with used `Err` payload: deferred `$r1` capture inside `Err` arm,
+    //    only a single `$se` check (no eager call-site `if (v === $se)` + second switch check).
+    let mut mb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 13,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let mx = mb.param(t_u32, OriginId(0));
+    let mv = mb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: callee_id,
+                link_name: s_callee,
+            },
+            args: vec![mx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    let md = mb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Discriminant(mv),
+        t_u32,
+        OriginId(0),
+    );
+    let b_ok = mb.block();
+    let b_err = mb.block();
+    mb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: md,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_ok)],
+            default: BlockTarget::bare(b_err),
+        },
+    );
+    let mok = mb.op(
+        b_ok,
+        OpKind::Field {
+            base: mv,
+            variant: Some(0),
+            field: 0,
+        },
+        t_u32,
+        OriginId(0),
+    );
+    mb.terminate(b_ok, RTerm::Return(Some(mok)));
+    let merr = mb.op(
+        b_err,
+        OpKind::Field {
+            base: mv,
+            variant: Some(1),
+            field: 0,
+        },
+        t_ref_str,
+        OriginId(0),
+    );
+    mb.effect(
+        b_err,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: sink_id,
+                link_name: s_sink,
+            },
+            args: vec![merr],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        OriginId(0),
+    );
+    let zero = mb.op(
+        b_err,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        t_u32,
+        OriginId(0),
+    );
+    mb.terminate(b_err, RTerm::Return(Some(zero)));
+    let match_js = render_and_verify_func("match_err", &mb.finish(), &interns, Some(&abi), None);
+    assert_eq!(
+        match_js.matches("$se").count(),
+        1,
+        "deferred capture must test $se only once (not eagerly at call + again at switch):\n{match_js}"
+    );
+    assert!(
+        match_js.contains("$r1 = void 0") || match_js.contains("$r1 = undefined"),
+        "deferred Err arm must clear object-holding $r1:\n{match_js}"
+    );
+
+    // 2. Non-passthrough match with unused `Err` payload: still clears `$r1 = void 0;` on Err arm.
+    let mut ub = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 14,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let ux = ub.param(t_u32, OriginId(0));
+    let uv = ub.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: callee_id,
+                link_name: s_callee,
+            },
+            args: vec![ux],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    let ud = ub.op(
+        FuncBuilder::ENTRY,
+        OpKind::Discriminant(uv),
+        t_u32,
+        OriginId(0),
+    );
+    let ub_ok = ub.block();
+    let ub_err = ub.block();
+    ub.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: ud,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, ub_ok)],
+            default: BlockTarget::bare(ub_err),
+        },
+    );
+    let uok = ub.op(
+        ub_ok,
+        OpKind::Field {
+            base: uv,
+            variant: Some(0),
+            field: 0,
+        },
+        t_u32,
+        OriginId(0),
+    );
+    ub.terminate(ub_ok, RTerm::Return(Some(uok)));
+    let uzero = ub.op(
+        ub_err,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        t_u32,
+        OriginId(0),
+    );
+    ub.terminate(ub_err, RTerm::Return(Some(uzero)));
+    let unused_err_js =
+        render_and_verify_func("match_unused_err", &ub.finish(), &interns, Some(&abi), None);
+    assert_eq!(
+        unused_err_js.matches("$se").count(),
+        1,
+        "unused-err deferred capture must test $se only once:\n{unused_err_js}"
+    );
+    assert!(
+        unused_err_js.contains("$r1 = void 0") || unused_err_js.contains("$r1 = undefined"),
+        "unused-err deferred arm must still clear $r1:\n{unused_err_js}"
+    );
+    assert!(
+        !unused_err_js.contains("= $r1;"),
+        "unused-err deferred arm must not bind an unused err temp:\n{unused_err_js}"
+    );
+
+    // 3. `?` pass-through + trivial `Return(phi)` elimination in outer SentinelResult function.
+    let mut pb = FuncBuilder::new(
+        callee_id,
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let px = pb.param(t_u32, OriginId(0));
+    let pv = pb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: callee_id,
+                link_name: s_callee,
+            },
+            args: vec![px],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    let pd = pb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Discriminant(pv),
+        t_u32,
+        OriginId(0),
+    );
+    let pb_ok = pb.block();
+    let pb_err = pb.block();
+    let pb_ret = pb.block();
+    let ret_phi = pb.block_param(pb_ret, t_res, OriginId(0));
+    pb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: pd,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, pb_ok)],
+            default: BlockTarget::bare(pb_err),
+        },
+    );
+    let pok_f = pb.op(
+        pb_ok,
+        OpKind::Field {
+            base: pv,
+            variant: Some(0),
+            field: 0,
+        },
+        t_u32,
+        OriginId(0),
+    );
+    let pok = pb.op(
+        pb_ok,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 0,
+            active_field: None,
+            fields: vec![pok_f],
+        },
+        t_res,
+        OriginId(0),
+    );
+    pb.terminate(pb_ok, RTerm::Goto(BlockTarget::new(pb_ret, vec![pok])));
+    let perr_f = pb.op(
+        pb_err,
+        OpKind::Field {
+            base: pv,
+            variant: Some(1),
+            field: 0,
+        },
+        t_ref_str,
+        OriginId(0),
+    );
+    let perr = pb.op(
+        pb_err,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 1,
+            active_field: None,
+            fields: vec![perr_f],
+        },
+        t_res,
+        OriginId(0),
+    );
+    pb.terminate(pb_err, RTerm::Goto(BlockTarget::new(pb_ret, vec![perr])));
+    pb.terminate(pb_ret, RTerm::Return(Some(ret_phi)));
+    let pass_js = render_and_verify_func(
+        "passthrough_phi",
+        &pb.finish(),
+        &interns,
+        Some(&abi),
+        Some(&sig),
+    );
+    assert!(
+        pass_js.contains("return $se;"),
+        "`?` pass-through must emit direct `return $se;`:\n{pass_js}"
+    );
+    assert!(
+        !pass_js.contains("$r1"),
+        "pure `?` pass-through + trivial-return-phi must not read or rewrite $r1:\n{pass_js}"
+    );
+    assert!(
+        !pass_js.contains(" ? "),
+        "trivial-return-phi elimination must avoid merging through a return ternary:\n{pass_js}"
+    );
+}
+
+#[test]
+fn sentinel_multi_lane_tagged_ok_lowers_zero_alloc_shared_r1_and_escaping_and_discarded() {
+    use crate::plan::abi_flat::{sentinel_result_shape, NichePayloadShape};
+
+    let mut interns = Interns::new();
+    let s_js = interns.intern_str("Js");
+    let s_expref = interns.intern_str("Expref");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+    let s_eval = interns.intern_str("eval_node");
+
+    let t_u32 = TypeId(1);
+    let t_str = TypeId(2);
+    let t_ref_str = TypeId(3);
+    let t_eval = TypeId(4);
+    let t_res = TypeId(5);
+    let t_unit = TypeId(6);
+
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: mires_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    let mut str_d = TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unknown(false),
+        js: base_facts(t_str),
+    };
+    str_d.js.is_indirect = true;
+    interns.types.insert(str_d);
+    let ref_str_d = TypeDescriptor {
+        id: t_ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_str,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_ref_str),
+    };
+    interns.types.insert(ref_str_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+
+    // `EvalVal = Js(&str) | Expref(&str)` (`IntTag`).
+    let mut ev_d = TypeDescriptor {
+        id: t_eval,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 20,
+            },
+            args: Vec::new(),
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_js,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_ref_str,
+                            offset: 4,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_expref,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_ref_str,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
+                    mires_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_eval),
+    };
+    ev_d.js.is_indirect = true;
+    ev_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(ev_d);
+    interns.types.set_specialized_enum_repr(
+        t_eval,
+        mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+
+    // `Result<EvalVal, &str>` (`IntTag`).
+    let mut res_d = TypeDescriptor {
+        id: t_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 21,
+            },
+            args: vec![t_eval, t_ref_str],
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_eval,
+                            offset: 4,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_ref_str,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(
+                    mires_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_res),
+    };
+    res_d.js.is_indirect = true;
+    res_d.js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(res_d);
+    interns.types.set_specialized_enum_repr(
+        t_res,
+        mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+
+    let shape = sentinel_result_shape(&interns.types, t_res)
+        .expect("Result<EvalVal, &str> must plan as SentinelResultShape");
+    assert!(matches!(
+        shape.ok_payload,
+        SentinelOkPayload::Multi {
+            field: 0,
+            payload: NichePayloadShape::Tagged(_)
+        }
+    ));
+    assert!(shape.shares_err_slot());
+    let eval_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 22,
+        },
+        instantiation: 0,
+    };
+    let eval_sig = FlatSig {
+        params: vec![None],
+        result: Some(FlatResult::sentinel_result(t_res, shape)),
+        spill: 1,
+        returns_out_field: false,
+    };
+    let abi = AbiPlan::for_target_test(
+        eval_id,
+        JsName::new("eval_node".to_owned()),
+        eval_sig.clone(),
+    )
+    .with_sentinel_err_test(JsName::new("$se".to_owned()));
+
+    // 1. Recursive unboxed evaluator: calls `eval_node`, unwraps `Ok(EvalVal)`, switches on
+    //    `EvalVal`'s tag, flips `Js(s)` -> `Ok(Expref(s))`, returns `Err(e)` on error.
+    let mut eb = FuncBuilder::new(
+        eval_id,
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let ex = eb.param(t_u32, OriginId(0));
+    let sub = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: eval_id,
+                link_name: s_eval,
+            },
+            args: vec![ex],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    let sub_d = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Discriminant(sub),
+        t_u32,
+        OriginId(0),
+    );
+    let b_ok = eb.block();
+    let b_err = eb.block();
+    let b_js = eb.block();
+    let b_exp = eb.block();
+    eb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: sub_d,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_ok)],
+            default: BlockTarget::bare(b_err),
+        },
+    );
+    let ev = eb.op(
+        b_ok,
+        OpKind::Field {
+            base: sub,
+            variant: Some(0),
+            field: 0,
+        },
+        t_eval,
+        OriginId(0),
+    );
+    let ev_d = eb.op(b_ok, OpKind::Discriminant(ev), t_u32, OriginId(0));
+    eb.terminate(
+        b_ok,
+        RTerm::Switch {
+            scrut: ev_d,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_js)],
+            default: BlockTarget::bare(b_exp),
+        },
+    );
+    let js_s = eb.op(
+        b_js,
+        OpKind::Field {
+            base: ev,
+            variant: Some(0),
+            field: 0,
+        },
+        t_ref_str,
+        OriginId(0),
+    );
+    let flipped = eb.op(
+        b_js,
+        OpKind::Aggregate {
+            ty: t_eval,
+            variant: 1,
+            active_field: None,
+            fields: vec![js_s],
+        },
+        t_eval,
+        OriginId(0),
+    );
+    let ok_flipped = eb.op(
+        b_js,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 0,
+            active_field: None,
+            fields: vec![flipped],
+        },
+        t_res,
+        OriginId(0),
+    );
+    eb.terminate(b_js, RTerm::Return(Some(ok_flipped)));
+    eb.terminate(b_exp, RTerm::Return(Some(sub)));
+    let err_s = eb.op(
+        b_err,
+        OpKind::Field {
+            base: sub,
+            variant: Some(1),
+            field: 0,
+        },
+        t_ref_str,
+        OriginId(0),
+    );
+    let ret_err = eb.op(
+        b_err,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 1,
+            active_field: None,
+            fields: vec![err_s],
+        },
+        t_res,
+        OriginId(0),
+    );
+    eb.terminate(b_err, RTerm::Return(Some(ret_err)));
+    let unboxed_js = render_and_verify_func(
+        "eval_node",
+        &eb.finish(),
+        &interns,
+        Some(&abi),
+        Some(&eval_sig),
+    );
+    assert!(
+        !unboxed_js.contains("TAG"),
+        "multi-lane SentinelOkPayload::Multi unboxed evaluator must emit ZERO TAG allocations:\n{unboxed_js}"
+    );
+    assert!(
+        unboxed_js.contains("$r1 = void 0") || unboxed_js.contains("$r1 = undefined"),
+        "shared 2-lane capture must clear object-holding $r1:\n{unboxed_js}"
+    );
+    assert!(
+        unboxed_js.contains("$r1 =") && unboxed_js.contains("$se"),
+        "must return multi-lane Ok via $r1 and Err via $se:\n{unboxed_js}"
+    );
+
+    // 2. Escaping caller materializes canonical `Result<EvalVal, &str>`.
+    let mut esc_b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 23,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let esc_x = esc_b.param(t_u32, OriginId(0));
+    let esc_r = esc_b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: eval_id,
+                link_name: s_eval,
+            },
+            args: vec![esc_x],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    esc_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(esc_r)));
+    let esc_js = render_and_verify_func("esc_eval", &esc_b.finish(), &interns, Some(&abi), None);
+    assert!(
+        esc_js.contains("=== $se") && esc_js.contains("TAG: 0") && esc_js.contains("TAG: 1"),
+        "escaping multi-lane caller must materialize canonical Ok(EvalVal) and Err:\n{esc_js}"
+    );
+    assert!(
+        esc_js.contains("$r1 = void 0") || esc_js.contains("$r1 = undefined"),
+        "escaping multi-lane caller must clear object-holding $r1:\n{esc_js}"
+    );
+
+    // 3. Discarded call (`op.result == None`) must clear `$r1 = void 0;`.
+    let mut disc_b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 24,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let dx = disc_b.param(t_u32, OriginId(0));
+    disc_b.effect(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: eval_id,
+                link_name: s_eval,
+            },
+            args: vec![dx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        OriginId(0),
+    );
+    let du = disc_b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Unit),
+        t_unit,
+        OriginId(0),
+    );
+    disc_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(du)));
+    let disc_js =
+        render_and_verify_func("discard_eval", &disc_b.finish(), &interns, Some(&abi), None);
+    assert!(
+        disc_js.contains("$r1 = void 0") || disc_js.contains("$r1 = undefined"),
+        "discarded multi-lane sentinel call must clear object-holding $r1:\n{disc_js}"
     );
 }

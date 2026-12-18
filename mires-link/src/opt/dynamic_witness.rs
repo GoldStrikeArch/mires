@@ -1812,7 +1812,7 @@ mod tests {
     use crate::plan::abi_flat::{
         rewrite_callee_with_dynamic_witness, rewrite_calls_with_dynamic_witness, AbiPlan,
         FlatParam, FlatParamKind, FlatResult, FlatResultKind, FlatSig, ParamAccess,
-        ScalarRefAccess, SentinelResultShape,
+        ScalarRefAccess, SentinelOkPayload, SentinelResultShape,
     };
     use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
 
@@ -3824,7 +3824,7 @@ mod tests {
                 ty: RES_U32_U32,
                 ok_variant: 0,
                 err_variant: 1,
-                ok_field: Some((0, U32)),
+                ok_payload: SentinelOkPayload::Single { field: 0, ty: U32 },
                 err_field: Some((0, U32)),
             };
             let target_sig = FlatSig {

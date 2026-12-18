@@ -48,6 +48,19 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let Some(result) = op.result else {
+            if operation == StandardOperation::StrIsCharBoundary {
+                if let [s, index] = args {
+                    if self.is_str_val(*s)? && self.is_const_zero_val(*index) {
+                        let s_expr = self.expr_of(*s)?;
+                        let stmts = if jsast::is_droppable(&s_expr) {
+                            Vec::new()
+                        } else {
+                            vec![jsast::expr_stmt(s_expr)]
+                        };
+                        return Ok(Some(Lowered::Done(stmts)));
+                    }
+                }
+            }
             return Ok(None);
         };
         let is_bstr = self.bstr_enabled();
@@ -77,7 +90,9 @@ impl JsCx<'_> {
             {
                 self.lower_byte_slice_query_call(operation, args, &mut prelude)
             }
-            StandardOperation::StrIsCharBoundary if is_bstr => {
+            StandardOperation::StrIsCharBoundary
+                if is_bstr || args.get(1).is_some_and(|&idx| self.is_const_zero_val(idx)) =>
+            {
                 self.lower_str_ascii_call(operation, args, &mut prelude)
             }
             StandardOperation::StrStartsWith
@@ -255,34 +270,44 @@ impl JsCx<'_> {
                 }
             }
             (StandardOperation::StrIsCharBoundary, [s, index]) if self.is_str_val(*s)? => {
-                let s_expr = self.hold_str_val(*s, prelude)?;
-                let index_expr = self.hold_str_val(*index, prelude)?;
-                if self.is_known_ascii(*s) {
-                    let is_u32 = matches!(
-                        value::kind(table, table.peeled(self.ty_of(*index)?)),
-                        Some(TypeKind::Integer {
-                            signed: false,
-                            width: mires_object::jir::types::IntWidth::W8
-                                | mires_object::jir::types::IntWidth::W16
-                                | mires_object::jir::types::IntWidth::W32,
-                        })
-                    );
-                    let le_len = jsast::binary(
-                        jsast::BinOp::Le,
-                        index_expr.clone(),
-                        jsast::member(s_expr, "length"),
-                    );
-                    if is_u32 {
-                        le_len
+                if self.is_const_zero_val(*index) {
+                    let s_expr = self.expr_of(*s)?;
+                    if !jsast::is_droppable(&s_expr) {
+                        prelude.push(jsast::expr_stmt(s_expr));
+                    }
+                    Expr::Bool(true)
+                } else if self.bstr_enabled() {
+                    let s_expr = self.hold_str_val(*s, prelude)?;
+                    let index_expr = self.hold_str_val(*index, prelude)?;
+                    if self.is_known_ascii(*s) {
+                        let is_u32 = matches!(
+                            value::kind(table, table.peeled(self.ty_of(*index)?)),
+                            Some(TypeKind::Integer {
+                                signed: false,
+                                width: mires_object::jir::types::IntWidth::W8
+                                    | mires_object::jir::types::IntWidth::W16
+                                    | mires_object::jir::types::IntWidth::W32,
+                            })
+                        );
+                        let le_len = jsast::binary(
+                            jsast::BinOp::Le,
+                            index_expr.clone(),
+                            jsast::member(s_expr, "length"),
+                        );
+                        if is_u32 {
+                            le_len
+                        } else {
+                            jsast::binary(
+                                jsast::BinOp::And,
+                                jsast::binary(jsast::BinOp::Ge, index_expr, jsast::num(0)),
+                                le_len,
+                            )
+                        }
                     } else {
-                        jsast::binary(
-                            jsast::BinOp::And,
-                            jsast::binary(jsast::BinOp::Ge, index_expr, jsast::num(0)),
-                            le_len,
-                        )
+                        shim_call(ShimHelper::BstrBoundary, vec![s_expr, index_expr])
                     }
                 } else {
-                    shim_call(ShimHelper::BstrBoundary, vec![s_expr, index_expr])
+                    return Ok(None);
                 }
             }
             _ => return Ok(None),

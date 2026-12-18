@@ -760,32 +760,94 @@ impl NicheProductResultShape {
     }
 }
 
+/// Physical representation of the `Ok` payload of a [`SentinelResultShape`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SentinelOkPayload {
+    /// Zero-sized `Ok` payload (`undefined` primary return).
+    Zst,
+    /// Single-lane `Ok` payload returned directly as the primary return value.
+    Single { field: u32, ty: TypeId },
+    /// Multi-lane (`2..=8`) product or nested 2..=4-variant tagged enum `Ok` payload:
+    /// `lanes[0]` travels as the primary return value (disjoint from `$se`) and `lanes[1..]`
+    /// travel in spill registers `$r1..$r(k-1)`.
+    Multi {
+        field: u32,
+        payload: NichePayloadShape,
+    },
+}
+
+impl SentinelOkPayload {
+    /// Field index of the active non-ZST `Ok` payload field, if any.
+    #[inline]
+    pub const fn field(&self) -> Option<u32> {
+        match self {
+            Self::Zst => None,
+            Self::Single { field, .. } | Self::Multi { field, .. } => Some(*field),
+        }
+    }
+
+    /// Physical lanes occupied by the `Ok` variant (`1` for `Zst`/`Single`, `2..=8` for `Multi`).
+    #[inline]
+    pub fn lanes(&self) -> u32 {
+        match self {
+            Self::Zst | Self::Single { .. } => 1,
+            Self::Multi { payload, .. } => payload.fields(),
+        }
+    }
+
+    /// Whether copying the `Ok` payload requires cloning any JS heap container.
+    pub(crate) fn needs_clone(&self, table: &TypeTable) -> bool {
+        match self {
+            Self::Zst => false,
+            Self::Single { ty, .. } => table.needs_clone(*ty),
+            Self::Multi { payload, .. } => niche_payload_needs_clone(table, payload),
+        }
+    }
+}
+
 /// A two-variant payload-bearing enum returned without allocating a `{ TAG, ... }` wrapper:
-/// `Ok(v)` returns `v` directly (`undefined` when the `Ok` payload is ZST) and `Err(e)` writes
-/// `e` to spill register 1 (when the `Err` payload is non-ZST) and returns a private module-scope
-/// sentinel object (`const $se = {};`).
+/// `Ok(v)` returns `v` directly (`undefined` when the `Ok` payload is ZST, or decomposed into
+/// primary return `lanes[0]` plus spill registers `$r1..$r(k-1)` when [`SentinelOkPayload::Multi`])
+/// and `Err(e)` writes `e` to spill register 1 (when the `Err` payload is non-ZST) and returns a
+/// private module-scope sentinel object (`const $se = {};`).
 ///
 /// Unlike [`TaggedShape`], this allows `needs_drop == true` (returning moves ownership without
 /// cloning), recursive / mutually-recursive SCCs, `RTerm::Invoke` call sites, and escaping callers
 /// (which materialize canonical `{ TAG, ... }` at the call site).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SentinelResultShape {
     pub ty: TypeId,
     pub ok_variant: u32,
-    pub ok_field: Option<(u32, TypeId)>,
+    pub ok_payload: SentinelOkPayload,
     pub err_variant: u32,
     pub err_field: Option<(u32, TypeId)>,
 }
 
 impl SentinelResultShape {
-    /// Physical result lanes: 2 when `err_field` is non-ZST (primary return + spill register 1),
-    /// or 1 when `err_field` is ZST (primary return only — zero spill registers!).
-    pub const fn fields(&self) -> u32 {
-        if self.err_field.is_some() {
-            2
-        } else {
-            1
-        }
+    /// Physical result lanes: `max(ok_lanes, err_lanes)` since `Ok` and `Err` share `$r1`.
+    pub fn fields(&self) -> u32 {
+        let ok_lanes = self.ok_payload.lanes();
+        let err_lanes = if self.err_field.is_some() { 2 } else { 1 };
+        ok_lanes.max(err_lanes)
+    }
+
+    /// Physical lanes carried by the `Ok` variant (`1..=8`).
+    #[inline]
+    pub fn ok_lanes(&self) -> u32 {
+        self.ok_payload.lanes()
+    }
+
+    /// Whether `Ok`'s second lane (`$r1`) and `Err`'s payload (`$r1`) share a single caller local
+    /// variable so the caller can read `$r1` unconditionally with zero extra branch.
+    #[inline]
+    pub fn shares_err_slot(&self) -> bool {
+        self.ok_payload.lanes() == 2 && self.err_field.is_some()
+    }
+
+    /// Whether copying a value of this shape requires cloning any `Ok` or `Err` payload.
+    pub(crate) fn payload_needs_clone(&self, table: &TypeTable) -> bool {
+        self.ok_payload.needs_clone(table)
+            || self.err_field.is_some_and(|(_, ty)| table.needs_clone(ty))
     }
 }
 
@@ -1037,8 +1099,8 @@ impl FlatResult {
         }
     }
 
-    pub fn sentinel(&self) -> Option<SentinelResultShape> {
-        match self.kind {
+    pub fn sentinel(&self) -> Option<&SentinelResultShape> {
+        match &self.kind {
             FlatResultKind::Sentinel(shape) => Some(shape),
             _ => None,
         }
@@ -1630,8 +1692,12 @@ pub(super) fn slice_param_with_u32(
     table: &TypeTable,
     param: ValueId,
     ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
     cached_u32: impl FnOnce() -> Option<TypeId>,
 ) -> Option<FlatParam> {
+    if opaque_types.is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty))) {
+        return None;
+    }
     let desc = table.get(ty)?;
     let peeled_desc = if desc.js.peeled == ty {
         desc
@@ -1703,7 +1769,7 @@ pub(super) fn flat_result_with_opaque(
             ..
         } => {
             if allow_sentinel {
-                if let Some(sentinel) = sentinel_result_shape(table, ty) {
+                if let Some(sentinel) = sentinel_result_shape_with_opaque(table, ty, opaque_types) {
                     return Some(FlatResult::sentinel_result(ty, sentinel));
                 }
                 if let Some(niche_product) =
@@ -1715,7 +1781,7 @@ pub(super) fn flat_result_with_opaque(
             let tagged = tagged_result_shape_with_opaque(table, ty, opaque_types)?;
             Some(FlatResult::tagged_result(ty, tagged))
         }
-        TypeKind::Reference { .. } => slice_result_shape(table, ty),
+        TypeKind::Reference { .. } => slice_result_shape_with_opaque(table, ty, opaque_types),
         TypeKind::Tuple(_)
         | TypeKind::Array { .. }
         | TypeKind::Closure { .. }
@@ -1738,7 +1804,19 @@ pub(super) fn flat_result_with_opaque(
 ///
 /// Unlike [`tagged_shape`], this deliberately allows `descriptor.layout.needs_drop() == true`
 /// because returning `Ok(v)` / `Err(e)` moves ownership without copying or cloning.
+#[cfg(test)]
 pub(crate) fn sentinel_result_shape(table: &TypeTable, ty: TypeId) -> Option<SentinelResultShape> {
+    sentinel_result_shape_with_opaque(table, ty, None)
+}
+
+pub(crate) fn sentinel_result_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<SentinelResultShape> {
+    if is_opaque_native_type(opaque_types, table, ty) {
+        return None;
+    }
     let descriptor = table.get(ty)?;
     if !descriptor.layout.is_sized()
         || descriptor.layout.is_zst()
@@ -1797,17 +1875,41 @@ pub(crate) fn sentinel_result_shape(table: &TypeTable, ty: TypeId) -> Option<Sen
     };
     let f0 = single_non_zst(0)?;
     let f1 = single_non_zst(1)?;
-    let (ok_variant, ok_field, err_variant, err_field) = match result_ok_variant {
+    let (ok_variant, ok_raw, err_variant, err_field) = match result_ok_variant {
         Some(0) => (0, f0, 1, f1),
         Some(1) => (1, f1, 0, f0),
         _ if f0.is_some() && f1.is_none() => (0, f0, 1, None),
         _ if f1.is_some() && f0.is_none() => (1, f1, 0, None),
         _ => (0, f0, 1, f1),
     };
+    let ok_payload = match ok_raw {
+        None => SentinelOkPayload::Zst,
+        Some((field, ok_ty)) => {
+            if is_opaque_native_type(opaque_types, table, ok_ty) {
+                SentinelOkPayload::Single { field, ty: ok_ty }
+            } else if let Some(node) = niche_product_node(table, ok_ty, 0, opaque_types)
+                .filter(|n| (2..=MAX_NICHE_PRODUCT_LANES).contains(&n.fields()))
+            {
+                SentinelOkPayload::Multi {
+                    field,
+                    payload: NichePayloadShape::Product(node),
+                }
+            } else if let Some(tagged) = niche_tagged_shape(table, ok_ty, opaque_types)
+                .filter(|t| (2..=MAX_NICHE_PRODUCT_LANES).contains(&t.fields()))
+            {
+                SentinelOkPayload::Multi {
+                    field,
+                    payload: NichePayloadShape::Tagged(tagged),
+                }
+            } else {
+                SentinelOkPayload::Single { field, ty: ok_ty }
+            }
+        }
+    };
     Some(SentinelResultShape {
         ty,
         ok_variant,
-        ok_field,
+        ok_payload,
         err_variant,
         err_field,
     })
@@ -2101,7 +2203,14 @@ pub(super) fn by_value_opt_ref_result_shape(
 }
 
 /// Top-level slice reference (`&[T]` / `&mut [T]`) flat-return shape.
-pub(super) fn slice_result_shape(table: &TypeTable, ty: TypeId) -> Option<FlatResult> {
+pub(super) fn slice_result_shape_with_opaque(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> Option<FlatResult> {
+    if opaque_types.is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty))) {
+        return None;
+    }
     let descriptor = table.get(ty)?;
     if !descriptor.layout.is_sized()
         || descriptor.layout.is_zst()
@@ -2361,7 +2470,11 @@ fn niche_product_node(
                 }
             }
             PointerForm::FatSlice => {
-                if descriptor.js.transparent.is_none()
+                if opaque_types
+                    .is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
+                {
+                    vec![LaneComponent::Value]
+                } else if descriptor.js.transparent.is_none()
                     && descriptor.boundary() == PinnedBoundary::None
                 {
                     vec![
@@ -2568,11 +2681,19 @@ fn product_node_with_opaque(
                     vec![LaneComponent::Value]
                 }
             }
-            PointerForm::FatSlice => vec![
-                LaneComponent::Buffer,
-                LaneComponent::Offset,
-                LaneComponent::Length,
-            ],
+            PointerForm::FatSlice => {
+                if opaque_types
+                    .is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
+                {
+                    vec![LaneComponent::Value]
+                } else {
+                    vec![
+                        LaneComponent::Buffer,
+                        LaneComponent::Offset,
+                        LaneComponent::Length,
+                    ]
+                }
+            }
             PointerForm::FatDyn | PointerForm::FatTail => return None,
         };
         return Some(ProductNode::Leaf { ty, components });

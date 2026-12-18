@@ -206,7 +206,7 @@ impl Analysis {
                     }
                     let items = match tree {
                         ConstTree::Aggregate(items) | ConstTree::Slice(items)
-                            if !items.is_empty() && items.len() <= 256 =>
+                            if !items.is_empty() && items.len() <= 512 =>
                         {
                             items
                         }
@@ -1046,8 +1046,12 @@ pub(super) fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
                 | StandardOperation::NativeVecAsSlice
                 | StandardOperation::VecAsMutSlice
                 | StandardOperation::NativeVecAsMutSlice
+                | StandardOperation::NativeVecAsPtr
+                | StandardOperation::NativeVecAsMutPtr
                 | StandardOperation::VecIndex
                 | StandardOperation::VecIndexMut
+                | StandardOperation::VecRangeIndex
+                | StandardOperation::VecRangeIndexMut
                 | StandardOperation::VecIter
                 | StandardOperation::VecIterMut
                 | StandardOperation::VecClone

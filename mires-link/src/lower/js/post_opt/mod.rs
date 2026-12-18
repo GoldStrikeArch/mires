@@ -30,7 +30,9 @@ pub(crate) use coalesce::{
     reason = "preserved post_opt helper API for sibling JS AST passes"
 )]
 pub(super) use fold::{is_already_i32_expr, is_proven_nonneg_i31};
+#[cfg(test)]
 pub(crate) use outline::outline_large_switch_arms;
+pub(crate) use outline::outline_large_switch_arms_with_spills;
 
 /// Mode governing which post-lowering AST passes run on a `Stmt::FunctionDecl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

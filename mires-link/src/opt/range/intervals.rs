@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
+use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
-use crate::jir::repr::{BlockTarget, Func, OpKind, RBlockId, SwitchCase, ValueId};
+use crate::jir::repr::{BlockTarget, Func, OpKind, Proj, RBlockId, Root, SwitchCase, ValueId};
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, StandardOperation, TypeId, UnaryOp,
 };
@@ -33,9 +33,14 @@ impl Analysis {
     /// facts at each edge; ops transfer in reverse postorder. A widening round keeps counted
     /// loops from crawling one trip at a time, and a failure to stabilize falls back to full
     /// ranges for every parameter, which one more transfer pass makes consistent.
-    pub(super) fn compute_intervals(&mut self, ctx: RangeInputs<'_>) {
+    pub(super) fn compute_intervals(
+        &mut self,
+        ctx: RangeInputs<'_>,
+        signed: Option<&SignedAnalysis>,
+    ) {
         const WIDEN: usize = 3;
-        const CAP: usize = 24;
+        const CAP: usize = 48;
+        const AGGRESSIVE_ROUNDS: usize = 16;
         let func = ctx.func;
 
         for &param in &func.blocks[RBlockId(0)].params {
@@ -78,7 +83,7 @@ impl Analysis {
                         let Some(bits) = self.widths[result] else {
                             continue;
                         };
-                        let next = self.transfer(ctx, block, result, &op.kind, bits);
+                        let next = self.transfer(ctx, signed, block, result, &op.kind, bits);
                         let slot = &mut self.intervals[result];
                         if *slot != next {
                             *slot = next;
@@ -128,7 +133,7 @@ impl Analysis {
                 let Some(bits) = self.widths[result] else {
                     continue;
                 };
-                self.intervals[result] = self.transfer(ctx, block, result, &op.kind, bits);
+                self.intervals[result] = self.transfer(ctx, signed, block, result, &op.kind, bits);
             }
         }
 
@@ -137,7 +142,7 @@ impl Analysis {
         let mut pending_keys: Vec<ValueId> = Vec::new();
         let mut param_growths: Vec<u8> = vec![0; func.values.len()];
         let mut stable = false;
-        for _round in 0..CAP {
+        for round in 0..(CAP + AGGRESSIVE_ROUNDS) {
             let mut changed = false;
 
             // Parameters first: join every edge's refined contribution.
@@ -178,15 +183,22 @@ impl Analysis {
                 // Per-parameter widening: once a single parameter has grown `WIDEN` times, jump
                 // its growing endpoint to the tightest edge fact cap/floor (or full type range) so
                 // counted loops converge without prematurely widening outer-loop phis fed by an
-                // inner loop. Preserve `lo` for upward loops (`16..64`, `size <<= 1`) and respect
-                // proven non-zero backedge floors (`aj != 0 => floor = 1`) for downward loops so
-                // non-wrapping subtractions remain provable.
+                // inner loop. After `CAP` rounds, aggressively jump only still-growing endpoints
+                // to full bounds so already-converged loops keep their exact intervals.
                 let grew_hi = slot.is_some_and(|old| old.hi() < next.hi());
                 let grew_lo = slot.is_some_and(|old| next.lo() < old.lo());
                 if grew_hi || grew_lo {
                     let count = &mut param_growths[param.0 as usize];
                     *count = count.saturating_add(1);
-                    if usize::from(*count) >= WIDEN {
+                    if round >= CAP {
+                        let bits = self.widths[param].expect("joined params are unsigned");
+                        if grew_hi {
+                            next = next.widen_hi(width_max(bits));
+                        }
+                        if grew_lo {
+                            next = next.widen_lo_to_zero();
+                        }
+                    } else if usize::from(*count) >= WIDEN {
                         let bits = self.widths[param].expect("joined params are unsigned");
                         if grew_hi {
                             let target_hi = if usize::from(*count) == WIDEN {
@@ -221,7 +233,7 @@ impl Analysis {
                     let Some(bits) = self.widths[result] else {
                         continue;
                     };
-                    let next = self.transfer(ctx, block, result, &op.kind, bits);
+                    let next = self.transfer(ctx, signed, block, result, &op.kind, bits);
                     let slot = &mut self.intervals[result];
                     if *slot != next {
                         *slot = next;
@@ -255,7 +267,8 @@ impl Analysis {
                     let Some(bits) = self.widths[result] else {
                         continue;
                     };
-                    self.intervals[result] = self.transfer(ctx, block, result, &op.kind, bits);
+                    self.intervals[result] =
+                        self.transfer(ctx, signed, block, result, &op.kind, bits);
                 }
             }
         }
@@ -376,7 +389,43 @@ impl Analysis {
         ne_facts: &[usize],
         depth: u8,
     ) -> Option<Iv> {
-        let mut iv = self.interval_at(v, block)?;
+        let base_iv = self.interval_at(v, block)?;
+        Some(self.refine_iv_under_in(v, base_iv, block, facts, ne_facts, depth))
+    }
+
+    /// Upper-bound lookup for a dominating fact RHS `y` at `block`: falls back to the full
+    /// unsigned width interval when `y` is a dominating non-entry block parameter not yet
+    /// populated during Round 0 of `compute_intervals`, so chained preconditions like
+    /// `iv_init <= lim && lim <= MAX` still tighten `iv_init` before `iv` joins on Round 0.
+    fn fact_bound_hi_in_depth(
+        &self,
+        y: ValueId,
+        block: RBlockId,
+        facts: &[usize],
+        ne_facts: &[usize],
+        depth: u8,
+    ) -> Option<u128> {
+        let base_iv = self.interval_at(y, block).or_else(|| {
+            self.doms
+                .dominates(self.def_blocks[y], block)
+                .then(|| self.widths[y].map(|bits| Iv::full(width_max(bits))))
+                .flatten()
+        })?;
+        Some(
+            self.refine_iv_under_in(y, base_iv, block, facts, ne_facts, depth)
+                .hi(),
+        )
+    }
+
+    fn refine_iv_under_in(
+        &self,
+        v: ValueId,
+        mut iv: Iv,
+        block: RBlockId,
+        facts: &[usize],
+        ne_facts: &[usize],
+        depth: u8,
+    ) -> Iv {
         let canon = self.canon(v);
         for &index in facts {
             let fact = &self.facts[index];
@@ -384,8 +433,7 @@ impl Analysis {
                 let bound_hi = match fact.y {
                     Bound::Value(y) => {
                         if depth >= 2 && self.canon(y) != canon {
-                            self.interval_under_in_depth(y, block, facts, ne_facts, depth - 2)
-                                .map(Iv::hi)
+                            self.fact_bound_hi_in_depth(y, block, facts, ne_facts, depth - 2)
                         } else {
                             self.interval_at(y, block).map(Iv::hi)
                         }
@@ -458,7 +506,7 @@ impl Analysis {
                 }
             }
         }
-        Some(iv)
+        iv
     }
 
     pub(super) fn tighten_affine(
@@ -515,6 +563,10 @@ impl Analysis {
     /// the argument's interval, clamped by any fact bounding it from above (including stepped
     /// induction back-edges `base + step` and doubling back-edges `base << 1` where a fact bounds
     /// `base`). Returns `(interval, upper_widening_cap, lower_widening_floor)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "edge infeasibility check, fact clamping, stepped add/sub, and scale widening"
+    )]
     pub(super) fn refine(
         &self,
         ctx: RangeInputs<'_>,
@@ -526,6 +578,38 @@ impl Analysis {
     ) -> Option<(Iv, Option<u128>, u128)> {
         let func = ctx.func;
         let table = ctx.table;
+        // Bottom check: if any active path fact at `block` is contradicted by current intervals
+        // (e.g. `if i > q { q = i }` on Round 0 when `i = [0, 0]` and `q = [2, 2]`), this edge is
+        // currently infeasible and contributes bottom until intervals grow enough to satisfy it.
+        for &index in facts {
+            let fact = &self.facts[index];
+            let x_iv = match fact.x {
+                Bound::Value(x) => self.interval_at(x, block),
+                Bound::Const(c) => Some(Iv::point(c)),
+            };
+            let y_iv = match fact.y {
+                Bound::Value(y) => self.interval_at(y, block),
+                Bound::Const(c) => Some(Iv::point(c)),
+            };
+            if let (Some(ix), Some(iy)) = (x_iv, y_iv) {
+                let infeasible = match fact.rel {
+                    Rel::Lt => ix.lo() >= iy.hi(),
+                    Rel::Le => ix.lo() > iy.hi(),
+                };
+                if infeasible {
+                    return None;
+                }
+            }
+        }
+        for &ni in ne_facts {
+            let nf = &self.ne_facts[ni];
+            if self
+                .interval_at(nf.v, block)
+                .is_some_and(|v_iv| v_iv.lo() == nf.c && v_iv.hi() == nf.c)
+            {
+                return None;
+            }
+        }
         let mut iv = self.interval_under_in(arg, block, facts, ne_facts)?;
         let arg_canon = self.canon(arg);
         let mut cap: Option<u128> = None;
@@ -534,9 +618,7 @@ impl Analysis {
             let fact = &self.facts[index];
             if matches!(fact.x, Bound::Value(x) if self.canon(x) == arg_canon) {
                 let bound_hi = match fact.y {
-                    Bound::Value(y) => self
-                        .interval_under_in_depth(y, block, facts, ne_facts, 2)
-                        .map(Iv::hi),
+                    Bound::Value(y) => self.fact_bound_hi_in_depth(y, block, facts, ne_facts, 2),
                     Bound::Const(c) => Some(c),
                 };
                 if let Some(bound_hi) = bound_hi {
@@ -591,6 +673,19 @@ impl Analysis {
                 r,
                 ty,
             }) => Some((*l, *r, *ty)),
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            }) => match self.def_kind(func, self.canon(*base)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) => Some((*l, *r, *ty)),
+                _ => None,
+            },
             Some(OpKind::Intrinsic { name, args, .. })
                 if args.len() == 2
                     && ctx
@@ -626,7 +721,8 @@ impl Analysis {
                         let x_off = if self.canon(x) == base_canon {
                             Some(0u128)
                         } else {
-                            let (p_base, p_off) = self.peel_dom(func, table, block, x);
+                            let (p_base, p_off) =
+                                self.peel_dom_under(func, table, block, x, facts, ne_facts);
                             (p_base == base_canon && p_off > 0)
                                 .then(|| u128::try_from(p_off).ok())
                                 .flatten()
@@ -656,6 +752,7 @@ impl Analysis {
                             b_hi.checked_add(step_iv.hi()).filter(|&s| s <= max)
                         {
                             cap = Some(cap.map_or(stepped_cap, |c| c.min(stepped_cap)));
+                            iv = iv.clamp_hi(stepped_cap);
                         }
                     }
                     if let Some(base_iv) = self.interval_under_in(base, block, facts, ne_facts) {
@@ -664,6 +761,86 @@ impl Analysis {
                         {
                             let sum_lo = base_iv.lo().saturating_add(step_iv.lo()).min(sum_hi);
                             iv = iv.intersect_upper_with_floor(sum_lo, sum_hi);
+                        }
+                    }
+                }
+            }
+        }
+        // Downward stepped loop back-edge: `arg = base - step` where `facts`/`ne_facts` establish
+        // `base >= b_lo >= step.hi`, preserving widening floor `b_lo - step.hi` (e.g. `while nl > 2 { nl -= 1 }`).
+        if is_backedge {
+            let stepped_sub = match self.def_kind(func, arg_canon) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                    l,
+                    r,
+                    ty,
+                }) => Some((*l, *r, *ty)),
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                }) => match self.def_kind(func, self.canon(*base)) {
+                    Some(OpKind::Binary {
+                        op: BinaryOp::SubWithOverflow,
+                        l,
+                        r,
+                        ty,
+                    }) => Some((*l, *r, *ty)),
+                    _ => None,
+                },
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 2
+                        && ctx
+                            .interns
+                            .and_then(|i| i.str(*name))
+                            .is_some_and(|n| matches!(n, "wrapping_sub" | "unchecked_sub")) =>
+                {
+                    Some((args[0], args[1], func.values[arg].ty))
+                }
+                _ => None,
+            };
+            if let Some((base, step, ty)) = stepped_sub {
+                if matches!(table.int_info(ty), Some((false, _))) {
+                    if let Some(step_iv) = self.interval_under_in(step, block, facts, ne_facts) {
+                        let base_canon = self.canon(base);
+                        let mut base_floor: u128 = 0;
+                        for &index in facts {
+                            let fact = &self.facts[index];
+                            if !matches!(fact.y, Bound::Value(y) if self.canon(y) == base_canon) {
+                                continue;
+                            }
+                            let bound_lo = match fact.x {
+                                Bound::Value(x) => self
+                                    .interval_under_in_depth(x, block, facts, ne_facts, 2)
+                                    .map(Iv::lo),
+                                Bound::Const(c) => Some(c),
+                            };
+                            if let Some(bound_lo) = bound_lo {
+                                let fl = match fact.rel {
+                                    Rel::Le => Some(bound_lo),
+                                    Rel::Lt => bound_lo.checked_add(1),
+                                };
+                                if let Some(fl) = fl {
+                                    base_floor = base_floor.max(fl);
+                                }
+                            }
+                        }
+                        for _ in 0..4 {
+                            let mut bumped = false;
+                            for &ni in ne_facts {
+                                let nf = &self.ne_facts[ni];
+                                if self.canon(nf.v) == base_canon && nf.c == base_floor {
+                                    base_floor = base_floor.saturating_add(1);
+                                    bumped = true;
+                                }
+                            }
+                            if !bumped {
+                                break;
+                            }
+                        }
+                        if base_floor >= step_iv.hi() {
+                            fact_floor = fact_floor.max(base_floor - step_iv.hi());
                         }
                     }
                 }
@@ -693,9 +870,14 @@ impl Analysis {
 
     /// The interval an op's result takes from its operands; `None` when an operand is still
     /// unknown (bottom), so optimism survives until the fixpoint fills it in.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive unsigned interval transfer across JIR op kinds"
+    )]
     pub(super) fn transfer(
         &self,
         ctx: RangeInputs<'_>,
+        signed: Option<&SignedAnalysis>,
         block: RBlockId,
         result: ValueId,
         kind: &OpKind,
@@ -705,6 +887,13 @@ impl Analysis {
         let table = ctx.table;
         let max = width_max(bits);
         let top = Some(Iv::full(max));
+        let apply_nonempty = |iv: Option<Iv>| -> Option<Iv> {
+            if self.mode.is_smi() && self.nonempty_vec_lens.contains(&result) {
+                iv.map(|x| Iv::try_new(x.lo().max(1), x.hi()).unwrap_or(x))
+            } else {
+                iv
+            }
+        };
         // Exact constant or `1 << k` length attached during value numbering.
         match self.exact_len_origin(result) {
             Some(LenOrigin::Const(c)) => return Some(Iv::point(c.min(max))),
@@ -730,7 +919,7 @@ impl Analysis {
                 op: UnaryOp::PtrMetadata,
                 v,
                 ..
-            } => Some(self.metadata_interval(ctx, block, *v, bits)),
+            } => apply_nonempty(Some(self.metadata_interval(ctx, block, *v, bits))),
             OpKind::Binary { op, l, r, ty } => {
                 if !matches!(table.int_info(*ty), Some((false, w)) if w == bits) {
                     return top;
@@ -826,55 +1015,188 @@ impl Analysis {
                     _ => top,
                 }
             }
-            OpKind::Call { semantic, args, .. } if self.mode.is_smi() && bits >= 2 => {
-                match semantic {
-                    CallSemantic::Standard(
-                        StandardOperation::StrLen
-                        | StandardOperation::StringLen
-                        | StandardOperation::NativeStrLen,
-                    ) => Some(Iv::full(width_max(bits - 1))),
-                    CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
-                        let vec_ty = table
-                            .pointee(func.values[args[0]].ty)
-                            .unwrap_or(func.values[args[0]].ty);
-                        self.vec_len_bound(table, vec_ty, bits).or(top)
+            OpKind::Call { semantic, args, .. } => {
+                let iv = if self.mode.is_smi() && bits >= 2 {
+                    match semantic {
+                        CallSemantic::Standard(
+                            StandardOperation::StrLen
+                            | StandardOperation::StringLen
+                            | StandardOperation::NativeStrLen,
+                        ) => Some(Iv::full(width_max(bits - 1))),
+                        CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
+                            let vec_ty = table
+                                .pointee(func.values[args[0]].ty)
+                                .unwrap_or(func.values[args[0]].ty);
+                            self.vec_len_bound(table, vec_ty, bits).or(top)
+                        }
+                        CallSemantic::Host(_)
+                            if bits >= 32
+                                && ctx.interns.is_some_and(|interns| {
+                                    crate::analysis::effects::classify_pure_js_string_op(
+                                        func,
+                                        table,
+                                        interns,
+                                        semantic,
+                                        args,
+                                        Some(result),
+                                    ) == Some(crate::analysis::effects::PureJsStringOp::Len)
+                                }) =>
+                        {
+                            Some(Iv::full(width_max(bits - 1)))
+                        }
+                        _ => top,
                     }
-                    CallSemantic::Host(_)
-                        if bits >= 32
-                            && ctx.interns.is_some_and(|interns| {
-                                crate::analysis::effects::classify_pure_js_string_op(
-                                    func,
-                                    table,
-                                    interns,
-                                    semantic,
-                                    args,
-                                    Some(result),
-                                ) == Some(crate::analysis::effects::PureJsStringOp::Len)
-                            }) =>
-                    {
-                        Some(Iv::full(width_max(bits - 1)))
-                    }
-                    _ => top,
-                }
+                } else {
+                    top
+                };
+                apply_nonempty(iv)
             }
             OpKind::Field {
                 base,
-                variant: None,
+                variant,
                 field,
-            } if self.mode.is_smi() && bits >= 2 => {
+            } => {
+                let base_canon = self.canon(*base);
+                if variant.is_none() && *field == 0 {
+                    match self.def_kind(func, base_canon) {
+                        Some(OpKind::Binary {
+                            op: BinaryOp::AddWithOverflow,
+                            l,
+                            r,
+                            ty,
+                        }) if table.int_info(*ty) == Some((false, bits)) => {
+                            return self.transfer_unsigned_binary(
+                                ctx,
+                                block,
+                                BinaryOp::Add,
+                                *l,
+                                *r,
+                                bits,
+                                max,
+                            );
+                        }
+                        Some(OpKind::Binary {
+                            op: BinaryOp::SubWithOverflow,
+                            l,
+                            r,
+                            ty,
+                        }) if table.int_info(*ty) == Some((false, bits)) => {
+                            return self.transfer_unsigned_binary(
+                                ctx,
+                                block,
+                                BinaryOp::Sub,
+                                *l,
+                                *r,
+                                bits,
+                                max,
+                            );
+                        }
+                        Some(OpKind::Binary {
+                            op: BinaryOp::MulWithOverflow,
+                            l,
+                            r,
+                            ty,
+                        }) if table.int_info(*ty) == Some((false, bits)) => {
+                            return self.transfer_unsigned_binary(
+                                ctx,
+                                block,
+                                BinaryOp::Mul,
+                                *l,
+                                *r,
+                                bits,
+                                max,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                match self.def_kind(func, base_canon) {
+                    Some(OpKind::Aggregate {
+                        variant: agg_v,
+                        fields,
+                        ..
+                    }) if variant.unwrap_or(0) == *agg_v
+                        && !self.aggregate_field_is_mutated(func, table, base_canon, *field) =>
+                    {
+                        if let Some(&fv) = fields.get(*field as usize) {
+                            if self.widths[fv] == Some(bits) {
+                                return self.interval_in(fv, block);
+                            }
+                        }
+                    }
+                    Some(OpKind::Const(tree)) => {
+                        let items = match (tree, *variant) {
+                            (ConstTree::Aggregate(items), None) => Some(items.as_slice()),
+                            (
+                                ConstTree::Variant {
+                                    variant: cv,
+                                    fields,
+                                },
+                                Some(v),
+                            ) if *cv == v => Some(fields.as_slice()),
+                            (ConstTree::Variant { variant: 0, fields }, None) => {
+                                Some(fields.as_slice())
+                            }
+                            _ => None,
+                        };
+                        if let Some(ConstTree::Scalar { bits: raw, bytes }) =
+                            items.and_then(|it| it.get(*field as usize))
+                        {
+                            return Some(Iv::point(mask(*raw, *bytes).min(max)));
+                        }
+                    }
+                    _ => {}
+                }
                 let base_ty = func.values[*base].ty;
-                if ctx
-                    .interns
-                    .is_some_and(|i| is_vec_len_field(table, i, base_ty, *field))
+                let iv = if self.mode.is_smi()
+                    && bits >= 2
+                    && variant.is_none()
+                    && ctx
+                        .interns
+                        .is_some_and(|i| is_vec_len_field(table, i, base_ty, *field))
                 {
                     self.vec_len_bound(table, base_ty, bits).or(top)
                 } else {
                     top
-                }
+                };
+                apply_nonempty(iv)
             }
-            OpKind::Deref(ptr) => self
-                .const_array_element_interval(func, table, ctx.arena_facts, *ptr, max)
-                .or(top),
+            OpKind::Deref(ptr) => {
+                let mut iv =
+                    self.const_array_element_interval(func, table, ctx.arena_facts, *ptr, max);
+                if iv.is_none() && self.mode.is_smi() && bits >= 2 {
+                    if let Some(i) = ctx.interns {
+                        if let Some(OpKind::BorrowView { root, path, .. }) =
+                            self.def_kind(func, self.canon(*ptr))
+                        {
+                            let vec_ty = match (root, path.as_slice()) {
+                                (Root::Cell(c), [Proj::Field { field, .. }])
+                                    if is_direct_global_vec_ty(table, func.cells[*c].ty)
+                                        && is_vec_len_field(
+                                            table,
+                                            i,
+                                            func.cells[*c].ty,
+                                            *field,
+                                        ) =>
+                                {
+                                    Some(func.cells[*c].ty)
+                                }
+                                (Root::Value(v), [Proj::Deref, Proj::Field { field, .. }]) => {
+                                    table.pointee(func.values[*v].ty).filter(|&pt| {
+                                        is_direct_global_vec_ty(table, pt)
+                                            && is_vec_len_field(table, i, pt, *field)
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if let Some(vty) = vec_ty {
+                                iv = self.vec_len_bound(table, vty, bits);
+                            }
+                        }
+                    }
+                }
+                apply_nonempty(iv.or(top))
+            }
             OpKind::Cast {
                 kind: CastKind::IntToInt,
                 v,
@@ -898,6 +1220,20 @@ impl Analysis {
                             top
                         }
                     }
+                    Some((true, _)) => {
+                        if let Some(sa) = signed {
+                            if let Some(siv) = sa.interval_in(self, *v, block) {
+                                if siv.lo() >= 0 {
+                                    let lo = siv.lo() as u128;
+                                    let hi = siv.hi() as u128;
+                                    if hi <= max {
+                                        return Iv::try_new(lo, hi);
+                                    }
+                                }
+                            }
+                        }
+                        top
+                    }
                     _ => top,
                 }
             }
@@ -913,6 +1249,235 @@ impl Analysis {
         }
         let es = desc.layout.size().unwrap_or(1).max(1);
         Some(Iv::full(width_max(bits - 1) / u128::from(es)))
+    }
+
+    /// Sound Rust allocation upper bound (`isize::MAX / elem_size`) for a `Vec<T, Global>` length
+    /// or slice `&[T]`/`*const [T]` metadata value, safe to use in `BoundsProof` for eliding
+    /// `NativeMapAction::WithCapacity` overflow checks (`cap <= 0x2fff_ffff`).
+    pub(super) fn container_len_upper_bound(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        val: ValueId,
+    ) -> Option<u128> {
+        let single_pred_arg = |v: ValueId| -> Option<ValueId> {
+            for (bi, block) in func.blocks.iter().enumerate() {
+                if bi == 0 {
+                    continue;
+                }
+                if let Some(pos) = block.params.iter().position(|&p| p == v) {
+                    let bid = RBlockId(bi as u32);
+                    let mut incoming: Option<ValueId> = None;
+                    for src_block in &func.blocks {
+                        for (target, args) in src_block.term.edges() {
+                            if target == bid {
+                                let arg = *args.get(pos)?;
+                                if incoming.is_some() {
+                                    return None;
+                                }
+                                incoming = Some(arg);
+                            }
+                        }
+                    }
+                    return incoming;
+                }
+            }
+            None
+        };
+        let peel_read_only_value = |mut v: ValueId| -> ValueId {
+            for _ in 0..16 {
+                v = self.canon(v);
+                if let Some(arg) = single_pred_arg(v) {
+                    v = arg;
+                    continue;
+                }
+                match self.def_kind(func, v) {
+                    Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                    Some(OpKind::Deref(ptr)) => {
+                        let p = self.canon(*ptr);
+                        if let Some(OpKind::BorrowView {
+                            root: Root::Value(inner),
+                            path,
+                            mutable: false,
+                        }) = self.def_kind(func, p)
+                        {
+                            if path.is_empty() {
+                                v = *inner;
+                                continue;
+                            }
+                            if let [Proj::Deref, Proj::Field { field, .. }] = path.as_slice() {
+                                let mut holder = self.canon(*inner);
+                                if let Some(OpKind::BorrowView {
+                                    root: Root::Value(h),
+                                    path: hp,
+                                    mutable: false,
+                                }) = self.def_kind(func, holder)
+                                {
+                                    if hp.is_empty() {
+                                        holder = self.canon(*h);
+                                    }
+                                }
+                                for _ in 0..16 {
+                                    holder = self.canon(holder);
+                                    if let Some(arg) = single_pred_arg(holder) {
+                                        holder = arg;
+                                    } else if let Some(OpKind::Copy(s) | OpKind::Move(s)) =
+                                        self.def_kind(func, holder)
+                                    {
+                                        holder = *s;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if let Some(OpKind::Aggregate { fields, .. }) =
+                                    self.def_kind(func, holder)
+                                {
+                                    if !self.aggregate_field_is_mutated(func, table, holder, *field)
+                                    {
+                                        if let Some(&fv) = fields.get(*field as usize) {
+                                            v = fv;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            self.canon(v)
+        };
+        let mut cur = self.canon(val);
+        for _ in 0..16 {
+            cur = self.canon(cur);
+            if let Some(arg) = single_pred_arg(cur) {
+                cur = arg;
+                continue;
+            }
+            match self.def_kind(func, cur)? {
+                OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+                OpKind::Binary {
+                    op: BinaryOp::SubUnchecked,
+                    l,
+                    ty,
+                    ..
+                } if matches!(table.int_info(*ty), Some((false, _))) => {
+                    cur = *l;
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 2
+                        && interns
+                            .and_then(|i| i.str(*name))
+                            .is_some_and(|n| n == "unchecked_sub") =>
+                {
+                    cur = args[0];
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v,
+                    from,
+                    to,
+                } if matches!(
+                    (table.int_info(*from), table.int_info(*to)),
+                    (Some((false, fb)), Some((false, tb))) if fb <= tb
+                ) =>
+                {
+                    cur = *v;
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } => {
+                    let peeled_base = peel_read_only_value(*base);
+                    if let Some(OpKind::Aggregate { fields, .. }) = self.def_kind(func, peeled_base)
+                    {
+                        if !self.aggregate_field_is_mutated(func, table, peeled_base, *field) {
+                            if let Some(&fv) = fields.get(*field as usize) {
+                                cur = fv;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let bits = self.widths[cur]?;
+        if bits < 2 {
+            return None;
+        }
+        match self.def_kind(func, cur)? {
+            OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+                args,
+                ..
+            } if !args.is_empty() => {
+                let vec_ty = table
+                    .pointee(func.values[args[0]].ty)
+                    .unwrap_or(func.values[args[0]].ty);
+                self.vec_len_bound(table, vec_ty, bits).map(Iv::hi)
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                let base_ty = func.values[*base].ty;
+                let i = interns?;
+                if is_vec_len_field(table, i, base_ty, *field) {
+                    self.vec_len_bound(table, base_ty, bits).map(Iv::hi)
+                } else {
+                    None
+                }
+            }
+            OpKind::Deref(ptr) => {
+                let i = interns?;
+                let Some(OpKind::BorrowView { root, path, .. }) =
+                    self.def_kind(func, self.canon(*ptr))
+                else {
+                    return None;
+                };
+                let vec_ty = match (root, path.as_slice()) {
+                    (Root::Cell(c), [Proj::Field { field, .. }])
+                        if is_direct_global_vec_ty(table, func.cells[*c].ty)
+                            && is_vec_len_field(table, i, func.cells[*c].ty, *field) =>
+                    {
+                        Some(func.cells[*c].ty)
+                    }
+                    (Root::Value(v), [Proj::Deref, Proj::Field { field, .. }]) => {
+                        table.pointee(func.values[*v].ty).filter(|&pt| {
+                            is_direct_global_vec_ty(table, pt)
+                                && is_vec_len_field(table, i, pt, *field)
+                        })
+                    }
+                    _ => None,
+                };
+                vec_ty.and_then(|vty| self.vec_len_bound(table, vty, bits).map(Iv::hi))
+            }
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } => {
+                let slice_ty = table.pointee(func.values[*v].ty)?;
+                let TypeKind::Slice(elem_ty) = peeled_desc(table, slice_ty).map(|d| &d.kind)?
+                else {
+                    return None;
+                };
+                let elem_desc = peeled_desc(table, *elem_ty)?;
+                if elem_desc.layout.is_zst() {
+                    return None;
+                }
+                let es = elem_desc.layout.size().unwrap_or(1).max(1);
+                Some(width_max(bits - 1) / u128::from(es))
+            }
+            _ => None,
+        }
     }
 
     #[expect(

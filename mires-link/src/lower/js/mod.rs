@@ -100,11 +100,16 @@ pub const CALLER_LOCATION_PARAM: &str = "$loc";
 /// Pending `RTerm::Return` payload for a callee returning
 /// [`crate::plan::abi_flat::SentinelResultShape`].
 pub(super) enum PendingSentinelReturn {
-    Ok(Expr),
+    OkSingle(Expr),
+    OkMulti {
+        expr: Expr,
+        payload: crate::plan::abi_flat::NichePayloadShape,
+    },
     Err(Option<Expr>),
     Virtual {
-        val: Expr,
+        lanes: Vec<Expr>,
         err: Option<Expr>,
+        shares_err_slot: bool,
     },
     Canonical {
         value: Expr,
@@ -194,11 +199,14 @@ pub(super) struct VirtualNicheProduct {
 /// How a virtual [`crate::plan::abi_flat::SentinelResultShape`] value is represented in [`JsCx`].
 #[derive(Clone, Debug)]
 pub(super) enum VirtualSentinelRep {
-    /// Materialized in local variables `(val_var, err_var)` where `val_var === $se` signals
-    /// `err_variant` and `err_var` holds the captured error payload (when non-ZST).
+    /// Materialized in local variables (`lane_vars[0] === $se` signals `err_variant`; `lane_vars`
+    /// holds `1` lane for `Zst`/`Single` or `2..=8` lanes for `Multi`, and `err_var` holds the
+    /// captured error payload when non-ZST and used). When `shape.shares_err_slot()` (`k == 2 &&
+    /// err_field.is_some()`), `err_var` aliases `lane_vars[1]`.
     Slot {
-        val_var: String,
+        lane_vars: Vec<String>,
         err_var: Option<String>,
+        deferred_err: bool,
     },
     /// Inline `Move`/`Copy` alias forwarding lazily to `source`.
     InlineAlias(ValueId),
@@ -326,13 +334,15 @@ impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
         env.target_abi()
             .and_then(|sig| sig.result.as_ref())
             .and_then(|result| result.sentinel())
+            .cloned()
     }
 
     fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
         (variant == self.ok_variant
             && self
-                .ok_field
-                .is_none_or(|(fi, _)| (fi as usize) < field_count))
+                .ok_payload
+                .field()
+                .is_none_or(|fi| (fi as usize) < field_count))
             || (variant == self.err_variant
                 && self
                     .err_field
@@ -340,12 +350,11 @@ impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
     }
 
     fn payload_needs_clone(&self, table: &TypeTable) -> bool {
-        self.ok_field.is_some_and(|(_, t)| table.needs_clone(t))
-            || self.err_field.is_some_and(|(_, t)| table.needs_clone(t))
+        self.payload_needs_clone(table)
     }
 
     fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool {
-        (variant == self.ok_variant && (self.ok_field.is_some_and(|(f, _)| f == field) || res_zst))
+        (variant == self.ok_variant && (self.ok_payload.field() == Some(field) || res_zst))
             || (variant == self.err_variant
                 && (self.err_field.is_some_and(|(f, _)| f == field) || res_zst))
     }
@@ -356,12 +365,23 @@ impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
         env: &LowerEnv<'_>,
         state: &mut EmitState,
     ) -> Self::Virtual {
-        let err_var = self.err_field.map(|_| state.alloc_temp(&env.plan.globals));
+        let ok_lanes = self.ok_lanes() as usize;
+        let mut lane_vars = Vec::with_capacity(ok_lanes);
+        lane_vars.push(primary);
+        for _ in 1..ok_lanes {
+            lane_vars.push(state.alloc_temp(&env.plan.globals));
+        }
+        let err_var = if self.shares_err_slot() {
+            Some(lane_vars[1].clone())
+        } else {
+            self.err_field.map(|_| state.alloc_temp(&env.plan.globals))
+        };
         VirtualSentinel {
             shape: self,
             rep: VirtualSentinelRep::Slot {
-                val_var: primary,
+                lane_vars,
                 err_var,
+                deferred_err: false,
             },
         }
     }
@@ -532,7 +552,7 @@ impl<'a> ErasedCastInfo<'a> {
 
 /// Direct-call flat virtual-carrier result shape returned by [`LowerEnv::flat_virtual_call_shape`].
 pub(super) enum FlatVirtualCallShape<'a> {
-    Sentinel(crate::plan::abi_flat::SentinelResultShape),
+    Sentinel(&'a crate::plan::abi_flat::SentinelResultShape),
     NicheProduct(&'a crate::plan::abi_flat::NicheProductResultShape),
     ByValueOptRef(crate::plan::abi_flat::ByValueOptRefResultShape),
 }
@@ -560,6 +580,7 @@ pub struct ProgramPlans<'a> {
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
     pub map_inline_ops: Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
+    pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
     pub bounds_facts: Option<&'a crate::analysis::arena::ProgramBoundsFacts>,
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     pub nested_clone: crate::lower::NestedClone,
@@ -598,6 +619,7 @@ impl Default for ProgramPlans<'_> {
             pod_flat: None,
             rc_cell_ops: None,
             map_inline_ops: None,
+            native_map_iters: None,
             bounds_facts: None,
             flat_i64_array: None,
             nested_clone: crate::lower::NestedClone::default(),
@@ -665,6 +687,8 @@ pub struct LowerEnv<'a> {
     /// `VacantEntry` scalarization.
     pub(crate) map_inline_ops:
         Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
+    /// Committed native map iterator/entry `TypeId`s cloned via `shallow_clone`.
+    pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
     /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
@@ -739,6 +763,8 @@ pub struct LowerEnv<'a> {
     pub(super) has_ptr_to_int_ops: bool,
     /// Whether `scalar_compare_eq` has any skipped cast/length ops in this function.
     pub(super) has_scalar_compare_eq_skipped: bool,
+    /// Per-function `Utf16StrPlan` subslice/reverse chains and skipped raw/mut-slice intermediates.
+    pub(super) utf16_chains: crate::analysis::utf16_str::Utf16FuncChains,
     /// Cells of an SoA element type `T` whose address is taken via a root `BorrowView`/`RawView`
     /// (`path.is_empty()`), stored as 1-element `SoaCols` buffers so `&c` / `&mut c` yields
     /// `{ $b: c, $o: 0 }`.
@@ -908,6 +934,11 @@ pub(super) struct EmitState {
     pub(super) mul128_u16_halves: BTreeMap<(ValueId, u8), (String, String)>,
     /// Typed SSA boxed-cell initialization placement computed before structured emission.
     pub(super) boxed_cell_inits: BoxedCellInits,
+    /// Trivial `Return(phi)` sentinel blocks whose every incoming edge emits a direct `return`.
+    pub(super) eliminated_sentinel_return_blocks: BTreeSet<RBlockId>,
+    /// Set when `payload_into` skips an eliminated trivial sentinel return block so the
+    /// immediately following `Region::Return` emits nothing.
+    pub(super) skip_next_return: bool,
 }
 
 impl EmitState {
@@ -1547,16 +1578,6 @@ impl<'a> LowerEnv<'a> {
         rvalue::U32Norm::from_repr(self.u32_repr(value))
     }
 
-    /// Whether `ptr` targets a proven local `[u32; N]` TypedArray (`Uint32Array` or `Int32Array`).
-    #[inline]
-    pub(super) fn is_u32_ta_write_ptr(&self, ptr: ValueId) -> bool {
-        self.local_u32_ta
-            .ta_write_ptrs
-            .get(ptr)
-            .copied()
-            .unwrap_or(false)
-    }
-
     /// Whether `value` is a strictly function-local non-escaping `[u32; N]` promoted to `Int32Array`.
     #[inline]
     pub(super) fn is_local_i32_u32_array(&self, value: ValueId) -> bool {
@@ -1591,7 +1612,9 @@ impl<'a> LowerEnv<'a> {
     /// Whether `value` is a deferred `PtrToInt` or scalar `compare_bytes` op whose `let` binding
     /// can be skipped.
     pub(super) fn is_skipped_ptr_to_int_decl(&self, value: ValueId) -> bool {
-        self.ptr_to_int.is_skipped_decl(value) || self.scalar_compare_eq.is_skipped_decl(value)
+        self.ptr_to_int.is_skipped_decl(value)
+            || self.scalar_compare_eq.is_skipped_decl(value)
+            || self.utf16_chains.skipped_values.contains(&value)
     }
 
     /// Whether byte-slice references need the `__rt.byte_slice_ref` runtime barrier.
@@ -1627,6 +1650,18 @@ impl<'a> LowerEnv<'a> {
     pub fn heap(&self) -> &'a crate::analysis::heap::HeapPlan {
         self.heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN)
+    }
+
+    /// Whether whole-program lossless UTF-16 JS-string container lowering (`Utf16StrPlan`) is active.
+    #[inline]
+    pub(super) fn utf16_str_enabled(&self) -> bool {
+        self.heap().utf16_str_enabled
+    }
+
+    /// Whether `ty` is `[u16]` under active `Utf16StrPlan` (backed by a bare JS `string`).
+    #[inline]
+    pub(super) fn is_utf16_str_slice_ty(&self, ty: TypeId) -> bool {
+        self.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_slice_ty(self.table, ty)
     }
 
     /// Whole-program peeled non-ZST target pointee types cast out of ZST pointers, if available.
@@ -1689,6 +1724,7 @@ impl<'a> LowerEnv<'a> {
             flat_i64_array: self.flat_i64_array,
             split_i64_fields: Some(&self.heap().split_i64_fields),
             soa: self.soa,
+            native_map_iters: self.native_map_iters,
         }
     }
 
@@ -1916,6 +1952,25 @@ impl<'a> LowerEnv<'a> {
             }
         }
         None
+    }
+
+    /// Returns `true` when `v` resolves (through `Copy`/`Move` hops) to a constant scalar `0`.
+    pub(super) fn is_const_zero_val(&self, mut v: ValueId) -> bool {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0, ..
+                }) => {
+                    return true;
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The `(block, op_index)` coordinates of the op defining `v`, if an op defines it.
@@ -2662,16 +2717,23 @@ impl<'a> LowerEnv<'a> {
         out
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates virtual niche payload unwrap and use-site eligibility for both VirtualNicheProduct and multi-lane VirtualSentinel sources"
+    )]
     fn compute_virtual_niche_payloads(
         &self,
+        sentinels: &BTreeMap<ValueId, VirtualSentinel>,
         virtuals: &BTreeMap<ValueId, VirtualNicheProduct>,
     ) -> BTreeSet<ValueId> {
-        use crate::plan::abi_flat::{LaneComponent, NichePayloadShape, ProductNode};
+        use crate::plan::abi_flat::{
+            LaneComponent, NichePayloadShape, ProductNode, SentinelOkPayload,
+        };
         use mires_jir_ssa::repr::{Proj, RCallee, RTerm};
         use mires_object::jir::semantic::{CastKind, DropGlue, UnaryOp};
 
         let mut out = BTreeSet::new();
-        if virtuals.is_empty() {
+        if sentinels.is_empty() && virtuals.is_empty() {
             return out;
         }
         for block in &self.func.blocks {
@@ -2693,20 +2755,35 @@ impl<'a> LowerEnv<'a> {
                 {
                     continue;
                 }
-                let Some(vnp) = virtuals.get(base) else {
+                let vi = variant.unwrap_or(0);
+                let payload = if let Some(vnp) = virtuals.get(base) {
+                    if vi != vnp.shape.some_variant || *field != vnp.shape.some_field {
+                        continue;
+                    }
+                    &vnp.shape.payload
+                } else if let Some(vs) = sentinels.get(base) {
+                    if vi != vs.shape.ok_variant {
+                        continue;
+                    }
+                    let SentinelOkPayload::Multi {
+                        field: ok_f,
+                        payload,
+                    } = &vs.shape.ok_payload
+                    else {
+                        continue;
+                    };
+                    if *field != *ok_f {
+                        continue;
+                    }
+                    payload
+                } else {
                     continue;
                 };
-                if variant.unwrap_or(0) != vnp.shape.some_variant || *field != vnp.shape.some_field
-                {
-                    continue;
-                }
-                let needs_clone = crate::plan::abi_flat::niche_payload_needs_clone(
-                    self.table,
-                    &vnp.shape.payload,
-                );
-                let is_tagged = matches!(vnp.shape.payload, NichePayloadShape::Tagged(_));
+                let needs_clone =
+                    crate::plan::abi_flat::niche_payload_needs_clone(self.table, payload);
+                let is_tagged = matches!(payload, NichePayloadShape::Tagged(_));
                 let is_slice = matches!(
-                    &vnp.shape.payload,
+                    payload,
                     NichePayloadShape::Product(ProductNode::Leaf { components, .. })
                         if components.as_slice()
                             == [
@@ -2716,7 +2793,7 @@ impl<'a> LowerEnv<'a> {
                             ]
                 );
                 let is_product = matches!(
-                    &vnp.shape.payload,
+                    payload,
                     NichePayloadShape::Product(ProductNode::Product { .. })
                 );
                 if !is_tagged && !is_slice && !is_product {
@@ -2826,6 +2903,38 @@ impl<'a> LowerEnv<'a> {
                             {
                                 true
                             }
+                            OpKind::Aggregate {
+                                variant,
+                                active_field: None,
+                                fields,
+                                ..
+                            } => use_op.result.is_some_and(|agg_res| {
+                                if let Some(dst_vs) = sentinels.get(&agg_res) {
+                                    if *variant == dst_vs.shape.ok_variant {
+                                        if let SentinelOkPayload::Multi {
+                                            field: ok_f,
+                                            payload: dst_payload,
+                                        } = &dst_vs.shape.ok_payload
+                                        {
+                                            return dst_payload == payload
+                                                && fields.iter().enumerate().all(|(i, f)| {
+                                                    !aliases.contains(f) || i as u32 == *ok_f
+                                                });
+                                        }
+                                    }
+                                }
+                                if let Some(dst_vnp) = virtuals.get(&agg_res) {
+                                    if *variant == dst_vnp.shape.some_variant
+                                        && &dst_vnp.shape.payload == payload
+                                    {
+                                        return fields.iter().enumerate().all(|(i, f)| {
+                                            !aliases.contains(f)
+                                                || i as u32 == dst_vnp.shape.some_field
+                                        });
+                                    }
+                                }
+                                false
+                            }),
                             OpKind::Call {
                                 callee: RCallee::Direct { item, .. },
                                 args,
@@ -2899,6 +3008,409 @@ impl<'a> LowerEnv<'a> {
             }
         }
         out
+    }
+
+    /// Marks single-lane (`Zst`/`Single` `Ok`, non-ZST `Err`) `VirtualSentinel` call results whose
+    /// `Err` capture can safely be deferred from the call site to the `Err` branch of the
+    /// immediately following `Switch(Discriminant(v))`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "proves deferred $r1 capture soundness across call/invoke blocks, intervening pure ops, switch targets, and err-field reachability"
+    )]
+    fn mark_deferred_sentinel_captures(
+        &self,
+        sentinels: &mut BTreeMap<ValueId, VirtualSentinel>,
+        call_values: &BTreeSet<ValueId>,
+    ) {
+        use crate::lower::plan::EdgeKey;
+        use crate::plan::abi_flat::SentinelOkPayload;
+        use mires_jir_ssa::repr::RTerm;
+        use mires_object::jir::semantic::{ConstTree, DropGlue};
+
+        if call_values.is_empty() {
+            return;
+        }
+        let mut pred_counts = vec![0u32; self.func.blocks.len()];
+        for b in &self.func.blocks {
+            b.term.for_each_target(|t| {
+                if let Some(c) = pred_counts.get_mut(t.block.0 as usize) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+
+        for &v in call_values {
+            let Some(vs) = sentinels.get(&v) else {
+                continue;
+            };
+            if vs.shape.err_field.is_none()
+                || matches!(vs.shape.ok_payload, SentinelOkPayload::Multi { .. })
+                || !matches!(vs.rep, VirtualSentinelRep::Slot { .. })
+            {
+                continue;
+            }
+            let Some((call_block_u32, call_idx_u32)) = self.def_loc(v) else {
+                continue;
+            };
+            let call_block = RBlockId(call_block_u32);
+            let call_idx = call_idx_u32 as usize;
+            let cb = &self.func.blocks[call_block];
+            let (sw_block, scan_start, unwind_block) = if cb.is_invoke_op(call_idx) {
+                let RTerm::Invoke { normal, unwind, .. } = &cb.term else {
+                    continue;
+                };
+                if normal.block == unwind.block
+                    || !normal.args.is_empty()
+                    || !self.func.blocks[normal.block].params.is_empty()
+                    || pred_counts.get(normal.block.0 as usize).copied() != Some(1)
+                    || self
+                        .plan
+                        .copies
+                        .get(&EdgeKey::new(call_block, 0))
+                        .is_some_and(|c| !c.is_empty())
+                {
+                    continue;
+                }
+                (normal.block, 0usize, Some(unwind.block))
+            } else if call_idx < cb.plain_ops.len() {
+                (call_block, call_idx + 1, None)
+            } else {
+                continue;
+            };
+
+            let sb = &self.func.blocks[sw_block];
+            let RTerm::Switch {
+                scrut: d,
+                scrut_ty,
+                cases,
+                default,
+            } = &sb.term
+            else {
+                continue;
+            };
+            if !self.plan.tag_values.contains(d) {
+                continue;
+            }
+            let Some((d_blk, d_idx)) = self.def_loc(*d) else {
+                continue;
+            };
+            if RBlockId(d_blk) != sw_block
+                || (d_idx as usize) < scan_start
+                || (d_idx as usize) >= sb.plain_ops.len()
+            {
+                continue;
+            }
+            if !matches!(sb.plain_ops[d_idx as usize].kind, OpKind::Discriminant(base) if base == v)
+            {
+                continue;
+            }
+
+            // Every op between the call and `Switch(d)` must be pure, non-throwing, non-clobbering,
+            // and must not use `v` except for `d = Discriminant(v)` or a no-op drop.
+            let mut intervening_ok = true;
+            for (i, op) in sb.plain_ops.iter().enumerate().skip(scan_start) {
+                let pure_safe = matches!(
+                    &op.kind,
+                    OpKind::Discriminant(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Const(
+                            ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Str(_)
+                        )
+                        | OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                );
+                if !pure_safe {
+                    intervening_ok = false;
+                    break;
+                }
+                let mut bad_v_use = false;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        let ok_use = i == d_idx as usize
+                            || matches!(
+                                &op.kind,
+                                OpKind::Drop {
+                                    root: Root::Value(r),
+                                    path,
+                                    glue: DropGlue::None,
+                                } if *r == v && path.is_empty()
+                            );
+                        if !ok_use {
+                            bad_v_use = true;
+                        }
+                    }
+                });
+                if bad_v_use {
+                    intervening_ok = false;
+                    break;
+                }
+            }
+            if !intervening_ok {
+                continue;
+            }
+
+            // Verify `Switch(d)` separates `ok_variant` and `err_variant` onto distinct targets.
+            let variants = value::enum_variants(self.table, vs.shape.ty);
+            let Some(ok_vd) = variants.get(vs.shape.ok_variant as usize) else {
+                continue;
+            };
+            let Some(err_vd) = variants.get(vs.shape.err_variant as usize) else {
+                continue;
+            };
+            let Some((_, bits)) = self.table.int_info(*scrut_ty) else {
+                continue;
+            };
+            let mask_discr = |logical: i128| -> u128 {
+                if bits == 0 {
+                    0
+                } else if bits < 128 {
+                    (logical as u128) & ((1u128 << bits) - 1)
+                } else {
+                    logical as u128
+                }
+            };
+            let ok_raw = mask_discr(ok_vd.logical_discr);
+            let err_raw = mask_discr(err_vd.logical_discr);
+            let ok_target = cases
+                .iter()
+                .find(|c| c.value == ok_raw)
+                .map_or(default.block, |c| c.target.block);
+            let err_target = cases
+                .iter()
+                .find(|c| c.value == err_raw)
+                .map_or(default.block, |c| c.target.block);
+            if ok_target == err_target {
+                continue;
+            }
+
+            // Audit every use of `d` and `v` across the entire function.
+            let mut uses_ok = true;
+            let mut err_used = false;
+            let mut err_field_blocks = BTreeSet::new();
+            for (bi, blk) in self.func.blocks.iter_enumerated() {
+                for op in blk.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        if u == *d {
+                            uses_ok = false;
+                        }
+                    });
+                    let mut uses_v = false;
+                    op.kind.for_each_use(|u| {
+                        if u == v {
+                            uses_v = true;
+                        }
+                    });
+                    if uses_v {
+                        match &op.kind {
+                            OpKind::Discriminant(base)
+                                if *base == v && op.result == Some(*d) && bi == sw_block => {}
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if *r == v && path.is_empty() => {}
+                            OpKind::Field {
+                                base,
+                                variant,
+                                field,
+                            } if *base == v => {
+                                let vi = variant.unwrap_or(0);
+                                if vi == vs.shape.err_variant
+                                    && vs.shape.err_field.is_some_and(|(f, _)| f == *field)
+                                {
+                                    err_used = true;
+                                    err_field_blocks.insert(bi);
+                                }
+                            }
+                            _ => {
+                                uses_ok = false;
+                            }
+                        }
+                    }
+                    if !uses_ok {
+                        break;
+                    }
+                }
+                if !uses_ok {
+                    break;
+                }
+                // `v` must never appear in any terminator (no Phi flow, no direct Return/Throw).
+                blk.term.for_each_use(|u| {
+                    if u == v {
+                        uses_ok = false;
+                    }
+                    if u == *d {
+                        let is_the_switch = bi == sw_block
+                            && matches!(&blk.term, RTerm::Switch { scrut, .. } if *scrut == *d)
+                            && blk.term.edges().iter().all(|(_, args)| !args.contains(d));
+                        if !is_the_switch {
+                            uses_ok = false;
+                        }
+                    }
+                });
+                if !uses_ok {
+                    break;
+                }
+            }
+            if !uses_ok {
+                continue;
+            }
+
+            // Prove no `Field(v, err_variant, err_field)` is reachable without taking the `Err` edge.
+            if !err_field_blocks.is_empty() {
+                if err_field_blocks.contains(&call_block) || err_field_blocks.contains(&sw_block) {
+                    continue;
+                }
+                let mut visited = BTreeSet::new();
+                let mut stack = vec![ok_target];
+                if let Some(ub) = unwind_block {
+                    stack.push(ub);
+                }
+                let mut reachable_from_non_err = false;
+                while let Some(cur) = stack.pop() {
+                    if cur == call_block || !visited.insert(cur) {
+                        continue;
+                    }
+                    if err_field_blocks.contains(&cur) {
+                        reachable_from_non_err = true;
+                        break;
+                    }
+                    if let Some(b) = self.func.blocks.get(cur) {
+                        b.term.for_each_target(|t| {
+                            if t.block != call_block && !visited.contains(&t.block) {
+                                stack.push(t.block);
+                            }
+                        });
+                    }
+                }
+                if reachable_from_non_err {
+                    continue;
+                }
+            }
+
+            if let Some(VirtualSentinel {
+                rep:
+                    VirtualSentinelRep::Slot {
+                        err_var,
+                        deferred_err,
+                        ..
+                    },
+                ..
+            }) = sentinels.get_mut(&v)
+            {
+                *deferred_err = true;
+                if !err_used {
+                    *err_var = None;
+                }
+            }
+        }
+    }
+
+    /// Identifies trivial `Return(phi)` sentinel blocks where every incoming edge carries a single
+    /// `EdgeCopy` to `phi` and direct per-edge returns avoid merging through a ternary.
+    fn compute_eliminated_sentinel_return_blocks(
+        &self,
+        target_shape: Option<&crate::plan::abi_flat::SentinelResultShape>,
+        sentinels: &BTreeMap<ValueId, VirtualSentinel>,
+    ) -> BTreeSet<RBlockId> {
+        use crate::lower::plan::{CopyOperand, EdgeKey};
+        use mires_jir_ssa::repr::RTerm;
+
+        let mut eliminated = BTreeSet::new();
+        let Some(target_shape) = target_shape else {
+            return eliminated;
+        };
+        let resolve = |mut v: ValueId| -> Option<&VirtualSentinel> {
+            for _ in 0..32 {
+                match sentinels.get(&v) {
+                    Some(VirtualSentinel {
+                        rep: VirtualSentinelRep::InlineAlias(src),
+                        ..
+                    }) => v = *src,
+                    other => return other,
+                }
+            }
+            sentinels.get(&v)
+        };
+        let slot_needs_ternary = !target_shape.shares_err_slot()
+            && (target_shape.err_field.is_some() || target_shape.ok_lanes() > 1);
+
+        for (bid, blk) in self.func.blocks.iter_enumerated() {
+            if bid == RBlockId(0) || !blk.plain_ops.is_empty() || blk.params.len() != 1 {
+                continue;
+            }
+            let phi = blk.params[0];
+            if !matches!(blk.term, RTerm::Return(Some(v)) if v == phi) {
+                continue;
+            }
+            if !sentinels
+                .get(&phi)
+                .is_some_and(|vs| &vs.shape == target_shape)
+            {
+                continue;
+            }
+            let mut has_incoming = false;
+            let mut all_copied = true;
+            let mut has_construct = false;
+            let mut ternary_slots = 0usize;
+            'scan: for (from_id, from_blk) in self.func.blocks.iter_enumerated() {
+                for (edge_idx, (to_blk, _)) in from_blk.term.edges().into_iter().enumerate() {
+                    if to_blk != bid {
+                        continue;
+                    }
+                    has_incoming = true;
+                    let key = EdgeKey::new(from_id, edge_idx as u32);
+                    let Some(copies) = self.plan.copies.get(&key) else {
+                        all_copied = false;
+                        break 'scan;
+                    };
+                    let [copy] = copies.as_slice() else {
+                        all_copied = false;
+                        break 'scan;
+                    };
+                    let (CopyOperand::Value(dst), CopyOperand::Value(src_v)) = (copy.dst, copy.src)
+                    else {
+                        all_copied = false;
+                        break 'scan;
+                    };
+                    if dst != phi {
+                        all_copied = false;
+                        break 'scan;
+                    }
+                    let Some(src_vs) = resolve(src_v) else {
+                        all_copied = false;
+                        break 'scan;
+                    };
+                    if &src_vs.shape != target_shape {
+                        all_copied = false;
+                        break 'scan;
+                    }
+                    match &src_vs.rep {
+                        VirtualSentinelRep::InlineConstruct => has_construct = true,
+                        VirtualSentinelRep::Slot { .. } => {
+                            if slot_needs_ternary {
+                                ternary_slots += 1;
+                            }
+                        }
+                        VirtualSentinelRep::InlineAlias(_) => {
+                            all_copied = false;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if has_incoming
+                && all_copied
+                && (has_construct || !slot_needs_ternary)
+                && ternary_slots <= 1
+            {
+                eliminated.insert(bid);
+            }
+        }
+        eliminated
     }
 }
 
@@ -3418,6 +3930,11 @@ impl<'a> JsCx<'a> {
             || !ptr_to_int.roots.is_empty()
             || !ptr_to_int.addr_diffs.is_empty()
             || !ptr_to_int.addr_zero_eqs.is_empty();
+        let utf16_chains = if effective_heap.utf16_str_enabled {
+            crate::analysis::utf16_str::analyze_func_utf16_chains(func, table, interns)
+        } else {
+            crate::analysis::utf16_str::Utf16FuncChains::default()
+        };
         let has_scalar_compare_eq_skipped = !scalar_compare_eq.skipped_ops.is_empty();
         let scalar_entries =
             map_entry::ScalarEntryPlan::analyze(func, table, interns, plans.map_inline_ops);
@@ -3470,6 +3987,7 @@ impl<'a> JsCx<'a> {
                 pod_flat: plans.pod_flat,
                 rc_cell_ops: plans.rc_cell_ops,
                 map_inline_ops: plans.map_inline_ops,
+                native_map_iters: plans.native_map_iters,
                 flat_i64_array: plans.flat_i64_array,
                 nested_clone,
                 ascii: plans.ascii,
@@ -3500,6 +4018,7 @@ impl<'a> JsCx<'a> {
                 has_i128_limbs,
                 has_ptr_to_int_ops,
                 has_scalar_compare_eq_skipped,
+                utf16_chains,
                 soa_boxed_cells,
                 scalar_entries,
             },
@@ -3597,6 +4116,15 @@ impl<'a> JsCx<'a> {
             &self.env.byte_string_views,
         );
         self.env.has_scalar_compare_eq_skipped = !self.env.scalar_compare_eq.skipped_ops.is_empty();
+        self.env.utf16_chains = if self.env.heap().utf16_str_enabled {
+            crate::analysis::utf16_str::analyze_func_utf16_chains(
+                self.env.func,
+                self.env.table,
+                self.env.interns,
+            )
+        } else {
+            crate::analysis::utf16_str::Utf16FuncChains::default()
+        };
         self.state.direct_ref_copy_casts = None;
         self.state.pod_flat_alias_fields = None;
         self
@@ -3663,6 +4191,15 @@ impl<'a> JsCx<'a> {
             &self.env.byte_string_views,
         );
         self.env.has_scalar_compare_eq_skipped = !self.env.scalar_compare_eq.skipped_ops.is_empty();
+        self.env.utf16_chains = if self.env.heap().utf16_str_enabled {
+            crate::analysis::utf16_str::analyze_func_utf16_chains(
+                self.env.func,
+                self.env.table,
+                self.env.interns,
+            )
+        } else {
+            crate::analysis::utf16_str::Utf16FuncChains::default()
+        };
         self.state.direct_ref_copy_casts = None;
         self.state.direct_swap_bare_args = None;
         self.state.ptr_use_index = None;
@@ -4369,7 +4906,7 @@ impl<'a> JsCx<'a> {
         let mut sentinel_calls = BTreeMap::new();
         let mut sentinel_relevant = BTreeMap::new();
         if let Some(ref shape) = sentinel_target {
-            sentinel_relevant.insert(shape.ty, *shape);
+            sentinel_relevant.insert(shape.ty, shape.clone());
         }
         let mut niche_calls = BTreeMap::new();
         let mut niche_relevant = BTreeMap::new();
@@ -4404,9 +4941,9 @@ impl<'a> JsCx<'a> {
                         };
                         if has_sentinel_err {
                             if let Some(shape) = result.sentinel() {
-                                sentinel_relevant.insert(shape.ty, shape);
+                                sentinel_relevant.insert(shape.ty, shape.clone());
                                 if let Some(res) = op.result {
-                                    sentinel_calls.insert(res, shape);
+                                    sentinel_calls.insert(res, shape.clone());
                                 }
                                 continue;
                             } else if let Some(shape) = result.niche_product() {
@@ -4427,13 +4964,34 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
+        let mut sentinels = BTreeMap::new();
         if !sentinel_relevant.is_empty() {
-            let sentinels = self.env.finish_virtual_carriers(
-                sentinel_target,
+            let call_ids: BTreeSet<ValueId> = sentinel_calls.keys().copied().collect();
+            sentinels = self.env.finish_virtual_carriers(
+                sentinel_target.clone(),
                 sentinel_calls,
                 sentinel_relevant,
                 &mut self.state,
             );
+            self.env
+                .mark_deferred_sentinel_captures(&mut sentinels, &call_ids);
+            self.state.eliminated_sentinel_return_blocks = self
+                .env
+                .compute_eliminated_sentinel_return_blocks(sentinel_target.as_ref(), &sentinels);
+        }
+        let mut niche_products = BTreeMap::new();
+        if !niche_relevant.is_empty() {
+            niche_products = self.env.finish_virtual_carriers(
+                niche_target,
+                niche_calls,
+                niche_relevant,
+                &mut self.state,
+            );
+        }
+        if !sentinels.is_empty() || !niche_products.is_empty() {
+            let niche_payloads = self
+                .env
+                .compute_virtual_niche_payloads(&sentinels, &niche_products);
             for (v, vs) in sentinels {
                 debug_assert!(
                     self.state.special_value(v).is_none(),
@@ -4443,15 +5001,6 @@ impl<'a> JsCx<'a> {
                 self.state
                     .insert_special_value(v, SpecialValueRepr::VirtualSentinel(vs));
             }
-        }
-        if !niche_relevant.is_empty() {
-            let niche_products = self.env.finish_virtual_carriers(
-                niche_target,
-                niche_calls,
-                niche_relevant,
-                &mut self.state,
-            );
-            let niche_payloads = self.env.compute_virtual_niche_payloads(&niche_products);
             for (v, vnp) in niche_products {
                 debug_assert!(
                     self.state.special_value(v).is_none(),
@@ -4514,6 +5063,14 @@ impl<'a> JsCx<'a> {
             Some(SpecialValueRepr::VirtualSentinel(vs)) => Some(vs.clone()),
             _ => None,
         }
+    }
+
+    /// Whether `block` is a trivial `Return(phi)` sentinel block eliminated by direct edge returns.
+    pub(super) fn is_eliminated_sentinel_return_block(&mut self, block: RBlockId) -> bool {
+        self.ensure_virtual_carriers();
+        self.state
+            .eliminated_sentinel_return_blocks
+            .contains(&block)
     }
 
     /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.

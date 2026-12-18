@@ -126,6 +126,7 @@ impl<K, V> Drop for HashMap<K, V> {
 
 impl<K: MapKey, V> HashMap<K, V> {
     /// An empty map.
+    #[inline(never)]
     #[must_use]
     pub fn new() -> HashMap<K, V> {
         HashMap {
@@ -135,12 +136,14 @@ impl<K: MapKey, V> HashMap<K, V> {
     }
 
     /// How many entries the map holds.
+    #[inline(never)]
     #[must_use]
     pub fn len(&self) -> usize {
         raw::map_len(self.raw)
     }
 
     /// Whether the map holds nothing.
+    #[inline(never)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -231,6 +234,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     }
 
     /// Whether a key is in the map.
+    #[inline(never)]
     #[must_use]
     pub fn contains_key(&self, key: &K::Class) -> bool {
         raw::map_has(self.raw, key)

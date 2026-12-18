@@ -113,9 +113,21 @@ fn has_switch_with_min_cases(stmts: &[Stmt], min_cases: usize) -> bool {
 /// Outlines heavy or `try/catch`-bearing `switch` arms and huge (`> 24 KB`) straight-line
 /// statement runs of a function into module-level `const` arrow helpers stored in
 /// `hoisted_consts`.
+#[cfg(test)]
 pub(crate) fn outline_large_switch_arms(
     decl: &mut Stmt,
     fn_name: &str,
+    hoisted_consts: &mut BTreeMap<JsName, Expr>,
+) {
+    outline_large_switch_arms_with_spills(decl, fn_name, &[], hoisted_consts);
+}
+
+/// Like [`outline_large_switch_arms`], passing the authoritative flat-ABI spill register names
+/// (`$r1..$rN`, including any renamed spills) so outlined helpers never lift live-in scratch reads.
+pub(crate) fn outline_large_switch_arms_with_spills(
+    decl: &mut Stmt,
+    fn_name: &str,
+    spills: &[JsName],
     hoisted_consts: &mut BTreeMap<JsName, Expr>,
 ) {
     let mut helper_idx = 0usize;
@@ -144,6 +156,7 @@ pub(crate) fn outline_large_switch_arms(
                 let mut removed_from_parent: HashSet<String> = HashSet::new();
                 let mut ctx = OutlineCtx {
                     fn_name,
+                    spills,
                     local_names: &local_names,
                     uninit_locals: &uninit_locals,
                     fn_mentions: &fn_mentions,
@@ -161,12 +174,13 @@ pub(crate) fn outline_large_switch_arms(
         }
     }
 
-    outline_large_straight_line_runs(decl, fn_name, hoisted_consts);
-    outline_cold_panic_branches(decl, fn_name, hoisted_consts);
+    outline_large_straight_line_runs(decl, fn_name, spills, hoisted_consts);
+    outline_cold_panic_branches(decl, fn_name, spills, hoisted_consts);
 }
 
 struct OutlineCtx<'a> {
     fn_name: &'a str,
+    spills: &'a [JsName],
     local_names: &'a HashSet<String>,
     uninit_locals: &'a HashSet<String>,
     fn_mentions: &'a HashMap<String, usize>,
@@ -605,6 +619,9 @@ fn outline_switch_cases(
         };
 
         let arm_mentions = tally_ident_mentions(case.body());
+        if has_live_in_scratch_global(case.body(), &arm_mentions, ctx.local_names, ctx.spills) {
+            continue;
+        }
         let mut exclusive_locals: BTreeSet<String> = BTreeSet::new();
         for (name, &arm_count) in &arm_mentions {
             if arm_count > 0
@@ -1061,11 +1078,41 @@ fn add_expr_bytes_capped(expr: &Expr, limit: usize, acc: &mut usize) -> bool {
     *acc >= limit
 }
 
-fn is_scratch_global_name(name: &str) -> bool {
-    matches!(name, HELPER_HI | HELPER_OVF | HELPER_RL | HELPER_RH)
+fn is_spill_global_name(name: &str, spills: &[JsName]) -> bool {
+    spills.iter().any(|s| s.as_str() == name)
         || name
             .strip_prefix("$r")
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_scratch_global_name(name: &str, spills: &[JsName]) -> bool {
+    matches!(name, HELPER_HI | HELPER_OVF | HELPER_RL | HELPER_RH)
+        || is_spill_global_name(name, spills)
+}
+
+/// Returns `true` if `stmts` may read a flat-ABI spill register (`$r1..$rN`, including renamed
+/// spills) or `i64_pair` scratch global (`$__mires_i64_*`) without a dominating local write inside
+/// `stmts`. Outlining such a fragment into a standalone helper would read an unproduced scratch
+/// global at helper entry.
+fn has_live_in_scratch_global(
+    stmts: &[Stmt],
+    mentions: &HashMap<String, usize>,
+    local_names: &HashSet<String>,
+    spills: &[JsName],
+) -> bool {
+    let mut scratch_set: HashSet<String> = HashSet::new();
+    for name in mentions.keys() {
+        if !local_names.contains(name) && is_scratch_global_name(name, spills) {
+            scratch_set.insert(name.clone());
+        }
+    }
+    if scratch_set.is_empty() {
+        return false;
+    }
+    let tracked = VarIndex::from_set_with_spills(&scratch_set, spills);
+    let mut live = LiveBitSet::new(tracked.len());
+    walk_stmts_live_backward(stmts, &mut live, &tracked, false);
+    !live.is_empty()
 }
 
 fn is_i64_helper_callee(expr: &Expr) -> bool {
@@ -1203,13 +1250,17 @@ struct VarIndex {
 
 impl VarIndex {
     fn from_set(set: &HashSet<String>) -> Self {
+        Self::from_set_with_spills(set, &[])
+    }
+
+    fn from_set_with_spills(set: &HashSet<String>, spills: &[JsName]) -> Self {
         let mut names: Vec<String> = set.iter().cloned().collect();
         names.sort_unstable();
         let mut by_name = HashMap::with_capacity(names.len());
         let mut ret_spill_bits = LiveBitSet::new(names.len());
         for (idx, name) in names.iter().enumerate() {
             by_name.insert(name.clone(), idx);
-            if name.starts_with("$r") {
+            if is_spill_global_name(name, spills) {
                 ret_spill_bits.set(idx);
             }
         }
@@ -2607,6 +2658,7 @@ impl StraightLineCtx<'_> {
 pub(super) fn outline_large_straight_line_runs(
     decl: &mut Stmt,
     fn_name: &str,
+    spills: &[JsName],
     hoisted_consts: &mut BTreeMap<JsName, Expr>,
 ) {
     {
@@ -2663,11 +2715,11 @@ pub(super) fn outline_large_straight_line_runs(
     }
     let scratch_globals: HashSet<String> = used_names
         .iter()
-        .filter(|id| is_scratch_global_name(id))
+        .filter(|id| !local_names.contains(*id) && is_scratch_global_name(id, spills))
         .cloned()
         .collect();
     let local_index = VarIndex::from_set(&local_names);
-    let scratch_index = VarIndex::from_set(&scratch_globals);
+    let scratch_index = VarIndex::from_set_with_spills(&scratch_globals, spills);
 
     let (strict_i32_vars, int32_array_vars) = collect_strict_signed_i32_vars(
         params,
@@ -3448,6 +3500,7 @@ fn cold_branch_is_outline_safe(stmts: &[Stmt]) -> bool {
 
 struct ColdOutlineCx<'a> {
     fn_name: &'a str,
+    spills: &'a [JsName],
     param_set: &'a HashSet<String>,
     local_names: &'a HashSet<String>,
     uninit_locals: &'a HashSet<String>,
@@ -3468,6 +3521,9 @@ fn try_outline_cold_branch(branch: &mut Vec<Stmt>, ctx: &mut ColdOutlineCx<'_>) 
         return;
     }
     let branch_mentions = tally_ident_mentions(branch);
+    if has_live_in_scratch_global(branch, &branch_mentions, ctx.local_names, ctx.spills) {
+        return;
+    }
     let mut written: HashSet<String> = HashSet::new();
     visit_local_writes_stmts(branch, |name, _, _| {
         if ctx.local_names.contains(name) {
@@ -3564,6 +3620,7 @@ fn visit_blocks_for_cold_panics(stmts: &mut [Stmt], ctx: &mut ColdOutlineCx<'_>)
 fn outline_cold_panic_branches(
     decl: &mut Stmt,
     fn_name: &str,
+    spills: &[JsName],
     hoisted_consts: &mut BTreeMap<JsName, Expr>,
 ) {
     let Stmt::FunctionDecl { params, body, .. } = decl else {
@@ -3587,6 +3644,7 @@ fn outline_cold_panic_branches(
     let mut removed_from_parent: HashSet<String> = HashSet::new();
     let mut ctx = ColdOutlineCx {
         fn_name,
+        spills,
         param_set: &param_set,
         local_names: &local_names,
         uninit_locals: &uninit_locals,
@@ -4210,6 +4268,64 @@ mod tests {
         assert!(
             hoisted_try.is_empty(),
             "cold throw branch inside try/catch must not outline"
+        );
+
+        // 3. Cold branch reading a live-in flat-ABI spill global (`$r1`, e.g. deferred
+        //    `SentinelResult` error capture) must NOT outline into a standalone helper.
+        let mut spill_branch = vec![
+            jsast::assign_stmt(AssignTarget::ident("err"), jsast::id("$r1")),
+            jsast::assign_stmt(AssignTarget::ident("$r1"), Expr::Undefined),
+        ];
+        spill_branch.extend(vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("tmp"),
+                jsast::object(vec![
+                    ("template".to_owned(), jsast::id("$hc_template_long_name_0")),
+                    ("err".to_owned(), jsast::id("err")),
+                    (
+                        "msg".to_owned(),
+                        Expr::Str("unwrap failed on sentinel Result::Err payload".to_owned()),
+                    ),
+                    ("loc".to_owned(), jsast::id("$hc_location_long_name_1")),
+                ]),
+            ),
+            jsast::expr_stmt(jsast::call(
+                jsast::id("core$panicking$panic_fmt"),
+                vec![jsast::id("tmp"), jsast::id("$hc_location_long_name_1")],
+            )),
+            Stmt::Throw(jsast::call(jsast::id("$ur_1"), Vec::new())),
+        ]);
+        let mut spill_decl = Stmt::FunctionDecl {
+            name: "sentinel_unwrap_fn".to_owned(),
+            params: vec!["x".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("v".to_owned(), None),
+                    ("err".to_owned(), None),
+                    ("tmp".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    AssignTarget::ident("v"),
+                    jsast::call(jsast::id("parse_toml"), vec![jsast::id("x")]),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("v"), jsast::id("$se")),
+                    spill_branch,
+                    None,
+                ),
+                Stmt::Return(Some(jsast::id("v"))),
+            ],
+        };
+        let mut hoisted_spill = BTreeMap::new();
+        outline_large_switch_arms_with_spills(
+            &mut spill_decl,
+            "sentinel_unwrap_fn",
+            &[JsName::new("$r1".to_owned())],
+            &mut hoisted_spill,
+        );
+        assert!(
+            hoisted_spill.is_empty(),
+            "cold throw branch reading live-in $r1 must not outline"
         );
     }
 }

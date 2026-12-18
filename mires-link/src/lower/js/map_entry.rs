@@ -424,6 +424,7 @@ fn encode_entry_key(key_expr: Expr, meta: MapEntryMeta) -> Expr {
         }
         EntryKeyEncoding::PackedTuple(spec) => emit_pack_tuple(key_expr, spec),
         EntryKeyEncoding::NativeString => jsast::member(key_expr, "s"),
+        EntryKeyEncoding::NativeUtf16StrVec => jsast::member(key_expr, "buf"),
         EntryKeyEncoding::NativeVecU16 => shim_call(
             ShimHelper::U16Key,
             vec![

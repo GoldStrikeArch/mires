@@ -326,7 +326,7 @@ impl<'a> JsCx<'a> {
                         "a provenance-free slice constant at a type that is not a pointer",
                     ));
                 };
-                self.slice_address_expr(*address, *length, pointee)
+                self.slice_address_expr(*address, *length, ty, pointee)
             }
         }
     }
@@ -622,7 +622,9 @@ impl<'a> JsCx<'a> {
         if self.heap().native_vec_enabled
             && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
         {
-            if let Some(empty) = value::empty_native_vec_expr(table, self.interns, ty) {
+            if let Some(empty) =
+                value::empty_native_vec_expr_for_heap(table, self.interns, ty, self.heap())
+            {
                 return Ok(empty);
             }
         }
@@ -1407,6 +1409,12 @@ impl<'a> JsCx<'a> {
             ));
         };
         let element = *element;
+        if self.utf16_str_enabled()
+            && crate::analysis::utf16_str::is_u16_shared_slice_ref(table, ty)
+            && crate::analysis::utf16_str::is_u16_ty(table, element)
+        {
+            return self.const_u16_str_expr(elements);
+        }
         let items = elements
             .iter()
             .map(|tree| self.const_expr_at(tree, element, depth + 1))
@@ -1443,13 +1451,26 @@ impl<'a> JsCx<'a> {
     ///   `__rt.slice_from_parts(address, length)` so they share the frozen `_dangling(align)`
     ///   buffer with runtime `Vec::new()` and `slice::from_raw_parts`.
     /// - Other non-ZST bare addresses (`0`, `>= 4096`) keep `{ buf: address, off: 0, len }`.
-    fn slice_address_expr(&self, address: u64, length: u64, pointee: TypeId) -> Res<Expr> {
+    fn slice_address_expr(
+        &self,
+        address: u64,
+        length: u64,
+        ty: TypeId,
+        pointee: TypeId,
+    ) -> Res<Expr> {
         let Some(TypeKind::Slice(element)) = value::kind(self.table, pointee) else {
             return Err(decline(
                 OpClass::Constant,
                 "a provenance-free slice constant whose pointee is not a slice",
             ));
         };
+        if self.utf16_str_enabled()
+            && length == 0
+            && crate::analysis::utf16_str::is_u16_shared_slice_ref(self.table, ty)
+            && crate::analysis::utf16_str::is_u16_ty(self.table, *element)
+        {
+            return Ok(jsast::string(""));
+        }
         if !self.table.is_zst(*element) && address > 0 && address < 4096 {
             return Ok(shim_call(
                 ShimHelper::SliceFromParts,
@@ -1461,6 +1482,36 @@ impl<'a> JsCx<'a> {
             jsast::num(0),
             jsast::num(length as f64),
         ))
+    }
+
+    fn const_u16_str_expr(&self, elements: &[ConstTree]) -> Res<Expr> {
+        if elements.is_empty() {
+            return Ok(jsast::string(""));
+        }
+        let mut units: Vec<u16> = Vec::with_capacity(elements.len());
+        for tree in elements {
+            let ConstTree::Scalar { bits, bytes: 2 } = tree else {
+                return Err(decline(
+                    OpClass::Constant,
+                    "non-scalar element in Utf16Str const &[u16]",
+                ));
+            };
+            units.push(*bits as u16);
+        }
+        if let Ok(s) = String::from_utf16(&units) {
+            return Ok(jsast::string(s));
+        }
+        // Contains lone surrogate(s): emit exact `String.fromCharCode(...)` chunks joined by `+`.
+        let mut expr: Option<Expr> = None;
+        for chunk in units.chunks(32) {
+            let args = chunk.iter().map(|&u| jsast::num(f64::from(u))).collect();
+            let piece = jsast::method_call(jsast::id("String"), "fromCharCode", args);
+            expr = Some(match expr {
+                None => piece,
+                Some(prev) => jsast::binary(jsast::BinOp::Add, prev, piece),
+            });
+        }
+        Ok(expr.unwrap_or_else(|| jsast::string("")))
     }
 
     /// A pointer to a global (`constant.rs::pointer_expr`, `Function`/`Static`).

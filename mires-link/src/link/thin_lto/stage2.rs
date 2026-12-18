@@ -1004,6 +1004,16 @@ fn run_thin_lto_misses(
         for (name, ssa_func) in &outcome.ssa_bodies {
             built_funcs.insert(name.clone(), Ok(ssa_func.clone()));
         }
+        if !outcome.authenticated_random_state_ctors.is_empty() {
+            crate::profile::time("thin_lto.b1_random_state_dce", || {
+                crate::plan::native_types::eliminate_dead_random_state_calls(
+                    table,
+                    &mut built_funcs,
+                    &outcome.authenticated_random_state_ctors,
+                    &outcome.discarding_hasher_callees,
+                )
+            });
+        }
         if !outcome.bodies.is_empty() || !outcome.ssa_bodies.is_empty() {
             if outcome.ssa_bodies.is_empty() {
                 eff_heap.refresh_from_partition_facts(
@@ -1153,6 +1163,85 @@ fn run_thin_lto_misses(
     } else {
         0
     };
+
+    // Whole-program B1 #1b: Lossless UTF-16 JS-string container representation (`Utf16StrPlan`).
+    if run_whole_program_b1 && !plan.fat_str {
+        crate::profile::time("thin_lto.b1_utf16_str_plan", || {
+            let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
+            let utf16_plan = crate::analysis::utf16_str::compute_utf16_str_plan(
+                table,
+                &all_refs,
+                &repr,
+                &live,
+                &eff_heap.heap,
+                plan.fat_str,
+                opts,
+            );
+            if utf16_plan.enabled {
+                eff_heap.heap.utf16_str_enabled = true;
+                if PassConfig::from_opts(opts).native_representations() {
+                    let repr_live = crate::analysis::heap::filter_live_for_repr(
+                        table,
+                        &all_refs,
+                        &live,
+                        opts,
+                        &eff_heap.heap,
+                    );
+                    let repr_cx = crate::plan::native_types::ReprCx {
+                        opts,
+                        drop_glue: &drop_glue_index,
+                        heap: &eff_heap.heap,
+                    };
+                    let new_repr = crate::plan::native_types::plan_and_commit(
+                        table, &all_refs, &repr_live, &repr_cx,
+                    );
+                    if !repr
+                        .committed_rcfree_types
+                        .is_subset(&new_repr.committed_rcfree_types)
+                        || !repr.noop_drop_glues.is_subset(&new_repr.noop_drop_glues)
+                        || !repr
+                            .committed_native_types
+                            .is_subset(&new_repr.committed_native_types)
+                    {
+                        eff_heap.heap.utf16_str_enabled = false;
+                    } else {
+                        let new_ssa: Vec<(JsName, VerifiedFunc<PreAbi>)> = new_repr
+                            .ssa_bodies
+                            .iter()
+                            .filter(|(name, _)| !repr.ssa_bodies.contains_key(*name))
+                            .map(|(name, f)| (name.clone(), f.clone()))
+                            .collect();
+                        let mut merged_touched = std::mem::take(&mut repr.touched);
+                        merged_touched.extend(new_repr.touched.iter().cloned());
+                        repr = new_repr;
+                        repr.touched = merged_touched;
+                        drop(all_refs);
+                        for (name, ssa_func) in new_ssa {
+                            let mut inserted = false;
+                            for entry in part_pre_abi.iter_mut() {
+                                if entry.funcs.contains_key(&name) {
+                                    entry.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                                    inserted = true;
+                                }
+                            }
+                            if !inserted && extra_pre_abi.contains_key(&name) {
+                                extra_pre_abi.insert(name, Ok(ssa_func));
+                            }
+                        }
+                    }
+                }
+                if eff_heap.heap.utf16_str_enabled {
+                    let all_refs_stub = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
+                    crate::analysis::utf16_str::install_utf16_str_stub_bodies(
+                        &utf16_plan,
+                        &all_refs_stub,
+                        &live,
+                        &mut repr,
+                    );
+                }
+            }
+        });
+    }
 
     // Whole-program B1 #2: `FatStrRegion` + post-O `fmt_kernel` + fast-str/nstr bridge bodies,
     // or `HostUtf16` string region when `fat_str` is off.
@@ -1455,6 +1544,7 @@ fn run_thin_lto_misses(
         || eff_heap.heap.typed_heap_mode != plan.heap.typed_heap_mode
         || eff_heap.heap.world2_mode != plan.heap.world2_mode
         || eff_heap.heap.native_vec_enabled != plan.heap.native_vec_enabled
+        || eff_heap.heap.utf16_str_enabled != plan.heap.utf16_str_enabled
         || eff_heap.heap.native_string_enabled != plan.heap.native_string_enabled
         || eff_heap.heap.string_capacity_observed != plan.heap.string_capacity_observed
         || eff_heap.heap.rc_retype_reachable != plan.heap.rc_retype_reachable
@@ -1805,12 +1895,27 @@ fn run_whole_program_post_o_refresh(
         }
     }
 
+    if !repr.authenticated_random_state_ctors.is_empty() {
+        let rs_dirty = crate::profile::time("thin_lto.b1_post_random_state_dce", || {
+            crate::plan::native_types::eliminate_dead_random_state_calls(
+                table,
+                &mut all_funcs,
+                &repr.authenticated_random_state_ctors,
+                &repr.discarding_hasher_callees,
+            )
+        });
+        if !rs_dirty.is_empty() {
+            stats.dce_items.extend(rs_dirty);
+        }
+    }
+
     let post_pruned_drops = crate::profile::time("thin_lto.b1_post_prune_drops", || {
-        crate::opt::prune_drops::run_with_extra_noops(
+        crate::opt::prune_drops::run_with_extra_noops_and_rcfree(
             table,
             &mut all_funcs,
             &eff_heap.heap,
             &repr.noop_drop_glues,
+            &repr.committed_rcfree_types,
         )
     });
     let mut witnesses_failed = 0u32;
@@ -2001,6 +2106,7 @@ fn run_whole_program_host_str_region(
             vtable_index,
             &opts.roots,
             eff_heap.heap.native_string_enabled,
+            eff_heap.heap.native_vec_enabled,
             eff_heap.heap.string_capacity_observed,
         )
     });
@@ -4021,6 +4127,7 @@ fn plan_and_screen_miss_partitions(
         && plan.pod_flat.is_empty()
         && env.flat_i64_array.is_empty()
         && env.heap.split_i64_fields.is_empty()
+        && !env.heap.utf16_str_enabled
     {
         None
     } else {
@@ -4028,6 +4135,9 @@ fn plan_and_screen_miss_partitions(
         set.extend(plan.pod_flat.types());
         set.extend(env.flat_i64_array.types());
         set.extend(env.heap.split_i64_fields.iter().map(|&(ty, _)| ty));
+        if env.heap.utf16_str_enabled {
+            crate::analysis::utf16_str::collect_abi_opaque_types(table.values(), &mut set);
+        }
         Some(set)
     };
 

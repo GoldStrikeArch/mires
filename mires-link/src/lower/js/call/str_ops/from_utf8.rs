@@ -10,7 +10,7 @@ use mires_runtime::rt_helper::ShimHelper;
 
 use crate::lower::js::call::Lowered;
 use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
-use crate::plan::abi_flat::{ByteStrParam, FlatParamKind, FlatResultKind};
+use crate::plan::abi_flat::{ByteStrParam, FlatParamKind, FlatResultKind, SentinelOkPayload};
 
 use super::has_16_hex_hash;
 
@@ -118,10 +118,10 @@ impl JsCx<'_> {
                     }
                 }
             }
-            Some(flat_res) => match flat_res.kind {
+            Some(flat_res) => match &flat_res.kind {
                 FlatResultKind::Sentinel(shape) => {
                     if is_from_utf8 {
-                        let Some((_, ok_ty)) = shape.ok_field else {
+                        let SentinelOkPayload::Single { ty: ok_ty, .. } = shape.ok_payload else {
                             return Ok(None);
                         };
                         if !crate::lower::bstr::is_str_pointer(table, ok_ty) {
@@ -129,7 +129,7 @@ impl JsCx<'_> {
                         }
                         OkBuilder::SentinelStr
                     } else {
-                        if shape.ok_field.is_some() {
+                        if !matches!(shape.ok_payload, SentinelOkPayload::Zst) {
                             return Ok(None);
                         }
                         OkBuilder::SentinelUnit

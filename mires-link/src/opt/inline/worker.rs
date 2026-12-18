@@ -16,8 +16,8 @@ use super::super::copy_elide::FreshOwnedTypeCache;
 use super::super::dce::{DceRunOutcome, DceScope};
 use super::super::observed_carriers;
 use super::cost::{
-    is_speed_hot_loop_callee, BudgetTicket, CostModel, SiteCostInput, SpeedExemptQuery,
-    SPEED_NON_LOOP_GROWTH_CAP, SPEED_NON_LOOP_TINY_DELTA,
+    callee_is_multi_loop, is_speed_hot_loop_callee, BudgetTicket, CostModel, SiteCostInput,
+    SpeedExemptQuery, SPEED_NON_LOOP_GROWTH_CAP, SPEED_NON_LOOP_TINY_DELTA,
 };
 use super::driver::{
     AcceptedUpdate, CallSiteAbi, CallerState, CallerWorkResult, CurrentFunc, ImportBackend,
@@ -33,7 +33,7 @@ use super::eligibility::{
     SENTINEL_ASSERT_ORIGIN,
 };
 use super::remap::{InternsDelta, MetaRef, PreparedCalleeTemplate, UniverseKey, WorkMeta};
-use super::sites::SiteCollector;
+use super::sites::{is_conditional_loop_block, SiteCollector};
 use super::splice::{splice, splice_boundary_compatible, splice_owned};
 
 /// Full pre-clean verification runs in debug and witness-checked builds; in release builds,
@@ -54,6 +54,18 @@ use super::{
     SPEED_STR_BYTE_COPY_FOOTPRINT, SPEED_TRACK_CALLER_SHARED_FOOTPRINT,
     TRACK_CALLER_SHARED_FOOTPRINT,
 };
+
+/// Lazy check for whether a loop-nested call site to `callee_func` lies in a conditional branch of
+/// an enclosing loop. Only computes dominators/natural loops when `in_loop` is true and the callee
+/// itself contains multiple loops.
+fn site_conditional_in_loop(
+    caller: &Func,
+    block: RBlockId,
+    in_loop: bool,
+    callee_func: &Func,
+) -> bool {
+    in_loop && callee_is_multi_loop(callee_func) && is_conditional_loop_block(caller, block)
+}
 
 /// Linear-pass caller value facts cached once per `process_caller` to power O(1) pre-splice
 /// screening and zero-cleanup in-place leaf inlining.
@@ -1441,6 +1453,7 @@ impl CallerWorker<'_, '_, '_> {
                                 cf,
                                 cb,
                                 self.callee_has_multi_ret(lookup, &site.callee, cf),
+                                site_conditional_in_loop(state.current(), site.block, true, cf),
                             )
                     })
                     && !self.site_is_repr_sole_exempt(state, site, lookup);
@@ -1975,8 +1988,16 @@ impl CallerWorker<'_, '_, '_> {
             let trivial_leaf = trivial_pure_leaf(callee_func);
             let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
             let callee_has_multi_ret = self.callee_has_multi_ret(lookup, &site.callee, callee_func);
-            let speed_hot_loop = state.is_looping(site.block)
-                && is_speed_hot_loop_callee(callee_func, callee_bytes, callee_has_multi_ret);
+            let site_in_loop = state.is_looping(site.block);
+            let conditional_in_loop =
+                site_conditional_in_loop(state.current(), site.block, site_in_loop, callee_func);
+            let speed_hot_loop = site_in_loop
+                && is_speed_hot_loop_callee(
+                    callee_func,
+                    callee_bytes,
+                    callee_has_multi_ret,
+                    conditional_in_loop,
+                );
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (callee_bytes <= 180
@@ -2284,6 +2305,11 @@ impl CallerWorker<'_, '_, '_> {
         // entire same-callee batch in O(1) without cloning/lowering oversized callers.
         let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
         let callee_has_multi_ret = self.callee_has_multi_ret(lookup, callee, callee_func);
+        let all_conditional_in_loop = first_in_loop
+            && callee_is_multi_loop(callee_func)
+            && batch_indices
+                .iter()
+                .any(|&idx| is_conditional_loop_block(state.current(), sites[idx].block));
         let blocked_by_cap = self.site_blocked_by_cap(
             state,
             &SiteCapQuery {
@@ -2297,6 +2323,7 @@ impl CallerWorker<'_, '_, '_> {
                 cold_diverging: all_cold_diverging,
                 callee_has_multi_ret,
             },
+            all_conditional_in_loop,
         );
         let caller_recursive = self.recursive.contains(state.caller);
         let speed_facts = self.cost.speed_exempt_facts(&SpeedExemptQuery {
@@ -2305,6 +2332,7 @@ impl CallerWorker<'_, '_, '_> {
             is_sole,
             caller_recursive,
             in_loop: first_in_loop,
+            conditional_in_loop: all_conditional_in_loop,
             has_track_caller: all_track_caller,
             trivial_leaf,
             repr_sole_exempt: false,
@@ -2341,6 +2369,9 @@ impl CallerWorker<'_, '_, '_> {
         if blocked_by_cap
             || blocked_by_budget
             || blocked_by_non_loop_cap
+            || (self.cost.is_speed()
+                && all_conditional_in_loop
+                && callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT)
             || state.probe_budget_exhausted()
         {
             if blocked_by_budget {
@@ -2509,7 +2540,12 @@ impl CallerWorker<'_, '_, '_> {
             let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
             let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
             let speed_hot_loop = first_in_loop
-                && is_speed_hot_loop_callee(callee_func, callee_bytes, callee_has_multi_ret);
+                && is_speed_hot_loop_callee(
+                    callee_func,
+                    callee_bytes,
+                    callee_has_multi_ret,
+                    all_conditional_in_loop,
+                );
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (callee_bytes <= 180
@@ -2753,6 +2789,7 @@ impl CallerWorker<'_, '_, '_> {
         &self,
         state: &CallerState<'_, '_>,
         q: &SiteCapQuery<'_>,
+        conditional_in_loop: bool,
     ) -> Option<u64> {
         let speed = self.cost.is_speed();
         let current_bytes = state.bytes();
@@ -2762,14 +2799,18 @@ impl CallerWorker<'_, '_, '_> {
             is_sole: q.is_sole,
             caller_recursive: self.recursive.contains(state.caller),
             in_loop: q.in_loop,
+            conditional_in_loop,
             has_track_caller: q.has_track_caller,
             trivial_leaf: q.trivial_leaf,
             repr_sole_exempt: q.repr_sole_exempt,
             callee_has_multi_ret: q.callee_has_multi_ret,
             caller_bytes: current_bytes,
         });
+        let cold_branch_multi_loop =
+            q.in_loop && conditional_in_loop && callee_is_multi_loop(q.callee_func);
         let small_sole_exempt = speed
             && q.is_sole
+            && !cold_branch_multi_loop
             && q.callee_bytes <= 512
             && current_bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
         if facts.speed_tiny_exempt || small_sole_exempt || facts.repr_sole_exempt {
@@ -2791,7 +2832,7 @@ impl CallerWorker<'_, '_, '_> {
                 }
             } else if can_shrink_past_speed_cap {
                 CostModel::shrink_caller_limit(state.limit, current_bytes, q.is_sole)
-            } else if q.is_sole {
+            } else if q.is_sole && !cold_branch_multi_loop {
                 state.limit.max(SPEED_CALLER_CAP)
             } else {
                 state.limit
@@ -2811,6 +2852,7 @@ impl CallerWorker<'_, '_, '_> {
         &self,
         state: &CallerState<'_, '_>,
         q: &SiteCapQuery<'_>,
+        conditional_in_loop: bool,
     ) -> bool {
         let speed = self.cost.is_speed();
         let current_bytes = state.bytes();
@@ -2820,7 +2862,7 @@ impl CallerWorker<'_, '_, '_> {
         if speed && q.repr_sole_exempt {
             return current_bytes > SPEED_REPR_SOLE_CALLER_CAP;
         }
-        match self.site_max_size_limit(state, q) {
+        match self.site_max_size_limit(state, q, conditional_in_loop) {
             None => current_bytes > state.speed_exempt_limit(),
             Some(max_size_limit) => current_bytes > max_size_limit.saturating_add(512),
         }
@@ -2860,6 +2902,8 @@ impl CallerWorker<'_, '_, '_> {
         let callee_bytes = self.size_of(lookup, &site.callee).unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
         let in_loop = state.is_looping(site.block);
+        let conditional_in_loop =
+            site_conditional_in_loop(state.current(), site.block, in_loop, callee_func);
         let cold_diverging = Self::site_is_cold_diverging(state, site, callee_func);
         let repr_sole_exempt =
             !cold_diverging && self.site_is_repr_sole_exempt(state, site, lookup);
@@ -2880,7 +2924,7 @@ impl CallerWorker<'_, '_, '_> {
         // shrinks the caller below the cap), or if a large caller exhausted its probe budget
         // (exempting `repr_sole_exempt` sites), reject immediately without cloning, cleaning,
         // lowering, and pretty-printing the caller.
-        let over_cap = self.site_blocked_by_cap(state, &cap_query);
+        let over_cap = self.site_blocked_by_cap(state, &cap_query, conditional_in_loop);
         if over_cap || (!repr_sole_exempt && state.probe_budget_exhausted()) {
             self.stats.declined_budget += 1;
             self.stats.decline(InlineDecline::CostRejected);
@@ -2901,6 +2945,7 @@ impl CallerWorker<'_, '_, '_> {
             is_sole,
             caller_recursive,
             in_loop,
+            conditional_in_loop,
             has_track_caller: site.has_track_caller,
             trivial_leaf,
             repr_sole_exempt,
@@ -2960,11 +3005,11 @@ impl CallerWorker<'_, '_, '_> {
                 && !repr_sole_exempt
                 && state.bytes() > SPEED_NON_LOOP_GROWTH_CAP
                 && callee_bytes > 384;
-            let limit_blocked =
-                self.site_max_size_limit(state, &cap_query)
-                    .is_some_and(|max_limit| {
-                        state.bytes().saturating_add(callee_bytes) > max_limit.saturating_add(512)
-                    });
+            let limit_blocked = self
+                .site_max_size_limit(state, &cap_query, conditional_in_loop)
+                .is_some_and(|max_limit| {
+                    state.bytes().saturating_add(callee_bytes) > max_limit.saturating_add(512)
+                });
             if non_loop_blocked || limit_blocked {
                 self.stats.declined_budget += 1;
                 self.stats.decline(InlineDecline::CostRejected);
@@ -3136,7 +3181,8 @@ impl CallerWorker<'_, '_, '_> {
             criterion,
             is_sole,
             caller_recursive: self.recursive.contains(state.caller),
-            in_loop: state.is_looping(site.block),
+            in_loop,
+            conditional_in_loop,
             limit: state.limit,
             bytes: current_bytes,
             after,
@@ -3226,6 +3272,16 @@ impl CallerWorker<'_, '_, '_> {
         lookup: SiteLookup<'_, 'm>,
     ) -> Result<InlinedBatch<'m>, InlineDecline> {
         let callee_bytes = self.size_of(lookup, callee).unwrap_or(u64::MAX);
+        if self.cost.is_speed()
+            && callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT
+            && callee_is_multi_loop(callee_func)
+            && remaining.iter().any(|site| {
+                state.is_looping(site.block)
+                    && is_conditional_loop_block(state.current(), site.block)
+            })
+        {
+            return Err(InlineDecline::CostRejected);
+        }
         let current_bytes = state.bytes();
         let caller_universe = state.metadata().universe;
         let mut trial_func = state.current().clone();
@@ -3528,6 +3584,7 @@ impl CallerWorker<'_, '_, '_> {
                             cf,
                             callee_bytes,
                             self.callee_has_multi_ret(lookup, callee, cf),
+                            site_conditional_in_loop(func, site.block, true, cf),
                         )
                     }))
             {

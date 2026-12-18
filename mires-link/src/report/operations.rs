@@ -102,6 +102,7 @@ pub(super) fn write_item(out: &mut String, jir: &LinkJir) {
             native_string_enabled: false,
             native_vec_enabled: false,
             fat_str: false,
+            utf16_str_enabled: false,
         };
         match semantic_ops::validate(&cx) {
             Ok(op) => {
@@ -270,7 +271,7 @@ mod tests {
         write_registry(&mut registry, &crate::opts::Opts::default());
         let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
         let rows = registry.as_array().unwrap();
-        assert_eq!(rows.len(), 240);
+        assert_eq!(rows.len(), 253);
         assert_eq!(
             rows.iter()
                 .filter(|row| row["native_lowering"] == true)

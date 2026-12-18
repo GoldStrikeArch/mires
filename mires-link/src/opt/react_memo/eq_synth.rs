@@ -832,17 +832,72 @@ fn emit_structural_eq_impl(
     skip_outer_ref_eq: bool,
 ) -> bool {
     let types = &interns.types;
-    match eq_class_of(interns, heap, ty) {
-        EqClass::Opaque => false,
+    let eq_class = eq_class_of(interns, heap, ty);
+    match eq_class {
+        EqClass::Opaque => return false,
         EqClass::Zst => {
             func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_eq));
-            true
+            return true;
         }
         EqClass::HandleStrictEq => {
             let eq = emit_strict_eq(func, cur_bb, ids, lhs, rhs, origin);
             emit_branch_bool(func, cur_bb, ids, eq, on_eq, on_ne);
-            true
+            return true;
         }
+        _ => {}
+    }
+    // `classify_eq_class` peels `js.transparent` wrappers (so a single-field transparent struct
+    // around a scalar/enum/string/vec reports the inner `EqClass`). Unwrap via `OpKind::Field`
+    // before emitting `BinaryOp::Eq` or inner checks so every operand has the peeled SSA type.
+    if let Some((desc, tf)) = types
+        .get(ty)
+        .and_then(|d| d.js.transparent.map(|tf| (d, tf)))
+    {
+        let variant = matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            }
+        )
+        .then_some(0);
+        let lf = func.push_value(tf.ty, Carrier::Baseline, origin);
+        let rf = func.push_value(tf.ty, Carrier::Baseline, origin);
+        func.blocks[cur_bb].plain_ops.push(Op {
+            result: Some(lf),
+            origin,
+            kind: OpKind::Field {
+                base: lhs,
+                variant,
+                field: tf.field,
+            },
+        });
+        func.blocks[cur_bb].plain_ops.push(Op {
+            result: Some(rf),
+            origin,
+            kind: OpKind::Field {
+                base: rhs,
+                variant,
+                field: tf.field,
+            },
+        });
+        return emit_structural_eq_impl(
+            func,
+            interns,
+            heap,
+            ids,
+            cur_bb,
+            tf.ty,
+            lf,
+            rf,
+            on_eq,
+            on_ne,
+            origin,
+            skip_outer_ref_eq,
+        );
+    }
+    match eq_class {
+        EqClass::Opaque | EqClass::Zst | EqClass::HandleStrictEq => unreachable!(),
         EqClass::ScalarEq => {
             let eq = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
             func.blocks[cur_bb].plain_ops.push(Op {
@@ -980,42 +1035,6 @@ fn emit_structural_eq_impl(
             let Some(desc) = types.get(ty) else {
                 return false;
             };
-            if let Some(tf) = desc.js.transparent {
-                let lf = func.push_value(tf.ty, Carrier::Baseline, origin);
-                let rf = func.push_value(tf.ty, Carrier::Baseline, origin);
-                func.blocks[cur_bb].plain_ops.push(Op {
-                    result: Some(lf),
-                    origin,
-                    kind: OpKind::Field {
-                        base: lhs,
-                        variant: None,
-                        field: tf.field,
-                    },
-                });
-                func.blocks[cur_bb].plain_ops.push(Op {
-                    result: Some(rf),
-                    origin,
-                    kind: OpKind::Field {
-                        base: rhs,
-                        variant: None,
-                        field: tf.field,
-                    },
-                });
-                return emit_structural_eq_impl(
-                    func,
-                    interns,
-                    heap,
-                    ids,
-                    cur_bb,
-                    tf.ty,
-                    lf,
-                    rf,
-                    on_eq,
-                    on_ne,
-                    origin,
-                    skip_outer_ref_eq,
-                );
-            }
             match &desc.kind {
                 TypeKind::Tuple(elems) => {
                     let fields: Vec<(u32, TypeId)> = elems
@@ -1484,4 +1503,127 @@ fn emit_project_path_pair(
         cur_ty = next_ty;
     }
     Some((lhs, rhs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::repr::FuncBuilder;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, Signature};
+    use mires_object::jir::types::{AdtMeta, FieldDescriptor, FieldKey, TransparentField};
+
+    #[test]
+    fn structural_eq_peels_transparent_scalar_wrapper_before_binary_eq() {
+        let mut interns = Interns::new();
+        let ids = ensure_synth_interns(&mut interns);
+        let inner_ty = ids.base.bool_ty;
+        let wrap_ty = TypeId(0xDEAD_BEEF_1234_5678);
+        let name_id = interns.intern_str("WrapBool");
+        let field_desc = FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: inner_ty,
+            offset: 0,
+        };
+        let wrap_js = JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: Some(TransparentField {
+                field: 0,
+                ty: inner_ty,
+            }),
+            peeled: inner_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: vec![field_desc.clone()],
+        };
+        interns.intern_type(TypeDescriptor {
+            id: wrap_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 4242,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: name_id,
+                    fields: vec![field_desc],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: wrap_js,
+        });
+
+        let heap = HeapPlan::default();
+        assert_eq!(eq_class_of(&interns, &heap, wrap_ty), EqClass::ScalarEq);
+
+        let o = OriginId(0);
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9001,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![wrap_ty, wrap_ty],
+                result: ids.base.bool_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let a = b.param(wrap_ty, o);
+        let b_val = b.param(wrap_ty, o);
+        let eq_bb = b.block();
+        let ne_bb = b.block();
+        let t = b.op(
+            eq_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            ids.base.bool_ty,
+            o,
+        );
+        let f = b.op(
+            ne_bb,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            ids.base.bool_ty,
+            o,
+        );
+        b.terminate(eq_bb, RTerm::Return(Some(t)));
+        b.terminate(ne_bb, RTerm::Return(Some(f)));
+        b.terminate(entry, RTerm::Unreachable);
+        let mut func = b.finish();
+
+        assert!(emit_structural_eq(
+            &mut func, &interns, &heap, &ids, entry, wrap_ty, a, b_val, eq_bb, ne_bb, o
+        ));
+        func.verify(&interns.types)
+            .expect("synthesized eq on transparent scalar wrapper must verify");
+        let bin_eq = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find_map(|op| match op.kind {
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    ty,
+                    ..
+                } => Some(ty),
+                _ => None,
+            })
+            .expect("must emit BinaryOp::Eq");
+        assert_eq!(
+            bin_eq, inner_ty,
+            "BinaryOp::Eq must compare peeled inner scalar, not transparent wrapper"
+        );
+    }
 }

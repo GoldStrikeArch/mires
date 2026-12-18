@@ -2429,3 +2429,776 @@ fn u32_repr_word32_rules_and_local_int32_array_promotion() {
         "Rule 2: arithmetic backedge feeding Word32 loop param should stay Word32"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "positive and negative tests for ta_write_bits provenance, expr_for_modular_ta_store, and NativeVecPush"
+)]
+fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negative() {
+    use super::super::call::Lowered;
+    use super::super::{Opts, ProgramPlans};
+    use crate::analysis::heap::HeapPlan;
+    use crate::item::{ItemSummary, JsName};
+    use crate::lower::plan::Plan;
+    use mires_jir_ssa::repr::{
+        BlockTarget, Carrier, Func, Op, Proj, RBlock, RBlockId, RCallee, RTerm, Root, SwitchCase,
+        ValueDef,
+    };
+    use mires_object::item::StandardOperation;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{AbiSignature, CallSemantic, ConstTree, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, AllocatorIdentity, FloatWidth, PointerForm, RepresentationCandidate,
+    };
+    use mires_object::jir::StrId;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let interns = Interns::new();
+    let mut table = TypeTable::new();
+    let t_u8 = TypeId(1);
+    let t_u16 = TypeId(2);
+    let t_i16 = TypeId(3);
+    let t_u32 = TypeId(4);
+    let t_u64 = TypeId(5);
+    let t_f32 = TypeId(6);
+    let t_f64 = TypeId(7);
+    let t_bool = TypeId(8);
+    let t_sl_u8 = TypeId(10);
+    let t_sl_u16 = TypeId(11);
+    let t_sl_i16 = TypeId(12);
+    let t_sl_u32 = TypeId(13);
+    let t_sl_f32 = TypeId(14);
+    let t_ref_sl_u8 = TypeId(20);
+    let t_ref_sl_u16 = TypeId(21);
+    let t_ref_sl_i16 = TypeId(22);
+    let t_ref_sl_u32 = TypeId(23);
+    let t_ref_sl_f32 = TypeId(24);
+    let t_mut_u8 = TypeId(30);
+    let t_mut_u16 = TypeId(31);
+    let t_mut_i16 = TypeId(32);
+    let t_mut_u32 = TypeId(33);
+    let t_mut_f32 = TypeId(34);
+    let t_arr16_u16 = TypeId(40);
+    let t_vec_u16 = TypeId(41);
+    let t_mut_vec_u16 = TypeId(42);
+    let t_unit = TypeId(43);
+
+    table.insert(scalar_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        Some((false, 8)),
+    ));
+    table.insert(scalar_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        },
+        2,
+        Some((false, 16)),
+    ));
+    table.insert(scalar_desc(
+        3,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W16,
+        },
+        2,
+        Some((true, 16)),
+    ));
+    table.insert(scalar_desc(
+        4,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        Some((false, 32)),
+    ));
+    table.insert(scalar_desc(
+        5,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        Some((false, 64)),
+    ));
+    table.insert(scalar_desc(6, TypeKind::Float(FloatWidth::F32), 4, None));
+    table.insert(scalar_desc(7, TypeKind::Float(FloatWidth::F64), 8, None));
+    table.insert(scalar_desc(8, TypeKind::Bool, 1, None));
+    table.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            peeled: t_unit,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    });
+    for (sl, ref_sl, mut_e, elem) in [
+        (t_sl_u8, t_ref_sl_u8, t_mut_u8, t_u8),
+        (t_sl_u16, t_ref_sl_u16, t_mut_u16, t_u16),
+        (t_sl_i16, t_ref_sl_i16, t_mut_i16, t_i16),
+        (t_sl_u32, t_ref_sl_u32, t_mut_u32, t_u32),
+        (t_sl_f32, t_ref_sl_f32, t_mut_f32, t_f32),
+    ] {
+        table.insert(TypeDescriptor {
+            id: sl,
+            name: None,
+            kind: TypeKind::Slice(elem),
+            layout: LayoutFacts::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                peeled: sl,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: ref_sl,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: sl,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: ref_sl,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: Some(PointerForm::FatSlice),
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: mut_e,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: elem,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: mut_e,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: Some(PointerForm::Slot),
+                fields: Vec::new(),
+            },
+        });
+    }
+    table.insert(TypeDescriptor {
+        id: t_arr16_u16,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_u16,
+            length: 16,
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(2).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            peeled: t_arr16_u16,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    });
+    table.insert(TypeDescriptor {
+        id: t_vec_u16,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 41,
+            },
+            args: vec![t_u16],
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            peeled: t_vec_u16,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    });
+    table.insert(TypeDescriptor {
+        id: t_mut_vec_u16,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_vec_u16,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            peeled: t_mut_vec_u16,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: Some(PointerForm::Thin),
+            fields: Vec::new(),
+        },
+    });
+
+    let vdef = |ty| ValueDef {
+        ty,
+        origin: OriginId(0),
+        carrier: Carrier::Baseline,
+    };
+    let mk_item = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: h,
+        },
+        instantiation: 1,
+    };
+    let mk_nv_slice = |res: ValueId, recv: ValueId| Op {
+        result: Some(res),
+        origin: OriginId(0),
+        kind: OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_item(900),
+                link_name: StrId(0),
+            },
+            args: vec![recv],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+        },
+    };
+
+    // Part 1: Provenance (`ta_write_bits`) positive & negative checks.
+    // Params: v0=dummy_recv, v1=idx, v2=unverified &mut [u16], v3=cond:bool
+    let f_prov = Func {
+        item: mk_item(601),
+        sig: Signature {
+            arguments: vec![t_u32, t_u32, t_ref_sl_u16, t_bool],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            vdef(t_u32),        // v0: recv placeholder
+            vdef(t_u32),        // v1: idx
+            vdef(t_ref_sl_u16), // v2: unverified &mut [u16] param (MUST stay 0)
+            vdef(t_bool),       // v3: branch cond
+            vdef(t_ref_sl_u8),  // v4: NativeVecAsMutSlice -> &mut [u8]
+            vdef(t_ref_sl_u16), // v5: NativeVecAsMutSlice -> &mut [u16]
+            vdef(t_ref_sl_i16), // v6: NativeVecAsMutSlice -> &mut [i16]
+            vdef(t_ref_sl_u32), // v7: NativeVecAsMutSlice -> &mut [u32]
+            vdef(t_ref_sl_f32), // v8: NativeVecAsMutSlice -> &mut [f32] (MUST stay 0)
+            vdef(t_mut_u8),     // v9: &mut u8 (8)
+            vdef(t_mut_u16),    // v10: &mut u16 (16)
+            vdef(t_mut_i16),    // v11: &mut i16 (16)
+            vdef(t_mut_u32),    // v12: &mut u32 (32)
+            vdef(t_mut_f32),    // v13: &mut f32 (0)
+            vdef(t_mut_u16),    // v14: &mut u16 from unverified param v2 (0)
+            vdef(t_u16),        // v15: 0u16
+            vdef(t_arr16_u16),  // v16: [0u16; 16]
+            vdef(t_mut_u16),    // v17: &mut u16 into local [u16; 16] (16)
+            vdef(t_mut_u16),    // v18: merge BlockParam(v10, v17) -> uniform 16
+            vdef(t_mut_u16),    // v19: merge BlockParam(v10, v14) -> mixed (0)
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
+                plain_ops: vec![
+                    mk_nv_slice(ValueId(4), ValueId(0)),
+                    mk_nv_slice(ValueId(5), ValueId(0)),
+                    mk_nv_slice(ValueId(6), ValueId(0)),
+                    mk_nv_slice(ValueId(7), ValueId(0)),
+                    mk_nv_slice(ValueId(8), ValueId(0)),
+                    Op {
+                        result: Some(ValueId(9)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(4)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(10)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(5)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(11)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(6)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(12)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(7)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(13)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(8)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(14)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(15)),
+                        origin: OriginId(0),
+                        kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                    },
+                    Op {
+                        result: Some(ValueId(16)),
+                        origin: OriginId(0),
+                        kind: OpKind::Repeat {
+                            v: ValueId(15),
+                            count: 16,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(17)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(16)),
+                            path: vec![Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    },
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId(3),
+                    scrut_ty: t_bool,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget {
+                            block: RBlockId(1),
+                            args: vec![ValueId(10), ValueId(10)],
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: RBlockId(1),
+                        args: vec![ValueId(17), ValueId(14)],
+                    },
+                },
+            },
+            RBlock {
+                params: vec![ValueId(18), ValueId(19)],
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            },
+        ]),
+    };
+
+    let n = f_prov.values.len();
+    let mut defs = IndexVec::from_elem(None, n);
+    for (bi, b) in f_prov.blocks.iter_enumerated() {
+        for (oi, op) in b.all_ops().enumerate() {
+            if let Some(r) = op.result {
+                defs[r] = Some((bi.0, oi as u32));
+            }
+        }
+    }
+    let analysis = super::compute_u32_reprs(&super::U32ReprInputs {
+        func: &f_prov,
+        table: &table,
+        interns: &interns,
+        defs: &defs,
+        carried_pairs: &BTreeMap::new(),
+        smi_u32_fields: &BTreeSet::new(),
+        range_smi_i31: &BTreeSet::new(),
+        i64_pair_values: &IndexVec::from_elem(false, n),
+        i128_limb_values: &IndexVec::from_elem(false, n),
+        fused_be_bytes: &BTreeMap::new(),
+        native_vec_enabled: true,
+        optimized: true,
+    });
+    let bits = &analysis.local_ta.ta_write_bits;
+    assert_eq!(bits[ValueId(9)], 8, "NativeVec<u8> slice element -> 8");
+    assert_eq!(bits[ValueId(10)], 16, "NativeVec<u16> slice element -> 16");
+    assert_eq!(bits[ValueId(11)], 16, "NativeVec<i16> slice element -> 16");
+    assert_eq!(bits[ValueId(12)], 32, "NativeVec<u32> slice element -> 32");
+    assert_eq!(bits[ValueId(13)], 0, "NativeVec<f32> MUST fail closed -> 0");
+    assert_eq!(
+        bits[ValueId(14)],
+        0,
+        "unverified &mut [u16] entry param MUST fail closed -> 0"
+    );
+    assert_eq!(bits[ValueId(17)], 16, "local [u16; 16] element -> 16");
+    assert_eq!(bits[ValueId(18)], 16, "uniform-width BlockParam -> 16");
+    assert_eq!(
+        bits[ValueId(19)],
+        0,
+        "mixed verified + unverified BlockParam MUST fail closed -> 0"
+    );
+
+    // Part 2: `expr_for_modular_ta_store` & `NativeVecPush` vs `NativeVecPushMut` lowering.
+    // Params: v0=x:u32, v1=y:u16, v2=big:u64, v3=fl:f64, v4=vec:&mut Vec<u16>
+    let f_store = Func {
+        item: mk_item(602),
+        sig: Signature {
+            arguments: vec![t_u32, t_u16, t_u64, t_f64, t_mut_vec_u16],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+        values: IndexVec::from(vec![
+            vdef(t_u32),         // v0: x
+            vdef(t_u16),         // v1: y
+            vdef(t_u64),         // v2: big (BigInt)
+            vdef(t_f64),         // v3: fl (Float)
+            vdef(t_mut_vec_u16), // v4: &mut Vec<u16>
+            vdef(t_u8),          // v5: x as u8
+            vdef(t_u16),         // v6: x as u16
+            vdef(t_i16),         // v7: x as i16
+            vdef(t_u16),         // v8: (x as u16) + y (inline modular Binary)
+            vdef(t_u16),         // v9: big as u16 (BigInt -> MUST keep conversion)
+            vdef(t_u16),         // v10: fl as u16 (FloatToInt -> MUST keep clamp)
+            vdef(t_u8),          // v11: x as u8 (inner narrow)
+            vdef(t_u16),         // v12: (x as u8) as u16 (MUST keep inner & 255)
+            vdef(t_u16),         // v13: x as u16 for NativeVecPush
+            vdef(t_u16),         // v14: x as u16 for NativeVecPushMut
+            vdef(t_mut_u16),     // v15: push_mut result
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3), ValueId(4)],
+            plain_ops: vec![
+                Op {
+                    result: Some(ValueId(5)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(0),
+                        from: t_u32,
+                        to: t_u8,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(6)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(0),
+                        from: t_u32,
+                        to: t_u16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(7)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(0),
+                        from: t_u32,
+                        to: t_i16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(8)),
+                    origin: OriginId(0),
+                    kind: OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: ValueId(6),
+                        r: ValueId(1),
+                        ty: t_u16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(9)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(2),
+                        from: t_u64,
+                        to: t_u16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(10)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::FloatToInt,
+                        v: ValueId(3),
+                        from: t_f64,
+                        to: t_u16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(11)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(0),
+                        from: t_u32,
+                        to: t_u8,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(12)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(11),
+                        from: t_u8,
+                        to: t_u16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(13)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(0),
+                        from: t_u32,
+                        to: t_u16,
+                    },
+                },
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(901),
+                            link_name: StrId(0),
+                        },
+                        args: vec![ValueId(4), ValueId(13)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                    },
+                },
+                Op {
+                    result: Some(ValueId(14)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: ValueId(0),
+                        from: t_u32,
+                        to: t_u16,
+                    },
+                },
+                Op {
+                    result: Some(ValueId(15)),
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(902),
+                            link_name: StrId(0),
+                        },
+                        args: vec![ValueId(4), ValueId(14)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecPushMut),
+                    },
+                },
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    let mut plan = Plan::default();
+    for i in 0..5u32 {
+        plan.names.insert(ValueId(i), format!("p{i}"));
+    }
+    for i in 5..=14u32 {
+        plan.inline.insert(ValueId(i));
+    }
+    plan.names.insert(ValueId(15), "res15".to_string());
+
+    let summary = ItemSummary::synthetic_available(JsName::from("f_store"), None);
+    let opts = Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..Opts::default()
+    };
+    let heap = HeapPlan {
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let mut cx = JsCx::with_plans(
+        &f_store,
+        &plan,
+        &table,
+        &interns,
+        &opts,
+        &summary,
+        ProgramPlans {
+            heap: Some(&heap),
+            ..ProgramPlans::default()
+        },
+    );
+
+    let e_u8 = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(5), 8).unwrap());
+    assert_eq!(cx.modular_ta_write_bits(ValueId(0)), None);
+    assert_eq!(e_u8, "p0", "u32 as u8 into Uint8Array must strip `& 255`");
+
+    let e_u16 = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(6), 16).unwrap());
+    assert_eq!(
+        e_u16, "p0",
+        "u32 as u16 into Uint16Array must strip `& 65535`"
+    );
+
+    let e_i16 = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(7), 16).unwrap());
+    assert_eq!(
+        e_i16, "p0",
+        "u32 as i16 into Int16Array must strip `<< 16 >> 16`"
+    );
+
+    let e_add = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(8), 16).unwrap());
+    assert_eq!(
+        e_add, "p0 + p1",
+        "inline u16 Add into Uint16Array must strip outer `& 65535` and inner cast mask"
+    );
+
+    // Negative: BigInt `u64 as u16` MUST NOT strip conversion.
+    let e_big = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(9), 16).unwrap());
+    assert!(
+        e_big.contains("Number") || e_big.contains("asUintN") || e_big.contains("65535"),
+        "BigInt u64 -> u16 MUST keep Number/BigInt conversion, got: {e_big}"
+    );
+    assert_ne!(e_big, "p2");
+
+    // Negative: `FloatToInt` `f64 as u16` MUST NOT strip clamping.
+    let e_fl = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(10), 16).unwrap());
+    assert_ne!(
+        e_fl, "p3",
+        "FloatToInt f64 -> u16 MUST keep saturating clamp, got: {e_fl}"
+    );
+
+    // Negative: widening `(x as u8) as u16` MUST keep inner `& 255` on `u8`.
+    let e_wide = jsast::expr_to_string(&cx.expr_for_modular_ta_store(ValueId(12), 16).unwrap());
+    assert!(
+        e_wide.contains("255"),
+        "widening (x as u8) as u16 MUST preserve inner u8 `& 255`, got: {e_wide}"
+    );
+    assert!(
+        !e_wide.contains("65535"),
+        "widening (x as u8) as u16 should omit outer `& 65535`, got: {e_wide}"
+    );
+
+    // Positive: `NativeVecPush` (`!is_mut`) on `Vec<u16>` strips `& 65535`.
+    let push_op = &f_store.blocks[RBlockId(0)].plain_ops[9];
+    let push_lowered = cx
+        .lower_native_vec_call(
+            push_op,
+            StandardOperation::NativeVecPush,
+            &[ValueId(4), ValueId(13)],
+        )
+        .unwrap()
+        .expect("NativeVecPush lowered");
+    let push_js = match push_lowered {
+        Lowered::Done(stmts) => stmts
+            .iter()
+            .map(jsast::stmt_to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => panic!("expected Done for NativeVecPush"),
+    };
+    assert!(
+        !push_js.contains("65535"),
+        "NativeVecPush on Vec<u16> must strip `& 65535`: {push_js}"
+    );
+
+    // Negative: `NativeVecPushMut` (`is_mut`) MUST keep `& 65535` (fail closed!).
+    let push_mut_op = &f_store.blocks[RBlockId(0)].plain_ops[11];
+    let push_mut_lowered = cx
+        .lower_native_vec_call(
+            push_mut_op,
+            StandardOperation::NativeVecPushMut,
+            &[ValueId(4), ValueId(14)],
+        )
+        .unwrap()
+        .expect("NativeVecPushMut lowered");
+    let push_mut_js = match push_mut_lowered {
+        Lowered::Value(stmts, expr) => {
+            let mut s = stmts
+                .iter()
+                .map(jsast::stmt_to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            s.push_str(&jsast::expr_to_string(&expr));
+            s
+        }
+        _ => panic!("expected Value for NativeVecPushMut"),
+    };
+    assert!(
+        push_mut_js.contains("65535"),
+        "NativeVecPushMut MUST fail closed and keep `& 65535`: {push_mut_js}"
+    );
+}

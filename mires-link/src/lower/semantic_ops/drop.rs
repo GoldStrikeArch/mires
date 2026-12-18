@@ -28,14 +28,33 @@ pub(super) fn element_drop_is_trivially_nonthrowing(
     interns: &Interns,
     raw_ty: TypeId,
 ) -> bool {
+    element_drop_is_trivially_nonthrowing_with_rcfree(table, interns, raw_ty, &BTreeSet::new())
+}
+
+/// Like [`element_drop_is_trivially_nonthrowing`], additionally treating `Rc`/`Arc` types in
+/// `committed_rcfree` (never `RefCell`/`Mutex`/`RwLock` or arbitrary `#[repr(transparent)]`
+/// user newtypes with their own `impl Drop`) as trivially nonthrowing no-op drops.
+pub(super) fn element_drop_is_trivially_nonthrowing_with_rcfree(
+    table: &TypeTable,
+    interns: &Interns,
+    raw_ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
     let mut visited = BTreeSet::new();
-    element_drop_is_trivially_nonthrowing_inner(table, interns, raw_ty, &mut visited)
+    element_drop_is_trivially_nonthrowing_inner(
+        table,
+        interns,
+        raw_ty,
+        committed_rcfree,
+        &mut visited,
+    )
 }
 
 fn element_drop_is_trivially_nonthrowing_inner(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
     visited: &mut BTreeSet<TypeId>,
 ) -> bool {
     if !visited.insert(ty) {
@@ -48,6 +67,13 @@ fn element_drop_is_trivially_nonthrowing_inner(
         return true;
     }
     if desc.layout.has_own_drop() {
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        ) && (committed_rcfree.contains(&ty) || committed_rcfree.contains(&table.peeled(ty)))
+        {
+            return true;
+        }
         match &desc.kind {
             TypeKind::Adt { def, args, .. } => {
                 if desc.allocator() == AllocatorIdentity::Global {
@@ -56,18 +82,30 @@ fn element_drop_is_trivially_nonthrowing_inner(
                         RepresentationCandidate::Vec | RepresentationCandidate::Box => {
                             return args.first().is_some_and(|inner| {
                                 element_drop_is_trivially_nonthrowing_inner(
-                                    table, interns, *inner, visited,
+                                    table,
+                                    interns,
+                                    *inner,
+                                    committed_rcfree,
+                                    visited,
                                 )
                             });
                         }
                         RepresentationCandidate::BTreeMap => {
                             return args.first().is_some_and(|k| {
                                 element_drop_is_trivially_nonthrowing_inner(
-                                    table, interns, *k, visited,
+                                    table,
+                                    interns,
+                                    *k,
+                                    committed_rcfree,
+                                    visited,
                                 )
                             }) && args.get(1).is_some_and(|v| {
                                 element_drop_is_trivially_nonthrowing_inner(
-                                    table, interns, *v, visited,
+                                    table,
+                                    interns,
+                                    *v,
+                                    committed_rcfree,
+                                    visited,
                                 )
                             });
                         }
@@ -93,9 +131,17 @@ fn element_drop_is_trivially_nonthrowing_inner(
                             def.crate_id,
                             args[2],
                         ) && element_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[0], visited,
+                            table,
+                            interns,
+                            args[0],
+                            committed_rcfree,
+                            visited,
                         ) && element_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[1], visited,
+                            table,
+                            interns,
+                            args[1],
+                            committed_rcfree,
+                            visited,
                         );
                     }
                     BoundaryKind::StdHashSet if args.len() == 2 => {
@@ -105,19 +151,35 @@ fn element_drop_is_trivially_nonthrowing_inner(
                             def.crate_id,
                             args[1],
                         ) && element_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[0], visited,
+                            table,
+                            interns,
+                            args[0],
+                            committed_rcfree,
+                            visited,
                         );
                     }
                     BoundaryKind::HostHashMap if args.len() == 2 => {
                         return element_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[0], visited,
+                            table,
+                            interns,
+                            args[0],
+                            committed_rcfree,
+                            visited,
                         ) && element_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[1], visited,
+                            table,
+                            interns,
+                            args[1],
+                            committed_rcfree,
+                            visited,
                         );
                     }
                     BoundaryKind::HostHashSet if args.len() == 1 => {
                         return element_drop_is_trivially_nonthrowing_inner(
-                            table, interns, args[0], visited,
+                            table,
+                            interns,
+                            args[0],
+                            committed_rcfree,
+                            visited,
                         );
                     }
                     _ => return false,
@@ -127,27 +189,57 @@ fn element_drop_is_trivially_nonthrowing_inner(
         }
     }
     if let Some(inner) = desc.js.transparent {
-        return element_drop_is_trivially_nonthrowing_inner(table, interns, inner.ty, visited);
+        return element_drop_is_trivially_nonthrowing_inner(
+            table,
+            interns,
+            inner.ty,
+            committed_rcfree,
+            visited,
+        );
     }
     match &desc.kind {
         TypeKind::Tuple(fields) => fields.iter().all(|field| {
-            element_drop_is_trivially_nonthrowing_inner(table, interns, *field, visited)
+            element_drop_is_trivially_nonthrowing_inner(
+                table,
+                interns,
+                *field,
+                committed_rcfree,
+                visited,
+            )
         }),
         TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-            element_drop_is_trivially_nonthrowing_inner(table, interns, *element, visited)
+            element_drop_is_trivially_nonthrowing_inner(
+                table,
+                interns,
+                *element,
+                committed_rcfree,
+                visited,
+            )
         }
         TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
         } => fields.iter().all(|field| {
-            element_drop_is_trivially_nonthrowing_inner(table, interns, field.ty, visited)
+            element_drop_is_trivially_nonthrowing_inner(
+                table,
+                interns,
+                field.ty,
+                committed_rcfree,
+                visited,
+            )
         }),
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
             ..
         } => variants.iter().all(|variant| {
             variant.fields.iter().all(|field| {
-                element_drop_is_trivially_nonthrowing_inner(table, interns, field.ty, visited)
+                element_drop_is_trivially_nonthrowing_inner(
+                    table,
+                    interns,
+                    field.ty,
+                    committed_rcfree,
+                    visited,
+                )
             })
         }),
         _ => false,

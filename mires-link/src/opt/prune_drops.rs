@@ -44,7 +44,20 @@ pub fn run_with_extra_noops<S>(
     heap: &HeapPlan,
     extra_noop_drops: &BTreeSet<JsName>,
 ) -> BTreeSet<JsName> {
-    let pruner = DropPruner::new(table, heap);
+    run_with_extra_noops_and_rcfree(table, funcs, heap, extra_noop_drops, &BTreeSet::new())
+}
+
+/// Like [`run_with_extra_noops`], also consulting `committed_rcfree` (`Rc`/`Arc` types lowered to
+/// GC-managed `rcfree`) so `Vec<Rc<T>>` and structs containing `Rc<T>` drop glues and `OpKind::Drop`
+/// sites prune cleanly.
+pub fn run_with_extra_noops_and_rcfree<S>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    heap: &HeapPlan,
+    extra_noop_drops: &BTreeSet<JsName>,
+    committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
+) -> BTreeSet<JsName> {
+    let pruner = DropPruner::new(table, heap, committed_rcfree);
     let mut modified = BTreeSet::new();
     let noop_funcs = if pruner.enabled() || !extra_noop_drops.is_empty() {
         let mut direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
@@ -86,16 +99,22 @@ struct DropPruner<'a> {
     nvec: bool,
     typed_dealloc_noop: bool,
     typed_dealloc_raw_noop: bool,
+    committed_rcfree: &'a BTreeSet<mires_object::jir::TypeId>,
 }
 
 impl<'a> DropPruner<'a> {
-    fn new(table: &'a BTreeMap<JsName, LinkItem>, heap: &HeapPlan) -> Self {
+    fn new(
+        table: &'a BTreeMap<JsName, LinkItem>,
+        heap: &HeapPlan,
+        committed_rcfree: &'a BTreeSet<mires_object::jir::TypeId>,
+    ) -> Self {
         Self {
             table,
             nstr: heap.native_string_enabled,
             nvec: heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
             typed_dealloc_noop: heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable,
             typed_dealloc_raw_noop: heap.typed_heap_enabled && !heap.raw_alloc_reachable,
+            committed_rcfree,
         }
     }
 
@@ -153,7 +172,12 @@ impl<'a> DropPruner<'a> {
             let item = self.table.get(name);
             let is_noop_str = self.nstr && crate::analysis::heap::is_string_drop_glue(item);
             let is_noop_vec = self.nvec
-                && crate::analysis::heap::is_noop_global_vec_drop_glue(item, self.nstr, self.nvec);
+                && crate::analysis::heap::is_noop_global_vec_drop_glue_with_rcfree(
+                    item,
+                    self.nstr,
+                    self.nvec,
+                    self.committed_rcfree,
+                );
             if is_noop_str || is_noop_vec {
                 if let Some((verified, ())) =
                     verify_mutated_func(func, item.and_then(|i| i.jir.interns()), |candidate| {
@@ -187,7 +211,7 @@ impl<'a> DropPruner<'a> {
                                 path,
                             ))
                             || (self.nvec
-                                && crate::analysis::heap::drop_targets_noop_native_vec(
+                                && crate::analysis::heap::drop_targets_noop_native_vec_with_rcfree(
                                     func,
                                     &interns.types,
                                     interns,
@@ -195,6 +219,7 @@ impl<'a> DropPruner<'a> {
                                     path,
                                     self.nstr,
                                     self.nvec,
+                                    self.committed_rcfree,
                                 ));
                         if noop {
                             to_clear.push((bi, oi));
@@ -1398,8 +1423,10 @@ mod tests {
         interns
     }
 
+    static EMPTY_RCFREE: BTreeSet<TypeId> = BTreeSet::new();
+
     fn test_pruner<'a>(table: &'a BTreeMap<JsName, LinkItem>, heap: &HeapPlan) -> DropPruner<'a> {
-        DropPruner::new(table, heap)
+        DropPruner::new(table, heap, &EMPTY_RCFREE)
     }
 
     fn u32_const(v: u32) -> OpKind {

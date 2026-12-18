@@ -66,12 +66,13 @@ use crate::plan::pod_flat::PodFlatPlan;
 pub use addr_free::AddrFreeRefParams;
 pub use boxes::direct_ref_copy_one_casts_with_pod_flat;
 pub use containers::{
-    drop_targets_native_string, drop_targets_noop_native_vec, filter_smi_u32_fields_post_ssa,
+    drop_targets_native_string, drop_targets_noop_native_vec,
+    drop_targets_noop_native_vec_with_rcfree, filter_smi_u32_fields_post_ssa,
     filter_split_i64_fields_post_ssa, global_vec_elem_ty, is_direct_global_vec_ty,
-    is_global_vec_drop_glue, is_global_vec_ty, is_noop_global_vec_drop_glue, is_string_drop_glue,
-    is_unsafe_cell_descriptor, is_vec_len_field, native_vec_drop_glue_elem, native_vec_ta_kind,
-    peeled_typed_array_kind, ta_zero_is_numeric_zero, ty_effectively_needs_drop,
-    view_final_struct_field,
+    is_global_vec_drop_glue, is_global_vec_ty, is_noop_global_vec_drop_glue,
+    is_noop_global_vec_drop_glue_with_rcfree, is_string_drop_glue, is_unsafe_cell_descriptor,
+    is_vec_len_field, native_vec_drop_glue_elem, native_vec_ta_kind, peeled_typed_array_kind,
+    ta_zero_is_numeric_zero, ty_effectively_needs_drop, view_final_struct_field,
 };
 
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
@@ -349,6 +350,10 @@ pub struct HeapPlan {
     /// is active (proven zero direct `.buf` / `Aggregate` / `Transmute` access to `Vec<T, Global>`
     /// internals and `!non_rc_raw_alloc_reachable`).
     pub native_vec_enabled: bool,
+    /// Whether whole-program lossless UTF-16 JS-string carrier (`Vec<u16>`, `Box<[u16]>`,
+    /// `Rc<[u16]>`, `&[u16]`) is active (proven zero raw-pointer/capacity/mutation escapes and
+    /// profitable UTF-16 text bridging).
+    pub utf16_str_enabled: bool,
     /// Whether any reachable non-hook code emits `__rt.retype_rc` (`Rc::from_raw`, `Arc::from_raw`,
     /// `Rc::<CStr>::from`, etc.), requiring `Rc`/`Arc` slice allocations to use contiguous
     /// `[hdr, ...]` `retype_rc` blocks rather than unregistered `{ strong, weak, value }` records.
@@ -417,6 +422,7 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     native_string_enabled: false,
     string_capacity_observed: true,
     native_vec_enabled: false,
+    utf16_str_enabled: false,
     rc_retype_reachable: false,
     raw_alloc_reachable: true,
     non_rc_raw_alloc_reachable: true,
@@ -1298,6 +1304,7 @@ impl ReachOutcome {
                     || self.native_str_into_bytes_reachable
                     || self.has_fallback_fn,
                 native_vec_enabled,
+                utf16_str_enabled: false,
                 rc_retype_reachable: self.rc_retype_reachable || self.has_fallback_fn,
                 raw_alloc_reachable: effective_raw_alloc.any(),
                 non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),

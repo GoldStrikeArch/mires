@@ -219,6 +219,7 @@ fn btree_map_clear_elides_map_clear_on_drop_only() {
             native_string_enabled: false,
             native_vec_enabled: false,
             fat_str: false,
+            utf16_str_enabled: false,
         };
         let mut helpers = BTreeSet::new();
         let mut refs = BTreeSet::new();
@@ -252,6 +253,7 @@ fn btree_map_insert_and_remove_emit_unused_result_fast_paths() {
             native_string_enabled: false,
             native_vec_enabled: false,
             fat_str: false,
+            utf16_str_enabled: false,
         };
         let mut helpers = BTreeSet::new();
         let mut refs = BTreeSet::new();
@@ -289,6 +291,7 @@ fn btree_map_insert_and_remove_emit_unused_result_fast_paths() {
             native_string_enabled: false,
             native_vec_enabled: false,
             fat_str: false,
+            utf16_str_enabled: false,
         };
         let remove_js = render_stmts(
             btree_map_remove(
@@ -573,6 +576,7 @@ fn unboxed_native_map_and_std_hash_set_execute_cleanly_in_node() {
             native_string_enabled: false,
             native_vec_enabled: false,
             fat_str: false,
+            utf16_str_enabled: false,
         };
         rewrite_collection(&cx, kind, op, opts).expect("rewrite_collection")
     };
@@ -1166,6 +1170,7 @@ fn emit_map_fn(
         native_string_enabled,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     let rw = crate::lower::semantic_ops::rewrite_map(&cx, cfg)
         .unwrap_or_else(|e| panic!("rewrite_map failed for {name} ({op:?}): {e:?}"));
@@ -1683,6 +1688,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         native_string_enabled: false,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     assert!(
         crate::lower::semantic_ops::rewrite_map(
@@ -1706,6 +1712,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         native_string_enabled: false,
         native_vec_enabled: false,
         fat_str: true,
+        utf16_str_enabled: false,
     };
     assert!(
         crate::lower::semantic_ops::rewrite_map(
@@ -1729,6 +1736,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
         native_string_enabled: true,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     assert!(
         crate::lower::semantic_ops::rewrite_map(
@@ -2034,6 +2042,7 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
         native_string_enabled: true,
         native_vec_enabled: true,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     let ins_js = render_rewrite(
         "t1_ins",

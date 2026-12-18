@@ -446,4 +446,21 @@ test('HostUtf16 helpers match Rust UTF-8 semantics on surrogates, White_Space, O
   assert.equal(rt.bstr_slice_starts_with('abcdef', 1, 4, needle, 0, 2), true)
   assert.equal(rt.bstr_slice_ends_with('abcdef', 1, 2, needle, 0, 2), true)
   assert.equal(rt.bstr_slice_ends_with('abcdef', 1, 4, needle, 0, 2), false)
+
+  // bstr_pop_non_ascii: 1..4 byte UTF-8 trailing scalar decoding.
+  for (const ch of ['A', 'é', '€', '🦀']) {
+    const bs = rt.bstr_in('x' + ch)
+    const packed = rt.bstr_pop_non_ascii(bs)
+    assert.equal(packed >>> 3, ch.codePointAt(0))
+    assert.equal(packed & 7, encoder.encode(ch).length)
+  }
+
+  // hstr_is_well_formed / hstr_to_well_formed / ustr_reverse.
+  assert.equal(rt.hstr_is_well_formed('café' + astral), true)
+  assert.equal(rt.hstr_is_well_formed('a\ud800b'), false)
+  assert.equal(rt.hstr_is_well_formed('\udc00'), false)
+  assert.equal(rt.hstr_to_well_formed('café' + astral), 'café' + astral)
+  assert.equal(rt.hstr_to_well_formed('a\ud800b\udc00'), 'a\ufffdb\ufffd')
+  assert.equal(rt.ustr_reverse('abcdef', 1, 5), 'aedcbf')
+  assert.equal(rt.ustr_reverse('abc', 1, 2), 'abc')
 })

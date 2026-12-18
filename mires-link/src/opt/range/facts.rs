@@ -18,9 +18,10 @@ use super::super::witness::CmpOp;
 use super::gvn::LenOrigin;
 use super::iv::{width_max, Iv};
 use super::metadata::is_slice_pointer;
+use super::signed::SignedAnalysis;
 use super::{
-    peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, MinParamFact, NeFact, OpSite,
-    RangeInputs, RangeMode, Rel, Site,
+    is_bool_ty, peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, MinParamFact, NeFact,
+    OpSite, RangeInputs, RangeMode, Rel, Site,
 };
 
 fn inspect_val_ty(table: &TypeTable, ty: TypeId, need_vec_check: bool) -> (Option<u32>, bool) {
@@ -201,6 +202,7 @@ impl Analysis {
             arena_val_origin: BTreeMap::new(),
             ret_vec_elem_len: BTreeMap::new(),
             min_param_facts: Vec::new(),
+            nonempty_vec_lens: BTreeSet::new(),
             mode,
         };
         let no_excluded = BTreeSet::new();
@@ -218,8 +220,8 @@ impl Analysis {
         analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
         if has_unsigned {
-            analysis.collect_min_param_facts(func);
-            analysis.compute_intervals(ctx);
+            analysis.collect_min_param_facts(func, table);
+            analysis.compute_intervals_with_signed_bridge(ctx, &no_excluded);
         }
         (analysis, has_vec)
     }
@@ -499,6 +501,53 @@ impl Analysis {
                             _ => None,
                         }
                     }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field: 0,
+                    } => match self.def_kind(func, self.canon(*base)) {
+                        Some(OpKind::Binary {
+                            op: BinaryOp::MulWithOverflow,
+                            l,
+                            r,
+                            ty,
+                        }) if table.int_info(*ty) == Some((false, bits)) => {
+                            match (const_u(*l), const_u(*r)) {
+                                (Some(c), None) => Some(AffineDef::Scale {
+                                    base: *r,
+                                    scale: c,
+                                    bits,
+                                }),
+                                (None, Some(c)) => Some(AffineDef::Scale {
+                                    base: *l,
+                                    scale: c,
+                                    bits,
+                                }),
+                                _ => None,
+                            }
+                        }
+                        Some(OpKind::Binary {
+                            op: BinaryOp::AddWithOverflow,
+                            l,
+                            r,
+                            ty,
+                        }) if table.int_info(*ty) == Some((false, bits)) => {
+                            match (const_u(*l), const_u(*r)) {
+                                (Some(k), None) => Some(AffineDef::AddConst {
+                                    base: *r,
+                                    offset: k,
+                                    bits,
+                                }),
+                                (None, Some(k)) => Some(AffineDef::AddConst {
+                                    base: *l,
+                                    offset: k,
+                                    bits,
+                                }),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
                     _ => None,
                 };
                 if let Some(def) = affine {
@@ -569,6 +618,7 @@ impl Analysis {
     fn is_unit_stepped_zero_loop_bound(
         &self,
         func: &Func,
+        interns: Option<&Interns>,
         p_raw: ValueId,
         limit_raw: ValueId,
         site: Site,
@@ -624,6 +674,29 @@ impl Analysis {
                             (self.canon(*l) == p && const_val(*r) == Some(1))
                                 || (self.canon(*r) == p && const_val(*l) == Some(1))
                         }
+                        Some(OpKind::Field {
+                            base,
+                            variant: None,
+                            field: 0,
+                        }) => matches!(
+                            self.def_kind(func, self.canon(*base)),
+                            Some(OpKind::Binary {
+                                op: BinaryOp::AddWithOverflow,
+                                l,
+                                r,
+                                ..
+                            }) if (self.canon(*l) == p && const_val(*r) == Some(1))
+                                || (self.canon(*r) == p && const_val(*l) == Some(1))
+                        ),
+                        Some(OpKind::Intrinsic { name, args, .. })
+                            if args.len() == 2
+                                && interns.and_then(|i| i.str(*name)).is_some_and(|n| {
+                                    matches!(n, "wrapping_add" | "unchecked_add")
+                                }) =>
+                        {
+                            (self.canon(args[0]) == p && const_val(args[1]) == Some(1))
+                                || (self.canon(args[1]) == p && const_val(args[0]) == Some(1))
+                        }
                         _ => false,
                     };
                     if !is_p_plus_one {
@@ -631,7 +704,11 @@ impl Analysis {
                     }
                     saw_back = true;
                 } else {
-                    if const_val(arg) != Some(0) {
+                    let valid_init = const_val(arg) == Some(0)
+                        || const_val(arg)
+                            .zip(const_val(limit))
+                            .is_some_and(|(a, b)| a <= b);
+                    if !valid_init {
                         return false;
                     }
                     saw_entry = true;
@@ -642,6 +719,44 @@ impl Analysis {
             }
         }
         saw_entry && saw_back
+    }
+
+    pub(super) fn compute_intervals_with_signed_bridge(
+        &mut self,
+        ctx: RangeInputs<'_>,
+        excluded: &BTreeSet<OpSite>,
+    ) {
+        self.compute_intervals(ctx, None);
+        let mut casts: Vec<(RBlockId, ValueId, u32)> = Vec::new();
+        for &block in &self.doms.rpo {
+            for op in ctx.func.blocks[block].all_ops() {
+                if let OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v,
+                    from,
+                    to,
+                } = &op.kind
+                {
+                    if let (Some((true, _)), Some((false, to_bits))) =
+                        (ctx.table.int_info(*from), ctx.table.int_info(*to))
+                    {
+                        casts.push((block, *v, to_bits));
+                    }
+                }
+            }
+        }
+        if casts.is_empty() {
+            return;
+        }
+        let sa = SignedAnalysis::of(ctx.func, ctx.table, self, excluded);
+        let any_tight = casts.iter().any(|&(block, src, to_bits)| {
+            sa.interval_in(self, src, block)
+                .is_some_and(|siv| siv.lo() >= 0 && (siv.hi() as u128) <= width_max(to_bits))
+        });
+        if any_tight {
+            self.intervals.as_mut_slice().fill(None);
+            self.compute_intervals(ctx, Some(&sa));
+        }
     }
 
     pub(super) fn recompute_facts_without(
@@ -668,8 +783,8 @@ impl Analysis {
         self.min_param_facts.clear();
         self.collect_facts(ctx.func, ctx.table, ctx.interns, excluded);
         self.scope_facts(ctx.func);
-        self.collect_min_param_facts(ctx.func);
-        self.compute_intervals(ctx);
+        self.collect_min_param_facts(ctx.func, ctx.table);
+        self.compute_intervals_with_signed_bridge(ctx, excluded);
         self.compute_downward_bounds(ctx.func, ctx.table);
     }
 
@@ -822,7 +937,7 @@ impl Analysis {
         &mut self,
         func: &Func,
         table: &TypeTable,
-        _interns: Option<&Interns>,
+        interns: Option<&Interns>,
         excluded_asserts: &BTreeSet<OpSite>,
     ) {
         let mut facts = Vec::new();
@@ -919,11 +1034,13 @@ impl Analysis {
                     } else if let Some(c) = const_val(*l) {
                         ne_facts.push(NeFact { v: *r, c, site });
                     } else if self.mode == RangeMode::SmiEstimate {
-                        if self.is_unit_stepped_zero_loop_bound(func, *l, *r, site, &const_val) {
+                        if self.is_unit_stepped_zero_loop_bound(
+                            func, interns, *l, *r, site, &const_val,
+                        ) {
                             push(*l, Rel::Lt, *r);
-                        } else if self
-                            .is_unit_stepped_zero_loop_bound(func, *r, *l, site, &const_val)
-                        {
+                        } else if self.is_unit_stepped_zero_loop_bound(
+                            func, interns, *r, *l, site, &const_val,
+                        ) {
                             push(*r, Rel::Lt, *l);
                         }
                     }
@@ -1149,10 +1266,10 @@ impl Analysis {
         }
     }
 
-    /// Derives `param <= rhs` facts for two-predecessor acyclic merge parameters `param = min(a, b)`
-    /// where one predecessor proves `other_arg <= rhs` (or `<`) at its terminator.
-    pub(super) fn collect_min_param_facts(&mut self, func: &Func) {
-        if func.blocks.len() <= 1 || self.facts.is_empty() {
+    /// Derives `param <= rhs` facts for two-edge acyclic merge parameters `param = min(a, b)`
+    /// (both two-predecessor diamonds and single-predecessor 2-way `Switch` diamonds).
+    pub(super) fn collect_min_param_facts(&mut self, func: &Func, table: &TypeTable) {
+        if func.blocks.len() <= 1 {
             return;
         }
         let mut derived: Vec<(RBlockId, ValueId, ValueId, Site)> = Vec::new();
@@ -1180,7 +1297,95 @@ impl Analysis {
             }
             let (p0, args0) = edges[0];
             let (p1, args1) = edges[1];
+            let resolve_dom_rhs = |v: ValueId, vc: ValueId| -> Option<ValueId> {
+                if self.doms.dominates(self.def_blocks[v], blk) {
+                    Some(v)
+                } else if self.doms.dominates(self.def_blocks[vc], blk) {
+                    Some(vc)
+                } else {
+                    None
+                }
+            };
             if p0 == p1 {
+                // Single-predecessor 2-way `Switch` diamond passing `(a_case, a_def)` directly.
+                if preds.as_slice() != [p0] {
+                    continue;
+                }
+                let RTerm::Switch {
+                    scrut,
+                    scrut_ty,
+                    cases,
+                    default,
+                } = &func.blocks[p0].term
+                else {
+                    continue;
+                };
+                if cases.len() != 1
+                    || cases[0].target.block != blk
+                    || default.block != blk
+                    || !(cases[0].value == 0
+                        || (cases[0].value == 1 && is_bool_ty(table, *scrut_ty)))
+                {
+                    continue;
+                }
+                let Some(OpKind::Binary { op, l, r, ty }) = self.def_kind(func, self.canon(*scrut))
+                else {
+                    continue;
+                };
+                if !matches!(table.int_info(*ty), Some((false, _))) {
+                    continue;
+                }
+                let edge_le_pair = |positive: bool| -> Option<(ValueId, ValueId)> {
+                    match (*op, positive) {
+                        (BinaryOp::Lt | BinaryOp::Le, true)
+                        | (BinaryOp::Gt | BinaryOp::Ge, false) => {
+                            Some((self.canon(*l), self.canon(*r)))
+                        }
+                        (BinaryOp::Gt | BinaryOp::Ge, true)
+                        | (BinaryOp::Lt | BinaryOp::Le, false) => {
+                            Some((self.canon(*r), self.canon(*l)))
+                        }
+                        _ => None,
+                    }
+                };
+                let case_pos = cases[0].value == 1;
+                let (Some(case_rel), Some(def_rel)) =
+                    (edge_le_pair(case_pos), edge_le_pair(!case_pos))
+                else {
+                    continue;
+                };
+                let site = Site::Edge {
+                    target: blk,
+                    cond: *scrut,
+                };
+                for (pos, &param) in func.blocks[blk].params.iter().enumerate() {
+                    if self.widths[param].is_none() {
+                        continue;
+                    }
+                    let (Some(&a_case), Some(&a_def)) =
+                        (cases[0].target.args.get(pos), default.args.get(pos))
+                    else {
+                        continue;
+                    };
+                    let c_case = self.canon(a_case);
+                    let c_def = self.canon(a_def);
+                    if c_case == c_def {
+                        continue;
+                    }
+                    if def_rel == (c_def, c_case) {
+                        if let Some(rhs) = resolve_dom_rhs(a_case, c_case) {
+                            derived.push((blk, param, rhs, site));
+                        }
+                    }
+                    if case_rel == (c_case, c_def) {
+                        if let Some(rhs) = resolve_dom_rhs(a_def, c_def) {
+                            derived.push((blk, param, rhs, site));
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.facts.is_empty() {
                 continue;
             }
             let tf0 = self.term_facts(p0);
@@ -1197,15 +1402,6 @@ impl Analysis {
                 if c0 == c1 {
                     continue;
                 }
-                let resolve_dom_rhs = |v: ValueId, vc: ValueId| -> Option<ValueId> {
-                    if self.doms.dominates(self.def_blocks[v], blk) {
-                        Some(v)
-                    } else if self.doms.dominates(self.def_blocks[vc], blk) {
-                        Some(vc)
-                    } else {
-                        None
-                    }
-                };
                 let find_le_guard =
                     |term_facts: &[usize], lo_c: ValueId, hi_c: ValueId| -> Option<Site> {
                         term_facts.iter().find_map(|&fi| {

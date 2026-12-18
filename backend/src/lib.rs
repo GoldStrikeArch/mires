@@ -80,6 +80,131 @@ static DEFAULT_EXTERN_CODEGEN_FN_ATTRS: OnceLock<
 /// iterator) method whose rustc MIR inlining is suppressed via `codegen_fn_attrs`
 /// (`InlineAttr::Never`) so `mires-link`'s native collection planner sees intact method call
 /// boundaries.
+fn known_type_prevents_mir_inline(known: jir::classify::KnownType, method: &str) -> bool {
+    match known {
+        jir::classify::KnownType::StdHashMap => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "with_hasher"
+                | "with_capacity_and_hasher"
+                | "default"
+                | "clone"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "contains_key"
+                | "get"
+                | "get_key_value"
+                | "get_mut"
+                | "insert"
+                | "remove"
+                | "remove_entry"
+                | "entry"
+                | "iter"
+                | "iter_mut"
+                | "keys"
+                | "values"
+                | "values_mut"
+                | "into_iter"
+                | "into_keys"
+                | "into_values"
+                | "reserve"
+                | "shrink_to_fit"
+                | "shrink_to"
+                | "drop"
+        ),
+        jir::classify::KnownType::StdHashSet => matches!(
+            method,
+            "new"
+                | "with_capacity"
+                | "with_hasher"
+                | "with_capacity_and_hasher"
+                | "default"
+                | "clone"
+                | "len"
+                | "is_empty"
+                | "clear"
+                | "contains"
+                | "insert"
+                | "remove"
+                | "iter"
+                | "into_iter"
+                | "reserve"
+                | "shrink_to_fit"
+                | "shrink_to"
+                | "drop"
+        ),
+        jir::classify::KnownType::BTreeMap => matches!(
+            method,
+            "new"
+                | "default"
+                | "clone"
+                | "clear"
+                | "get"
+                | "contains_key"
+                | "get_mut"
+                | "insert"
+                | "remove"
+                | "into_iter"
+                | "iter"
+                | "keys"
+                | "values"
+                | "len"
+                | "is_empty"
+        ),
+        jir::classify::KnownType::Rc | jir::classify::KnownType::Arc => matches!(
+            method,
+            "new"
+                | "clone"
+                | "deref"
+                | "as_ref"
+                | "borrow"
+                | "drop"
+                | "from"
+                | "default"
+                | "copy_from_slice"
+                | "from_slice"
+                | "from_box_in"
+                | "eq"
+                | "ne"
+        ),
+        jir::classify::KnownType::StdRandomState => matches!(method, "new" | "default"),
+        jir::classify::KnownType::RefCell => matches!(
+            method,
+            "new" | "borrow" | "borrow_mut" | "into_inner" | "get_mut" | "replace"
+        ),
+        jir::classify::KnownType::RefCellRef => method == "deref",
+        jir::classify::KnownType::RefCellRefMut => matches!(method, "deref" | "deref_mut"),
+        jir::classify::KnownType::Mutex => matches!(
+            method,
+            "new" | "lock" | "try_lock" | "into_inner" | "get_mut" | "is_poisoned" | "clear_poison"
+        ),
+        jir::classify::KnownType::MutexGuard => matches!(method, "deref" | "deref_mut" | "drop"),
+        jir::classify::KnownType::RwLock => matches!(
+            method,
+            "new"
+                | "read"
+                | "try_read"
+                | "write"
+                | "try_write"
+                | "into_inner"
+                | "get_mut"
+                | "is_poisoned"
+                | "clear_poison"
+        ),
+        jir::classify::KnownType::RwLockReadGuard => matches!(method, "deref" | "drop"),
+        jir::classify::KnownType::RwLockWriteGuard => {
+            matches!(method, "deref" | "deref_mut" | "drop")
+        }
+        jir::classify::KnownType::Vec => matches!(
+            method,
+            "truncate" | "clear" | "extend_from_slice" | "clone" | "extend"
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     let crate_sym = tcx.crate_name(def_id.krate);
     let crate_name = crate_sym.as_str();
@@ -110,6 +235,14 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
     if matches!(owner_ty.kind(), ty::Str) {
         return crate_name == "core" && method == "encode_utf16";
     }
+    if matches!(owner_ty.kind(), ty::Slice(_)) {
+        return (crate_name == "alloc" && method == "to_vec")
+            || (crate_name == "core"
+                && matches!(
+                    method,
+                    "reverse" | "starts_with" | "ends_with" | "eq" | "cmp"
+                ));
+    }
     let ty::Adt(adt_def, _) = owner_ty.kind() else {
         return false;
     };
@@ -118,125 +251,21 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
         return false;
     }
     if let Some(known) = jir::classify::classify_known_path(tcx, adt_did) {
-        return match known {
-            jir::classify::KnownType::StdHashMap => matches!(
-                method,
-                "new"
-                    | "with_capacity"
-                    | "with_hasher"
-                    | "with_capacity_and_hasher"
-                    | "default"
-                    | "clone"
-                    | "len"
-                    | "is_empty"
-                    | "clear"
-                    | "contains_key"
-                    | "get"
-                    | "get_key_value"
-                    | "get_mut"
-                    | "insert"
-                    | "remove"
-                    | "remove_entry"
-                    | "entry"
-                    | "iter"
-                    | "iter_mut"
-                    | "keys"
-                    | "values"
-                    | "values_mut"
-                    | "into_iter"
-                    | "into_keys"
-                    | "into_values"
-                    | "reserve"
-                    | "shrink_to_fit"
-                    | "shrink_to"
-                    | "drop"
-            ),
-            jir::classify::KnownType::StdHashSet => matches!(
-                method,
-                "new"
-                    | "with_capacity"
-                    | "with_hasher"
-                    | "with_capacity_and_hasher"
-                    | "default"
-                    | "clone"
-                    | "len"
-                    | "is_empty"
-                    | "clear"
-                    | "contains"
-                    | "insert"
-                    | "remove"
-                    | "iter"
-                    | "into_iter"
-                    | "reserve"
-                    | "shrink_to_fit"
-                    | "shrink_to"
-                    | "drop"
-            ),
-            jir::classify::KnownType::BTreeMap => matches!(
-                method,
-                "new"
-                    | "default"
-                    | "clone"
-                    | "clear"
-                    | "get"
-                    | "contains_key"
-                    | "get_mut"
-                    | "insert"
-                    | "remove"
-                    | "into_iter"
-                    | "iter"
-                    | "keys"
-                    | "values"
-                    | "len"
-                    | "is_empty"
-            ),
-            jir::classify::KnownType::Rc | jir::classify::KnownType::Arc => {
-                matches!(
-                    method,
-                    "new" | "clone" | "deref" | "as_ref" | "borrow" | "drop"
-                )
-            }
-            jir::classify::KnownType::RefCell => matches!(
-                method,
-                "new" | "borrow" | "borrow_mut" | "into_inner" | "get_mut" | "replace"
-            ),
-            jir::classify::KnownType::RefCellRef => method == "deref",
-            jir::classify::KnownType::RefCellRefMut => matches!(method, "deref" | "deref_mut"),
-            jir::classify::KnownType::Mutex => matches!(
-                method,
-                "new"
-                    | "lock"
-                    | "try_lock"
-                    | "into_inner"
-                    | "get_mut"
-                    | "is_poisoned"
-                    | "clear_poison"
-            ),
-            jir::classify::KnownType::MutexGuard => {
-                matches!(method, "deref" | "deref_mut" | "drop")
-            }
-            jir::classify::KnownType::RwLock => matches!(
-                method,
-                "new"
-                    | "read"
-                    | "try_read"
-                    | "write"
-                    | "try_write"
-                    | "into_inner"
-                    | "get_mut"
-                    | "is_poisoned"
-                    | "clear_poison"
-            ),
-            jir::classify::KnownType::RwLockReadGuard => matches!(method, "deref" | "drop"),
-            jir::classify::KnownType::RwLockWriteGuard => {
-                matches!(method, "deref" | "deref_mut" | "drop")
-            }
-            _ => false,
-        };
+        return known_type_prevents_mir_inline(known, method);
     }
 
     if crate_name == "alloc" {
-        if tcx.lang_items().string() == Some(adt_did) && method == "from_utf16" {
+        if tcx.lang_items().string() == Some(adt_did)
+            && matches!(method, "from_utf16" | "from_utf16_lossy" | "pop")
+        {
+            return true;
+        }
+        if tcx.is_diagnostic_item(sym::Vec, adt_did)
+            && matches!(
+                method,
+                "truncate" | "clear" | "extend_from_slice" | "clone" | "extend"
+            )
+        {
             return true;
         }
         let item_sym = tcx.item_name(adt_did);

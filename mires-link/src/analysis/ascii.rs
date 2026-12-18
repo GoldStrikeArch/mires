@@ -1339,6 +1339,7 @@ fn audit_mut_string_std_call(
         StandardOperation::NativeStrClear
         | StandardOperation::StringClear
         | StandardOperation::NativeStrTruncate
+        | StandardOperation::NativeStrPop
         | StandardOperation::NativeStrReserve
         | StandardOperation::NativeStrShrinkTo
         | StandardOperation::NativeStrExtendWithin

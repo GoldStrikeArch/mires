@@ -1,6 +1,6 @@
 --- a/library/alloc/src/rcs/arc.rs
 +++ b/library/alloc/src/rcs/arc.rs
-@@ -2373,19 +2373,64 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
+@@ -2373,20 +2373,65 @@
      }
  }
  
@@ -43,7 +43,7 @@
          }
      }
 +}
-+
+ 
 +#[cfg(not(no_global_oom_handling))]
 +impl<T> ArcSliceAlloc<T> for Global {
 +    #[inline]
@@ -69,10 +69,11 @@
 +        let _ = arcinner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
 +        unsafe { mires_arc_alloc_slice::<T>(len) }
 +    }
- 
++
      /// Copy elements from slice into newly allocated `Arc<[T]>`
      ///
-@@ -2425,7 +2470,7 @@ impl<T> Arc<[T]> {
+     /// Unsafe because the caller must either take ownership, bind `T: Copy` or
+@@ -2425,7 +2470,7 @@
                      let slice = from_raw_parts_mut(self.elems, self.n_elems);
                      ptr::drop_in_place(slice);
  
@@ -81,7 +82,7 @@
                  }
              }
          }
-@@ -2460,14 +2505,7 @@ impl<T, A: Allocator> Arc<[T], A> {
+@@ -2460,14 +2505,7 @@
      #[inline]
      #[cfg(not(no_global_oom_handling))]
      unsafe fn allocate_for_slice_in(len: usize, alloc: &A) -> *mut ArcInner<[T]> {
@@ -97,7 +98,81 @@
      }
  }
  
-@@ -4141,8 +4179,9 @@ impl From<&str> for Arc<str> {
+@@ -2481,8 +2519,7 @@
+ impl<T: Clone> ArcFromSlice<T> for Arc<[T]> {
+     #[inline]
+     default fn from_slice(v: &[T]) -> Self {
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { Self::from_iter_exact(v.iter().cloned(), v.len()) }
++        v.to_vec().into()
+     }
+ }
+ 
+@@ -3718,16 +3755,23 @@
+ /// the same value, than two `&T`s.
+ ///
+ /// We can only do this when `T: Eq` as a `PartialEq` might be deliberately irreflexive.
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_arc_same_alloc"]
++fn mires_arc_same_alloc<T: ?Sized, A: Allocator>(a: &Arc<T, A>, b: &Arc<T, A>) -> bool {
++    ptr::eq(a.ptr.as_ptr(), b.ptr.as_ptr())
++}
++
+ #[stable(feature = "rust1", since = "1.0.0")]
+ impl<T: ?Sized + crate::rc::MarkerEq, A: Allocator> ArcEqIdent<T, A> for Arc<T, A> {
+     #[inline]
+     fn eq(&self, other: &Arc<T, A>) -> bool {
+-        ptr::eq(self.ptr.as_ptr(), other.ptr.as_ptr()) || **self == **other
++        mires_arc_same_alloc(self, other) || **self == **other
+     }
+ 
+     #[inline]
+     fn ne(&self, other: &Arc<T, A>) -> bool {
+-        !ptr::eq(self.ptr.as_ptr(), other.ptr.as_ptr()) && **self != **other
++        !mires_arc_same_alloc(self, other) && **self != **other
+     }
+ }
+ 
+@@ -3967,11 +4011,7 @@
+     /// This may or may not share an allocation with other Arcs.
+     #[inline]
+     fn default() -> Self {
+-        let arc: Arc<[u8]> = Default::default();
+-        debug_assert!(core::str::from_utf8(&arc).is_ok());
+-        let (ptr, alloc) = Arc::into_inner_with_allocator(arc);
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { Arc::from_ptr_in(ptr.as_ptr() as *mut ArcInner<str>, alloc) }
++        Arc::from("")
+     }
+ }
+ 
+@@ -4003,23 +4043,7 @@
+     /// This may or may not share an allocation with other Arcs.
+     #[inline]
+     fn default() -> Self {
+-        if align_of::<T>() <= MAX_STATIC_INNER_SLICE_ALIGNMENT {
+-            // We take a reference to the whole struct instead of the ArcInner<[u8; 1]> inside it so
+-            // we don't shrink the range of bytes the ptr is allowed to access under Stacked Borrows.
+-            // (Miri complains on 32-bit targets with Arc<[Align16]> otherwise.)
+-            // (Note that NonNull::from(&STATIC_INNER_SLICE.inner) is fine under Tree Borrows.)
+-            let inner: NonNull<SliceArcInnerForStatic> = NonNull::from(&STATIC_INNER_SLICE);
+-            let inner: NonNull<ArcInner<[T; 0]>> = inner.cast();
+-            // `this` semantically is the Arc "owned" by the static, so make sure not to drop it.
+-            let this: mem::ManuallyDrop<Arc<[T; 0]>> =
+-                // ignore-tidy-undocumented-unsafe
+-                unsafe { mem::ManuallyDrop::new(Arc::from_inner(inner)) };
+-            return (*this).clone();
+-        }
+-
+-        // If T's alignment is too large for the static, make a new unique allocation.
+-        let arr: [T; 0] = [];
+-        Arc::from(arr)
++        Arc::from(Vec::new())
+     }
+ }
+ 
+@@ -4141,8 +4165,9 @@
      #[inline]
      fn from(v: &str) -> Arc<str> {
          let arc = Arc::<[u8]>::from(v.as_bytes());
@@ -109,7 +184,19 @@
      }
  }
  
-@@ -4462,9 +4501,8 @@ impl<T: ?Sized, A: Allocator> UniqueArcUninit<T, A> {
+@@ -4368,8 +4393,9 @@
+                 (low, high)
+             );
+ 
+-            // SAFETY: We need to ensure that the iterator has an exact length and we have.
+-            unsafe { Arc::from_iter_exact(self, low) }
++            let mut v = Vec::with_capacity(low);
++            v.extend(self);
++            Arc::from(v)
+         } else {
+             // TrustedLen contract guarantees that `upper_bound == None` implies an iterator
+             // length exceeding `usize::MAX`.
+@@ -4462,9 +4488,8 @@
  
      /// Returns the pointer to be written into to initialize the [`Arc`].
      fn data_ptr(&mut self) -> *mut T {
@@ -123,7 +210,7 @@
      /// Upgrade this into a normal [`Arc`].
 --- a/library/alloc/src/rcs/rc.rs
 +++ b/library/alloc/src/rcs/rc.rs
-@@ -2471,19 +2471,64 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
+@@ -2471,18 +2471,63 @@
      }
  }
  
@@ -132,6 +219,8 @@
 -    #[cfg(not(no_global_oom_handling))]
 -    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
 -        // ignore-tidy-undocumented-unsafe
+-        unsafe {
+-            Self::allocate_for_layout(
 +#[cfg(not(no_global_oom_handling))]
 +#[doc(hidden)]
 +#[inline(never)]
@@ -155,8 +244,7 @@
 +impl<T, A: Allocator> RcSliceAlloc<T> for A {
 +    #[inline]
 +    default unsafe fn alloc_rc_slice(&self, len: usize) -> *mut RcInner<[T]> {
-         unsafe {
--            Self::allocate_for_layout(
++        unsafe {
 +            Rc::<[T]>::allocate_for_layout(
                  Layout::array::<T>(len).unwrap(),
 -                |layout| Global.allocate(layout),
@@ -164,7 +252,7 @@
                  |mem| mem.cast::<T>().cast_slice(len) as *mut RcInner<[T]>,
              )
          }
-     }
++    }
 +}
 +
 +#[cfg(not(no_global_oom_handling))]
@@ -191,11 +279,10 @@
 +    unsafe fn allocate_for_slice(len: usize) -> *mut RcInner<[T]> {
 +        let _ = rc_inner_layout_for_value_layout(Layout::array::<T>(len).unwrap());
 +        unsafe { mires_rc_alloc_slice::<T>(len) }
-+    }
+     }
  
      /// Copies elements from a slice into a newly allocated `Rc<[T]>`.
-     ///
-@@ -2522,7 +2567,7 @@ impl<T> Rc<[T]> {
+@@ -2522,7 +2567,7 @@
                      let slice = from_raw_parts_mut(self.elems, self.n_elems);
                      ptr::drop_in_place(slice);
  
@@ -204,7 +291,7 @@
                  }
              }
          }
-@@ -2557,14 +2602,7 @@ impl<T, A: Allocator> Rc<[T], A> {
+@@ -2557,14 +2602,7 @@
      #[inline]
      #[cfg(not(no_global_oom_handling))]
      unsafe fn allocate_for_slice_in(len: usize, alloc: &A) -> *mut RcInner<[T]> {
@@ -220,7 +307,64 @@
      }
  }
  
-@@ -3098,8 +3136,9 @@ impl From<&str> for Rc<str> {
+@@ -2578,8 +2616,7 @@
+ impl<T: Clone> RcFromSlice<T> for Rc<[T]> {
+     #[inline]
+     default fn from_slice(v: &[T]) -> Self {
+-        // ignore-tidy-undocumented-unsafe
+-        unsafe { Self::from_iter_exact(v.iter().cloned(), v.len()) }
++        v.to_vec().into()
+     }
+ }
+ 
+@@ -2729,9 +2766,7 @@
+     /// This may or may not share an allocation with other Rcs on the same thread.
+     #[inline]
+     fn default() -> Self {
+-        let rc = Rc::<[u8]>::default();
+-        // SAFETY: `[u8]` has the same layout as `str`.
+-        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const str) }
++        Rc::from("")
+     }
+ }
+ 
+@@ -2743,8 +2778,7 @@
+     /// This may or may not share an allocation with other `Rc`s on the same thread.
+     #[inline]
+     fn default() -> Self {
+-        let arr: [T; 0] = [];
+-        Rc::from(arr)
++        Rc::from(Vec::new())
+     }
+ }
+ 
+@@ -2794,16 +2828,23 @@
+ /// the same value, than two `&T`s.
+ ///
+ /// We can only do this when `T: Eq` as a `PartialEq` might be deliberately irreflexive.
++#[doc(hidden)]
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_rc_same_alloc"]
++fn mires_rc_same_alloc<T: ?Sized, A: Allocator>(a: &Rc<T, A>, b: &Rc<T, A>) -> bool {
++    ptr::eq(a.ptr.as_ptr(), b.ptr.as_ptr())
++}
++
+ #[stable(feature = "rust1", since = "1.0.0")]
+ impl<T: ?Sized + MarkerEq, A: Allocator> RcEqIdent<T, A> for Rc<T, A> {
+     #[inline]
+     fn eq(&self, other: &Rc<T, A>) -> bool {
+-        ptr::eq(self.ptr.as_ptr(), other.ptr.as_ptr()) || **self == **other
++        mires_rc_same_alloc(self, other) || **self == **other
+     }
+ 
+     #[inline]
+     fn ne(&self, other: &Rc<T, A>) -> bool {
+-        !ptr::eq(self.ptr.as_ptr(), other.ptr.as_ptr()) && **self != **other
++        !mires_rc_same_alloc(self, other) && **self != **other
+     }
+ }
+ 
+@@ -3098,8 +3139,9 @@
      #[inline]
      fn from(v: &str) -> Rc<str> {
          let rc = Rc::<[u8]>::from(v.as_bytes());
@@ -232,7 +376,19 @@
      }
  }
  
-@@ -4776,9 +4815,8 @@ impl<T: ?Sized, A: Allocator> UniqueRcUninit<T, A> {
+@@ -3325,8 +3367,9 @@
+                 (low, high)
+             );
+ 
+-            // SAFETY: We need to ensure that the iterator has an exact length and we have.
+-            unsafe { Rc::from_iter_exact(self, low) }
++            let mut v = Vec::with_capacity(low);
++            v.extend(self);
++            Rc::from(v)
+         } else {
+             // TrustedLen contract guarantees that `upper_bound == None` implies an iterator
+             // length exceeding `usize::MAX`.
+@@ -4776,9 +4819,8 @@
  
      /// Returns the pointer to be written into to initialize the [`Rc`].
      fn data_ptr(&mut self) -> *mut T {

@@ -173,12 +173,16 @@ pub(in super::super) fn carried_overflow_pairs(
         .collect()
 }
 
-/// Function-local `[u32; N]` (`N >= 8`) TypedArray provenance and non-escaping `Int32Array`
-/// promotion results.
+/// Function-local `[u32; N]` (`N >= 8`) TypedArray provenance, non-escaping `Int32Array`
+/// promotion results, and general modular-integer (`8`/`16`/`32`-bit) TypedArray write pointer
+/// provenance.
 #[derive(Default)]
 pub(in super::super) struct LocalU32TypedArrays {
     /// Element pointers (`&mut u32`) into proven local `Uint32Array`/`Int32Array` storage.
     pub ta_write_ptrs: IndexVec<ValueId, bool>,
+    /// Element pointers (`&mut T` / `*mut T`) into proven modular-integer TypedArray storage,
+    /// encoded by element bit width (`0` = none/unverified/float, `8`, `16`, or `32`).
+    pub ta_write_bits: IndexVec<ValueId, u8>,
     /// Strictly non-escaping local `[u32; N]` creation ops (`Repeat`, zero `Aggregate`, uninit
     /// `Const`) promoted from `Uint32Array` to signed `Int32Array`.
     pub i32_array_vals: IndexVec<ValueId, bool>,
@@ -922,9 +926,554 @@ fn collect_local_u32_typed_arrays(
 
     LocalU32TypedArrays {
         ta_write_ptrs,
+        ta_write_bits: IndexVec::new(),
         i32_array_vals,
         i32_elem_ptrs,
     }
+}
+
+const TA_BITS_CONFLICT: u8 = u8::MAX;
+
+#[inline]
+const fn modular_ta_bits_from_raw_kind(kind: u8) -> u8 {
+    match kind {
+        0 | 1 => 8,
+        2 | 3 => 16,
+        4 | 5 => 32,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn modular_ta_bits_from_ctor(ctor: &str) -> u8 {
+    match ctor {
+        "Uint8Array" | "Int8Array" => 8,
+        "Uint16Array" | "Int16Array" => 16,
+        "Uint32Array" | "Int32Array" => 32,
+        _ => 0,
+    }
+}
+
+/// Returns the modular integer bit width (`8`, `16`, or `32`) if `ty` is a pointer/reference to a
+/// scalar `IntRepr::Number` integer of that width. Never matches floats, `BigInt`, `bool`, or slices.
+fn pointee_scalar_modular_bits(table: &TypeTable, ty: TypeId) -> u8 {
+    let Some(pt) = table.pointee(ty) else {
+        return 0;
+    };
+    if table.int_repr(pt) != IntRepr::Number {
+        return 0;
+    }
+    match table.int_info(pt) {
+        Some((_, b @ (8 | 16 | 32))) => b as u8,
+        _ => 0,
+    }
+}
+
+/// Returns the modular integer bit width (`8`, `16`, or `32`) if `ty` is a pointer/reference to
+/// `[T]`, `[T; N]`, or scalar `T` where `T` is a modular `IntRepr::Number` integer.
+fn pointee_container_modular_bits(table: &TypeTable, ty: TypeId) -> u8 {
+    let Some(pt) = table.pointee(ty) else {
+        return 0;
+    };
+    let elem = match table.get(table.peeled(pt)).map(|d| &d.kind) {
+        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+        _ => pt,
+    };
+    if table.int_repr(elem) != IntRepr::Number {
+        return 0;
+    }
+    match table.int_info(elem) {
+        Some((_, b @ (8 | 16 | 32))) => b as u8,
+        _ => 0,
+    }
+}
+
+/// Computes per-value proven modular-integer TypedArray write pointer widths (`8`, `16`, or `32`,
+/// or `0` for unverified / float / BigInt / non-TypedArray pointers).
+///
+/// Seeds from ALL `NativeVecAsMutSlice` / `NativeVecAsMutPtr` (when `native_vec_enabled`) backed
+/// by `U8|I8|U16|I16|U32|I32` TypedArrays AND local `[T; N]` (`8 <= N <= 0x7fff_ffff`) modular
+/// integer TypedArrays, then propagates through `Copy`, `Move`, `SliceView`, reborrows, subslices,
+/// element `BorrowView`, pointer `Offset`, same-width casts, and uniform-width non-entry
+/// `BlockParam`s (entry parameters always remain `0`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "joint local-array, NativeVec slice, element-pointer, and uniform BlockParam TypedArray width provenance"
+)]
+fn collect_modular_ta_write_bits(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    native_vec_enabled: bool,
+) -> IndexVec<ValueId, u8> {
+    use mires_object::item::StandardOperation;
+    use mires_object::jir::semantic::CallSemantic;
+
+    let n_vals = func.values.len();
+    let n_cells = func.cells.len();
+    let mut ptr_bits = IndexVec::from_elem(0u8, n_vals);
+    if n_vals == 0 {
+        return ptr_bits;
+    }
+
+    let local_ta_array_bits = |ty: TypeId| -> u8 {
+        let peeled = table.peeled(ty);
+        let Some(desc) = table.get(peeled) else {
+            return 0;
+        };
+        let TypeKind::Array { element, length } = desc.kind else {
+            return 0;
+        };
+        if !(8..=0x7fff_ffff).contains(&length) || table.needs_clone(element) {
+            return 0;
+        }
+        super::typed_array_ctor(table, element)
+            .map_or(0, |(ctor, _)| modular_ta_bits_from_ctor(ctor))
+    };
+
+    let mut const_zero = IndexVec::from_elem(false, n_vals);
+    let mut arr_bits = IndexVec::from_elem(0u8, n_vals);
+    let mut slice_bits = IndexVec::from_elem(0u8, n_vals);
+    let mut any_seed = false;
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            if matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. })) {
+                const_zero[res] = true;
+            }
+        }
+    }
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some(res) = op.result else { continue };
+            let res_ty = func.values[res].ty;
+
+            // Seed 1: Local `[T; N]` modular-integer TypedArray constructors.
+            let ab = local_ta_array_bits(res_ty);
+            if ab != 0 {
+                let is_ta_ctor = match &op.kind {
+                    OpKind::Repeat { .. } => true,
+                    OpKind::Aggregate { fields, .. } => {
+                        !fields.is_empty() && fields.iter().all(|&f| const_zero[f])
+                    }
+                    OpKind::Const(ConstTree::Aggregate(fields)) => {
+                        !fields.is_empty()
+                            && fields.iter().all(|t| matches!(t, ConstTree::Unit))
+                            && table
+                                .get(table.peeled(res_ty))
+                                .is_some_and(|d| match d.kind {
+                                    TypeKind::Array { element, .. } => {
+                                        table.crosses_transparent_union(element)
+                                    }
+                                    _ => false,
+                                })
+                    }
+                    _ => false,
+                };
+                if is_ta_ctor {
+                    arr_bits[res] = ab;
+                    any_seed = true;
+                }
+            }
+
+            // Seed 2: `NativeVecAsMutSlice` / `NativeVecAsMutPtr` on modular-integer TypedArrays.
+            if native_vec_enabled {
+                if let OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            sem @ (StandardOperation::NativeVecAsMutSlice
+                            | StandardOperation::NativeVecAsMutPtr),
+                        ),
+                    ..
+                } = &op.kind
+                {
+                    if let Some(pointee) = table.pointee(res_ty) {
+                        let elem = match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+                            Some(TypeKind::Slice(e)) => *e,
+                            _ => pointee,
+                        };
+                        if let Some(raw_kind) =
+                            crate::analysis::heap::native_vec_ta_kind(table, interns, elem)
+                        {
+                            let mb = modular_ta_bits_from_raw_kind(raw_kind);
+                            if mb != 0 {
+                                slice_bits[res] = mb;
+                                if *sem == StandardOperation::NativeVecAsMutPtr
+                                    && pointee_scalar_modular_bits(table, res_ty) == mb
+                                {
+                                    ptr_bits[res] = mb;
+                                }
+                                any_seed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_seed {
+        return ptr_bits;
+    }
+
+    // Track local `[T; N]` cell provenance (rejecting cells with `RawView` or escaping mutable
+    // whole-array borrows that could overwrite the cell with a non-TypedArray representation).
+    let mut cell_stores: IndexVec<CellId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_cells);
+    let mut cell_tainted = IndexVec::from_elem(false, n_cells);
+    let mut whole_cell_borrows: Vec<(ValueId, CellId)> = Vec::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellStore { cell, v } => cell_stores[*cell].push(*v),
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                } if path.is_empty() => {
+                    if let Some(res) = op.result {
+                        whole_cell_borrows.push((res, *cell));
+                    } else {
+                        cell_tainted[*cell] = true;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    cell_tainted[*cell] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut ref_owner: IndexVec<ValueId, Option<CellId>> = IndexVec::from_elem(None, n_vals);
+    if !whole_cell_borrows.is_empty() {
+        for &(v, c) in &whole_cell_borrows {
+            if !cell_tainted[c] {
+                ref_owner[v] = Some(c);
+            }
+        }
+        loop {
+            let mut grew = false;
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let (Some(res), OpKind::Copy(src) | OpKind::Move(src)) =
+                        (op.result, &op.kind)
+                    {
+                        if ref_owner[res].is_none() {
+                            if let Some(c) = ref_owner[*src] {
+                                ref_owner[res] = Some(c);
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for block in &func.blocks {
+            block.term.for_each_use(|u| {
+                if let Some(c) = ref_owner[u] {
+                    cell_tainted[c] = true;
+                }
+            });
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) | OpKind::Deref(_) => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    } if ref_owner[*v].is_some()
+                        && matches!(
+                            path.as_slice(),
+                            [
+                                Proj::Deref,
+                                Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. }
+                            ] | [Proj::Deref]
+                        ) => {}
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v,
+                        ..
+                    } if ref_owner[*v].is_some() => {}
+                    other => {
+                        other.for_each_use(|u| {
+                            if let Some(c) = ref_owner[u] {
+                                cell_tainted[c] = true;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Joint fixpoint for `arr_bits` and `cell_arr_bits`.
+    let mut cell_arr_bits = IndexVec::from_elem(0u8, n_cells);
+    loop {
+        let mut grew = false;
+        for (c, stores) in cell_stores.iter_enumerated() {
+            if cell_arr_bits[c] != 0 || cell_tainted[c] || stores.is_empty() {
+                continue;
+            }
+            let first = arr_bits[stores[0]];
+            if first != 0 && stores.iter().all(|&v| arr_bits[v] == first) {
+                cell_arr_bits[c] = first;
+                grew = true;
+            }
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if arr_bits[res] != 0 {
+                    continue;
+                }
+                let expected = local_ta_array_bits(func.values[res].ty);
+                if expected == 0 {
+                    continue;
+                }
+                let src_b = match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => arr_bits[*src],
+                    OpKind::CellLoad(cell) => cell_arr_bits[*cell],
+                    OpKind::Cast {
+                        kind: CastKind::Transmute | CastKind::Subtype,
+                        v,
+                        ..
+                    } => arr_bits[*v],
+                    OpKind::Intrinsic { name, args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                interns.str(*name),
+                                Some("transmute" | "transmute_unchecked")
+                            ) =>
+                    {
+                        arr_bits[args[0]]
+                    }
+                    _ => 0,
+                };
+                if src_b == expected {
+                    arr_bits[res] = expected;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // Seed `slice_bits` from local untainted `[T; N]` mutable whole-array borrows.
+    for (v, owner) in ref_owner.iter_enumerated() {
+        if let Some(c) = *owner {
+            let b = cell_arr_bits[c];
+            if b != 0 && slice_bits[v] == 0 {
+                slice_bits[v] = b;
+            }
+        }
+    }
+
+    // Pre-collect incoming block-param edges for uniform-width `BlockParam` propagation.
+    let mut incoming: IndexVec<RBlockId, Vec<&[ValueId]>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            if target.0 != 0 && !func.blocks[target].params.is_empty() {
+                incoming[target].push(args);
+            }
+        }
+    }
+
+    let uniform_param_bits =
+        |bits_map: &IndexVec<ValueId, u8>, target: RBlockId, pos: usize, param: ValueId| -> u8 {
+            let edges = &incoming[target];
+            if edges.is_empty() {
+                return 0;
+            }
+            let mut common = 0u8;
+            for args in edges {
+                let Some(&arg) = args.get(pos) else {
+                    return 0;
+                };
+                if arg == param {
+                    continue;
+                }
+                let b = bits_map[arg];
+                if !matches!(b, 8 | 16 | 32) {
+                    return 0;
+                }
+                if common == 0 {
+                    common = b;
+                } else if common != b {
+                    return TA_BITS_CONFLICT;
+                }
+            }
+            common
+        };
+
+    // Propagate `slice_bits` and `ptr_bits` to fixpoint (including uniform-width non-entry
+    // `BlockParam`s; entry params at `RBlockId(0)` are NEVER seeded).
+    loop {
+        let mut grew = false;
+        for (bid, block) in func.blocks.iter_enumerated() {
+            if bid.0 != 0 {
+                for (pos, &param) in block.params.iter().enumerate() {
+                    if slice_bits[param] == 0 {
+                        let b = uniform_param_bits(&slice_bits, bid, pos, param);
+                        if matches!(b, 8 | 16 | 32)
+                            && pointee_container_modular_bits(table, func.values[param].ty) == b
+                        {
+                            slice_bits[param] = b;
+                            grew = true;
+                        }
+                    }
+                    if ptr_bits[param] == 0 {
+                        let b = uniform_param_bits(&ptr_bits, bid, pos, param);
+                        if matches!(b, 8 | 16 | 32)
+                            && pointee_scalar_modular_bits(table, func.values[param].ty) == b
+                        {
+                            ptr_bits[param] = b;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                let res_ty = func.values[res].ty;
+
+                if slice_bits[res] == 0 {
+                    let sb = match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) => slice_bits[*src],
+                        OpKind::SliceView { ptr, .. } => slice_bits[*ptr],
+                        OpKind::BorrowView {
+                            root: Root::Value(v),
+                            path,
+                            mutable: true,
+                        } => match path.as_slice() {
+                            [] if arr_bits[*v] != 0 => arr_bits[*v],
+                            [Proj::Subslice { .. }] if arr_bits[*v] != 0 => arr_bits[*v],
+                            [Proj::Deref] | [Proj::Deref, Proj::Subslice { .. }] => slice_bits[*v],
+                            _ => 0,
+                        },
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path,
+                            mutable: true,
+                        } if matches!(path.as_slice(), [Proj::Subslice { .. }]) => {
+                            cell_arr_bits[*c]
+                        }
+                        OpKind::RawView {
+                            root: Root::Value(v),
+                            path,
+                            mutable: true,
+                        } if matches!(
+                            path.as_slice(),
+                            [Proj::Deref] | [Proj::Deref, Proj::Subslice { .. }]
+                        ) =>
+                        {
+                            slice_bits[*v]
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PointerCoercion
+                                | CastKind::PtrToPtr
+                                | CastKind::Subtype
+                                | CastKind::Transmute,
+                            v,
+                            ..
+                        } => slice_bits[*v],
+                        _ => 0,
+                    };
+                    if matches!(sb, 8 | 16 | 32)
+                        && pointee_container_modular_bits(table, res_ty) == sb
+                    {
+                        slice_bits[res] = sb;
+                        grew = true;
+                    }
+                }
+
+                if ptr_bits[res] == 0 {
+                    let pb = match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) => ptr_bits[*src],
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l,
+                            ..
+                        } => ptr_bits[*l],
+                        OpKind::Intrinsic { name, args, .. }
+                            if !args.is_empty()
+                                && matches!(
+                                    interns.str(*name),
+                                    Some("offset" | "arith_offset")
+                                ) =>
+                        {
+                            ptr_bits[args[0]]
+                        }
+                        OpKind::BorrowView {
+                            root,
+                            path,
+                            mutable: true,
+                        } => match (root, path.as_slice()) {
+                            (Root::Value(v), [Proj::Index(_) | Proj::ConstantIndex { .. }]) => {
+                                arr_bits[*v]
+                            }
+                            (Root::Cell(c), [Proj::Index(_) | Proj::ConstantIndex { .. }]) => {
+                                cell_arr_bits[*c]
+                            }
+                            (
+                                Root::Value(v),
+                                [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }],
+                            ) => slice_bits[*v],
+                            (Root::Value(v), [Proj::Deref]) => ptr_bits[*v],
+                            _ => 0,
+                        },
+                        OpKind::RawView {
+                            root: Root::Value(v),
+                            path,
+                            mutable: true,
+                        } => match path.as_slice() {
+                            [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }] => {
+                                slice_bits[*v]
+                            }
+                            [Proj::Deref] => ptr_bits[*v],
+                            _ => 0,
+                        },
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PointerCoercion
+                                | CastKind::PtrToPtr
+                                | CastKind::Subtype
+                                | CastKind::Transmute,
+                            v,
+                            ..
+                        } => {
+                            if ptr_bits[*v] != 0 {
+                                ptr_bits[*v]
+                            } else {
+                                slice_bits[*v]
+                            }
+                        }
+                        _ => 0,
+                    };
+                    if matches!(pb, 8 | 16 | 32) && pointee_scalar_modular_bits(table, res_ty) == pb
+                    {
+                        ptr_bits[res] = pb;
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    ptr_bits
 }
 
 /// Marks `&mut u32` element pointers derived from `NativeVec<u32>` (`NativeVecAsMutSlice` /
@@ -1396,6 +1945,16 @@ pub(in super::super) fn compute_u32_reprs(inputs: &U32ReprInputs<'_>) -> U32Repr
     };
     if inputs.optimized && inputs.native_vec_enabled {
         collect_native_vec_u32_write_ptrs(func, table, interns, &mut local_ta.ta_write_ptrs);
+    }
+    if inputs.optimized {
+        let mut ta_write_bits =
+            collect_modular_ta_write_bits(func, table, interns, inputs.native_vec_enabled);
+        for (v, &is_u32_ta) in local_ta.ta_write_ptrs.iter_enumerated() {
+            if is_u32_ta && ta_write_bits[v] == 0 {
+                ta_write_bits[v] = 32;
+            }
+        }
+        local_ta.ta_write_bits = ta_write_bits;
     }
 
     // 2. `smi_u32_fields` pointer tracking.

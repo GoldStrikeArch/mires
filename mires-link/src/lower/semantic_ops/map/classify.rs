@@ -1,5 +1,7 @@
 //! Collection-family classification, key-kind validation, and string-layout inspection.
 
+use std::collections::BTreeSet;
+
 use crate::jir::interns::Interns;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
@@ -224,11 +226,24 @@ pub(crate) fn required_value_drop_ty(
     kind: NativeCollectionKind,
     map_ty: TypeId,
 ) -> Result<Option<TypeId>, SemanticDecline> {
+    required_value_drop_ty_with_rcfree(table, interns, kind, map_ty, &BTreeSet::new())
+}
+
+pub(crate) fn required_value_drop_ty_with_rcfree(
+    table: &TypeTable,
+    interns: &Interns,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Result<Option<TypeId>, SemanticDecline> {
     let Some(raw_v_ty) = collection_value_ty(table, kind, map_ty) else {
         return Ok(None);
     };
-    if crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing(
-        table, interns, raw_v_ty,
+    if crate::lower::semantic_ops::drop::element_drop_is_trivially_nonthrowing_with_rcfree(
+        table,
+        interns,
+        raw_v_ty,
+        committed_rcfree,
     ) {
         return Ok(None);
     }
@@ -474,6 +489,8 @@ pub(super) enum KeyLowering {
     U16SliceSlotDeref,
     /// Argument is native `Vec<u16>` / `&Vec<u16>` (`{ buf, len }`) encoded via `__rt.u16_key`.
     NativeVecU16,
+    /// Argument is native `Vec<u16>` / `&Vec<u16>` (`{ buf: string, len }`) under `Utf16StrPlan`.
+    NativeUtf16StrVec,
     /// Argument is baseline `Vec<u16>` / `&Vec<u16>` encoded via `__rt.u16_key`.
     BaselineVecU16(BaselineStringLayout),
     /// Argument is `&[u8]` (`{ $b, $o, $l }`) encoded via `__rt.bstr_of`.
@@ -725,8 +742,12 @@ pub(crate) fn classify_entry_meta(
         KeyKind::PackedIntTuple(spec) => EntryKeyEncoding::PackedTuple(spec),
         KeyKind::StrRef if !cx.fat_str => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::OwnedString if cx.native_string_enabled => EntryKeyEncoding::NativeString,
+        KeyKind::OwnedU16Vec if cx.utf16_str_enabled && cx.native_vec_enabled => {
+            EntryKeyEncoding::NativeUtf16StrVec
+        }
         KeyKind::OwnedU16Vec if cx.native_vec_enabled => EntryKeyEncoding::NativeVecU16,
         KeyKind::OwnedU8Vec if cx.native_vec_enabled => EntryKeyEncoding::NativeVecU8,
+        KeyKind::U16SliceRef if cx.utf16_str_enabled => EntryKeyEncoding::Direct { is_bool: false },
         KeyKind::U16SliceRef => EntryKeyEncoding::U16SliceRef,
         KeyKind::U8SliceRef => EntryKeyEncoding::U8SliceRef,
         _ => return None,
@@ -760,14 +781,22 @@ pub(super) fn validate_collection_desc<'a>(
     kind: NativeCollectionKind,
     map_ty: TypeId,
 ) -> Result<ValidatedCollection<'a>, SemanticDecline> {
+    validate_collection_desc_with_rcfree(cx, kind, map_ty, &BTreeSet::new())
+}
+
+pub(super) fn validate_collection_desc_with_rcfree<'a>(
+    cx: &LowerCx<'a>,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Result<ValidatedCollection<'a>, SemanticDecline> {
     let map_desc = type_get(cx.table, map_ty)?;
     let abi_ok = map_desc.abi() == NominalAbi::Rust
         || (kind == NativeCollectionKind::HostHashMap && map_desc.abi() == NominalAbi::Transparent);
-    if !abi_ok
-        || map_desc.boundary() != PinnedBoundary::None
-        || !map_desc.layout.is_sized()
-        || map_desc.layout.is_zst()
-    {
+    let boundary_ok = map_desc.boundary() == PinnedBoundary::None
+        || (kind == NativeCollectionKind::HostHashMap
+            && map_desc.boundary() == PinnedBoundary::Host);
+    if !abi_ok || !boundary_ok || !map_desc.layout.is_sized() || map_desc.layout.is_zst() {
         return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
     }
     let TypeKind::Adt { def, args, .. } = &map_desc.kind else {
@@ -828,7 +857,8 @@ pub(super) fn validate_collection_desc<'a>(
     if v_desc.layout.size().is_none() || v_desc.layout.align().is_none() {
         return Err(SemanticDecline::UnknownElementLayout);
     }
-    let drop_ty = required_value_drop_ty(cx.table, cx.interns, kind, map_ty)?;
+    let drop_ty =
+        required_value_drop_ty_with_rcfree(cx.table, cx.interns, kind, map_ty, committed_rcfree)?;
     Ok(ValidatedCollection {
         k_desc,
         k_kind,

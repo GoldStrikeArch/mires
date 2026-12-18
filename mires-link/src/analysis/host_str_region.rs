@@ -238,6 +238,85 @@ fn bridge_kind_for_ty(table: &TypeTable, ty: TypeId) -> Option<HostBridgeKind> {
     None
 }
 
+/// Whether a direct call's signature can be bridged across a `HostUtf16 -> Bytes` boundary via a
+/// `$h2b` adapter.
+pub(crate) fn is_sig_h2b_bridgeable(
+    sig: &mires_object::jir::semantic::Signature,
+    types: &TypeTable,
+) -> bool {
+    sig.abi.spread.is_none()
+        && sig
+            .arguments
+            .iter()
+            .all(|&arg_ty| bridge_kind_for_ty(types, arg_ty).is_some())
+        && bridge_kind_for_ty(types, sig.result).is_some()
+}
+
+/// Whether `func` directly benefits from `HostUtf16` (host/foreign string ops or host-accelerated
+/// string transforms) or carries strings across a signature / native map that cannot be `$h2b`
+/// bridged (so poisoning `func` to `Bytes` would propagate across its callers or shared containers).
+pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig(func: &Func, interns: &Interns) -> bool {
+    let types = &interns.types;
+    let non_bridgeable_sig = func
+        .sig
+        .arguments
+        .iter()
+        .chain(std::iter::once(&func.sig.result))
+        .any(|&ty| ty_carries_js_str(types, ty) && bridge_kind_for_ty(types, ty).is_none());
+    if non_bridgeable_sig {
+        return true;
+    }
+    let op_carries_str = |args: &[ValueId], result: Option<ValueId>| {
+        args.iter()
+            .any(|&a| ty_carries_js_str(types, func.values[a].ty))
+            || result.is_some_and(|r| ty_carries_js_str(types, func.values[r].ty))
+    };
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Host { args, .. } if op_carries_str(args, op.result) => return true,
+                OpKind::NativeMap(m)
+                    if !m.meta.is_btree_str && ty_carries_js_str(types, m.meta.map_ty) =>
+                {
+                    return true;
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if matches!(semantic, CallSemantic::Host(_)) && op_carries_str(args, op.result)
+                    {
+                        return true;
+                    }
+                    if matches!(callee, RCallee::Foreign { .. }) && op_carries_str(args, op.result)
+                    {
+                        return true;
+                    }
+                    if let CallSemantic::Standard(std_op) = semantic {
+                        if matches!(
+                            std_op,
+                            StandardOperation::StrToLowercase
+                                | StandardOperation::StrToUppercase
+                                | StandardOperation::StrFromUtf16
+                                | StandardOperation::StrFromUtf16Lossy
+                                | StandardOperation::VecFromEncodeUtf16
+                                | StandardOperation::VecExtendEncodeUtf16
+                                | StandardOperation::StrReplace
+                                | StandardOperation::StrReplacen
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn static_item_ty(item: &LinkItem) -> Option<TypeId> {
     match item.jir.body()? {
         Body::Static(s) => Some(s.ty),
@@ -335,66 +414,76 @@ fn len_used_only_for_empty_check(func: &Func, len_val: ValueId) -> bool {
     true
 }
 
-/// Computes blocks that lie inside at least one natural loop (conservative back-edge reachability
-/// via iterative DFS).
-fn blocks_in_loops(func: &Func) -> BTreeSet<RBlockId> {
+/// Hotness classification of a direct call site for `HostUtf16 -> Bytes` boundary placement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallHotness {
+    /// Outside any loop, or inside a diverging block.
+    Cold,
+    /// Inside a loop, but in a conditional branch that does not dominate all backedge latches of
+    /// any enclosing natural loop.
+    ConditionalInLoop,
+    /// Executes unconditionally on every iteration of an enclosing loop (or lies in an irreducible
+    /// cycle).
+    UnconditionalInLoop,
+}
+
+/// Computes `(in_loop, unconditional_in_loop)` for blocks in `func`.
+///
+/// A block `b` is in `unconditional_in_loop` when it dominates every backedge latch of at least
+/// one enclosing natural loop, or when it belongs to an irreducible cycle.
+fn loop_block_hotness(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
     let mut in_loop = BTreeSet::new();
-    let n = func.blocks.len();
-    if n == 0 {
-        return in_loop;
+    let mut unconditional = BTreeSet::new();
+    if func.blocks.is_empty() {
+        return (in_loop, unconditional);
     }
-    let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
-    for (idx, block) in func.blocks.iter().enumerate() {
-        let bid = RBlockId::new(idx);
-        block.term.for_each_target(|t| {
-            preds[t.block.index()].push(bid);
-        });
-    }
-    let mut state = vec![0u8; n]; // 0=unvisited, 1=on-stack, 2=done
-    let mut stack: Vec<(RBlockId, Vec<RBlockId>, usize)> = Vec::new();
-    let push_node =
-        |bid: RBlockId, state: &mut [u8], stack: &mut Vec<(RBlockId, Vec<RBlockId>, usize)>| {
-            state[bid.index()] = 1;
-            let mut succs = Vec::new();
-            func.blocks[bid]
-                .term
-                .for_each_target(|t| succs.push(t.block));
-            stack.push((bid, succs, 0));
-        };
-    push_node(RBlockId::new(0), &mut state, &mut stack);
-    let mut back_edges: Vec<(RBlockId, RBlockId)> = Vec::new();
-    while let Some((bid, succs, next_i)) = stack.last_mut() {
-        let cur_bid = *bid;
-        if *next_i < succs.len() {
-            let succ = succs[*next_i];
-            *next_i += 1;
-            match state[succ.index()] {
-                0 => push_node(succ, &mut state, &mut stack),
-                1 => back_edges.push((cur_bid, succ)),
-                _ => {}
+    let cfg = crate::opt::cfg::Cfg::of(func);
+    for &header in &cfg.doms.rpo {
+        let mut latches = Vec::new();
+        for pred in cfg.reachable_preds(header) {
+            if cfg.doms.dominates(header, pred) {
+                latches.push(pred);
+            }
+        }
+        if latches.is_empty() {
+            continue;
+        }
+        let nat = cfg.natural_loop(header);
+        in_loop.extend(nat.iter().copied());
+        let mut lca = latches[0];
+        let mut ok = true;
+        for &latch in &latches[1..] {
+            if let Some(next) = cfg.dom_lca(lca, latch) {
+                lca = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut cur = Some(lca);
+            while let Some(b) = cur {
+                if nat.contains(&b) {
+                    unconditional.insert(b);
+                }
+                if b == header {
+                    break;
+                }
+                cur = cfg.doms.idom[b];
             }
         } else {
-            state[cur_bid.index()] = 2;
-            stack.pop();
+            unconditional.insert(header);
         }
     }
-    for (latch, header) in back_edges {
-        in_loop.insert(header);
-        if in_loop.insert(latch) {
-            let mut wl = vec![latch];
-            while let Some(b) = wl.pop() {
-                if b == header {
-                    continue;
-                }
-                for &p in &preds[b.index()] {
-                    if in_loop.insert(p) {
-                        wl.push(p);
-                    }
-                }
+    for (idx, &cyclic) in cfg.looping_blocks().iter().enumerate() {
+        if cyclic {
+            let bid = RBlockId::new(idx);
+            if in_loop.insert(bid) {
+                unconditional.insert(bid);
             }
         }
     }
-    in_loop
+    (in_loop, unconditional)
 }
 
 /// Computes blocks that unconditionally diverge (`Throw` / `Unreachable` / all successors diverge).
@@ -446,7 +535,6 @@ fn std_op_requires_bytes(
         | S::StrSliceUnchecked
         | S::StrIndex
         | S::StrGet
-        | S::StrIsCharBoundary
         | S::StrFind
         | S::StrRFind
         | S::BstrFindChar
@@ -454,13 +542,18 @@ fn std_op_requires_bytes(
         | S::BstrFindStr
         | S::BstrRfindStr
         | S::NativeStrTruncate
-        | S::NativeStrReplaceSlice
         | S::NativeStrExtendWithin
         | S::NativeStrFromVec
         | S::NativeStrIntoBytes
         | S::NativeStrCapacity
         | S::NativeStrRepeat
         | S::StringCapacity => true,
+
+        S::StrIsCharBoundary => !args.get(1).is_some_and(|&idx| is_const_zero(func, idx)),
+
+        S::NativeStrReplaceSlice => {
+            !(args.len() >= 3 && is_const_zero(func, args[1]) && is_const_zero(func, args[2]))
+        }
 
         S::StrLen | S::StringLen | S::NativeStrLen => {
             !result.is_some_and(|res| len_used_only_for_empty_check(func, res))
@@ -543,6 +636,8 @@ fn is_host_native_intercepted_op(
     args: &[ValueId],
     result: Option<ValueId>,
     func: &Func,
+    types: &TypeTable,
+    native_vec_enabled: bool,
 ) -> bool {
     use StandardOperation as S;
     match op {
@@ -553,6 +648,7 @@ fn is_host_native_intercepted_op(
         | S::NativeStrLen
         | S::NativeStrPushStr
         | S::NativeStrPush
+        | S::NativeStrPop
         | S::NativeStrClear
         | S::NativeStrReserve
         | S::NativeStrShrinkTo
@@ -605,11 +701,30 @@ fn is_host_native_intercepted_op(
         | S::StrStripPrefix
         | S::StrStripSuffix
         | S::StrLen => true,
+        S::StrIsCharBoundary => args.get(1).is_some_and(|&idx| is_const_zero(func, idx)),
+        S::NativeStrReplaceSlice => {
+            args.len() >= 3 && is_const_zero(func, args[1]) && is_const_zero(func, args[2])
+        }
         S::FormatArgsNew | S::FormatArgsToString => {
             result.is_some_and(|r| func.values[r].carrier == Carrier::FmtKernel)
                 || args
                     .iter()
                     .any(|&a| func.values[a].carrier == Carrier::FmtKernel)
+        }
+        _ if native_vec_enabled && op.is_native_vec() => {
+            if matches!(op, S::NativeVecFromElemZeroed | S::NativeVecFromRawParts) {
+                return false;
+            }
+            let vec_ty = match op {
+                S::NativeVecNew | S::NativeVecWithCapacity | S::NativeVecFromArray => {
+                    result.map(|r| func.values[r].ty)
+                }
+                S::NativeVecIntoBoxedSlice => args.first().map(|&a| func.values[a].ty),
+                _ => args
+                    .first()
+                    .and_then(|&a| value::pointee_of(types, func.values[a].ty)),
+            };
+            vec_ty.is_some_and(|vt| crate::analysis::heap::global_vec_elem_ty(types, vt).is_some())
         }
         _ => false,
     }
@@ -747,8 +862,8 @@ struct FuncScan {
     requires_bytes: bool,
     has_host_win: bool,
     touches_str: bool,
-    /// Direct calls `(callee_name, in_loop_non_diverging)`.
-    direct_calls: Vec<(JsName, bool)>,
+    /// Direct calls `(callee_name, hotness)`.
+    direct_calls: Vec<(JsName, CallHotness)>,
     /// Functions invoked indirectly through `HostPayload::helpers()`, `OpKind::Host` closures /
     /// coroutines (`try_catch`, `JsFn`, `future_to_promise`, `host_spawn`), or non-direct
     /// `item.refs` that share closure/coroutine representations and cannot be bridged by `$h2b`.
@@ -789,6 +904,7 @@ fn scan_func(
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     item_index: &ItemIndex,
     drop_glue: &DropGlueIndex,
+    native_vec_enabled: bool,
 ) -> FuncScan {
     let mut scan = FuncScan {
         requires_bytes: false,
@@ -843,12 +959,18 @@ fn scan_func(
         }
     }
 
-    let in_loop = blocks_in_loops(func);
+    let (in_loop, unconditional_in_loop) = loop_block_hotness(func);
     let div_blocks = diverging_blocks(func);
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
         let bid = RBlockId::new(b_idx);
-        let hot_non_div = in_loop.contains(&bid) && !div_blocks.contains(&bid);
+        let call_hotness = if div_blocks.contains(&bid) || !in_loop.contains(&bid) {
+            CallHotness::Cold
+        } else if unconditional_in_loop.contains(&bid) {
+            CallHotness::UnconditionalInLoop
+        } else {
+            CallHotness::ConditionalInLoop
+        };
 
         for op in block.all_ops() {
             match &op.kind {
@@ -1088,7 +1210,14 @@ fn scan_func(
                                     scan.has_host_win = true;
                                     scan.touches_str = true;
                                 }
-                                if is_host_native_intercepted_op(*std_op, args, op.result, func) {
+                                if is_host_native_intercepted_op(
+                                    *std_op,
+                                    args,
+                                    op.result,
+                                    func,
+                                    types,
+                                    native_vec_enabled,
+                                ) {
                                     continue;
                                 }
                             }
@@ -1208,7 +1337,7 @@ fn scan_func(
                                     continue;
                                 }
                             }
-                            scan.direct_calls.push((cname, hot_non_div));
+                            scan.direct_calls.push((cname, call_hotness));
                         }
                         RCallee::Virtual { .. } | RCallee::Indirect { .. } => {
                             if args
@@ -1281,7 +1410,7 @@ fn scan_func(
                         if let Some(dn) = interns.str(target.link_name) {
                             let dname = JsName::new(dn.to_owned());
                             if !repr_bodies.contains_key(&dname) {
-                                scan.direct_calls.push((dname, hot_non_div));
+                                scan.direct_calls.push((dname, call_hotness));
                             }
                         }
                     }
@@ -1314,6 +1443,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     _vtables: &VtableIndex,
     _extra_roots: &[String],
     native_string_enabled: bool,
+    native_vec_enabled: bool,
     string_capacity_observed: bool,
 ) -> HostStrRegion {
     if !native_string_enabled || string_capacity_observed || !env_enabled() {
@@ -1332,7 +1462,15 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         }
         match res {
             Ok(f) => {
-                let scan = scan_func(item, f.borrow(), table, repr_bodies, item_index, drop_glue);
+                let scan = scan_func(
+                    item,
+                    f.borrow(),
+                    table,
+                    repr_bodies,
+                    item_index,
+                    drop_glue,
+                    native_vec_enabled,
+                );
                 if scan.requires_bytes {
                     bytes_items.insert(name.clone());
                 }
@@ -1444,121 +1582,204 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
             })
     };
 
-    // Fixpoint closure enforcing one-way `H -> B`, uniform `JsExport`, static/repr sharing, and
-    // non-hot bridgeability.
-    loop {
-        let mut changed = false;
+    // Keep all `#[js_export]` and marshal/codec items in one uniform `StrWireRepr` so
+    // `MarshalRecorder` (which keys hoisted helpers on `(TypeId, ConvertMode)`) never mixes
+    // `Bytes` and `HostUtf16` helpers across the same module.
+    let is_marshal_or_export = |name: &JsName| {
+        table.get(name).is_some_and(|i| {
+            matches!(
+                i.jir.semantic(),
+                Some(
+                    BodySemantic::JsExport
+                        | BodySemantic::JsExportOut
+                        | BodySemantic::JsMarshalToJs
+                        | BodySemantic::JsMarshalFromJs
+                        | BodySemantic::JsCodecToJs
+                        | BodySemantic::JsCodecFromJs
+                )
+            )
+        })
+    };
 
-        if !bytes_items.is_empty() {
-            for vn in &vtable_str_fns {
-                if bytes_items.insert(vn.clone()) {
-                    changed = true;
+    struct FixpointOutcome {
+        bytes_items: BTreeSet<JsName>,
+        host_items: BTreeSet<JsName>,
+        has_any_win: bool,
+        any_bytes_marshal: bool,
+        host_wins_preserved: usize,
+    }
+
+    let run_fixpoint = |seed: &BTreeSet<JsName>,
+                        taint_conditional_in_loop: bool|
+     -> FixpointOutcome {
+        let mut cur_bytes = seed.clone();
+        // Fixpoint closure enforcing one-way `H -> B`, uniform `JsExport`, static/repr sharing,
+        // and non-hot bridgeability.
+        loop {
+            let mut changed = false;
+
+            if !cur_bytes.is_empty() {
+                for vn in &vtable_str_fns {
+                    if cur_bytes.insert(vn.clone()) {
+                        changed = true;
+                    }
                 }
             }
-        }
 
-        let mut bytes_statics: BTreeSet<JsName> = static_str_items.clone();
-        let mut bytes_repr_callees: BTreeSet<JsName> = BTreeSet::new();
-        let mut bytes_repr_types: BTreeSet<TypeId> = BTreeSet::new();
-        for b in &bytes_items {
-            if let Some(s) = scans.get(b) {
-                bytes_statics.extend(s.str_statics.iter().cloned());
-                bytes_repr_callees.extend(s.str_repr_callees.iter().cloned());
-                bytes_repr_types.extend(s.str_repr_types.iter().copied());
-            }
-        }
-
-        for (caller, scan) in &scans {
-            if !bytes_items.contains(caller) {
-                if scan.str_statics.iter().any(|st| bytes_statics.contains(st))
-                    || scan
-                        .str_repr_callees
-                        .iter()
-                        .any(|rc| bytes_repr_callees.contains(rc))
-                    || scan
-                        .str_repr_types
-                        .iter()
-                        .any(|rt| bytes_repr_types.contains(rt))
-                    || scan.coupled_items.iter().any(|ci| bytes_items.contains(ci))
-                {
-                    bytes_items.insert(caller.clone());
-                    changed = true;
-                    continue;
+            let mut bytes_statics: BTreeSet<JsName> = static_str_items.clone();
+            let mut bytes_repr_callees: BTreeSet<JsName> = BTreeSet::new();
+            let mut bytes_repr_types: BTreeSet<TypeId> = BTreeSet::new();
+            for b in &cur_bytes {
+                if let Some(s) = scans.get(b) {
+                    bytes_statics.extend(s.str_statics.iter().cloned());
+                    bytes_repr_callees.extend(s.str_repr_callees.iter().cloned());
+                    bytes_repr_types.extend(s.str_repr_types.iter().copied());
                 }
-                for (callee, hot_non_div) in &scan.direct_calls {
-                    if !bytes_items.contains(callee) || !callee_carries_str(callee) {
+            }
+
+            for (caller, scan) in &scans {
+                if !cur_bytes.contains(caller) {
+                    if scan.str_statics.iter().any(|st| bytes_statics.contains(st))
+                        || scan
+                            .str_repr_callees
+                            .iter()
+                            .any(|rc| bytes_repr_callees.contains(rc))
+                        || scan
+                            .str_repr_types
+                            .iter()
+                            .any(|rt| bytes_repr_types.contains(rt))
+                        || scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci))
+                    {
+                        if std::env::var("MIRES_HOST_STR_DEBUG").ok().as_deref() == Some("2") {
+                            eprintln!(
+                                    "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={}",
+                                    if taint_conditional_in_loop { 1 } else { 2 },
+                                    caller.as_str(),
+                                    scan.str_statics.iter().any(|st| bytes_statics.contains(st)),
+                                    scan.str_repr_callees.iter().any(|rc| bytes_repr_callees.contains(rc)),
+                                    scan.str_repr_types.iter().any(|rt| bytes_repr_types.contains(rt)),
+                                    scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci)),
+                                );
+                        }
+                        cur_bytes.insert(caller.clone());
+                        changed = true;
                         continue;
                     }
-                    if *hot_non_div || bridge_spec(callee).is_none() {
-                        bytes_items.insert(caller.clone());
-                        changed = true;
-                        break;
+                    for (callee, hotness) in &scan.direct_calls {
+                        if !cur_bytes.contains(callee) || !callee_carries_str(callee) {
+                            continue;
+                        }
+                        let hot_taint = match hotness {
+                            CallHotness::Cold => false,
+                            CallHotness::ConditionalInLoop => taint_conditional_in_loop,
+                            CallHotness::UnconditionalInLoop => true,
+                        };
+                        if hot_taint || bridge_spec(callee).is_none() {
+                            if std::env::var("MIRES_HOST_STR_DEBUG").ok().as_deref() == Some("2") {
+                                eprintln!(
+                                        "[host-str]   taint(pass={}) {} via callee {} (hot={:?}, bridge={})",
+                                        if taint_conditional_in_loop { 1 } else { 2 },
+                                        caller.as_str(),
+                                        callee.as_str(),
+                                        hotness,
+                                        bridge_spec(callee).is_some(),
+                                    );
+                            }
+                            cur_bytes.insert(caller.clone());
+                            changed = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for coupled in &scan.coupled_items {
+                        if !cur_bytes.contains(coupled) && scans.contains_key(coupled) {
+                            cur_bytes.insert(coupled.clone());
+                            changed = true;
+                        }
+                    }
+                    for (callee, _) in &scan.direct_calls {
+                        if !cur_bytes.contains(callee)
+                            && scans.contains_key(callee)
+                            && callee_carries_str(callee)
+                        {
+                            cur_bytes.insert(callee.clone());
+                            changed = true;
+                        }
                     }
                 }
-            } else {
-                for coupled in &scan.coupled_items {
-                    if !bytes_items.contains(coupled) && scans.contains_key(coupled) {
-                        bytes_items.insert(coupled.clone());
-                        changed = true;
-                    }
-                }
-                for (callee, _) in &scan.direct_calls {
-                    if !bytes_items.contains(callee)
-                        && scans.contains_key(callee)
-                        && callee_carries_str(callee)
-                    {
-                        bytes_items.insert(callee.clone());
+            }
+
+            let any_bytes_marshal = cur_bytes.iter().any(&is_marshal_or_export);
+            if any_bytes_marshal {
+                for name in scans.keys() {
+                    if !cur_bytes.contains(name) && is_marshal_or_export(name) {
+                        cur_bytes.insert(name.clone());
                         changed = true;
                     }
                 }
             }
+
+            if !changed {
+                break;
+            }
         }
 
-        // Keep all `#[js_export]` and marshal/codec items in one uniform `StrWireRepr` so
-        // `MarshalRecorder` (which keys hoisted helpers on `(TypeId, ConvertMode)`) never mixes
-        // `Bytes` and `HostUtf16` helpers across the same module.
-        let is_marshal_or_export = |name: &JsName| {
-            table.get(name).is_some_and(|i| {
-                matches!(
-                    i.jir.semantic(),
-                    Some(
-                        BodySemantic::JsExport
-                            | BodySemantic::JsExportOut
-                            | BodySemantic::JsMarshalToJs
-                            | BodySemantic::JsMarshalFromJs
-                            | BodySemantic::JsCodecToJs
-                            | BodySemantic::JsCodecFromJs
-                    )
-                )
-            })
-        };
-        let any_bytes_marshal = bytes_items.iter().any(&is_marshal_or_export);
-        if any_bytes_marshal {
-            for name in scans.keys() {
-                if !bytes_items.contains(name) && is_marshal_or_export(name) {
-                    bytes_items.insert(name.clone());
-                    changed = true;
+        let mut host_items: BTreeSet<JsName> = BTreeSet::new();
+        let mut has_any_win = false;
+        let mut host_wins_preserved = 0usize;
+        for (name, scan) in &scans {
+            // Only assign `HostUtf16` to items that actually touch strings. String-free `&[u8]`
+            // parsers must remain `Bytes` so `bstr_abi` / `byte_view_analysis` keep firing on them.
+            if scan.touches_str && !cur_bytes.contains(name) {
+                host_items.insert(name.clone());
+                if scan.has_host_win {
+                    has_any_win = true;
+                    host_wins_preserved += 1;
                 }
             }
         }
-
-        if !changed {
-            break;
+        let any_bytes_marshal = cur_bytes.iter().any(&is_marshal_or_export);
+        FixpointOutcome {
+            bytes_items: cur_bytes,
+            host_items,
+            has_any_win,
+            any_bytes_marshal,
+            host_wins_preserved,
         }
-    }
+    };
 
-    let mut host_items: BTreeSet<JsName> = BTreeSet::new();
-    let mut has_any_win = false;
-    for (name, scan) in &scans {
-        // Only assign `HostUtf16` to items that actually touch strings. String-free `&[u8]`
-        // parsers must remain `Bytes` so `bstr_abi` / `byte_view_analysis` keep firing on them.
-        if scan.touches_str && !bytes_items.contains(name) {
-            host_items.insert(name.clone());
-            if scan.has_host_win {
-                has_any_win = true;
-            }
+    // Pass 1: strict non-hot `$h2b` bridging (taints both unconditional and conditional loop
+    // calls). If strict taint collapses the host region or poisons `JsExport`/host-win items,
+    // retry Pass 2 allowing bridgeable `$h2b` calls inside conditional loop branches.
+    let pass1 = run_fixpoint(&bytes_items, true);
+    let pass1_poisoned_win = scans
+        .iter()
+        .any(|(n, s)| s.has_host_win && !s.requires_bytes && pass1.bytes_items.contains(n));
+    let outcome = if !pass1.has_any_win
+        || pass1.host_items.is_empty()
+        || pass1.any_bytes_marshal
+        || pass1_poisoned_win
+    {
+        let pass2 = run_fixpoint(&bytes_items, false);
+        let pass2_improves = pass2.has_any_win
+            && !pass2.host_items.is_empty()
+            && ((!pass1.has_any_win || pass1.host_items.is_empty())
+                || (pass1.any_bytes_marshal && !pass2.any_bytes_marshal)
+                || pass2.host_wins_preserved > pass1.host_wins_preserved);
+        if pass2_improves {
+            pass2
+        } else {
+            pass1
         }
-    }
+    } else {
+        pass1
+    };
+    let FixpointOutcome {
+        bytes_items,
+        host_items,
+        has_any_win,
+        ..
+    } = outcome;
 
     if !has_any_win || host_items.is_empty() {
         if host_str_debug_enabled() {
@@ -1641,4 +1862,540 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         host_items,
         h2b_adapters,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{ItemKind, ItemMap, Linkage};
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, SwitchCase};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, FnBody, InlineHint, Signature};
+    use crate::jir::summary::ItemSummary;
+    use crate::jir::types::{
+        AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        TypeDescriptor,
+    };
+    use mires_object::index_vec::IndexVec;
+    use std::sync::Arc;
+
+    fn mk_str_interns() -> (Interns, TypeId, TypeId, TypeId, TypeId, TypeId, TypeId) {
+        let mut interns = Interns::new();
+        let s_string = interns.intern_str("String");
+        let s_len = interns.intern_str("len");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_bool = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_string = TypeId(6);
+        let t_ref_mut_string = TypeId(7);
+
+        let mk = |id: TypeId, kind: TypeKind, size: u64, indirect: bool| {
+            let int = matches!(kind, TypeKind::Integer { .. }).then_some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect: indirect,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        interns
+            .types
+            .insert(mk(t_unit, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk(t_bool, TypeKind::Bool, 1, false));
+        let mut str_d = mk(t_str, TypeKind::Str, 0, true);
+        str_d.layout = LayoutFacts::unknown(false);
+        interns.types.insert(str_d);
+        interns.types.insert(mk(
+            t_ref_str,
+            TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            8,
+            false,
+        ));
+        let mut string_d = mk(
+            t_string,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        string_d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        interns.types.insert(string_d);
+        interns.types.insert(mk(
+            t_ref_mut_string,
+            TypeKind::Reference {
+                pointee: t_string,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+        (
+            interns,
+            t_unit,
+            t_u32,
+            t_bool,
+            t_ref_str,
+            t_string,
+            t_ref_mut_string,
+        )
+    }
+
+    #[test]
+    fn native_str_pop_and_const_zero_ops_stay_host_utf16_while_nonzero_requires_bytes() {
+        let (mut interns, t_unit, t_u32, t_bool, t_ref_str, _t_string, t_ref_mut_string) =
+            mk_str_interns();
+        let sym = interns.intern_str("std_op");
+        let callee_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 50,
+            },
+            instantiation: 0,
+        };
+
+        // 1. `NativeStrPop` stays HostUtf16.
+        let mut pb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_mut_string],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let ps = pb.param(t_ref_mut_string, OriginId(0));
+        pb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_id,
+                    link_name: sym,
+                },
+                args: vec![ps],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrPop),
+            },
+            OriginId(0),
+        );
+        pb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let pop_fn = pb.finish();
+        assert!(!func_locally_requires_bytes(&pop_fn, &interns));
+        assert!(is_host_native_intercepted_op(
+            StandardOperation::NativeStrPop,
+            &[ps],
+            None,
+            &pop_fn,
+            &interns.types,
+            true,
+        ));
+
+        // 2. `StrIsCharBoundary(s, 0)` stays HostUtf16; `StrIsCharBoundary(s, 1)` requires Bytes.
+        for (idx_bits, expect_bytes) in [(0u128, false), (1u128, true)] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 2 + idx_bits as u64,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_str],
+                    result: t_bool,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_str, OriginId(0));
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: idx_bits,
+                    bytes: 4,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_id,
+                        link_name: sym,
+                    },
+                    args: vec![s, c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrIsCharBoundary),
+                },
+                t_bool,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            let f = b.finish();
+            assert_eq!(func_locally_requires_bytes(&f, &interns), expect_bytes);
+            assert_eq!(
+                is_host_native_intercepted_op(
+                    StandardOperation::StrIsCharBoundary,
+                    &[s, c],
+                    Some(res),
+                    &f,
+                    &interns.types,
+                    true,
+                ),
+                !expect_bytes
+            );
+        }
+
+        // 3. `NativeStrReplaceSlice(s, 0, 0, rep)` stays HostUtf16; `(0, 1)` requires Bytes.
+        for (end_bits, expect_bytes) in [(0u128, false), (1u128, true)] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 10 + end_bits as u64,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_mut_string, t_ref_str],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let s = b.param(t_ref_mut_string, OriginId(0));
+            let rep = b.param(t_ref_str, OriginId(0));
+            let c0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                t_u32,
+                OriginId(0),
+            );
+            let c1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: end_bits,
+                    bytes: 4,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_id,
+                        link_name: sym,
+                    },
+                    args: vec![s, c0, c1, rep],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrReplaceSlice),
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let f = b.finish();
+            assert_eq!(func_locally_requires_bytes(&f, &interns), expect_bytes);
+            assert_eq!(
+                is_host_native_intercepted_op(
+                    StandardOperation::NativeStrReplaceSlice,
+                    &[s, c0, c1, rep],
+                    None,
+                    &f,
+                    &interns.types,
+                    true,
+                ),
+                !expect_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_loop_h2b_fallback_preserves_host_region_while_unconditional_taints() {
+        let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let sym_helper = interns.intern_str("bytes_helper");
+        let sym_byte_at = interns.intern_str("str_byte_at");
+
+        let helper_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            },
+            instantiation: 0,
+        };
+        let export_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 101,
+            },
+            instantiation: 0,
+        };
+        let byte_at_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 102,
+            },
+            instantiation: 0,
+        };
+
+        // Bridgeable `bytes_helper(&str) -> &str` that internally calls `StrByteAt`.
+        let helper_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_ref_str,
+            abi: AbiSignature {
+                parameters: 1,
+                inline: InlineHint::None,
+                ..AbiSignature::default()
+            },
+        };
+        let mut hb = FuncBuilder::new(helper_id, helper_sig.clone());
+        let hs = hb.param(t_ref_str, OriginId(0));
+        let idx = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            t_u32,
+            OriginId(0),
+        );
+        let _b = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: byte_at_id,
+                    link_name: sym_byte_at,
+                },
+                args: vec![hs, idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hs)));
+        let helper_func = hb.finish();
+        assert!(is_sig_h2b_bridgeable(&helper_sig, &interns.types));
+
+        let build_caller = |call_unconditional: bool| -> Func {
+            let sig = Signature {
+                arguments: vec![t_u32, t_ref_str],
+                result: t_ref_str,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut cb = FuncBuilder::new(export_id, sig);
+            let n = cb.param(t_u32, OriginId(0));
+            let s = cb.param(t_ref_str, OriginId(0));
+            let hdr = cb.block();
+            let body = cb.block();
+            let cold = cb.block();
+            let latch = cb.block();
+            let exit = cb.block();
+            cb.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            cb.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let call_block = if call_unconditional { body } else { cold };
+            let _res = cb.op(
+                call_block,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: helper_id,
+                        link_name: sym_helper,
+                    },
+                    args: vec![s],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            cb.terminate(
+                body,
+                RTerm::Switch {
+                    scrut: n,
+                    scrut_ty: t_u32,
+                    cases: vec![SwitchCase::bare(1, cold)],
+                    default: BlockTarget::bare(latch),
+                },
+            );
+            cb.terminate(cold, RTerm::Goto(BlockTarget::bare(latch)));
+            cb.terminate(latch, RTerm::Goto(BlockTarget::bare(hdr)));
+            cb.terminate(exit, RTerm::Return(Some(s)));
+            cb.finish()
+        };
+
+        let shared = Arc::new(interns);
+        let mk_link_item = |name: &str, id: ItemId, sig: Signature, exported: bool| {
+            let mut it = LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: if exported {
+                    Linkage::exported(JsName::new(name.to_owned()))
+                } else {
+                    Linkage::internal()
+                },
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            };
+            let body = Body::Function(FnBody {
+                item: id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: if exported {
+                    BodySemantic::JsExport
+                } else {
+                    BodySemantic::Ordinary
+                },
+                signature: sig,
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id));
+            it.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                shared.clone(),
+            );
+            it
+        };
+
+        let export_name = JsName::new("export_entry".to_owned());
+        let helper_name = JsName::new("bytes_helper".to_owned());
+        let _ = t_string;
+
+        // 1. Conditional in-loop call to bridgeable `bytes_helper`: Pass 2 keeps `export_entry`
+        //    in `HostUtf16` with an `$h2b` adapter on `bytes_helper`!
+        let cond_caller = build_caller(false);
+        let table = BTreeMap::from([
+            (
+                export_name.clone(),
+                mk_link_item("export_entry", export_id, cond_caller.sig.clone(), true),
+            ),
+            (
+                helper_name.clone(),
+                mk_link_item("bytes_helper", helper_id, helper_func.sig.clone(), false),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (export_name.clone(), Ok(&cond_caller)),
+            (helper_name.clone(), Ok(&helper_func)),
+        ]);
+        let region_cond = compute_host_str_region(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &ItemIndex::new(),
+            &DropGlueIndex::new(),
+            &VtableIndex::new(),
+            &[],
+            true,
+            true,
+            false,
+        );
+        match region_cond {
+            HostStrRegion::Partitioned(active) => {
+                assert!(active.host_items.contains(&export_name));
+                assert!(!active.host_items.contains(&helper_name));
+                assert!(active.h2b_adapters.contains_key(&helper_name));
+            }
+            other => panic!("expected Partitioned HostUtf16 via Pass 2 fallback, got {other:?}"),
+        }
+
+        // 2. Unconditional in-loop call to `bytes_helper`: still taints `export_entry` -> Disabled!
+        let uncond_caller = build_caller(true);
+        let funcs_uncond = BTreeMap::from([
+            (export_name, Ok(&uncond_caller)),
+            (helper_name, Ok(&helper_func)),
+        ]);
+        let region_uncond = compute_host_str_region(
+            &table,
+            &funcs_uncond,
+            &BTreeMap::new(),
+            &ItemIndex::new(),
+            &DropGlueIndex::new(),
+            &VtableIndex::new(),
+            &[],
+            true,
+            true,
+            false,
+        );
+        assert!(
+            matches!(region_uncond, HostStrRegion::Disabled),
+            "unconditional in-loop Bytes call must still taint caller, got {region_uncond:?}"
+        );
+    }
 }

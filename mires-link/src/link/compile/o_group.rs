@@ -72,7 +72,17 @@ pub(super) fn o_group(
     undo: Option<&mut TableUndoLog>,
 ) -> (OGroup, Option<OGroupCache>) {
     let mut cache = None;
-    let group = o_group_with_cache(table, funcs, ctx, live, false, &mut cache, undo);
+    let empty_extra = BTreeSet::new();
+    let group = o_group_with_cache(
+        table,
+        funcs,
+        ctx,
+        live,
+        false,
+        &empty_extra,
+        &mut cache,
+        undo,
+    );
     (group, cache)
 }
 
@@ -917,12 +927,14 @@ fn run_post_inline_passes(
 }
 
 /// Runs whole-map DCE with the summary-driven pure-call oracle (`Const`/`Read`,
-/// non-unwinding, zombie-free callees with unused results are deletable).
+/// non-unwinding, zombie-free callees with unused results are deletable), plus any extra
+/// authenticated dead-only constructors (`RandomState::{new, default}`).
 fn run_summary_pure_call_dce(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     summaries: &Summaries,
+    extra_deletable_when_unused: &BTreeSet<JsName>,
     group: &mut OGroup,
 ) -> BTreeSet<JsName> {
     let no_constant_params =
@@ -947,9 +959,12 @@ fn run_summary_pure_call_dce(
                         .and_then(|callee_name| table.get(callee_name))
                         .is_some_and(|item| !item.zombies.is_empty());
                     !diagnosed
-                        && summaries
-                            .callee(interns, *link_name)
-                            .is_some_and(effects::Summary::is_deletable_when_unused)
+                        && (interns
+                            .str(*link_name)
+                            .is_some_and(|s| extra_deletable_when_unused.contains(s))
+                            || summaries
+                                .callee(interns, *link_name)
+                                .is_some_and(effects::Summary::is_deletable_when_unused))
                 }
                 _ => false,
             };
@@ -1042,23 +1057,30 @@ pub(super) fn o_group_with_mode(
     allow_std_post_repr: bool,
 ) -> OGroup {
     let mut cache = None;
+    let empty_extra = BTreeSet::new();
     o_group_with_cache(
         table,
         funcs,
         ctx,
         live,
         allow_std_post_repr,
+        &empty_extra,
         &mut cache,
         None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase O driver threads persistent inline cache, undo log, and authenticated dead-only constructors"
+)]
 pub(super) fn o_group_with_cache(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
     allow_std_post_repr: bool,
+    extra_deletable_when_unused: &BTreeSet<JsName>,
     cache: &mut Option<OGroupCache>,
     mut undo: Option<&mut TableUndoLog>,
 ) -> OGroup {
@@ -1196,8 +1218,27 @@ pub(super) fn o_group_with_cache(
     group.summaries_top = summaries.iter().filter(|(_, s)| s.is_top()).count() as u32;
 
     if ocx.run_dce {
+        if !extra_deletable_when_unused.is_empty() {
+            let rs_dirty = crate::profile::time("o.random_state_dce", || {
+                crate::plan::native_types::eliminate_dead_random_state_calls(
+                    table,
+                    funcs,
+                    extra_deletable_when_unused,
+                    &BTreeMap::new(),
+                )
+            });
+            group.dce_items.extend(rs_dirty.iter().cloned());
+            active_cache.mark_dirty(rs_dirty);
+        }
         let dce_dirty = crate::profile::time("o.summary_dce", || {
-            run_summary_pure_call_dce(table, funcs, &interns_map, &summaries, &mut group)
+            run_summary_pure_call_dce(
+                table,
+                funcs,
+                &interns_map,
+                &summaries,
+                extra_deletable_when_unused,
+                &mut group,
+            )
         });
         active_cache.mark_dirty(dce_dirty);
         if passes.ssa_range()

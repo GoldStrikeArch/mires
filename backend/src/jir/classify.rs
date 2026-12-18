@@ -151,6 +151,34 @@ fn free_fn_op<'tcx>(
     }
     let diag = diag?;
     match diag.as_str() {
+        "mires_rc_same_alloc" | "mires_arc_same_alloc" => {
+            let sig = tcx
+                .fn_sig(definition)
+                .instantiate(tcx, arguments)
+                .skip_binder();
+            let [a, b] = sig.inputs() else {
+                return None;
+            };
+            if !sig.output().is_bool() {
+                return None;
+            }
+            let (ty::Ref(_, a_inner, Mutability::Not), ty::Ref(_, b_inner, Mutability::Not)) =
+                (a.kind(), b.kind())
+            else {
+                return None;
+            };
+            if a_inner != b_inner {
+                return None;
+            }
+            let expected = if diag.as_str() == "mires_rc_same_alloc" {
+                RepresentationCandidate::Rc
+            } else {
+                RepresentationCandidate::Arc
+            };
+            (standard_owner(tcx, a_inner) == Some(expected)
+                && rc_global_payload(tcx, a_inner).is_some())
+            .then_some(StandardOperation::RcSameAlloc)
+        }
         "vec_from_elem" => {
             let sig = tcx
                 .fn_sig(definition)
@@ -534,28 +562,84 @@ fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
     None
 }
 
-/// Inherent `[T]` slice operations.
+/// Inherent and core comparison `[T]` slice operations.
 fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     if !call
-        .inherent_owner()
-        .is_some_and(|owner| matches!(owner.kind(), ty::Slice(_)))
-        || !call
-            .receiver_ty
-            .is_some_and(|receiver| matches!(receiver.kind(), ty::Slice(_)))
+        .receiver_ty
+        .is_some_and(|receiver| matches!(receiver.kind(), ty::Slice(_)))
     {
         return None;
     }
-    match name {
-        "swap" => Some(StandardOperation::SliceSwap),
-        "to_vec"
-            if call.signature.inputs().len() == 1
-                && vec_elem_ty(call.tcx, call.result_ty)
-                    .is_some_and(is_trivial_clone_primitive_ty) =>
-        {
-            Some(StandardOperation::SliceToVec)
-        }
-        _ => None,
+    let u16_slice_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, inner, Mutability::Not)
+                if matches!(inner.kind(), ty::Slice(elem) if matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
+        )
+    };
+    if call
+        .inherent_owner()
+        .is_some_and(|owner| matches!(owner.kind(), ty::Slice(_)))
+    {
+        return match name {
+            "swap" => Some(StandardOperation::SliceSwap),
+            "reverse"
+                if matches!(
+                    call.signature.inputs(),
+                    [receiver] if matches!(receiver.kind(), ty::Ref(_, inner, Mutability::Mut) if matches!(inner.kind(), ty::Slice(_)))
+                ) =>
+            {
+                Some(StandardOperation::SliceReverse)
+            }
+            "to_vec"
+                if call.signature.inputs().len() == 1
+                    && vec_elem_ty(call.tcx, call.result_ty)
+                        .is_some_and(is_trivial_clone_primitive_ty) =>
+            {
+                Some(StandardOperation::SliceToVec)
+            }
+            "starts_with"
+                if matches!(
+                    call.signature.inputs(),
+                    [receiver, needle] if u16_slice_ref(*receiver) && u16_slice_ref(*needle)
+                ) && call.signature.output().is_bool() =>
+            {
+                Some(StandardOperation::SliceStartsWithU16)
+            }
+            "ends_with"
+                if matches!(
+                    call.signature.inputs(),
+                    [receiver, needle] if u16_slice_ref(*receiver) && u16_slice_ref(*needle)
+                ) && call.signature.output().is_bool() =>
+            {
+                Some(StandardOperation::SliceEndsWithU16)
+            }
+            _ => None,
+        };
     }
+    let lang = call.tcx.lang_items();
+    if let Some(trait_id) = call.trait_id() {
+        if lang.get(LangItem::PartialEq) == Some(trait_id)
+            && name == "eq"
+            && matches!(
+                call.signature.inputs(),
+                [lhs, rhs] if u16_slice_ref(*lhs) && u16_slice_ref(*rhs)
+            )
+            && call.signature.output().is_bool()
+        {
+            return Some(StandardOperation::SliceEqU16);
+        }
+        if call.tcx.get_diagnostic_name(trait_id) == Some(sym::Ord)
+            && name == "cmp"
+            && matches!(
+                call.signature.inputs(),
+                [lhs, rhs] if u16_slice_ref(*lhs) && u16_slice_ref(*rhs)
+            )
+        {
+            return Some(StandardOperation::SliceCmpU16);
+        }
+    }
+    None
 }
 
 /// `Vec<T>` inherent methods, trait impls, and `Default::default`.
@@ -658,9 +742,14 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 .receiver_ty
                 .and_then(|ty| vec_elem_ty(tcx, ty))
                 .is_some_and(|elem| matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
-            && is_encode_utf16_ty(tcx, call.signature.inputs()[1])
         {
-            return Some(StandardOperation::VecExtendEncodeUtf16);
+            let iter_ty = call.signature.inputs()[1];
+            if is_encode_utf16_ty(tcx, iter_ty) {
+                return Some(StandardOperation::VecExtendEncodeUtf16);
+            }
+            if name == "extend" && is_global_u16_vec_ty(tcx, iter_ty) {
+                return Some(StandardOperation::VecExtendFromVec);
+            }
         }
         return None;
     }
@@ -685,6 +774,18 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         && name == "default"
         && call.signature.inputs().is_empty())
     .then_some(StandardOperation::VecNew)
+}
+
+fn is_global_u16_vec_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(definition, args) = ty.kind() else {
+        return false;
+    };
+    tcx.get_diagnostic_name(definition.did()) == Some(sym::Vec)
+        && args
+            .types()
+            .next()
+            .is_some_and(|elem| matches!(elem.kind(), ty::Uint(ty::UintTy::U16)))
+        && allocator_matches_global(tcx, args, 1) == Some(true)
 }
 
 fn is_encode_utf16_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -743,6 +844,19 @@ fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperati
                 "push_str" => Some(StandardOperation::StringPushStr),
                 "clear" => Some(StandardOperation::StringClear),
                 "as_str" => Some(StandardOperation::StringAsStr),
+                "pop"
+                    if matches!(
+                        call.signature.inputs(),
+                        [recv] if matches!(recv.kind(), ty::Ref(_, _, Mutability::Mut))
+                    ) && matches!(
+                        call.signature.output().kind(),
+                        ty::Adt(def, args)
+                            if lang.option_type() == Some(def.did())
+                                && args.types().next().is_some_and(|t| matches!(t.kind(), ty::Char))
+                    ) =>
+                {
+                    Some(StandardOperation::NativeStrPop)
+                }
                 _ => None,
             };
         }
@@ -941,7 +1055,8 @@ fn rc_global_payload<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> 
         return None;
     }
     let payload = args.types().next()?;
-    payload.is_sized(tcx, typing_env()).then_some(payload)
+    (payload.is_sized(tcx, typing_env()) || matches!(payload.kind(), ty::Slice(_) | ty::Str))
+        .then_some(payload)
 }
 
 fn rc_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
@@ -997,12 +1112,57 @@ fn rc_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> 
 
     if is_rc_or_arc(call.result_owner) {
         let cand = call.result_owner?;
-        if !in_alloc_krate(cand) || call.standard_impl() != Some(cand) || name != "new" {
+        if !in_alloc_krate(cand) {
             return None;
         }
         let payload = rc_global_payload(tcx, call.result_ty)?;
-        if matches!(call.signature.inputs(), [arg] if *arg == payload) {
-            return Some(StandardOperation::RcNew);
+        let [arg] = call.signature.inputs() else {
+            return None;
+        };
+        if call.standard_impl() == Some(cand) {
+            if name == "new" && payload.is_sized(tcx, typing_env()) && *arg == payload {
+                return Some(StandardOperation::RcNew);
+            }
+            if name == "copy_from_slice" {
+                if let (ty::Slice(elem), ty::Ref(_, inner, Mutability::Not)) =
+                    (payload.kind(), arg.kind())
+                {
+                    if matches!(inner.kind(), ty::Slice(src_elem) if src_elem == elem) {
+                        return Some(StandardOperation::RcFromSliceCopy);
+                    }
+                }
+            }
+            return None;
+        }
+        if call.has_trait_diag("From") && name == "from" {
+            if let ty::Slice(elem) = payload.kind() {
+                if let ty::Adt(arg_def, arg_args) = arg.kind() {
+                    if tcx.get_diagnostic_name(arg_def.did()) == Some(sym::Vec)
+                        && allocator_matches_global(tcx, arg_args, 1) == Some(true)
+                        && arg_args.types().next() == Some(elem)
+                    {
+                        return Some(StandardOperation::RcFromVec);
+                    }
+                }
+            }
+            if let ty::Adt(arg_def, arg_args) = arg.kind() {
+                if lang.owned_box() == Some(arg_def.did())
+                    && allocator_matches_global(tcx, arg_args, 1) == Some(true)
+                    && arg_args.types().next() == Some(payload)
+                {
+                    return Some(StandardOperation::RcFromBox);
+                }
+            }
+            if payload.is_str() {
+                if is_shared_str_ref(*arg) {
+                    return Some(StandardOperation::RcFromStr);
+                }
+                if let ty::Adt(arg_def, _) = arg.kind() {
+                    if lang.string() == Some(arg_def.did()) {
+                        return Some(StandardOperation::RcFromString);
+                    }
+                }
+            }
         }
     }
     None
@@ -1960,6 +2120,7 @@ pub(crate) enum KnownType {
     Result,
     StdHashMap,
     StdHashSet,
+    StdRandomState,
     BTreeMap,
     BTreeSet,
     Rc,
@@ -2001,6 +2162,9 @@ fn classify_known_path_parts(
     match (crate_name, mod_name, item_name) {
         ("mires_std" | "std", Some("hash_map" | "map"), "HashMap") => Some(KnownType::StdHashMap),
         ("mires_std" | "std", Some("hash_set" | "set"), "HashSet") => Some(KnownType::StdHashSet),
+        ("mires_std" | "std", Some("hash_map" | "random"), "RandomState") => {
+            Some(KnownType::StdRandomState)
+        }
         ("alloc", Some("map"), "BTreeMap")
             if parent
                 .and_then(|p| tcx.opt_parent(p))
@@ -2179,7 +2343,8 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
         Some(KnownType::StdHashSet) => return BoundaryKind::StdHashSet,
         Some(KnownType::BTreeSet) => return BoundaryKind::BTreeSet,
         Some(
-            KnownType::Rc
+            KnownType::StdRandomState
+            | KnownType::Rc
             | KnownType::Arc
             | KnownType::RefCell
             | KnownType::RefCellRef

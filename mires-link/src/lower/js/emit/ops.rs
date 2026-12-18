@@ -63,6 +63,25 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
+        if self.utf16_str_enabled() {
+            if let Some(result) = op.result {
+                if self.utf16_chains.skipped_values.contains(&result) {
+                    if let Some(&vec_ref) = self.utf16_chains.as_mut_slice_len_roots.get(&result) {
+                        if self.is_inline(vec_ref) && self.state.get_expr(vec_ref).is_none() {
+                            let e = self.expr_of(vec_ref)?;
+                            if !matches!(e, Expr::Ident(_)) {
+                                let (bind, id) = self.temp(e);
+                                out.push(bind);
+                                self.cache_expr(vec_ref, id);
+                            } else {
+                                self.cache_expr(vec_ref, e);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if !self.heap().split_i64_fields.is_empty() {
             if let Some(stmts) = self.try_scalarize_split_i64_view(op)? {
                 out.extend(stmts);
@@ -426,6 +445,11 @@ impl<'a> JsCx<'a> {
             }
             // `js-str=bytes`: closed byte-string views are handled by `byte_view_op_expr` above.
             OpKind::Unary { op: un, v, ty } => {
+                if *un == mires_object::jir::semantic::UnaryOp::PtrMetadata {
+                    if let Some(&vec_ref) = self.utf16_chains.as_mut_slice_len_roots.get(v) {
+                        return Ok(jsast::member(self.expr_of(vec_ref)?, "len"));
+                    }
+                }
                 let is_32_num = table.int_repr(*ty) == IntRepr::Number
                     && table.int_info(*ty).is_some_and(|(_, bits)| bits == 32);
                 let operand = if matches!(
@@ -724,9 +748,11 @@ impl<'a> JsCx<'a> {
         if self.state.has_special_values() {
             match self.state.special_value(base) {
                 Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
-                    let shape = vs.shape;
+                    let shape_ty = vs.shape.ty;
+                    let err_variant = vs.shape.err_variant;
+                    let ok_variant = vs.shape.ok_variant;
                     let resolved = self.resolve_virtual_sentinel(base);
-                    let super::super::VirtualSentinelRep::Slot { val_var, .. } =
+                    let super::super::VirtualSentinelRep::Slot { lane_vars, .. } =
                         self.virtual_sentinel(resolved).expect("checked").rep
                     else {
                         return Err(decline(
@@ -734,6 +760,7 @@ impl<'a> JsCx<'a> {
                             "virtual sentinel discriminant read has no backing slot",
                         ));
                     };
+                    let val_var = lane_vars[0].clone();
                     if self.plan.tag_values.contains(&result) {
                         return Ok(jsast::id(val_var));
                     }
@@ -748,15 +775,15 @@ impl<'a> JsCx<'a> {
                         jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
                         value::discriminant_literal_for(
                             table,
-                            shape.ty,
-                            shape.err_variant,
+                            shape_ty,
+                            err_variant,
                             Some(result_ty),
                             discr_repr,
                         ),
                         value::discriminant_literal_for(
                             table,
-                            shape.ty,
-                            shape.ok_variant,
+                            shape_ty,
+                            ok_variant,
                             Some(result_ty),
                             discr_repr,
                         ),
@@ -837,6 +864,40 @@ impl<'a> JsCx<'a> {
                             discr_repr,
                         ),
                     ));
+                }
+                Some(super::super::SpecialValueRepr::TaggedExpr(virt_expr)) => {
+                    let base_ty = self.ty_of(base)?;
+                    let peeled = table.peeled(base_ty);
+                    if matches!(
+                        table.enum_repr(peeled),
+                        Some(
+                            mires_object::jir::types::EnumRepr::Tag { fieldless: false }
+                                | mires_object::jir::types::EnumRepr::IntTag { fieldless: false }
+                        )
+                    ) {
+                        if let Expr::Object(entries) = virt_expr {
+                            if entries.iter().all(|(_, e)| jsast::is_droppable(e)) {
+                                if let Some((_, tag_expr)) =
+                                    entries.iter().find(|(k, _)| k == value::TAG)
+                                {
+                                    let tag_expr = tag_expr.clone();
+                                    if self.plan.tag_values.contains(&result) {
+                                        return Ok(tag_expr);
+                                    }
+                                    if let Some(num_expr) = value::discriminant_number_for(
+                                        table,
+                                        self.interns,
+                                        peeled,
+                                        virt_expr.clone(),
+                                        Some(result_ty),
+                                        table.int_repr(result_ty),
+                                    ) {
+                                        return Ok(num_expr);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }

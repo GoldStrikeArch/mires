@@ -2844,6 +2844,155 @@ pub(super) fn fold_constant_switches(
     CfgMutation::cfg_if(changed)
 }
 
+/// Collapses an exhaustive `Switch` over an enum `OpKind::Discriminant` whose `default` arm is a
+/// pure-empty `RTerm::Unreachable` block: promotes one arm (preferring an empty/cold arm) to
+/// `default` and removes it from `cases`, turning 2-variant `IntTag`/enum switches into a single
+/// comparison `if`/`else` without a dead unreachable branch.
+pub(super) fn collapse_exhaustive_enum_switches(func: &mut Func, table: &TypeTable) -> CfgMutation {
+    let mut discr_base: Vec<Option<ValueId>> = vec![None; func.values.len()];
+    let mut copy_src: Vec<Option<ValueId>> = vec![None; func.values.len()];
+    let mut has_candidate_switch = false;
+    for (bid, block) in func.blocks.iter_enumerated() {
+        if let RTerm::Switch { cases, default, .. } = &block.term {
+            if cases.len() >= 2
+                && default.block != bid
+                && func.blocks[default.block].plain_ops.is_empty()
+                && matches!(func.blocks[default.block].term, RTerm::Unreachable)
+            {
+                has_candidate_switch = true;
+            }
+        }
+        for op in &block.plain_ops {
+            let Some(res) = op.result else { continue };
+            match &op.kind {
+                OpKind::Discriminant(base) => discr_base[res.0 as usize] = Some(*base),
+                OpKind::Copy(src) | OpKind::Move(src) => copy_src[res.0 as usize] = Some(*src),
+                _ => {}
+            }
+        }
+    }
+    if !has_candidate_switch {
+        return CfgMutation::Unchanged;
+    }
+
+    let resolve_discr_base = |mut v: ValueId| -> Option<ValueId> {
+        for _ in 0..8 {
+            if let Some(base) = discr_base[v.0 as usize] {
+                return Some(base);
+            }
+            if let Some(src) = copy_src[v.0 as usize] {
+                v = src;
+            } else {
+                break;
+            }
+        }
+        None
+    };
+
+    let mut rewrites: Vec<(RBlockId, usize)> = Vec::new();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        else {
+            continue;
+        };
+        if cases.len() < 2
+            || default.block == bid
+            || !func.blocks[default.block].plain_ops.is_empty()
+            || !matches!(func.blocks[default.block].term, RTerm::Unreachable)
+        {
+            continue;
+        }
+        let Some(base) = resolve_discr_base(*scrut) else {
+            continue;
+        };
+        let base_ty = func.values[base].ty;
+        if table.transparent_field(base_ty).is_some() {
+            continue;
+        }
+        let peeled = table.peeled(base_ty);
+        let Some(repr) = table.enum_repr(peeled) else {
+            continue;
+        };
+        if matches!(repr, EnumRepr::State) {
+            continue;
+        }
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        }) = table.get(peeled).map(|d| &d.kind)
+        else {
+            continue;
+        };
+        let width = table
+            .int_info(*scrut_ty)
+            .and_then(|(_, bits)| IntBytes::from_bits(bits))
+            .unwrap_or(IntBytes::B16);
+        let mut inhabited_discrs: BTreeSet<u128> = BTreeSet::new();
+        for variant in variants {
+            if !variant.fields.iter().any(|f| uninhabited(table, f.ty)) {
+                inhabited_discrs.insert(mask(variant.logical_discr as u128, width.as_u8()));
+            }
+        }
+        if inhabited_discrs.len() < 2 || cases.len() != inhabited_discrs.len() {
+            continue;
+        }
+        let mut case_discrs: BTreeSet<u128> = BTreeSet::new();
+        for c in cases {
+            case_discrs.insert(mask(c.value, width.as_u8()));
+        }
+        if case_discrs != inhabited_discrs {
+            continue;
+        }
+        // Choose which arm to promote to `default`, preferring cold/empty arms so the hot arm
+        // stays as the explicit `case` (giving crisp `if (hot) { ... } else { cold }` for N == 2).
+        let arm_cold_rank = |target_blk: RBlockId| -> u8 {
+            let b = &func.blocks[target_blk];
+            if b.plain_ops.is_empty() && matches!(b.term, RTerm::Unreachable | RTerm::Throw(_)) {
+                4
+            } else if b.plain_ops.is_empty() && matches!(b.term, RTerm::Return(_) | RTerm::Goto(_))
+            {
+                3
+            } else if b
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Assert { .. }))
+                || matches!(b.term, RTerm::Throw(_))
+            {
+                2
+            } else if b.plain_ops.is_empty() {
+                1
+            } else {
+                0
+            }
+        };
+        let mut best_idx = cases.len() - 1;
+        let mut best_rank = arm_cold_rank(cases[best_idx].target.block);
+        for (i, case) in cases.iter().enumerate() {
+            let rank = arm_cold_rank(case.target.block);
+            if rank > best_rank || (rank == best_rank && i > best_idx) {
+                best_rank = rank;
+                best_idx = i;
+            }
+        }
+        rewrites.push((bid, best_idx));
+    }
+
+    if rewrites.is_empty() {
+        return CfgMutation::Unchanged;
+    }
+    for (bid, promote_idx) in rewrites {
+        if let RTerm::Switch { cases, default, .. } = &mut func.blocks[bid].term {
+            let promoted = cases.remove(promote_idx);
+            *default = promoted.target;
+        }
+    }
+    CfgMutation::CfgChanged
+}
+
 /// The discriminant of a value of type `ty`, when the layout fixes it at compile time.
 ///
 /// The same rule `lower/js/rvalue.rs::discriminant` prints by: a non-enum has one variant whose
@@ -3754,5 +3903,216 @@ mod tests {
         // Unknown `JsValue` parameter MUST fail closed even after `Erase`!
         assert!(matches!(ops[13].kind, OpKind::Call { .. }));
         assert!(matches!(ops[14].kind, OpKind::Call { .. }));
+    }
+
+    #[test]
+    fn collapses_exhaustive_2_variant_int_tag_switch_and_preserves_state_and_non_unreachable() {
+        use crate::jir::origin::OriginId;
+        use crate::jir::repr::{BlockTarget, FuncBuilder, SwitchCase};
+        use crate::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
+        use crate::jir::types::{
+            AdtMeta, EnumTagLayout, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
+            VariantDescriptor, WireEnumRepr,
+        };
+
+        const O: OriginId = OriginId(0);
+        const U8: TypeId = TypeId(1);
+        const ENUM_INT_TAG: TypeId = TypeId(2);
+        const ENUM_STATE: TypeId = TypeId(3);
+
+        let mut interns = Interns::new();
+        let v0_name = interns.intern_str("A");
+        let v1_name = interns.intern_str("B");
+        let sized = LayoutFacts::unknown(true);
+        let mk_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let mut table = TypeTable::new();
+        let mut u8_js = mk_js(U8);
+        u8_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W8,
+        });
+        table.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: sized,
+            js: u8_js,
+        });
+        let variants = vec![
+            VariantDescriptor {
+                name: v0_name,
+                fields: Vec::new(),
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: v1_name,
+                fields: Vec::new(),
+                logical_discr: 1,
+            },
+        ];
+        let mut it_js = mk_js(ENUM_INT_TAG);
+        it_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: true });
+        table.insert(TypeDescriptor {
+            id: ENUM_INT_TAG,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 200,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: variants.clone(),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized,
+            js: it_js,
+        });
+        let mut st_js = mk_js(ENUM_STATE);
+        st_js.enum_repr = Some(WireEnumRepr::State);
+        table.insert(TypeDescriptor {
+            id: ENUM_STATE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 201,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized,
+            js: st_js,
+        });
+
+        let build = |enum_ty: TypeId, include_second_case: bool, default_unreachable: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![enum_ty],
+                    result: U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let e = b.param(enum_ty, O);
+            let d = b.op(entry, OpKind::Discriminant(e), U8, O);
+            let b_hot = b.block();
+            let b_cold = b.block();
+            let b_def = b.block();
+            let c1 = b.op(
+                b_hot,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                U8,
+                O,
+            );
+            let c2 = b.op(
+                b_hot,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: c1,
+                    r: c1,
+                    ty: U8,
+                },
+                U8,
+                O,
+            );
+            b.terminate(b_hot, RTerm::Return(Some(c2)));
+            b.terminate(b_cold, RTerm::Return(Some(d)));
+            if default_unreachable {
+                b.terminate(b_def, RTerm::Unreachable);
+            } else {
+                b.terminate(b_def, RTerm::Return(Some(d)));
+            }
+            let mut cases = vec![SwitchCase::bare(0, b_hot)];
+            if include_second_case {
+                cases.push(SwitchCase::bare(1, b_cold));
+            }
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: d,
+                    scrut_ty: U8,
+                    cases,
+                    default: BlockTarget::bare(b_def),
+                },
+            );
+            (b.finish(), b_hot, b_cold)
+        };
+
+        // Positive: exhaustive 2-variant IntTag enum with empty Unreachable default collapses,
+        // promoting the empty cold arm (`b_cold`) to `default`.
+        let (mut f_ok, b_hot, b_cold) = build(ENUM_INT_TAG, true, true);
+        assert_eq!(
+            collapse_exhaustive_enum_switches(&mut f_ok, &table),
+            CfgMutation::CfgChanged
+        );
+        f_ok.verify(&table).expect("collapsed switch verifies");
+        match &f_ok.blocks[FuncBuilder::ENTRY].term {
+            RTerm::Switch { cases, default, .. } => {
+                assert_eq!(cases.len(), 1);
+                assert_eq!(cases[0].value, 0);
+                assert_eq!(cases[0].target.block, b_hot);
+                assert_eq!(default.block, b_cold);
+            }
+            other => panic!("expected 1-case Switch, got {other:?}"),
+        }
+
+        // Negative 1: `EnumRepr::State` must never be collapsed.
+        let (mut f_state, _, _) = build(ENUM_STATE, true, true);
+        assert_eq!(
+            collapse_exhaustive_enum_switches(&mut f_state, &table),
+            CfgMutation::Unchanged
+        );
+
+        // Negative 2: non-`Unreachable` default must never be collapsed.
+        let (mut f_ret, _, _) = build(ENUM_INT_TAG, true, false);
+        assert_eq!(
+            collapse_exhaustive_enum_switches(&mut f_ret, &table),
+            CfgMutation::Unchanged
+        );
+
+        // Negative 3: non-exhaustive cases must never be collapsed.
+        let (mut f_partial, _, _) = build(ENUM_INT_TAG, false, true);
+        assert_eq!(
+            collapse_exhaustive_enum_switches(&mut f_partial, &table),
+            CfgMutation::Unchanged
+        );
     }
 }

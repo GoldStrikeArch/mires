@@ -29,7 +29,8 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    BlockTarget, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    BlockTarget, CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    VerifiedFunc,
 };
 use mires_jsast::{jsast, ptr};
 use mires_object::jir::interns::Interns;
@@ -47,7 +48,9 @@ use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::link::compile::ReprDecision;
+use crate::lower::js::ast_util::{call_rt, TypedArrayKind};
 use crate::plan::native_types::{NativeBody, ReprCx, ReprOutcome};
+use mires_runtime::rt_helper::ShimHelper;
 
 /// Exact JS encoding of `Result::Ok(val)` (variant 0) for a `Mutex`/`RwLock` method whose return
 /// type is `LockResult<T>` or `TryLockResult<T>`, matching `plan::enum_repr`.
@@ -92,12 +95,32 @@ impl LockOkRepr {
     }
 }
 
+/// Payload representation kind for a committed `rcfree` `Rc<T>` / `Arc<T>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RcPayloadKind {
+    Sized {
+        indirect: bool,
+        zst: bool,
+    },
+    Slice {
+        elem_ty: TypeId,
+        elem_zst: bool,
+        elem_align: u64,
+        elem_indirect: bool,
+        elem_ta: Option<TypedArrayKind>,
+        elem_utf16_str: bool,
+    },
+    Str,
+}
+
 /// Direct call-site inline lowering metadata for a committed `rcfree` or `cell_form` item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RcCellInlineOp {
     pub op: StandardOperation,
     pub payload_indirect: bool,
     pub payload_zst: bool,
+    /// Structured payload kind for `rcfree` `Rc<T>` / `Arc<T>` operations (`None` for cell ops).
+    pub(crate) rc_payload: Option<RcPayloadKind>,
     /// True when `Rc<T>` / `Arc<T>` itself was newtype-erased to a direct JS carrier by
     /// `enum_repr` (so `&Rc<T>` is a `{ $b, $o }` slot holding the target directly, with zero
     /// `{ ptr }` wrapper object).
@@ -117,6 +140,12 @@ enum RcOpKind {
     Deref,
     Drop,
     DropGlue,
+    FromVec,
+    FromSliceCopy,
+    FromBox,
+    FromStr,
+    FromString,
+    SameAlloc,
 }
 
 impl RcOpKind {
@@ -126,6 +155,12 @@ impl RcOpKind {
             Self::Clone => Some(StandardOperation::RcClone),
             Self::Deref => Some(StandardOperation::RcDeref),
             Self::Drop => Some(StandardOperation::RcDrop),
+            Self::FromVec => Some(StandardOperation::RcFromVec),
+            Self::FromSliceCopy => Some(StandardOperation::RcFromSliceCopy),
+            Self::FromBox => Some(StandardOperation::RcFromBox),
+            Self::FromStr => Some(StandardOperation::RcFromStr),
+            Self::FromString => Some(StandardOperation::RcFromString),
+            Self::SameAlloc => Some(StandardOperation::RcSameAlloc),
             Self::DropGlue => None,
         }
     }
@@ -201,8 +236,7 @@ struct RcCandidate {
     is_arc: bool,
     rc_direct: bool,
     payload_ty: TypeId,
-    payload_indirect: bool,
-    payload_zst: bool,
+    payload_kind: RcPayloadKind,
     state: PlanState,
 }
 
@@ -264,7 +298,58 @@ fn payload_facts(table: &TypeTable, payload_ty: TypeId) -> Option<(bool, bool, b
     Some((indirect, zst, needs_drop))
 }
 
-fn valid_rc_ty(table: &TypeTable, ty: TypeId) -> Option<(bool, bool, TypeId, bool, bool)> {
+fn rc_payload_kind(
+    table: &TypeTable,
+    interns: &Interns,
+    payload_ty: TypeId,
+    fat_str: bool,
+    utf16_str_enabled: bool,
+) -> Option<RcPayloadKind> {
+    let desc = table.get(payload_ty)?;
+    if desc.layout.is_sized() {
+        let peeled = table.peeled(payload_ty);
+        return Some(RcPayloadKind::Sized {
+            indirect: table.is_indirect(peeled),
+            zst: table.is_zst(peeled),
+        });
+    }
+    let peeled = table.peeled(payload_ty);
+    match &table.get(peeled)?.kind {
+        TypeKind::Slice(elem_ty) => {
+            let elem_desc = table.get(*elem_ty)?;
+            if !elem_desc.layout.is_sized() {
+                return None;
+            }
+            let elem_peeled = table.peeled(*elem_ty);
+            let elem_zst = table.is_zst(elem_peeled);
+            let elem_align = elem_desc.layout.align().unwrap_or(1).max(1);
+            let elem_indirect = table.is_indirect(elem_peeled) || table.needs_clone(elem_peeled);
+            let elem_ta = (!elem_zst && !elem_indirect)
+                .then(|| TypedArrayKind::from_native_vec_elem(table, interns, *elem_ty))
+                .flatten();
+            let elem_utf16_str =
+                utf16_str_enabled && crate::analysis::utf16_str::is_u16_ty(table, *elem_ty);
+            Some(RcPayloadKind::Slice {
+                elem_ty: *elem_ty,
+                elem_zst,
+                elem_align,
+                elem_indirect,
+                elem_ta,
+                elem_utf16_str,
+            })
+        }
+        TypeKind::Str if !fat_str => Some(RcPayloadKind::Str),
+        _ => None,
+    }
+}
+
+fn valid_rc_ty(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    fat_str: bool,
+    utf16_str_enabled: bool,
+) -> Option<(bool, bool, TypeId, RcPayloadKind)> {
     let desc = table.get(ty)?;
     let is_arc = match desc.candidate() {
         RepresentationCandidate::Rc => false,
@@ -281,8 +366,8 @@ fn valid_rc_ty(table: &TypeTable, ty: TypeId) -> Option<(bool, bool, TypeId, boo
     }
     let rc_direct = !table.is_indirect(ty);
     let payload_ty = adt_first_arg(table, ty)?;
-    let (indirect, zst, _) = payload_facts(table, payload_ty)?;
-    Some((is_arc, rc_direct, payload_ty, indirect, zst))
+    let payload_kind = rc_payload_kind(table, interns, payload_ty, fat_str, utf16_str_enabled)?;
+    Some((is_arc, rc_direct, payload_ty, payload_kind))
 }
 
 fn valid_cell_ty(
@@ -510,6 +595,7 @@ fn discover_candidates(
     cx: &ReprCx<'_>,
     default_allocator: bool,
     existing_bodies: &BTreeMap<JsName, NativeBody>,
+    existing_ssa_bodies: &BTreeMap<JsName, VerifiedFunc<PreAbi>>,
 ) -> Discovery {
     let mut rc_candidates: BTreeMap<TypeId, RcCandidate> = BTreeMap::new();
     let mut cell_candidates: BTreeMap<TypeId, CellCandidate> = BTreeMap::new();
@@ -525,7 +611,7 @@ fn discover_candidates(
     // Pass 1: discover `Rc`/`Arc` items and direct `RefCell`/`Mutex`/`RwLock` items, plus defer
     // guard deref and drop-glue items until every `(CellKind, payload)` mapping is collected.
     for name in live {
-        if existing_bodies.contains_key(name) {
+        if existing_bodies.contains_key(name) || existing_ssa_bodies.contains_key(name) {
             continue;
         }
         let Some(item) = table.get(name) else {
@@ -546,11 +632,22 @@ fn discover_candidates(
                 StandardOperation::RcNew
                 | StandardOperation::RcClone
                 | StandardOperation::RcDeref
-                | StandardOperation::RcDrop => {
+                | StandardOperation::RcDrop
+                | StandardOperation::RcFromVec
+                | StandardOperation::RcFromSliceCopy
+                | StandardOperation::RcFromBox
+                | StandardOperation::RcFromStr
+                | StandardOperation::RcFromString
+                | StandardOperation::RcSameAlloc => {
+                    let expected_args = if op == StandardOperation::RcSameAlloc {
+                        2
+                    } else {
+                        1
+                    };
                     if !default_allocator
                         || sig.abi.caller_location
-                        || sig.arguments.len() != 1
-                        || sig.abi.parameters != 1
+                        || sig.arguments.len() != expected_args
+                        || usize::from(sig.abi.parameters) != expected_args
                     {
                         continue;
                     }
@@ -565,19 +662,162 @@ fn discover_candidates(
                         StandardOperation::RcDrop => {
                             (deref_unpeeled(types, sig.arguments[0]), RcOpKind::Drop)
                         }
+                        StandardOperation::RcFromVec => (sig.result, RcOpKind::FromVec),
+                        StandardOperation::RcFromSliceCopy => (sig.result, RcOpKind::FromSliceCopy),
+                        StandardOperation::RcFromBox => (sig.result, RcOpKind::FromBox),
+                        StandardOperation::RcFromStr => (sig.result, RcOpKind::FromStr),
+                        StandardOperation::RcFromString => (sig.result, RcOpKind::FromString),
+                        StandardOperation::RcSameAlloc => {
+                            let rc0 = deref_unpeeled(types, sig.arguments[0]);
+                            let rc1 = deref_unpeeled(types, sig.arguments[1]);
+                            if rc0 != rc1
+                                || !types
+                                    .get(types.peeled(sig.result))
+                                    .is_some_and(|d| d.kind == TypeKind::Bool)
+                            {
+                                continue;
+                            }
+                            (rc0, RcOpKind::SameAlloc)
+                        }
                         _ => unreachable!(),
                     };
-                    let Some((is_arc, rc_direct, payload_ty, payload_indirect, payload_zst)) =
-                        valid_rc_ty(types, rc_ty)
-                    else {
+                    let Some((is_arc, rc_direct, payload_ty, payload_kind)) = valid_rc_ty(
+                        types,
+                        interns,
+                        rc_ty,
+                        cx.heap.fat_str,
+                        cx.heap.utf16_str_enabled,
+                    ) else {
                         continue;
                     };
+                    let decline_reason: Option<&'static str> = match kind {
+                        RcOpKind::New => (!matches!(payload_kind, RcPayloadKind::Sized { .. }))
+                            .then_some("legality.rc-new requires sized payload"),
+                        RcOpKind::FromVec => match payload_kind {
+                            RcPayloadKind::Slice { elem_ty, .. }
+                                if cx.heap.native_vec_enabled
+                                    && crate::analysis::heap::global_vec_elem_ty(
+                                        types,
+                                        sig.arguments[0],
+                                    )
+                                    .is_some_and(|e| types.peeled(e) == types.peeled(elem_ty)) =>
+                            {
+                                None
+                            }
+                            _ => Some(
+                                "legality.rc-from-vec requires native_vec_enabled and matching Vec<T>",
+                            ),
+                        },
+                        RcOpKind::FromSliceCopy => match payload_kind {
+                            RcPayloadKind::Slice {
+                                elem_ty,
+                                elem_indirect,
+                                ..
+                            } => {
+                                let src_matches = matches!(
+                                    types.get(deref_peeled(types, sig.arguments[0])).map(|d| &d.kind),
+                                    Some(TypeKind::Slice(src_elem))
+                                        if types.peeled(*src_elem) == types.peeled(elem_ty)
+                                );
+                                if !src_matches {
+                                    Some("legality.rc-from-slice-copy mismatched slice argument")
+                                } else if elem_indirect {
+                                    Some("legality.rc-from-slice-copy indirect slice element")
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => Some("legality.rc-from-slice-copy requires slice payload"),
+                        },
+                        RcOpKind::FromBox => {
+                            let arg0_desc = types.get(sig.arguments[0]);
+                            let box_matches = arg0_desc.is_some_and(|d| {
+                                d.candidate() == RepresentationCandidate::Box
+                                    && d.allocator() == AllocatorIdentity::Global
+                                    && adt_first_arg(types, sig.arguments[0]) == Some(payload_ty)
+                            });
+                            if !box_matches {
+                                Some("legality.rc-from-box requires matching global Box<T>")
+                            } else {
+                                match payload_kind {
+                                    RcPayloadKind::Slice { .. } | RcPayloadKind::Str => None,
+                                    RcPayloadKind::Sized { .. } => {
+                                        let is_array = matches!(
+                                            types.get(types.peeled(payload_ty)).map(|d| &d.kind),
+                                            Some(TypeKind::Array { .. })
+                                        );
+                                        if cx.heap.typed_heap_enabled
+                                            && !cx.heap.non_rc_raw_alloc_reachable
+                                            && !is_array
+                                        {
+                                            None
+                                        } else {
+                                            Some("legality.rc-from-box unsupported sized Box target")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RcOpKind::FromStr => {
+                            let is_shared_str_arg = matches!(
+                                types.get(types.peeled(sig.arguments[0])).map(|d| &d.kind),
+                                Some(TypeKind::Reference {
+                                    pointee,
+                                    mutable: false,
+                                }) if types
+                                    .get(types.peeled(*pointee))
+                                    .is_some_and(|p| p.kind == TypeKind::Str)
+                            );
+                            if payload_kind == RcPayloadKind::Str && is_shared_str_arg {
+                                None
+                            } else {
+                                Some("legality.rc-from-str requires non-fat &str")
+                            }
+                        }
+                        RcOpKind::FromString => {
+                            let is_global_string = types.get(sig.arguments[0]).is_some_and(|d| {
+                                d.candidate() == RepresentationCandidate::String
+                                    && d.allocator() == AllocatorIdentity::Global
+                            });
+                            if payload_kind == RcPayloadKind::Str
+                                && cx.heap.native_string_enabled
+                                && is_global_string
+                            {
+                                None
+                            } else {
+                                Some(
+                                    "legality.rc-from-string requires native_string_enabled and global String",
+                                )
+                            }
+                        }
+                        RcOpKind::Clone
+                        | RcOpKind::Deref
+                        | RcOpKind::Drop
+                        | RcOpKind::DropGlue
+                        | RcOpKind::SameAlloc => None,
+                    };
+                    if let Some(reason) = decline_reason {
+                        rc_candidates
+                            .entry(rc_ty)
+                            .and_modify(|c| {
+                                if c.state.is_active() {
+                                    c.state = PlanState::Declined(reason);
+                                }
+                            })
+                            .or_insert(RcCandidate {
+                                is_arc,
+                                rc_direct,
+                                payload_ty,
+                                payload_kind,
+                                state: PlanState::Declined(reason),
+                            });
+                        continue;
+                    }
                     rc_candidates.entry(rc_ty).or_insert(RcCandidate {
                         is_arc,
                         rc_direct,
                         payload_ty,
-                        payload_indirect,
-                        payload_zst,
+                        payload_kind,
                         state: PlanState::Active,
                     });
                     supported_rc_items.insert(name.clone(), SupportedRcItem { rc_ty, op: kind });
@@ -860,20 +1100,18 @@ fn discover_candidates(
                     RepresentationCandidate::Rc | RepresentationCandidate::Arc
                         if default_allocator =>
                     {
-                        if let Some((
-                            is_arc,
-                            rc_direct,
-                            payload_ty,
-                            payload_indirect,
-                            payload_zst,
-                        )) = valid_rc_ty(types, ty)
-                        {
+                        if let Some((is_arc, rc_direct, payload_ty, payload_kind)) = valid_rc_ty(
+                            types,
+                            interns,
+                            ty,
+                            cx.heap.fat_str,
+                            cx.heap.utf16_str_enabled,
+                        ) {
                             rc_candidates.entry(ty).or_insert(RcCandidate {
                                 is_arc,
                                 rc_direct,
                                 payload_ty,
-                                payload_indirect,
-                                payload_zst,
+                                payload_kind,
                                 state: PlanState::Active,
                             });
                             supported_rc_items.insert(
@@ -1208,6 +1446,7 @@ fn reachable_excluding_active<F: Borrow<Func>>(
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
     existing_bodies: &BTreeMap<JsName, NativeBody>,
+    existing_ssa_bodies: &BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     discovery: &Discovery,
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
@@ -1248,6 +1487,38 @@ fn reachable_excluding_active<F: Borrow<Func>>(
                 if let Some(target) = live.get(ident.as_str()) {
                     if seen.insert(target.clone()) {
                         queue.push_back(target.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(ssa_func) = existing_ssa_bodies.get(&name) {
+            if let Some(interns) = table.get(&name).and_then(|item| item.jir.interns()) {
+                for block in &ssa_func.as_func().blocks {
+                    for op in block.all_ops() {
+                        let direct_name = match &op.kind {
+                            OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } => interns.str(*link_name),
+                            OpKind::Drop {
+                                glue: DropGlue::Direct(target),
+                                ..
+                            } => interns.str(target.link_name),
+                            _ => None,
+                        };
+                        if let Some(target_str) = direct_name {
+                            if let Some(target) = live.get(target_str) {
+                                if table.get(target).is_some_and(|callee| {
+                                    crate::analysis::heap::is_dead_native_hook_item(heap, callee)
+                                }) {
+                                    continue;
+                                }
+                                if seen.insert(target.clone()) {
+                                    queue.push_back(target.clone());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2705,6 +2976,7 @@ impl CellVtableIndex {
         reachable: &BTreeSet<JsName>,
         heap: &crate::analysis::heap::HeapPlan,
         existing_bodies: &BTreeMap<JsName, NativeBody>,
+        existing_ssa_bodies: &BTreeMap<JsName, VerifiedFunc<PreAbi>>,
         discovery: &Discovery,
         active_rc: &BTreeSet<TypeId>,
         active_cell: &BTreeSet<TypeId>,
@@ -2756,12 +3028,21 @@ impl CellVtableIndex {
             if item.kind != ItemKind::Fn {
                 continue;
             }
-            let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
+            let (Some(func), Some(interns)) = (
+                existing_ssa_bodies
+                    .get(name)
+                    .map(VerifiedFunc::as_func)
+                    .or_else(|| {
+                        funcs
+                            .get(name)
+                            .and_then(|r| r.as_ref().ok().map(Borrow::borrow))
+                    }),
+                item.jir.interns(),
+            ) else {
                 idx.world_opaque = true;
                 return idx;
             };
             let types = &interns.types;
-            let func: &Func = func.borrow();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     if let OpKind::Cast { kind, from, to, .. } = &op.kind {
@@ -3000,6 +3281,7 @@ fn compute_call_effects<F: Borrow<Func>>(
     cx: &ReprCx<'_>,
     default_allocator: bool,
     existing_bodies: &BTreeMap<JsName, NativeBody>,
+    existing_ssa_bodies: &BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     discovery: &Discovery,
     active_rc: &BTreeSet<TypeId>,
     active_cell: &BTreeSet<TypeId>,
@@ -3099,7 +3381,15 @@ fn compute_call_effects<F: Borrow<Func>>(
             }
             continue;
         }
-        let Some(Ok(func)) = funcs.get(name) else {
+        let Some(func): Option<&Func> = existing_ssa_bodies
+            .get(name)
+            .map(VerifiedFunc::as_func)
+            .or_else(|| {
+                funcs
+                    .get(name)
+                    .and_then(|r| r.as_ref().ok().map(Borrow::borrow))
+            })
+        else {
             if item.jir.body_ref().and_then(|b| b.fn_signature()).is_some() {
                 opaque[idx] = true;
                 enqueue(idx, &mut queue, &mut in_queue);
@@ -3111,7 +3401,6 @@ fn compute_call_effects<F: Borrow<Func>>(
             enqueue(idx, &mut queue, &mut in_queue);
             continue;
         };
-        let func: &Func = func.borrow();
         let mut is_opaque = false;
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -4669,26 +4958,183 @@ fn check_func_guard_overlap(
     }
 }
 
+pub(crate) fn wrap_rc_target(rc_direct: bool, target: jsast::Expr) -> jsast::Expr {
+    if rc_direct {
+        target
+    } else {
+        jsast::object_of(vec![("ptr", target)])
+    }
+}
+
+pub(crate) fn build_rc_slice_copy_stmts(
+    src: jsast::Expr,
+    elem_ta: Option<TypedArrayKind>,
+    l_name: &str,
+    dst_name: &str,
+    sb_name: &str,
+    so_name: &str,
+    i_name: &str,
+) -> (Vec<jsast::Stmt>, jsast::Expr) {
+    let l_id = jsast::id(l_name);
+    let dst_id = jsast::id(dst_name);
+    let sb_id = jsast::id(sb_name);
+    let so_id = jsast::id(so_name);
+    let i_id = jsast::id(i_name);
+    let (empty_expr, fast_cond, fast_copy, fallback_alloc) = match elem_ta {
+        Some(ta) => {
+            let ctor = jsast::id(ta.ctor_name());
+            (
+                jsast::new(ctor.clone(), vec![jsast::num(0)]),
+                jsast::binary(
+                    jsast::BinOp::Instanceof,
+                    ptr::slot_buf(src.clone()),
+                    ctor.clone(),
+                ),
+                jsast::method_call(
+                    ptr::slot_buf(src.clone()),
+                    "slice",
+                    vec![
+                        ptr::slot_off(src.clone()),
+                        jsast::binary(jsast::BinOp::Add, ptr::slot_off(src.clone()), l_id.clone()),
+                    ],
+                ),
+                jsast::new(ctor, vec![l_id.clone()]),
+            )
+        }
+        None => (
+            jsast::array(vec![]),
+            jsast::method_call(
+                jsast::id("Array"),
+                "isArray",
+                vec![ptr::slot_buf(src.clone())],
+            ),
+            jsast::method_call(
+                ptr::slot_buf(src.clone()),
+                "slice",
+                vec![
+                    ptr::slot_off(src.clone()),
+                    jsast::binary(jsast::BinOp::Add, ptr::slot_off(src.clone()), l_id.clone()),
+                ],
+            ),
+            jsast::new(jsast::id("Array"), vec![l_id.clone()]),
+        ),
+    };
+    let copy_loop = jsast::while_(
+        jsast::binary(jsast::BinOp::Lt, i_id.clone(), l_id.clone()),
+        vec![
+            jsast::assign_stmt(
+                jsast::AssignTarget::Index(Box::new(dst_id.clone()), Box::new(i_id.clone())),
+                jsast::index(sb_id, jsast::binary(jsast::BinOp::Add, so_id, i_id)),
+            ),
+            jsast::expr_stmt(jsast::compound_assign(
+                jsast::CompoundOp::Add,
+                jsast::AssignTarget::ident(i_name.to_owned()),
+                jsast::num(1),
+            )),
+        ],
+    );
+    let stmts = vec![
+        jsast::const_(l_name, ptr::slot_len(src.clone())),
+        jsast::let_uninit(dst_name),
+        jsast::if_else(
+            jsast::binary(jsast::BinOp::StrictEq, l_id.clone(), jsast::num(0)),
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(dst_name.to_owned()),
+                empty_expr,
+            )],
+            vec![jsast::if_else(
+                fast_cond,
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident(dst_name.to_owned()),
+                    fast_copy,
+                )],
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst_name.to_owned()),
+                        fallback_alloc,
+                    ),
+                    jsast::const_(sb_name, ptr::slot_buf(src.clone())),
+                    jsast::const_(so_name, ptr::slot_off(src)),
+                    jsast::let_(i_name, jsast::num(0)),
+                    copy_loop,
+                ],
+            )],
+        ),
+    ];
+    let slice_target = ptr::fat_slice(dst_id, jsast::num(0), l_id);
+    (stmts, slice_target)
+}
+
+pub(crate) fn build_rc_same_alloc_expr(
+    payload_kind: RcPayloadKind,
+    ta: jsast::Expr,
+    tb: jsast::Expr,
+) -> jsast::Expr {
+    let direct_eq = jsast::binary(jsast::BinOp::StrictEq, ta.clone(), tb.clone());
+    match payload_kind {
+        RcPayloadKind::Str
+        | RcPayloadKind::Sized { indirect: true, .. }
+        | RcPayloadKind::Slice {
+            elem_utf16_str: true,
+            ..
+        } => direct_eq,
+        RcPayloadKind::Sized {
+            indirect: false, ..
+        } => jsast::binary(
+            jsast::BinOp::Or,
+            direct_eq,
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    ptr::slot_buf(ta.clone()),
+                    ptr::slot_buf(tb.clone()),
+                ),
+                jsast::binary(jsast::BinOp::StrictEq, ptr::slot_off(ta), ptr::slot_off(tb)),
+            ),
+        ),
+        RcPayloadKind::Slice { .. } => jsast::binary(
+            jsast::BinOp::Or,
+            direct_eq,
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        ptr::slot_buf(ta.clone()),
+                        ptr::slot_buf(tb.clone()),
+                    ),
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        ptr::slot_off(ta.clone()),
+                        ptr::slot_off(tb.clone()),
+                    ),
+                ),
+                jsast::binary(jsast::BinOp::StrictEq, ptr::slot_len(ta), ptr::slot_len(tb)),
+            ),
+        ),
+    }
+}
+
 fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
     let p0 = "$native0".to_owned();
     let arg0 = jsast::id("$native0");
     match op {
         RcOpKind::New => {
-            let target = if cand.payload_indirect {
+            let RcPayloadKind::Sized { indirect, zst } = cand.payload_kind else {
+                unreachable!("invariant: RcNew requires sized payload");
+            };
+            let target = if indirect {
                 arg0
-            } else if cand.payload_zst {
+            } else if zst {
                 ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
             } else {
                 ptr::slot(jsast::array(vec![arg0]), jsast::num(0))
             };
-            let ret = if cand.rc_direct {
-                target
-            } else {
-                jsast::object_of(vec![("ptr", target)])
-            };
             NativeBody {
                 parameters: vec![p0],
-                statements: vec![jsast::ret(ret)],
+                statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, target))],
             }
         }
         RcOpKind::Clone => NativeBody {
@@ -4711,6 +5157,143 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
             parameters: vec![p0],
             statements: vec![jsast::ret_void()],
         },
+        RcOpKind::FromVec => {
+            let RcPayloadKind::Slice {
+                elem_zst,
+                elem_align,
+                elem_utf16_str,
+                ..
+            } = cand.payload_kind
+            else {
+                unreachable!("invariant: RcFromVec requires slice payload");
+            };
+            let target = if elem_utf16_str {
+                jsast::member(arg0, "buf")
+            } else {
+                let buf = if elem_zst {
+                    jsast::num(elem_align as f64)
+                } else {
+                    jsast::member(arg0.clone(), "buf")
+                };
+                ptr::fat_slice(buf, jsast::num(0), jsast::member(arg0, "len"))
+            };
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, target))],
+            }
+        }
+        RcOpKind::FromSliceCopy => {
+            let RcPayloadKind::Slice {
+                elem_zst,
+                elem_align,
+                elem_ta,
+                elem_utf16_str,
+                ..
+            } = cand.payload_kind
+            else {
+                unreachable!("invariant: RcFromSliceCopy requires slice payload");
+            };
+            if elem_utf16_str {
+                return NativeBody {
+                    parameters: vec![p0],
+                    statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, arg0))],
+                };
+            }
+            if elem_zst {
+                let target = ptr::fat_slice(
+                    jsast::num(elem_align as f64),
+                    jsast::num(0),
+                    ptr::slot_len(arg0),
+                );
+                return NativeBody {
+                    parameters: vec![p0],
+                    statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, target))],
+                };
+            }
+            let (mut stmts, target) =
+                build_rc_slice_copy_stmts(arg0, elem_ta, "$rl", "$rdst", "$rsb", "$rso", "$ri");
+            stmts.push(jsast::ret(wrap_rc_target(cand.rc_direct, target)));
+            NativeBody {
+                parameters: vec![p0],
+                statements: stmts,
+            }
+        }
+        RcOpKind::FromBox => {
+            let target = match cand.payload_kind {
+                RcPayloadKind::Slice { .. } => arg0,
+                RcPayloadKind::Str => call_rt(
+                    ShimHelper::BstrOf,
+                    vec![
+                        ptr::slot_buf(arg0.clone()),
+                        ptr::slot_off(arg0.clone()),
+                        ptr::slot_len(arg0),
+                    ],
+                ),
+                RcPayloadKind::Sized { zst: true, .. } => {
+                    ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
+                }
+                RcPayloadKind::Sized { indirect: true, .. } => ptr::slot_element(arg0),
+                RcPayloadKind::Sized {
+                    indirect: false,
+                    zst: false,
+                } => arg0,
+            };
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, target))],
+            }
+        }
+        RcOpKind::FromStr => NativeBody {
+            parameters: vec![p0],
+            statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, arg0))],
+        },
+        RcOpKind::FromString => NativeBody {
+            parameters: vec![p0],
+            statements: vec![jsast::ret(wrap_rc_target(
+                cand.rc_direct,
+                jsast::member(arg0, "s"),
+            ))],
+        },
+        RcOpKind::SameAlloc => {
+            let p1 = "$native1".to_owned();
+            let arg1 = jsast::id("$native1");
+            let unwrap = |arg: jsast::Expr| {
+                if cand.rc_direct {
+                    jsast::index(ptr::slot_buf(arg.clone()), ptr::slot_off(arg))
+                } else {
+                    jsast::member(arg, "ptr")
+                }
+            };
+            let ta_expr = unwrap(arg0);
+            let tb_expr = unwrap(arg1);
+            let stmts = match cand.payload_kind {
+                RcPayloadKind::Str
+                | RcPayloadKind::Sized { indirect: true, .. }
+                | RcPayloadKind::Slice {
+                    elem_utf16_str: true,
+                    ..
+                } => {
+                    vec![jsast::ret(build_rc_same_alloc_expr(
+                        cand.payload_kind,
+                        ta_expr,
+                        tb_expr,
+                    ))]
+                }
+                _ => vec![
+                    jsast::const_("$ra", ta_expr),
+                    jsast::const_("$rb", tb_expr),
+                    jsast::ret(build_rc_same_alloc_expr(
+                        cand.payload_kind,
+                        jsast::id("$ra"),
+                        jsast::id("$rb"),
+                    )),
+                ],
+            };
+            NativeBody {
+                parameters: vec![p0, p1],
+                statements: stmts,
+            }
+        }
     }
 }
 
@@ -4849,7 +5432,14 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         return;
     }
 
-    let mut discovery = discover_candidates(table, live, cx, default_allocator, &outcome.bodies);
+    let mut discovery = discover_candidates(
+        table,
+        live,
+        cx,
+        default_allocator,
+        &outcome.bodies,
+        &outcome.ssa_bodies,
+    );
     if discovery.rc_candidates.is_empty() && discovery.cell_candidates.is_empty() {
         return;
     }
@@ -4943,13 +5533,14 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             continue;
         }
 
-        // 2. Reachability excluding active `Rc`/cell bodies and committed `outcome.bodies`.
+        // 2. Reachability excluding active `Rc`/cell bodies and committed `outcome.bodies` / `ssa_bodies`.
         let reachable = reachable_excluding_active(
             table,
             funcs,
             live,
             cx,
             &outcome.bodies,
+            &outcome.ssa_bodies,
             &discovery,
             &active_rc,
             &active_cell,
@@ -4967,6 +5558,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 &reachable,
                 cx.heap,
                 &outcome.bodies,
+                &outcome.ssa_bodies,
                 &discovery,
                 &active_rc,
                 &active_cell,
@@ -4978,6 +5570,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 cx,
                 default_allocator,
                 &outcome.bodies,
+                &outcome.ssa_bodies,
                 &discovery,
                 &active_rc,
                 &active_cell,
@@ -5060,9 +5653,17 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 continue;
             }
 
-            let func: &Func = match funcs.get(name) {
-                Some(Ok(func)) => func.borrow(),
-                _ => {
+            let func: &Func = match outcome
+                .ssa_bodies
+                .get(name)
+                .map(VerifiedFunc::as_func)
+                .or_else(|| {
+                    funcs
+                        .get(name)
+                        .and_then(|r| r.as_ref().ok().map(Borrow::borrow))
+                }) {
+                Some(func) => func,
+                None => {
                     if let Some(body) = item.jir.body() {
                         match body {
                             Body::Static(st) => {
@@ -5105,6 +5706,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                         return false;
                                     };
                                     outcome.bodies.contains_key(t)
+                                        || outcome.ssa_bodies.contains_key(t)
                                         || discovery
                                             .supported_rc_items
                                             .get(t)
@@ -5260,12 +5862,17 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                     outcome.touched.insert(name.clone());
                     touched_set.insert(name.clone());
                     if let Some(std_op) = op.as_std_op() {
+                        let (payload_indirect, payload_zst) = match cand.payload_kind {
+                            RcPayloadKind::Sized { indirect, zst } => (indirect, zst),
+                            RcPayloadKind::Slice { .. } | RcPayloadKind::Str => (false, false),
+                        };
                         outcome.rc_cell_ops.insert(
                             name.clone(),
                             RcCellInlineOp {
                                 op: std_op,
-                                payload_indirect: cand.payload_indirect,
-                                payload_zst: cand.payload_zst,
+                                payload_indirect,
+                                payload_zst,
+                                rc_payload: Some(cand.payload_kind),
                                 rc_direct: cand.rc_direct,
                                 guard_direct: false,
                                 lock_ok_repr: None,
@@ -5278,6 +5885,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 }
                 outcome.committed_native_types.insert(rc_ty);
                 outcome.committed_rc_cell_types.insert(rc_ty);
+                outcome.committed_rcfree_types.insert(rc_ty);
                 outcome.block.committed += 1;
                 outcome.block.decisions.push(ReprDecision::committed(
                     subject,
@@ -5337,6 +5945,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                                 op: std_op,
                                 payload_indirect: cand.payload_indirect,
                                 payload_zst: cand.payload_zst,
+                                rc_payload: None,
                                 rc_direct: false,
                                 guard_direct: info.guard_direct,
                                 lock_ok_repr: info.lock_ok_repr,
@@ -7583,5 +8192,803 @@ mod tests {
             !poison_invoke.committed_rc_cell_types.contains(&TypeId(10)),
             "poison-tracking RwLock with Invoke while write guard is live must fail closed"
         );
+    }
+
+    fn mk_unsized_desc(id: u128, kind: TypeKind, drop: DropKind) -> TypeDescriptor {
+        let tid = TypeId(id);
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::unknown(false).with_drop(drop),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_vec_ty(interns: &mut Interns, id: u128, elem: TypeId) -> TypeId {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id as u64,
+                },
+                args: vec![elem],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+            DropKind::Own,
+        );
+        d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(d);
+        TypeId(id)
+    }
+
+    fn mk_box_ty(interns: &mut Interns, id: u128, payload: TypeId) -> TypeId {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id as u64,
+                },
+                args: vec![payload],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            false,
+            DropKind::Own,
+        );
+        d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Box;
+        d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(d);
+        TypeId(id)
+    }
+
+    fn mk_string_ty(interns: &mut Interns, id: u128) -> TypeId {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id as u64,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+            DropKind::Own,
+        );
+        d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(d);
+        TypeId(id)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers unsized Rc<[u16]> and Rc<str> ops, fat_str/native_vec gating, and indirect slice rejection"
+    )]
+    fn rcfree_unsized_slice_and_str_ops_and_indirect_slice_rejection() {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u16_ty = TypeId(3);
+        let slice_u16 = TypeId(4);
+        let slice_u16_ref = TypeId(5);
+        let str_ty = TypeId(6);
+        let str_ref = TypeId(7);
+        let indirect_ty = TypeId(8);
+        let slice_ind = TypeId(9);
+        let slice_ind_ref = TypeId(10);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Tuple(vec![]),
+            0,
+            false,
+            DropKind::None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(2, TypeKind::Bool, 1, false, DropKind::None));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            2,
+            false,
+            DropKind::None,
+        ));
+        interns
+            .types
+            .insert(mk_unsized_desc(4, TypeKind::Slice(u16_ty), DropKind::None));
+        let mut s_ref = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: slice_u16,
+                mutable: false,
+            },
+            8,
+            false,
+            DropKind::None,
+        );
+        s_ref.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(s_ref);
+
+        interns
+            .types
+            .insert(mk_unsized_desc(6, TypeKind::Str, DropKind::None));
+        interns.types.insert(mk_desc(
+            7,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+            DropKind::None,
+        ));
+
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 8,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_unsized_desc(
+            9,
+            TypeKind::Slice(indirect_ty),
+            DropKind::None,
+        ));
+        let mut ind_ref = mk_desc(
+            10,
+            TypeKind::Reference {
+                pointee: slice_ind,
+                mutable: false,
+            },
+            8,
+            false,
+            DropKind::None,
+        );
+        ind_ref.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ind_ref);
+
+        let vec_u16 = mk_vec_ty(&mut interns, 11, u16_ty);
+        let string_ty = mk_string_ty(&mut interns, 12);
+        let box_str = mk_box_ty(&mut interns, 13, str_ty);
+
+        let rc_u16 = mk_rc_ty(&mut interns, 20, slice_u16);
+        let rc_u16_ref = mk_ref(&mut interns, 21, rc_u16, false);
+        let rc_u16_mut = mk_ref(&mut interns, 22, rc_u16, true);
+
+        let rc_str = mk_rc_ty(&mut interns, 30, str_ty);
+        let rc_str_ref = mk_ref(&mut interns, 31, rc_str, false);
+        let rc_str_mut = mk_ref(&mut interns, 32, rc_str, true);
+
+        let rc_ind = mk_rc_ty(&mut interns, 40, slice_ind);
+        let rc_ind_ref = mk_ref(&mut interns, 41, rc_ind, false);
+        let rc_ind_mut = mk_ref(&mut interns, 42, rc_ind, true);
+
+        // Build `entry` calling all ops on `Rc<[u16]>`, `Rc<str>`, and `Rc<[Indirect]>`.
+        let r_from_vec = mk_direct_ref(&mut interns, "rc_u16_from_vec", 101);
+        let r_from_slice = mk_direct_ref(&mut interns, "rc_u16_from_slice", 102);
+        let r_u16_clone = mk_direct_ref(&mut interns, "rc_u16_clone", 103);
+        let r_u16_deref = mk_direct_ref(&mut interns, "rc_u16_deref", 104);
+        let r_u16_same = mk_direct_ref(&mut interns, "rc_u16_same_alloc", 105);
+        let r_u16_drop = mk_direct_ref(&mut interns, "rc_u16_drop", 106);
+        let r_u16_dg = mk_direct_ref(&mut interns, "rc_u16_dg", 107);
+
+        let r_from_str = mk_direct_ref(&mut interns, "rc_str_from_str", 201);
+        let r_from_string = mk_direct_ref(&mut interns, "rc_str_from_string", 202);
+        let r_from_box = mk_direct_ref(&mut interns, "rc_str_from_box", 203);
+        let r_str_same = mk_direct_ref(&mut interns, "rc_str_same_alloc", 204);
+        let r_str_dg = mk_direct_ref(&mut interns, "rc_str_dg", 205);
+
+        let r_ind_clone = mk_direct_ref(&mut interns, "rc_ind_clone", 301);
+        let r_ind_copy = mk_direct_ref(&mut interns, "rc_ind_from_slice", 302);
+        let r_ind_dg = mk_direct_ref(&mut interns, "rc_ind_dg", 303);
+
+        let entry_sig = mk_sig(
+            vec![
+                vec_u16,
+                slice_u16_ref,
+                str_ref,
+                string_ty,
+                box_str,
+                slice_ind_ref,
+            ],
+            bool_ty,
+            false,
+        );
+        let mut eb = FuncBuilder::new(mk_item_id(1), entry_sig.clone());
+        let p_vec = eb.param(vec_u16, O);
+        let p_sl = eb.param(slice_u16_ref, O);
+        let p_str = eb.param(str_ref, O);
+        let p_string = eb.param(string_ty, O);
+        let p_box = eb.param(box_str, O);
+        let p_ind_sl = eb.param(slice_ind_ref, O);
+
+        let a = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_from_vec.item,
+                    link_name: r_from_vec.link_name,
+                },
+                args: vec![p_vec],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromVec),
+            },
+            rc_u16,
+            O,
+        );
+        let b = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_from_slice.item,
+                    link_name: r_from_slice.link_name,
+                },
+                args: vec![p_sl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromSliceCopy),
+            },
+            rc_u16,
+            O,
+        );
+        let ra = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(a),
+                path: vec![],
+                mutable: false,
+            },
+            rc_u16_ref,
+            O,
+        );
+        let rb = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(b),
+                path: vec![],
+                mutable: false,
+            },
+            rc_u16_ref,
+            O,
+        );
+        let _c = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_u16_clone.item,
+                    link_name: r_u16_clone.link_name,
+                },
+                args: vec![ra],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            rc_u16,
+            O,
+        );
+        let _d = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_u16_deref.item,
+                    link_name: r_u16_deref.link_name,
+                },
+                args: vec![ra],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            slice_u16_ref,
+            O,
+        );
+        let same_u16 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_u16_same.item,
+                    link_name: r_u16_same.link_name,
+                },
+                args: vec![ra, rb],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcSameAlloc),
+            },
+            bool_ty,
+            O,
+        );
+        let ma = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(a),
+                path: vec![],
+                mutable: true,
+            },
+            rc_u16_mut,
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_u16_drop.item,
+                    link_name: r_u16_drop.link_name,
+                },
+                args: vec![ma],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDrop),
+            },
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(b),
+                path: vec![],
+                glue: DropGlue::Direct(r_u16_dg),
+            },
+            O,
+        );
+
+        let s1 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_from_str.item,
+                    link_name: r_from_str.link_name,
+                },
+                args: vec![p_str],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromStr),
+            },
+            rc_str,
+            O,
+        );
+        let s2 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_from_string.item,
+                    link_name: r_from_string.link_name,
+                },
+                args: vec![p_string],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromString),
+            },
+            rc_str,
+            O,
+        );
+        let _s3 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_from_box.item,
+                    link_name: r_from_box.link_name,
+                },
+                args: vec![p_box],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromBox),
+            },
+            rc_str,
+            O,
+        );
+        let rs1 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(s1),
+                path: vec![],
+                mutable: false,
+            },
+            rc_str_ref,
+            O,
+        );
+        let rs2 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(s2),
+                path: vec![],
+                mutable: false,
+            },
+            rc_str_ref,
+            O,
+        );
+        let _same_str = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_str_same.item,
+                    link_name: r_str_same.link_name,
+                },
+                args: vec![rs1, rs2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcSameAlloc),
+            },
+            bool_ty,
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(s1),
+                path: vec![],
+                glue: DropGlue::Direct(r_str_dg),
+            },
+            O,
+        );
+
+        let ind_v = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_ind_copy.item,
+                    link_name: r_ind_copy.link_name,
+                },
+                args: vec![p_ind_sl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromSliceCopy),
+            },
+            rc_ind,
+            O,
+        );
+        let ind_r = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(ind_v),
+                path: vec![],
+                mutable: false,
+            },
+            rc_ind_ref,
+            O,
+        );
+        let _ind_c = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_ind_clone.item,
+                    link_name: r_ind_clone.link_name,
+                },
+                args: vec![ind_r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            rc_ind,
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(ind_v),
+                path: vec![],
+                glue: DropGlue::Direct(r_ind_dg),
+            },
+            O,
+        );
+        eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(same_u16)));
+
+        let items = vec![
+            mk_item(
+                "entry",
+                1,
+                &interns,
+                BodySemantic::Ordinary,
+                entry_sig,
+                vec![
+                    "rc_u16_from_vec",
+                    "rc_u16_from_slice",
+                    "rc_u16_clone",
+                    "rc_u16_deref",
+                    "rc_u16_same_alloc",
+                    "rc_u16_drop",
+                    "rc_u16_dg",
+                    "rc_str_from_str",
+                    "rc_str_from_string",
+                    "rc_str_from_box",
+                    "rc_str_same_alloc",
+                    "rc_str_dg",
+                    "rc_ind_clone",
+                    "rc_ind_from_slice",
+                    "rc_ind_dg",
+                ],
+                true,
+            ),
+            mk_item(
+                "rc_u16_from_vec",
+                101,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromVec),
+                mk_sig(vec![vec_u16], rc_u16, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_u16_from_slice",
+                102,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromSliceCopy),
+                mk_sig(vec![slice_u16_ref], rc_u16, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_u16_clone",
+                103,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcClone),
+                mk_sig(vec![rc_u16_ref], rc_u16, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_u16_deref",
+                104,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcDeref),
+                mk_sig(vec![rc_u16_ref], slice_u16_ref, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_u16_same_alloc",
+                105,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcSameAlloc),
+                mk_sig(vec![rc_u16_ref, rc_u16_ref], bool_ty, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_u16_drop",
+                106,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcDrop),
+                mk_sig(vec![rc_u16_mut], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_u16_dg",
+                107,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_u16,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_u16_mut], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_str_from_str",
+                201,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromStr),
+                mk_sig(vec![str_ref], rc_str, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_str_from_string",
+                202,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromString),
+                mk_sig(vec![string_ty], rc_str, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_str_from_box",
+                203,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromBox),
+                mk_sig(vec![box_str], rc_str, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_str_same_alloc",
+                204,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcSameAlloc),
+                mk_sig(vec![rc_str_ref, rc_str_ref], bool_ty, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_str_dg",
+                205,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_str,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_str_mut], unit, false),
+                vec![],
+                false,
+            ),
+            // Notice `rc_ind_clone` appears BEFORE `rc_ind_from_slice` in discovery order:
+            // `RcFromSliceCopy` must still decline `rc_ind` cleanly without overwriting.
+            mk_item(
+                "rc_ind_clone",
+                301,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcClone),
+                mk_sig(vec![rc_ind_ref], rc_ind, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_ind_from_slice",
+                302,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromSliceCopy),
+                mk_sig(vec![slice_ind_ref], rc_ind, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_ind_dg",
+                303,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_ind,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_ind_mut], unit, false),
+                vec![],
+                false,
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let drop_glue = DropGlueIndex::default();
+
+        // 1. With native_vec + native_string + !fat_str: Rc<[u16]> and Rc<str> commit; Rc<[Indirect]> declines!
+        let heap_ok = HeapPlan {
+            native_vec_enabled: true,
+            native_string_enabled: true,
+            fat_str: false,
+            ..HeapPlan::default()
+        };
+        let cx_ok = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap_ok,
+        };
+        let mut out_ok = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx_ok, true, &mut out_ok);
+        assert!(
+            out_ok.committed_rcfree_types.contains(&rc_u16),
+            "Rc<[u16]> with FromVec/FromSliceCopy/SameAlloc must commit to rcfree"
+        );
+        assert!(
+            out_ok.committed_rcfree_types.contains(&rc_str),
+            "Rc<str> with FromStr/FromString/FromBox/SameAlloc must commit to rcfree"
+        );
+        assert!(
+            !out_ok.committed_rcfree_types.contains(&rc_ind),
+            "Rc<[Indirect]> with RcFromSliceCopy must decline rcfree"
+        );
+        assert!(out_ok.noop_drop_glues.contains("rc_u16_drop"));
+        assert!(out_ok.noop_drop_glues.contains("rc_u16_dg"));
+        assert!(out_ok.noop_drop_glues.contains("rc_str_dg"));
+        assert_eq!(
+            out_ok
+                .rc_cell_ops
+                .get("rc_u16_from_slice")
+                .and_then(|op| op.rc_payload),
+            Some(RcPayloadKind::Slice {
+                elem_ty: u16_ty,
+                elem_zst: false,
+                elem_align: 2,
+                elem_indirect: false,
+                elem_ta: Some(TypedArrayKind::U16),
+                elem_utf16_str: false,
+            })
+        );
+        let copy_js: String = out_ok.bodies["rc_u16_from_slice"]
+            .statements
+            .iter()
+            .map(jsast::stmt_to_string)
+            .collect();
+        assert!(
+            copy_js.contains("Uint16Array") && copy_js.contains("=== 0"),
+            "RcFromSliceCopy for u16 must check empty slice and copy into Uint16Array: {copy_js}"
+        );
+        let box_str_js: String = out_ok.bodies["rc_str_from_box"]
+            .statements
+            .iter()
+            .map(jsast::stmt_to_string)
+            .collect();
+        assert!(
+            box_str_js.contains("bstr_of"),
+            "RcFromBox(Box<str>) must use __rt.bstr_of: {box_str_js}"
+        );
+
+        // 2. Under fat_str = true: Rc<str> declines cleanly while Rc<[u16]> still commits.
+        let heap_fat = HeapPlan {
+            native_vec_enabled: true,
+            native_string_enabled: true,
+            fat_str: true,
+            ..HeapPlan::default()
+        };
+        let cx_fat = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap_fat,
+        };
+        let mut out_fat = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx_fat, true, &mut out_fat);
+        assert!(out_fat.committed_rcfree_types.contains(&rc_u16));
+        assert!(!out_fat.committed_rcfree_types.contains(&rc_str));
+
+        // 3. Under native_vec_enabled = false: Rc<[u16]> (using RcFromVec) declines cleanly.
+        let heap_no_vec = HeapPlan {
+            native_vec_enabled: false,
+            native_string_enabled: true,
+            fat_str: false,
+            ..HeapPlan::default()
+        };
+        let cx_no_vec = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap_no_vec,
+        };
+        let mut out_no_vec = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx_no_vec, true, &mut out_no_vec);
+        assert!(!out_no_vec.committed_rcfree_types.contains(&rc_u16));
+        assert!(out_no_vec.committed_rcfree_types.contains(&rc_str));
     }
 }

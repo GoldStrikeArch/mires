@@ -255,6 +255,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         native_string_enabled: false,
         string_capacity_observed: false,
         native_vec_enabled: true,
+        utf16_str_enabled: false,
         rc_retype_reachable: false,
         raw_alloc_reachable: false,
         non_rc_raw_alloc_reachable: false,

@@ -188,6 +188,9 @@ impl<'a> JsCx<'a> {
                     return self.emit_read_byte(pointer.into_expr(), *signed);
                 }
             }
+            if self.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_ty(table, pointee) {
+                return self.emit_read_u16_slot(pointer.into_expr());
+            }
             pointer.into_slot_unchecked().read(self)
         } else {
             pointer.into_expr()
@@ -1743,6 +1746,33 @@ impl<'a> JsCx<'a> {
             }
         }
         slot_element_read(self, pointer)
+    }
+
+    /// Reads one `u16` code unit from a read-only `*const u16` / `&u16` slot under `Utf16StrPlan`,
+    /// where `p.$b` may be either a bare JS `string` (from `&[u16]` / `slice::Iter<u16>`) or a
+    /// JS Array / `Uint16Array` (from a stack local cell or fixed `[u16; N]`).
+    pub(in super::super) fn emit_read_u16_slot(&mut self, pointer: Expr) -> Expr {
+        let (p_setup, p) = self.reread(pointer, &[ptr::BUF, ptr::OFF]);
+        let (b_setup, b) = self.reread(ptr::slot_buf(p.clone()), &[]);
+        let off = ptr::slot_off(p);
+        let is_str = jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, b.clone()),
+            jsast::string("string"),
+        );
+        let read = jsast::cond(
+            is_str,
+            jsast::method_call(b.clone(), "charCodeAt", vec![off.clone()]),
+            jsast::index(b, off),
+        );
+        let mut seq = Vec::new();
+        if let Some(s) = p_setup {
+            seq.push(s);
+        }
+        if let Some(s) = b_setup {
+            seq.push(s);
+        }
+        sequenced_vec(seq, read)
     }
 
     /// Rewrites a syntactic `__rt.unscale_scalar(src, size, mk, kind[, tfp])` read using the

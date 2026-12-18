@@ -161,13 +161,16 @@ impl<'a> JsCx<'a> {
                 };
                 Ok(Lowered::Value(prelude, expr))
             }
-            NativeMapAction::SlotReadRef { map, slot, .. } => {
+            NativeMapAction::SlotReadRef { map, slot, mutable } => {
                 let (val_is_indirect, val_is_zst, val_align) = self.native_map_val_info(meta)?;
                 if val_is_zst {
                     return Ok(Lowered::Value(
                         prelude,
                         ptr::slot(jsast::null(), jsast::num(val_align as f64)),
                     ));
+                }
+                if !meta.kind.is_tier1() && !val_is_indirect && meta.unboxed_values && *mutable {
+                    return self.lower_unboxed_mut_slot_ref(meta, *map, *slot, prelude);
                 }
                 let s = self.expr_of(*slot)?;
                 let expr = if meta.kind.is_tier1() {
@@ -440,11 +443,18 @@ impl<'a> JsCx<'a> {
                 }
             }
             NativeMapKeyKind::U16SliceRef => {
-                let (buf, off, len) = self.native_map_slice_parts(key.primary, primary, prelude);
-                Ok(shim_call(ShimHelper::U16Key, vec![buf, off, len]))
+                if self.utf16_str_enabled() {
+                    Ok(primary)
+                } else {
+                    let (buf, off, len) =
+                        self.native_map_slice_parts(key.primary, primary, prelude);
+                    Ok(shim_call(ShimHelper::U16Key, vec![buf, off, len]))
+                }
             }
             NativeMapKeyKind::OwnedU16Vec => {
-                if self.heap().native_vec_enabled {
+                if self.utf16_str_enabled() && self.heap().native_vec_enabled {
+                    Ok(jsast::member(primary, "buf"))
+                } else if self.heap().native_vec_enabled {
                     let v_ref = self.bind_if_complex(primary, prelude);
                     Ok(shim_call(
                         ShimHelper::U16Key,
@@ -587,6 +597,65 @@ impl<'a> JsCx<'a> {
             vec![(field_key, payload)],
         )
         .ok_or_else(|| decline(OpClass::Statement, "failed to build Option::Some"))
+    }
+
+    fn lower_unboxed_mut_slot_ref(
+        &mut self,
+        meta: NativeMapMeta,
+        map: ValueId,
+        slot: ValueId,
+        mut prelude: Vec<Stmt>,
+    ) -> Res<Lowered> {
+        let mut cur = slot;
+        let mut probe_key = None;
+        for _ in 0..8 {
+            match self.def_of(cur).map(|d| &d.kind) {
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
+                Some(OpKind::NativeMap(p)) => {
+                    if let NativeMapAction::Probe { key, .. } = &p.action {
+                        probe_key = Some(key.clone());
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some(key) = probe_key else {
+            return Err(decline(
+                OpClass::Statement,
+                "mutable unboxed SlotReadRef missing Probe definition",
+            ));
+        };
+        let recv = self.native_map_recv(map)?;
+        let map_ref = self.bind_if_complex(recv, &mut prelude);
+        let key_expr = self.emit_native_map_key(meta, &key, &mut prelude)?;
+        let key_ref = self.bind_if_complex(key_expr, &mut prelude);
+        let null_proto = || jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]);
+        let (desc_stmt, desc_id) = self.temp(null_proto());
+        prelude.push(desc_stmt);
+        prelude.push(jsast::assign_stmt(
+            AssignTarget::member(desc_id.clone(), "get"),
+            jsast::arrow(
+                vec![],
+                jsast::method_call(map_ref.clone(), "get", vec![key_ref.clone()]),
+            ),
+        ));
+        prelude.push(jsast::assign_stmt(
+            AssignTarget::member(desc_id.clone(), "set"),
+            jsast::arrow(
+                vec!["$v".to_owned()],
+                jsast::method_call(map_ref, "set", vec![key_ref, jsast::id("$v")]),
+            ),
+        ));
+        let slot_obj = jsast::method_call(
+            jsast::id("Object"),
+            "defineProperty",
+            vec![null_proto(), jsast::string("_"), desc_id],
+        );
+        Ok(Lowered::Value(
+            prelude,
+            ptr::slot(slot_obj, jsast::string("_")),
+        ))
     }
 
     fn lower_native_map_insert(

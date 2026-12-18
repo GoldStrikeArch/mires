@@ -190,7 +190,7 @@ mod tests {
     use crate::item::JsName;
     use crate::jir::semantic::{DefinitionId, TypeId};
     use crate::plan::abi_flat::{
-        ByteStrParam, FlatParam, FlatResult, FlatSig, SentinelResultShape,
+        ByteStrParam, FlatParam, FlatResult, FlatSig, SentinelOkPayload, SentinelResultShape,
     };
 
     fn item(n: u64) -> ItemId {
@@ -301,7 +301,10 @@ mod tests {
                 SentinelResultShape {
                     ty: TypeId(5),
                     ok_variant: 0,
-                    ok_field: Some((0, TypeId(2))),
+                    ok_payload: SentinelOkPayload::Single {
+                        field: 0,
+                        ty: TypeId(2),
+                    },
                     err_variant: 1,
                     err_field: None,
                 },

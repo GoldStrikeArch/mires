@@ -390,6 +390,7 @@ pub(super) fn is_pure_inline_lowered_std_op(op: crate::jir::semantic::StandardOp
                 | Std::NativeStrLen
                 | Std::NativeStrCapacity
                 | Std::NativeStrClear
+                | Std::NativeStrPop
                 | Std::NativeVecNew
                 | Std::NativeVecCapacity
                 | Std::NativeVecAsPtr
@@ -935,6 +936,53 @@ pub(super) fn strip_unused_last_param(callee: &mut Func) {
             op.visit_values_mut(|v| *v = remap_val(*v));
         }
         block.term.visit_values_mut(|v| *v = remap_val(*v));
+    }
+}
+
+/// Whether `(op, first_arg_ty)` is a `u16` slice/`Vec<u16>` standard operation kept intact through
+/// post-repr inlining so Stage B1 `Utf16StrPlan` can inspect and directly lower it.
+pub(super) fn is_u16_utf16_str_op_site(
+    interns: &Interns,
+    op: crate::jir::semantic::StandardOperation,
+    first_arg_ty: Option<TypeId>,
+) -> bool {
+    use crate::jir::semantic::StandardOperation as Std;
+    use mires_object::jir::types::{IntWidth, TypeKind};
+    let table = &interns.types;
+    let is_u16 = |ty: TypeId| {
+        matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16
+            })
+        )
+    };
+    let is_u16_slice_ref = |ty: TypeId| {
+        table.pointee(ty).is_some_and(|p| {
+            matches!(
+                table.get(table.peeled(p)).map(|d| &d.kind),
+                Some(TypeKind::Slice(elem)) if is_u16(*elem)
+            )
+        })
+    };
+    let is_u16_vec_ref = |ty: TypeId| {
+        table
+            .pointee(ty)
+            .and_then(|v| crate::analysis::heap::global_vec_elem_ty(table, v))
+            .is_some_and(is_u16)
+    };
+    match op {
+        Std::SliceStartsWithU16 | Std::SliceEndsWithU16 | Std::SliceEqU16 | Std::SliceCmpU16 => {
+            true
+        }
+        Std::SliceReverse | Std::SliceToVec => first_arg_ty.is_some_and(is_u16_slice_ref),
+        Std::VecTruncate
+        | Std::VecClear
+        | Std::VecExtendFromSlice
+        | Std::VecExtendFromVec
+        | Std::VecClone => first_arg_ty.is_some_and(is_u16_vec_ref),
+        _ => false,
     }
 }
 

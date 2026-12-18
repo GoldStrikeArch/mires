@@ -2550,7 +2550,10 @@ fn sentinel_result_shape_accepts_needs_drop_zst_err_and_rejects_boundaries() {
     let drop_shape = sentinel_result_shape(&interns.types, t_drop_res)
         .expect("needs_drop Result must be eligible for SentinelResult");
     assert_eq!(drop_shape.ok_variant, 0);
-    assert_eq!(drop_shape.ok_field, Some((0, U32)));
+    assert_eq!(
+        drop_shape.ok_payload,
+        SentinelOkPayload::Single { field: 0, ty: U32 }
+    );
     assert_eq!(drop_shape.err_variant, 1);
     assert_eq!(drop_shape.err_field, Some((0, U32)));
     assert_eq!(drop_shape.fields(), 2);
@@ -3969,7 +3972,7 @@ fn track_b_all_zst_sentinel_result_uses_zero_spills() {
 
     let shape = sentinel_result_shape(&shared.types, t_fmt_res)
         .expect("all-ZST fmt::Result must produce SentinelResultShape");
-    assert_eq!(shape.ok_field, None);
+    assert_eq!(shape.ok_payload, SentinelOkPayload::Zst);
     assert_eq!(shape.err_field, None);
     assert_eq!(shape.fields(), 1);
 
@@ -4084,7 +4087,7 @@ fn track_b_all_zst_sentinel_result_uses_zero_spills() {
     assert!(sig
         .result
         .as_ref()
-        .is_some_and(|r| r.sentinel() == Some(shape)));
+        .is_some_and(|r| r.sentinel() == Some(&shape)));
     assert_eq!(sig.spill, 0, "all-ZST sentinel needs zero spill registers");
     assert_eq!(
         plan.registers(),
@@ -5449,7 +5452,7 @@ fn v9_audit_opaque_native_types_and_merged_tagged_lane_object_flag() {
                         logical_discr: 1,
                     },
                 ],
-                tag_layout: EnumTagLayout::None,
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
             },
@@ -6864,7 +6867,7 @@ fn pillar3_by_value_ref_and_opt_ref_plan_rewrite_and_fail_closed() {
                         logical_discr: 1,
                     },
                 ],
-                tag_layout: EnumTagLayout::None,
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
                 result_ok_variant: None,
                 tag_key: None,
             },
@@ -7205,4 +7208,200 @@ fn pillar3_by_value_ref_and_opt_ref_plan_rewrite_and_fail_closed() {
         .filter(|op| matches!(op.kind, OpKind::Deref(_)))
         .count();
     assert_eq!(deref_count, 1, "ByValueRef caller Deref must become Copy");
+}
+
+#[test]
+fn multi_lane_sentinel_result_decomposes_small_enum_and_product_ok_payloads() {
+    use super::shapes::{flat_result_with_opaque, sentinel_result_shape_with_opaque};
+    use crate::jir::types::VariantDescriptor;
+
+    let mut interns = interns();
+    let s_js = interns.intern_str("Js");
+    let s_expref = interns.intern_str("Expref");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+
+    // 1. Small 2-variant tagged enum `EvalVal = Js(u32) | Expref(u32)` (`IntTag`).
+    let eval_val = TypeId(300);
+    let mut ev_desc = descriptor(
+        eval_val,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 300,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_js,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 4,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_expref,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+    );
+    ev_desc.js.is_indirect = true;
+    ev_desc.js.needs_clone = true;
+    ev_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(ev_desc);
+    interns
+        .types
+        .set_specialized_enum_repr(eval_val, SpecializedEnumRepr::IntTag { fieldless: false });
+
+    // 2. `Result<EvalVal, u32>` with `result_ok_variant: Some(0)`.
+    let mk_result_ty = |id: TypeId, ok_ty: TypeId, err_ty: TypeId, hash: u64| {
+        let mut d = descriptor(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: hash,
+                },
+                args: vec![ok_ty, err_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: ok_ty,
+                                offset: 4,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: err_ty,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+        );
+        d.js.is_indirect = true;
+        d.js.needs_clone = true;
+        d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        d
+    };
+
+    let res_eval = TypeId(301);
+    interns
+        .types
+        .insert(mk_result_ty(res_eval, eval_val, U32, 301));
+    interns
+        .types
+        .set_specialized_enum_repr(res_eval, SpecializedEnumRepr::IntTag { fieldless: false });
+
+    // 3. `Result<(u32, u32), u32>` (2-lane Product) and `Result<(u32, u32, u32), u32>` (3-lane Product).
+    let res_pair = TypeId(302);
+    interns.types.insert(mk_result_ty(res_pair, PAIR, U32, 302));
+    interns
+        .types
+        .set_specialized_enum_repr(res_pair, SpecializedEnumRepr::IntTag { fieldless: false });
+
+    let triple = TypeId(303);
+    let mut triple_desc = descriptor(triple, TypeKind::Tuple(vec![U32, U32, U32]));
+    triple_desc.js.is_indirect = true;
+    triple_desc.js.needs_clone = true;
+    triple_desc.js.fields = (0..3)
+        .map(|i| FieldDescriptor {
+            key: FieldKey::Index(i),
+            ty: U32,
+            offset: u64::from(i) * 4,
+        })
+        .collect();
+    interns.types.insert(triple_desc);
+
+    let res_triple = TypeId(304);
+    interns
+        .types
+        .insert(mk_result_ty(res_triple, triple, U32, 304));
+    interns
+        .types
+        .set_specialized_enum_repr(res_triple, SpecializedEnumRepr::IntTag { fieldless: false });
+
+    let no_opaque = BTreeSet::new();
+
+    // `Result<EvalVal, u32>`: 2-lane Tagged `Ok`, shares `$r1` with `Err` -> only 1 spill!
+    let fr_eval = flat_result_with_opaque(&interns.types, res_eval, true, Some(&no_opaque))
+        .expect("Result<EvalVal, u32> must flatten to SentinelResult");
+    let sh_eval = fr_eval.sentinel().expect("must be Sentinel");
+    assert_eq!(sh_eval.ok_lanes(), 2);
+    assert!(sh_eval.shares_err_slot());
+    assert_eq!(fr_eval.fields(), 2);
+    assert!(matches!(
+        sh_eval.ok_payload,
+        SentinelOkPayload::Multi {
+            field: 0,
+            payload: NichePayloadShape::Tagged(_)
+        }
+    ));
+    assert!(!sh_eval.payload_needs_clone(&interns.types));
+
+    // `Result<(u32, u32), u32>`: 2-lane Product `Ok`, shares `$r1` with `Err`.
+    let fr_pair = flat_result_with_opaque(&interns.types, res_pair, true, Some(&no_opaque))
+        .expect("Result<Pair, u32> must flatten to SentinelResult");
+    let sh_pair = fr_pair.sentinel().expect("must be Sentinel");
+    assert_eq!(sh_pair.ok_lanes(), 2);
+    assert!(sh_pair.shares_err_slot());
+    assert_eq!(fr_pair.fields(), 2);
+    assert!(matches!(
+        sh_pair.ok_payload,
+        SentinelOkPayload::Multi {
+            field: 0,
+            payload: NichePayloadShape::Product(_)
+        }
+    ));
+    assert!(!sh_pair.payload_needs_clone(&interns.types));
+
+    // `Result<(u32, u32, u32), u32>`: 3-lane Product `Ok`, 2 spill registers (`fields() == 3`),
+    // does NOT share `err_var` with `lane_vars[1]`.
+    let fr_triple = flat_result_with_opaque(&interns.types, res_triple, true, Some(&no_opaque))
+        .expect("Result<Triple, u32> must flatten to SentinelResult");
+    let sh_triple = fr_triple.sentinel().expect("must be Sentinel");
+    assert_eq!(sh_triple.ok_lanes(), 3);
+    assert!(!sh_triple.shares_err_slot());
+    assert_eq!(fr_triple.fields(), 3);
+
+    // When `eval_val` is opaque (e.g. native type / forced canonical), fall back cleanly to Single!
+    let opaque_eval = BTreeSet::from([eval_val]);
+    let sh_opaque = sentinel_result_shape_with_opaque(&interns.types, res_eval, Some(&opaque_eval))
+        .expect("opaque ok payload still flattens to Single SentinelResult");
+    assert_eq!(
+        sh_opaque.ok_payload,
+        SentinelOkPayload::Single {
+            field: 0,
+            ty: eval_val
+        }
+    );
+    assert_eq!(sh_opaque.ok_lanes(), 1);
+    assert!(!sh_opaque.shares_err_slot());
+    assert!(sh_opaque.payload_needs_clone(&interns.types));
 }

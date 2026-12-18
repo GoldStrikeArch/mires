@@ -461,6 +461,7 @@ fn install_enum_clone_helpers<'a>(
     flat_i64_array: Option<&FlatI64ArrayPlan>,
     split_i64_fields: Option<&BTreeSet<(mires_object::jir::TypeId, u32)>>,
     soa: Option<&SoaPlan>,
+    native_map_iters: Option<&BTreeSet<mires_object::jir::TypeId>>,
     mut synthesized_names: Option<&mut BTreeSet<JsName>>,
 ) -> bool {
     if clone_referenced.is_empty() {
@@ -476,6 +477,7 @@ fn install_enum_clone_helpers<'a>(
             flat_i64_array,
             split_i64_fields,
             soa,
+            native_map_iters,
         )
     {
         defined.insert(helper_name.clone());
@@ -1556,6 +1558,7 @@ fn lower_thin_lto_batch(
                     Some(env.flat_i64_array),
                     Some(&env.heap.split_i64_fields),
                     Some(soa),
+                    (!repr.committed_iter_types.is_empty()).then_some(&repr.committed_iter_types),
                     Some(&mut synthesized_names),
                 );
 
@@ -3152,6 +3155,7 @@ fn lower_partition_miss_batch(
         Some(&empty_flat_i64_array),
         None,
         None,
+        None,
         Some(&mut synthesized_names),
     );
 
@@ -3869,6 +3873,7 @@ struct StageB1Committed {
     o_range_asserts: u64,
     o_range_comparisons: u64,
     repr_report: Option<super::report::ReprBlock>,
+    committed_iter_types: BTreeSet<mires_object::jir::TypeId>,
     fat_str_opt: FatStrOptCtx,
     fat_region: InstalledFatRegion,
 }
@@ -3876,6 +3881,7 @@ struct StageB1Committed {
 impl StageB1 {
     fn into_committed(self) -> StageB1Committed {
         let repr_report = self.repr.report_block();
+        let committed_iter_types = self.repr.outcome().committed_iter_types.clone();
         drop(self.table_undo);
         drop(self.effects);
         drop(self.repr);
@@ -3884,6 +3890,7 @@ impl StageB1 {
             o_range_asserts: self.o_range_asserts,
             o_range_comparisons: self.o_range_comparisons,
             repr_report,
+            committed_iter_types,
             fat_str_opt: self.fat_str_opt,
             fat_region: self.fat_region,
         }
@@ -4317,6 +4324,19 @@ impl<'a> PhaseABuilt<'a> {
                         cache.mark_dirty(dirty);
                     }
                 }
+                if !outcome.authenticated_random_state_ctors.is_empty() {
+                    let rs_dirty = crate::profile::time("lane.B1.random_state_dce", || {
+                        crate::plan::native_types::eliminate_dead_random_state_calls(
+                            self.core.table,
+                            &mut self.funcs,
+                            &outcome.authenticated_random_state_ctors,
+                            &outcome.discarding_hasher_callees,
+                        )
+                    });
+                    if let Some(cache) = o_cache.as_mut() {
+                        cache.mark_dirty(rs_dirty);
+                    }
+                }
                 ReprState::Applied {
                     outcome,
                     locked_modes: pre_repr_native_modes,
@@ -4326,15 +4346,17 @@ impl<'a> PhaseABuilt<'a> {
             };
             let pre_prune_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
             let pre_noop_drop_glues = repr.outcome().noop_drop_glues.clone();
+            let pre_committed_rcfree = repr.outcome().committed_rcfree_types.clone();
             let mut had_pre_o_pruned_drops = false;
             let (effects, o_range_asserts, o_range_comparisons) = if passes.o_group() {
                 if allow_pre_o_prune_drops {
                     let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                        crate::opt::prune_drops::run_with_extra_noops(
+                        crate::opt::prune_drops::run_with_extra_noops_and_rcfree(
                             self.core.table,
                             &mut self.funcs,
                             self.core.indexes.heap(),
                             &repr.outcome().noop_drop_glues,
+                            &repr.outcome().committed_rcfree_types,
                         )
                     });
                     had_pre_o_pruned_drops = !pruned_drops.is_empty();
@@ -4371,6 +4393,7 @@ impl<'a> PhaseABuilt<'a> {
                         &ctx,
                         &self.core.live,
                         true,
+                        &repr.outcome().authenticated_random_state_ctors,
                         &mut o_cache,
                         self.core.opts.is_optimized().then_some(&mut table_undo),
                     )
@@ -4439,6 +4462,14 @@ impl<'a> PhaseABuilt<'a> {
                         for (name, ssa_func) in &new_repr.ssa_bodies {
                             self.funcs.insert(name.clone(), Ok(ssa_func.clone()));
                         }
+                        if !new_repr.authenticated_random_state_ctors.is_empty() {
+                            crate::plan::native_types::eliminate_dead_random_state_calls(
+                                self.core.table,
+                                &mut self.funcs,
+                                &new_repr.authenticated_random_state_ctors,
+                                &new_repr.discarding_hasher_callees,
+                            );
+                        }
                         repr.replace_applied(new_repr, upgraded_modes);
                         Some(verify_snapshot)
                     } else {
@@ -4464,7 +4495,8 @@ impl<'a> PhaseABuilt<'a> {
             let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
             if had_pre_o_pruned_drops
                 && (pre_prune_assumptions.downgraded_by(post_repr_assumptions)
-                    || !pre_noop_drop_glues.is_subset(&repr.outcome().noop_drop_glues))
+                    || !pre_noop_drop_glues.is_subset(&repr.outcome().noop_drop_glues)
+                    || !pre_committed_rcfree.is_subset(&repr.outcome().committed_rcfree_types))
             {
                 // A post-repr heap refresh revoked an assumption (`typed_heap_enabled`,
                 // `raw_alloc_reachable`, `native_vec_enabled`, or `native_string_enabled`) that
@@ -4631,6 +4663,12 @@ impl<'a> PhaseABuilt<'a> {
             }
         }
 
+        if !self.core.indexes.fat_str() {
+            crate::profile::time("lane.B1.utf16_str_plan", || {
+                self.core.apply_utf16_str_plan(&mut self.funcs, &mut repr);
+            });
+        }
+
         let (fat_region, fat_str_opt) = if self.core.indexes.fat_str() {
             crate::profile::time("lane.B1.install_fat_region", || {
                 self.core.install_fat_region_and_bodies(
@@ -4777,6 +4815,7 @@ impl<'a> PhaseB1Planned<'a> {
         let opaque_types = if self.core.indexes.pod_flat.is_empty()
             && self.core.indexes.flat_i64_array.is_empty()
             && self.core.indexes.heap().split_i64_fields.is_empty()
+            && !self.core.indexes.heap().utf16_str_enabled
         {
             Some(&repr_outcome.committed_native_types)
         } else {
@@ -4791,6 +4830,15 @@ impl<'a> PhaseB1Planned<'a> {
                     .iter()
                     .map(|&(ty, _)| ty),
             );
+            if self.core.indexes.heap().utf16_str_enabled {
+                crate::analysis::utf16_str::collect_abi_opaque_types(
+                    self.core
+                        .live
+                        .iter()
+                        .filter_map(|name| self.core.table.get(name)),
+                    &mut abi_opaque_types,
+                );
+            }
             Some(&abi_opaque_types)
         };
         let precomputed_effects = self.stage_b1.effects.fresh();
@@ -5106,6 +5154,7 @@ impl<'a> PhaseCLowered<'a> {
             &self.stage_b2.abi_clone_names,
             &self.stage_b1.fat_region,
             &self.result.final_soa_plan,
+            &self.stage_b1.committed_iter_types,
             self.synth,
         );
         PhaseInstalled {
@@ -5270,6 +5319,70 @@ impl LaneCore<'_> {
         install_fat_region_and_bodies(&mut env, funcs, repr_bodies, region_plan, table_undo)
     }
 
+    fn apply_utf16_str_plan(
+        &mut self,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        repr: &mut ReprState,
+    ) {
+        let plan = crate::analysis::utf16_str::compute_utf16_str_plan(
+            self.table,
+            funcs,
+            repr.outcome(),
+            &self.live,
+            self.indexes.heap(),
+            self.indexes.fat_str(),
+            self.opts,
+        );
+        if !plan.enabled {
+            return;
+        }
+        self.indexes.heap_state.heap.utf16_str_enabled = true;
+        if PassConfig::from_opts(self.opts).native_representations() {
+            let repr_live = crate::analysis::heap::filter_live_for_repr(
+                self.table,
+                funcs,
+                &self.live,
+                self.opts,
+                self.indexes.heap(),
+            );
+            let repr_cx = crate::plan::native_types::ReprCx {
+                opts: self.opts,
+                drop_glue: &self.indexes.drop_glue,
+                heap: self.indexes.heap(),
+            };
+            let new_repr =
+                crate::plan::native_types::plan_and_commit(self.table, funcs, &repr_live, &repr_cx);
+            let cur = repr.outcome();
+            if !cur
+                .committed_rcfree_types
+                .is_subset(&new_repr.committed_rcfree_types)
+                || !cur.noop_drop_glues.is_subset(&new_repr.noop_drop_glues)
+                || !cur
+                    .committed_native_types
+                    .is_subset(&new_repr.committed_native_types)
+            {
+                self.indexes.heap_state.heap.utf16_str_enabled = false;
+                return;
+            }
+            let out = repr.outcome_mut();
+            for (name, ssa_func) in &new_repr.ssa_bodies {
+                if !out.ssa_bodies.contains_key(name) {
+                    funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                }
+            }
+            let mut merged_touched = std::mem::take(&mut out.touched);
+            merged_touched.extend(new_repr.touched.iter().cloned());
+            *out = new_repr;
+            out.touched = merged_touched;
+        }
+        crate::analysis::utf16_str::install_utf16_str_stub_bodies(
+            &plan,
+            funcs,
+            &self.live,
+            repr.outcome_mut(),
+        );
+    }
+
     fn compute_host_str_region_plan<F: Borrow<Func>>(
         &self,
         funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -5290,6 +5403,7 @@ impl LaneCore<'_> {
                 &self.indexes.vtables,
                 &self.opts.roots,
                 self.indexes.heap().native_string_enabled,
+                self.indexes.heap().native_vec_enabled,
                 self.indexes.heap().string_capacity_observed,
             )
         } else {
@@ -5403,6 +5517,7 @@ impl LaneCore<'_> {
         stage_b1.repr.clear_for_retry();
         self.indexes.pod_flat = PodFlatPlan::default();
         self.indexes.flat_i64_array = FlatI64ArrayPlan::default();
+        self.indexes.heap_state.heap.utf16_str_enabled = false;
         for clone in &stage_b2.abi_clone_names {
             self.remove_synthetic_item(clone);
         }
@@ -5444,12 +5559,14 @@ impl LaneCore<'_> {
         stage_b1.o_stats = retry_o;
         if PassConfig::from_opts(self.opts).o_group() {
             let ctx = self.indexes.o_group_ctx();
+            let empty_extra_deletable = BTreeSet::new();
             let post_o = o_group_with_cache(
                 self.table,
                 &mut funcs,
                 &ctx,
                 &self.live,
                 true,
+                &empty_extra_deletable,
                 &mut retry_cache,
                 Some(&mut stage_b1.table_undo),
             );
@@ -5461,6 +5578,9 @@ impl LaneCore<'_> {
         stage_b1.o_range_asserts = o_range_asserts;
         stage_b1.o_range_comparisons = o_range_comparisons;
         self.refresh_heap_post_repr(&funcs, &stage_b1.repr, stage_a.enum_plan.as_ref());
+        if !self.indexes.fat_str() {
+            self.apply_utf16_str_plan(&mut funcs, &mut stage_b1.repr);
+        }
         let (fat_region, fat_str_opt) = if self.indexes.fat_str() {
             let region_plan = self.compute_fat_region_plan(&funcs, &stage_b1.repr.outcome().bodies);
             self.install_fat_region_and_bodies(
@@ -5532,6 +5652,7 @@ impl LaneCore<'_> {
         abi_clone_names: &BTreeSet<JsName>,
         fat_region: &InstalledFatRegion,
         soa: &SoaPlan,
+        committed_iter_types: &BTreeSet<mires_object::jir::TypeId>,
         synth: SyntheticNames,
     ) -> (bool, bool) {
         use crate::link::hoist_consts::{HoistSkippedSummary, SparseLoweredRow};
@@ -5572,6 +5693,7 @@ impl LaneCore<'_> {
                     Some(self.indexes.flat_i64_array()),
                     Some(&self.indexes.heap().split_i64_fields),
                     Some(soa),
+                    (!committed_iter_types.is_empty()).then_some(committed_iter_types),
                 )
             {
                 let inserted = self.try_insert_generated_item(make_generated_link_item(
@@ -5598,6 +5720,7 @@ impl LaneCore<'_> {
         // release them before `hoist_consts::run_sparse` and Stage 7 allocate peak buffers.
         self.indexes.pod_flat = PodFlatPlan::default();
         self.indexes.flat_i64_array = FlatI64ArrayPlan::default();
+        self.indexes.heap_state.heap.utf16_str_enabled = false;
         // Synthesize shared module-level `const` bindings for pure immutable promoted constant
         // references (`ConstTree::Reference`, e.g. `&RawWakerVTable::new(...)`) BEFORE
         // `hoist_consts::run_sparse` so internal tag encoding and `apply` process them in lockstep.
@@ -7317,6 +7440,8 @@ fn lower_one_item(
                                     .then_some(&lcx.repr.rc_cell_ops),
                                 map_inline_ops: (!lcx.repr.map_inline_ops.is_empty())
                                     .then_some(&lcx.repr.map_inline_ops),
+                                native_map_iters: (!lcx.repr.committed_iter_types.is_empty())
+                                    .then_some(&lcx.repr.committed_iter_types),
                                 windowed_chunk_slice_params: Some(
                                     windowed_override.unwrap_or(lcx.windowed_chunk_slice_params),
                                 ),

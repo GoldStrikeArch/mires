@@ -6,7 +6,7 @@ use std::num::NonZeroU128;
 use crate::analysis::effects::Purity as EffectsPurity;
 use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::repr::{Func, Op, OpKind, RBlockId, RCallee, ValueId};
-use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, DefinitionId, DropGlue};
+use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -67,6 +67,25 @@ impl Analysis {
             }) if matches!(table.int_info(*ty), Some((false, _))) => (*r, *l),
             _ => return None,
         };
+        // Resolve the assert condition's raw operands WITHOUT consulting `self.canon`, so two
+        // distinct `PtrMetadata`/`VecLen`/`Deref` re-reads unified by GVN are still recognized as
+        // distinct SSA definitions requiring `effect_between`.
+        let raw_cond_operands = match self.def_kind(func, self.peel_identity(func, table, cond)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Lt,
+                l,
+                r,
+                ty,
+            }) if matches!(table.int_info(*ty), Some((false, _))) => Some((*l, *r)),
+            Some(OpKind::Binary {
+                op: BinaryOp::Gt,
+                l,
+                r,
+                ty,
+            }) if matches!(table.int_info(*ty), Some((false, _))) => Some((*r, *l)),
+            _ => None,
+        };
+        let raw_len = raw_cond_operands.map(|(_, rl)| rl);
 
         let (active_facts, active_ne) = self.active_facts_at(block, index, deleted);
 
@@ -95,10 +114,12 @@ impl Analysis {
             if self.canon(fact_y) != length_term {
                 continue;
             }
+            let mut same_base_vx: Option<ValueId> = None;
             let offsets = match fact.x {
                 Bound::Value(vx) => {
                     let (fact_base, k_fact) = self.peel(func, table, block, vx);
                     if fact_base == base {
+                        same_base_vx = Some(vx);
                         let implied = match fact.rel {
                             Rel::Lt => k_index <= k_fact,
                             Rel::Le => k_index < k_fact,
@@ -141,7 +162,19 @@ impl Analysis {
             let Some((offset_index, offset_fact)) = offsets else {
                 continue;
             };
-            if self.effect_between(ctx, fact.site, block, index) {
+            let rhs_reread =
+                raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, fact_y, rl));
+            let lhs_reread = same_base_vx.is_some_and(|vx| {
+                raw_cond_operands.is_none_or(|(ri, _)| {
+                    !self.same_ssa_scalar(
+                        func,
+                        table,
+                        self.peel_identity_affine(func, table, ri),
+                        self.peel_identity_affine(func, table, vx),
+                    )
+                })
+            });
+            if (rhs_reread || lhs_reread) && self.effect_between(ctx, fact.site, block, index) {
                 continue;
             }
             return Some((
@@ -256,9 +289,17 @@ impl Analysis {
             }
         }
 
-        // 6. Bounded transitive relational chain (`BitAndMask`, `SubMonotone`, `SumCancel`,
-        // `MinParam`, and 2-step `Guard` transitivity).
-        if let Some(steps) = self.prove_chain(ctx, idx, length_term, site, &active_facts, deleted) {
+        // 6. Bounded transitive relational chain (`BitAndMask`, `SubMonotone`, `AddSubMonotone`,
+        // `SumCancel`, `MinParam`, and 2-step `Guard` transitivity).
+        if let Some(steps) = self.prove_chain(
+            ctx,
+            raw_cond_operands.map_or(idx, |(ri, _)| ri),
+            raw_len,
+            length_term,
+            site,
+            &active_facts,
+            deleted,
+        ) {
             return Some((idx, len, BoundsFact::Chain(steps)));
         }
 
@@ -552,10 +593,108 @@ impl Analysis {
         )
     }
 
+    /// Peels purely SSA value-preserving wrappers (`Copy`, `Move`, same-width unsigned `IntToInt`)
+    /// without consulting `self.canon`, preserving distinct memory/metadata re-read identities.
+    fn peel_identity(&self, func: &Func, table: &TypeTable, mut v: ValueId) -> ValueId {
+        for _ in 0..8 {
+            match self.def_kind(func, v) {
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                Some(OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: src,
+                    from,
+                    to,
+                }) if matches!(
+                    (table.int_info(*from), table.int_info(*to)),
+                    (Some((false, fb)), Some((false, tb))) if fb == tb
+                ) =>
+                {
+                    v = *src;
+                }
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Peels affine `+ const` / `- const` steps without consulting `self.canon`.
+    fn peel_identity_affine(&self, func: &Func, table: &TypeTable, mut v: ValueId) -> ValueId {
+        for _ in 0..8 {
+            v = self.peel_identity(func, table, v);
+            match self.def_kind(func, v) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                    l,
+                    r,
+                    ty,
+                }) if matches!(table.int_info(*ty), Some((false, _))) => {
+                    let lc = matches!(
+                        self.def_kind(func, self.peel_identity(func, table, *l)),
+                        Some(OpKind::Const(ConstTree::Scalar { .. }))
+                    );
+                    let rc = matches!(
+                        self.def_kind(func, self.peel_identity(func, table, *r)),
+                        Some(OpKind::Const(ConstTree::Scalar { .. }))
+                    );
+                    match (lc, rc) {
+                        (false, true) => v = *l,
+                        (true, false) => v = *r,
+                        _ => break,
+                    }
+                }
+                Some(OpKind::Binary {
+                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                    l,
+                    r,
+                    ty,
+                }) if matches!(table.int_info(*ty), Some((false, _))) => {
+                    if matches!(
+                        self.def_kind(func, self.peel_identity(func, table, *r)),
+                        Some(OpKind::Const(ConstTree::Scalar { .. }))
+                    ) {
+                        v = *l;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.peel_identity(func, table, v)
+    }
+
+    /// True when `a` and `b` denote the exact same immutable SSA scalar value (no memory/metadata
+    /// re-read bridging via `self.canon`).
+    fn same_ssa_scalar(&self, func: &Func, table: &TypeTable, a: ValueId, b: ValueId) -> bool {
+        let pa = self.peel_identity(func, table, a);
+        let pb = self.peel_identity(func, table, b);
+        if pa == pb {
+            return true;
+        }
+        match (self.def_kind(func, pa), self.def_kind(func, pb)) {
+            (
+                Some(OpKind::Const(ConstTree::Scalar {
+                    bits: ba,
+                    bytes: wa,
+                })),
+                Some(OpKind::Const(ConstTree::Scalar {
+                    bits: bb,
+                    bytes: wb,
+                })),
+            ) => mask(*ba, *wa) == mask(*bb, *wb),
+            _ => false,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded relational chain entry point threading raw target_len for reread checks"
+    )]
     fn prove_chain(
         &self,
         ctx: RangeInputs<'_>,
         idx: ValueId,
+        target_len: Option<ValueId>,
         length_term: ValueId,
         site: OpSite,
         active_facts: &[usize],
@@ -565,6 +704,8 @@ impl Analysis {
         let steps = self.prove_chain_to_len(
             ctx,
             idx,
+            0,
+            target_len,
             length_term,
             false,
             site,
@@ -582,12 +723,14 @@ impl Analysis {
     )]
     #[expect(
         clippy::too_many_lines,
-        reason = "exhaustive 6-rule relational chain solver mirroring witness::check_bounds_chain"
+        reason = "exhaustive 7-rule relational chain solver mirroring witness::check_bounds_chain"
     )]
     fn prove_chain_to_len(
         &self,
         ctx: RangeInputs<'_>,
         cur: ValueId,
+        cur_add: u128,
+        target_len: Option<ValueId>,
         length_term: ValueId,
         any_strict: bool,
         site: OpSite,
@@ -602,12 +745,45 @@ impl Analysis {
         let index = site.index;
         let cur_c = self.canon(cur);
 
-        if any_strict && cur_c == length_term {
+        if cur_add == 0 && any_strict && cur_c == length_term {
             return Some(Vec::new());
         }
 
         // Rule A: Single dominating guard directly reaching `length_term`.
         let (cur_base, cur_k) = self.peel(func, table, block, cur);
+        let cur_k_shifted = i128::try_from(cur_add)
+            .ok()
+            .and_then(|a| cur_k.checked_add(a));
+        let shifted_guard_ok = |fx_base: ValueId, fx_k: i128| -> bool {
+            if cur_base != fx_base {
+                return false;
+            }
+            let Some(ck) = cur_k_shifted else {
+                return false;
+            };
+            if ck > fx_k {
+                return false;
+            }
+            if cur_add > 0 && fx_k > 0 {
+                let Ok(fx_k_u) = u128::try_from(fx_k) else {
+                    return false;
+                };
+                let Some(bits) = self.widths[cur_base] else {
+                    return false;
+                };
+                let Some(iv) = self.interval_in(cur_base, block) else {
+                    return false;
+                };
+                if iv
+                    .hi()
+                    .checked_add(fx_k_u)
+                    .is_none_or(|s| s > width_max(bits))
+                {
+                    return false;
+                }
+            }
+            true
+        };
         for &fi in active_facts {
             let fact = &self.facts[fi];
             if fact.synthetic_interval_only {
@@ -623,20 +799,89 @@ impl Analysis {
                 continue;
             }
             let (fx_base, fx_k) = self.peel(func, table, block, fx);
-            if cur_base == fx_base
-                && cur_k <= fx_k
-                && !self.effect_between(ctx, fact.site, block, index)
-            {
-                return Some(vec![ChainStep::Guard {
-                    guard: fact.site.guard(),
-                    lhs: fx,
-                    rhs: fy,
-                    strict: fact.rel == Rel::Lt,
-                }]);
+            if !shifted_guard_ok(fx_base, fx_k) {
+                continue;
             }
+            let rhs_reread = target_len.is_none_or(|tl| !self.same_ssa_scalar(func, table, fy, tl));
+            let lhs_reread = !self.same_ssa_scalar(
+                func,
+                table,
+                self.peel_identity_affine(func, table, cur),
+                self.peel_identity_affine(func, table, fx),
+            );
+            if (rhs_reread || lhs_reread) && self.effect_between(ctx, fact.site, block, index) {
+                continue;
+            }
+            return Some(vec![ChainStep::Guard {
+                guard: fact.site.guard(),
+                lhs: fx,
+                rhs: fy,
+                strict: fact.rel == Rel::Lt,
+            }]);
         }
 
         if depth >= 3 {
+            return None;
+        }
+
+        // When carrying a pending `AddSubMonotone` offset, only an intermediate `Guard` step
+        // (Rule E) may consume it, mirroring `witness::check_bounds_chain`.
+        if cur_add > 0 {
+            if depth < 2 {
+                for &fi in active_facts {
+                    let fact = &self.facts[fi];
+                    if fact.synthetic_interval_only {
+                        continue;
+                    }
+                    let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
+                        continue;
+                    };
+                    let fyc = self.canon(fy);
+                    if fyc == length_term || visited.contains(&fyc) {
+                        continue;
+                    }
+                    let (fx_base, fx_k) = self.peel(func, table, block, fx);
+                    if !shifted_guard_ok(fx_base, fx_k) {
+                        continue;
+                    }
+                    let lhs_reread = !self.same_ssa_scalar(
+                        func,
+                        table,
+                        self.peel_identity_affine(func, table, cur),
+                        self.peel_identity_affine(func, table, fx),
+                    );
+                    if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
+                        continue;
+                    }
+                    visited.push(fyc);
+                    let tail = self.prove_chain_to_len(
+                        ctx,
+                        fy,
+                        0,
+                        target_len,
+                        length_term,
+                        any_strict || fact.rel == Rel::Lt,
+                        site,
+                        active_facts,
+                        deleted,
+                        depth + 1,
+                        visited,
+                    );
+                    visited.pop();
+                    if let Some(mut tail) = tail {
+                        tail.insert(
+                            0,
+                            ChainStep::Guard {
+                                guard: fact.site.guard(),
+                                lhs: fx,
+                                rhs: fy,
+                                strict: fact.rel == Rel::Lt,
+                            },
+                        );
+                        return Some(tail);
+                    }
+                }
+            }
             return None;
         }
 
@@ -660,6 +905,8 @@ impl Analysis {
                     let tail = self.prove_chain_to_len(
                         ctx,
                         mask_val,
+                        0,
+                        target_len,
                         length_term,
                         any_strict,
                         site,
@@ -738,6 +985,8 @@ impl Analysis {
                         let tail = self.prove_chain_to_len(
                             ctx,
                             *minuend,
+                            0,
+                            target_len,
                             length_term,
                             any_strict,
                             site,
@@ -772,6 +1021,121 @@ impl Analysis {
             }
         }
 
+        // Rule C2: Non-underflowing subtraction + non-wrapping constant offset:
+        // `(base - subtrahend) + offset <= base + offset` when `subtrahend <= base` and
+        // `base <= width_max(bits) - offset`.
+        let add_operands = match self.def_kind(func, cur_p) {
+            Some(OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l,
+                r,
+                ty,
+            }) => Some((*l, *r, *ty)),
+            Some(OpKind::Field {
+                base: fb,
+                variant: None,
+                field: 0,
+            }) => match self.def_kind(func, self.peel_copy(func, *fb)) {
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l,
+                    r,
+                    ty,
+                }) => Some((*l, *r, *ty)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((al, ar, ty)) = add_operands {
+            if let Some((false, bits)) = table.int_info(ty) {
+                let max = width_max(bits);
+                let const_u = |v: ValueId| match self.def_kind(func, self.canon(v)) {
+                    Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) => {
+                        Some(mask(*raw, *bytes).min(max))
+                    }
+                    _ => None,
+                };
+                let pair = match (const_u(al), const_u(ar)) {
+                    (None, Some(k)) if k > 0 => Some((al, k)),
+                    (Some(k), None) if k > 0 => Some((ar, k)),
+                    _ => None,
+                };
+                if let Some((sub_val, offset)) = pair {
+                    let sub_p = self.peel_copy(func, sub_val);
+                    let sub_operands = match self.def_kind(func, sub_p) {
+                        Some(OpKind::Binary {
+                            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                            l,
+                            r,
+                            ty: sty,
+                        }) => Some((*l, *r, *sty)),
+                        Some(OpKind::Field {
+                            base: fb,
+                            variant: None,
+                            field: 0,
+                        }) => match self.def_kind(func, self.peel_copy(func, *fb)) {
+                            Some(OpKind::Binary {
+                                op: BinaryOp::SubWithOverflow,
+                                l,
+                                r,
+                                ty: sty,
+                            }) => Some((*l, *r, *sty)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((base, subtrahend, sty)) = sub_operands {
+                        let base_c = self.canon(base);
+                        let nonwrap = table.int_info(sty) == Some((false, bits))
+                            && !visited.contains(&base_c)
+                            && max.checked_sub(offset).is_some_and(|lim| {
+                                self.interval_in(base, block)
+                                    .is_some_and(|iv| iv.hi() <= lim)
+                            });
+                        if nonwrap {
+                            if let Some((sub_guard, bridge_min)) = self.find_le_or_min_cert(
+                                ctx,
+                                subtrahend,
+                                base,
+                                site,
+                                active_facts,
+                                deleted,
+                            ) {
+                                visited.push(base_c);
+                                let tail = self.prove_chain_to_len(
+                                    ctx,
+                                    base,
+                                    offset,
+                                    target_len,
+                                    length_term,
+                                    any_strict,
+                                    site,
+                                    active_facts,
+                                    deleted,
+                                    depth + 1,
+                                    visited,
+                                );
+                                visited.pop();
+                                if let Some(mut tail) = tail {
+                                    tail.insert(
+                                        0,
+                                        ChainStep::AddSubMonotone {
+                                            lhs: cur_p,
+                                            base,
+                                            offset,
+                                            sub_guard,
+                                            bridge_min,
+                                        },
+                                    );
+                                    return Some(tail);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Rule D: Sum cancellation `base + x < hi` (or `<= hi`) via `x </<= (mid <=) hi - base`.
         if let Some(OpKind::Binary {
             op: BinaryOp::Add | BinaryOp::AddUnchecked,
@@ -795,7 +1159,13 @@ impl Analysis {
                         if x_base != fx_base || x_k > fx_k {
                             continue;
                         }
-                        if self.effect_between(ctx, fact.site, block, index) {
+                        let lhs_reread = !self.same_ssa_scalar(
+                            func,
+                            table,
+                            self.peel_identity_affine(func, table, x),
+                            self.peel_identity_affine(func, table, fx),
+                        );
+                        if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
                             continue;
                         }
                         let mut diffs: Vec<(ValueId, Option<(ValueId, GuardSite)>)> =
@@ -810,6 +1180,11 @@ impl Analysis {
                             }
                         }
                         for (diff, bridge_min) in diffs {
+                            let match_rhs = bridge_min.map_or(diff, |(mid, _)| mid);
+                            let rhs_reread = !self.same_ssa_scalar(func, table, fy, match_rhs);
+                            if rhs_reread && self.effect_between(ctx, fact.site, block, index) {
+                                continue;
+                            }
                             let diff_p = self.peel_copy(func, diff);
                             let Some(OpKind::Binary {
                                 op: BinaryOp::Sub | BinaryOp::SubUnchecked,
@@ -838,6 +1213,8 @@ impl Analysis {
                             let tail = self.prove_chain_to_len(
                                 ctx,
                                 *hi,
+                                0,
+                                target_len,
                                 length_term,
                                 any_strict || fact.rel == Rel::Lt,
                                 site,
@@ -888,13 +1265,21 @@ impl Analysis {
                 if cur_base != fx_base || cur_k > fx_k {
                     continue;
                 }
-                if self.effect_between(ctx, fact.site, block, index) {
+                let lhs_reread = !self.same_ssa_scalar(
+                    func,
+                    table,
+                    self.peel_identity_affine(func, table, cur),
+                    self.peel_identity_affine(func, table, fx),
+                );
+                if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
                     continue;
                 }
                 visited.push(fyc);
                 let tail = self.prove_chain_to_len(
                     ctx,
                     fy,
+                    0,
+                    target_len,
                     length_term,
                     any_strict || fact.rel == Rel::Lt,
                     site,
@@ -933,6 +1318,8 @@ impl Analysis {
                 let tail = self.prove_chain_to_len(
                     ctx,
                     mp.rhs,
+                    0,
+                    target_len,
                     length_term,
                     any_strict,
                     site,
@@ -981,9 +1368,18 @@ impl Analysis {
                 continue;
             }
             let (fx_base, fx_k) = self.peel(ctx.func, ctx.table, site.block, fx);
-            if lo_base == fx_base
-                && lo_k <= fx_k
-                && !self.effect_between(ctx, fact.site, site.block, site.index)
+            if lo_base != fx_base || lo_k > fx_k {
+                continue;
+            }
+            let rhs_reread = !self.same_ssa_scalar(ctx.func, ctx.table, fy, hi);
+            let lhs_reread = !self.same_ssa_scalar(
+                ctx.func,
+                ctx.table,
+                self.peel_identity_affine(ctx.func, ctx.table, lo),
+                self.peel_identity_affine(ctx.func, ctx.table, fx),
+            );
+            if !(rhs_reread || lhs_reread)
+                || !self.effect_between(ctx, fact.site, site.block, site.index)
             {
                 return Some(fact.site.guard());
             }

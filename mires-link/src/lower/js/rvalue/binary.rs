@@ -3,7 +3,7 @@
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
-use mires_object::jir::semantic::{BinaryOp, UnaryOp};
+use mires_object::jir::semantic::{BinaryOp, CastKind, UnaryOp};
 use mires_object::jir::types::{IntRepr, TypeId};
 
 use super::super::value::{self, mask, mask_ty};
@@ -841,6 +841,143 @@ impl<'a> JsCx<'a> {
             }
             UnaryOp::PtrMetadata => self.ptr_metadata(ty, value)?,
         })
+    }
+
+    /// Returns the proven modular-integer TypedArray store width (`8`, `16`, or `32`) for `ptr`,
+    /// or `None` when `ptr` is not proven to target an integer TypedArray element.
+    #[inline]
+    pub(in super::super) fn modular_ta_write_bits(&self, ptr: ValueId) -> Option<u8> {
+        let bits = self
+            .env
+            .local_u32_ta
+            .ta_write_bits
+            .get(ptr)
+            .copied()
+            .unwrap_or(0);
+        matches!(bits, 8 | 16 | 32).then_some(bits)
+    }
+
+    /// Lowers `v` for a store into a proven modular-integer TypedArray of width `store_bits`
+    /// (`8`, `16`, or `32`), omitting redundant outer truncation/sign-extension masks that the
+    /// TypedArray element setter performs natively under `ToUintN`/`ToIntN`.
+    ///
+    /// Fails closed on `BigInt`, `FloatToInt`, non-modular widths, and unoptimized mode.
+    pub(in super::super) fn expr_for_modular_ta_store(
+        &mut self,
+        v: ValueId,
+        store_bits: u8,
+    ) -> Res<Expr> {
+        if !self.opts.is_optimized() || !matches!(store_bits, 8 | 16 | 32) {
+            return self.expr_of(v);
+        }
+        let v_ty = self.ty_of(v)?;
+        if self.table.int_repr(v_ty) != IntRepr::Number
+            || !self
+                .table
+                .int_info(v_ty)
+                .is_some_and(|(_, b)| b == u32::from(store_bits))
+        {
+            return self.expr_of(v);
+        }
+        self.expr_for_modular_ta_store_depth(v, store_bits, 0)
+    }
+
+    fn expr_for_modular_ta_store_depth(
+        &mut self,
+        v: ValueId,
+        store_bits: u8,
+        depth: u8,
+    ) -> Res<Expr> {
+        let fallback = |cx: &mut Self, val: ValueId| -> Res<Expr> {
+            let ty = cx.ty_of(val)?;
+            if store_bits == 32
+                || (cx.table.int_repr(ty) == IntRepr::Number
+                    && cx.table.int_info(ty).is_some_and(|(_, b)| b == 32))
+            {
+                cx.bit32_of(val)
+            } else {
+                cx.expr_of(val)
+            }
+        };
+        if self.state.get_expr(v).is_some() || !self.is_inline(v) || depth >= 2 {
+            return fallback(self, v);
+        }
+        let def_kind = self.def_of(v).map(|op| op.kind.clone());
+        match def_kind {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => {
+                let src_ty = self.ty_of(src)?;
+                if self.table.int_repr(src_ty) == IntRepr::Number
+                    && self
+                        .table
+                        .int_info(src_ty)
+                        .is_some_and(|(_, b)| b >= u32::from(store_bits) && b <= 32)
+                {
+                    return self.expr_for_modular_ta_store_depth(src, store_bits, depth + 1);
+                }
+            }
+            Some(OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: src,
+                from,
+                to,
+            }) => {
+                if self.table.int_repr(from) == IntRepr::Number
+                    && self.table.int_repr(to) == IntRepr::Number
+                {
+                    if let (Some((_, from_bits)), Some((_, to_bits))) =
+                        (self.table.int_info(from), self.table.int_info(to))
+                    {
+                        if to_bits == u32::from(store_bits) && from_bits <= 32 {
+                            // When `from_bits >= store_bits`, `2^store_bits | 2^from_bits`, so
+                            // `src` can be lowered recursively without outer truncation/sign-ext.
+                            // When `from_bits < store_bits`, `src`'s own narrow width must stay
+                            // canonical (e.g. `(x as u8) as u16` keeps `& 255` on `u8`).
+                            if from_bits >= u32::from(store_bits) {
+                                return self.expr_for_modular_ta_store_depth(
+                                    src,
+                                    store_bits,
+                                    depth + 1,
+                                );
+                            }
+                            return self.expr_of(src);
+                        }
+                    }
+                }
+            }
+            Some(OpKind::Binary { op, l, r, ty }) => {
+                let js_op = match op {
+                    BinaryOp::BitAnd => Some(JsBinOp::BitAnd),
+                    BinaryOp::BitOr => Some(JsBinOp::BitOr),
+                    BinaryOp::BitXor => Some(JsBinOp::BitXor),
+                    BinaryOp::Add | BinaryOp::AddUnchecked => Some(JsBinOp::Add),
+                    BinaryOp::Sub | BinaryOp::SubUnchecked => Some(JsBinOp::Sub),
+                    _ => None,
+                };
+                if let Some(js_op) = js_op {
+                    if self.table.int_repr(ty) == IntRepr::Number
+                        && self
+                            .table
+                            .int_info(ty)
+                            .is_some_and(|(_, b)| b >= u32::from(store_bits) && b <= 32)
+                    {
+                        let lhs = self.expr_for_modular_ta_store_depth(l, store_bits, depth + 1)?;
+                        let rhs = self.expr_for_modular_ta_store_depth(r, store_bits, depth + 1)?;
+                        return Ok(jsast::binary(js_op, lhs, rhs));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if store_bits == 32 {
+            self.bit32_of(v)
+        } else {
+            let v_ty = self.ty_of(v)?;
+            if self.table.int_info(v_ty).is_some_and(|(_, b)| b == 32) {
+                self.bit32_of(v)
+            } else {
+                self.expr_of(v)
+            }
+        }
     }
 }
 

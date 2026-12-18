@@ -443,6 +443,7 @@ pub struct LowerPassPlans<'a> {
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub rc_cell_ops: Option<&'a BTreeMap<JsName, crate::plan::rc_cell::RcCellInlineOp>>,
     pub map_inline_ops: Option<&'a BTreeMap<JsName, crate::lower::semantic_ops::map::MapInlineOp>>,
+    pub native_map_iters: Option<&'a BTreeSet<mires_object::jir::TypeId>>,
     pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
     pub has_int_to_ptr: bool,
     pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
@@ -462,6 +463,7 @@ impl Default for LowerPassPlans<'_> {
             pod_flat: None,
             rc_cell_ops: None,
             map_inline_ops: None,
+            native_map_iters: None,
             windowed_chunk_slice_params: None,
             has_int_to_ptr: true,
             readonly_callees: None,
@@ -517,7 +519,14 @@ pub fn lower_func_with_pass_plans<S>(
         }
     }
     let plan = crate::profile::time("lower.fuse", || {
-        fuse::plan(func, input.origins, input.table, input.interns, input.opts)
+        fuse::plan_with_utf16_str(
+            func,
+            input.origins,
+            input.table,
+            input.interns,
+            input.opts,
+            input.heap.is_some_and(|h| h.utf16_str_enabled),
+        )
     });
     let structured = crate::profile::time("lower.structure", || {
         structure::structure(func, &plan, input.table)

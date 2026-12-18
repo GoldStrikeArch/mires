@@ -4701,3 +4701,1160 @@ fn smi_intervals_bounds_unit_stepped_zero_eq_loop_and_rejects_step_two() {
         "step-2 Eq/Ne loop can skip past len and wrap, so i+2 must NOT be proven <= i32::MAX"
     );
 }
+
+#[test]
+fn precise_effect_between_allows_same_ssa_scalar_across_effectful_call_and_blocks_reread() {
+    let tbl = table();
+
+    // Positive: dominating guard `idx < len` and assert `idx < len` share the exact same
+    // immutable SSA register `len` across an effectful call -> assert elides with valid witness.
+    let mut b_same = builder();
+    let entry = FuncBuilder::ENTRY;
+    let slice = b_same.param(REF_SLICE, NO_ORIGIN);
+    let idx = b_same.param(U32, NO_ORIGIN);
+    let len = metadata(&mut b_same, entry, slice);
+    let guard = compare(&mut b_same, entry, BinaryOp::Lt, idx, len);
+    let body = b_same.block();
+    let exit = b_same.block();
+    b_same.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: guard,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
+        },
+    );
+    effect_call(&mut b_same, body);
+    bounds_assert(&mut b_same, body, idx, len);
+    b_same.terminate(body, RTerm::Return(Some(idx)));
+    b_same.terminate(exit, RTerm::Return(Some(len)));
+    let mut f_same = finished(b_same);
+    let mut w_same = Vec::new();
+    let stats_same = run(&mut f_same, &tbl, &mut w_same);
+    assert_eq!(stats_same.asserts_removed, 1);
+    assert_eq!(asserts(&f_same), 0);
+    super::super::witness::check_all(&w_same, &f_same, &tbl)
+        .expect("same-SSA scalar witness verifies");
+
+    // Negative: distinct `PtrMetadata(slice)` re-read across an effectful call must stay blocked!
+    let mut b_reread = builder();
+    let entry = FuncBuilder::ENTRY;
+    let slice = b_reread.param(REF_SLICE, NO_ORIGIN);
+    let idx = b_reread.param(U32, NO_ORIGIN);
+    let len1 = metadata(&mut b_reread, entry, slice);
+    let guard = compare(&mut b_reread, entry, BinaryOp::Lt, idx, len1);
+    let body = b_reread.block();
+    let exit = b_reread.block();
+    b_reread.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: guard,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
+        },
+    );
+    effect_call(&mut b_reread, body);
+    let len2 = metadata(&mut b_reread, body, slice);
+    bounds_assert(&mut b_reread, body, idx, len2);
+    b_reread.terminate(body, RTerm::Return(Some(idx)));
+    b_reread.terminate(exit, RTerm::Return(Some(len1)));
+    let mut f_reread = finished(b_reread);
+    let mut w_reread = Vec::new();
+    let stats_reread = run(&mut f_reread, &tbl, &mut w_reread);
+    assert_eq!(
+        stats_reread.asserts_removed, 0,
+        "distinct PtrMetadata re-read across effectful call must NOT be elided"
+    );
+    assert_eq!(asserts(&f_reread), 1);
+}
+
+#[test]
+fn static_lut_512_cap_bounds_259_element_array() {
+    let mut tbl = table();
+    const ARR_259_U8: TypeId = TypeId(120);
+    const REF_ARR_259_U8: TypeId = TypeId(121);
+    const REF_U8: TypeId = TypeId(122);
+    let sized = LayoutFacts::unknown(true);
+    let mk_js = |peeled: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: ARR_259_U8,
+        name: None,
+        kind: TypeKind::Array {
+            element: U8,
+            length: 259,
+        },
+        layout: LayoutFacts::sized(259, std::num::NonZeroU64::MIN),
+        js: mk_js(ARR_259_U8),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_ARR_259_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ARR_259_U8,
+            mutable: false,
+        },
+        layout: sized,
+        js: mk_js(REF_ARR_259_U8),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U8,
+            mutable: false,
+        },
+        layout: sized,
+        js: mk_js(REF_U8),
+    });
+
+    let items: Vec<ConstTree> = (0u128..259)
+        .map(|i| ConstTree::Scalar {
+            bits: i % 16,
+            bytes: 1,
+        })
+        .collect();
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let idx = b.param(U32, NO_ORIGIN);
+    let lut = b.op(
+        entry,
+        OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(items)))),
+        REF_ARR_259_U8,
+        NO_ORIGIN,
+    );
+    let elem_ptr = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(lut),
+            path: vec![Proj::Deref, Proj::Index(idx)],
+            mutable: false,
+        },
+        REF_U8,
+        NO_ORIGIN,
+    );
+    let elem = b.op(entry, OpKind::Deref(elem_ptr), U8, NO_ORIGIN);
+    let elem_u32 = b.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: elem,
+            from: U8,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let lim = constant(&mut b, entry, 16);
+    bounds_assert(&mut b, entry, elem_u32, lim);
+    b.terminate(entry, RTerm::Return(Some(elem_u32)));
+
+    let mut func = finished(b);
+    let mut ws = Vec::new();
+    let stats = run(&mut func, &tbl, &mut ws);
+    assert_eq!(
+        stats.asserts_removed, 1,
+        "259-element inline LUT must be bounded by the 512 cap"
+    );
+    super::super::witness::check_all(&ws, &func, &tbl).expect("LUT bounds witness verifies");
+}
+
+#[test]
+fn chain_add_sub_monotone_proves_and_rejects_unbounded_wrap() {
+    let tbl = table();
+
+    // Positive: `pos < len` (so `pos <= isize::MAX`, no wrap on `pos + 2`), `dist <= pos`,
+    // `pos + 2 < len` -> proves `(pos - dist) + 2 < len` via `ChainStep::AddSubMonotone`.
+    let build = |guard_pos_lt_len: bool| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let sl = b.param(REF_SLICE, NO_ORIGIN);
+        let pos = b.param(U32, NO_ORIGIN);
+        let dist = b.param(U32, NO_ORIGIN);
+        let len = metadata(&mut b, entry, sl);
+        let c2 = constant(&mut b, entry, 2);
+
+        let b1 = b.block();
+        let b2 = b.block();
+        let b3 = b.block();
+        let exit = b.block();
+
+        if guard_pos_lt_len {
+            let g0 = compare(&mut b, entry, BinaryOp::Lt, pos, len);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: g0,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(b1),
+                },
+            );
+        } else {
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(b1)));
+        }
+
+        let g1 = compare(&mut b, b1, BinaryOp::Le, dist, pos);
+        b.terminate(
+            b1,
+            RTerm::Switch {
+                scrut: g1,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(b2),
+            },
+        );
+
+        let pos_p2 = b.op(
+            b2,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: pos,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let g2 = compare(&mut b, b2, BinaryOp::Lt, pos_p2, len);
+        b.terminate(
+            b2,
+            RTerm::Switch {
+                scrut: g2,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(b3),
+            },
+        );
+
+        let sub = b.op(
+            b3,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: pos,
+                r: dist,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let idx = b.op(
+            b3,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: sub,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        bounds_assert(&mut b, b3, idx, len);
+        b.terminate(b3, RTerm::Return(Some(idx)));
+        b.terminate(exit, RTerm::Return(Some(len)));
+        finished(b)
+    };
+
+    let mut f_ok = build(true);
+    let mut w_ok = Vec::new();
+    let stats_ok = run(&mut f_ok, &tbl, &mut w_ok);
+    assert_eq!(stats_ok.asserts_removed, 1);
+    assert!(
+        w_ok.iter().any(|w| matches!(
+            w,
+            Witness::BoundsRemoved {
+                fact: BoundsFact::Chain(steps),
+                ..
+            } if steps.iter().any(|s| matches!(s, ChainStep::AddSubMonotone { offset: 2, .. }))
+        )),
+        "expected AddSubMonotone chain witness, got {w_ok:?}"
+    );
+    super::super::witness::check_all(&w_ok, &f_ok, &tbl)
+        .expect("AddSubMonotone witness must verify");
+
+    // Corrupted witness (wrong offset) must be rejected.
+    let mut w_bad = w_ok.clone();
+    if let Witness::BoundsRemoved {
+        fact: BoundsFact::Chain(steps),
+        ..
+    } = &mut w_bad[0]
+    {
+        if let ChainStep::AddSubMonotone { offset, .. } = &mut steps[0] {
+            *offset = 3;
+        }
+    }
+    assert!(super::super::witness::check_all(&w_bad, &f_ok, &tbl).is_err());
+
+    // Negative: without `pos < len` bounding `pos <= u32::MAX - 2`, `pos + 2` could wrap!
+    let mut f_wrap = build(false);
+    let mut w_wrap = Vec::new();
+    let stats_wrap = run(&mut f_wrap, &tbl, &mut w_wrap);
+    assert_eq!(
+        stats_wrap.asserts_removed, 0,
+        "unbounded pos + 2 may wrap and must NOT be proved via AddSubMonotone"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "tests 16..64 upward loop, downward stepped_sub loop, and max-update Round-0 infeasibility"
+)]
+fn loop_16_to_64_and_downward_loop_and_max_update_preserve_lower_bounds() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(130);
+    const OVF_PAIR: TypeId = TypeId(131);
+    let sized = LayoutFacts::unknown(true);
+    let mk_js = |peeled: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: mk_js(BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: OVF_PAIR,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, BOOL]),
+        layout: sized,
+        js: mk_js(OVF_PAIR),
+    });
+    let interns = Interns::new();
+
+    // 1. `for j in 16..64` using `Field(0)` of `AddWithOverflow` preserves `lo == 16`, so
+    //    `j - 16` is in `[0, 47]` and `j - 16 < 48` folds to `true` + is `SmiI31`.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let c16 = constant(&mut b, entry, 16);
+        let c64 = constant(&mut b, entry, 64);
+        let c1 = constant(&mut b, entry, 1);
+        let c48 = constant(&mut b, entry, 48);
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let j = b.block_param(header, U32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c16])));
+        let lt = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j,
+                r: c64,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: lt,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let sub = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: j,
+                r: c16,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        bounds_assert(&mut b, body, sub, c48);
+        let ovf = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l: j,
+                r: c1,
+                ty: U32,
+            },
+            OVF_PAIR,
+            NO_ORIGIN,
+        );
+        let next = b.op(
+            body,
+            OpKind::Field {
+                base: ovf,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(j)));
+
+        let mut func = finished(b);
+        let smi = nonneg_i31_u32_values(&func, &tbl, &interns, None);
+        assert!(
+            smi.contains(&sub),
+            "j - 16 in 16..64 loop must preserve lo == 16 and be SmiI31"
+        );
+        let mut ws = Vec::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        assert_eq!(stats.asserts_removed, 1);
+        super::super::witness::check_all(&ws, &func, &tbl).expect("16..64 witness verifies");
+    }
+
+    // 2. Downward loop `nl = 286; while nl > 2 { nl -= 1 }` preserves `nl.lo() == 2` via `stepped_sub`.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let c286 = constant(&mut b, entry, 286);
+        let c2 = constant(&mut b, entry, 2);
+        let c1 = constant(&mut b, entry, 1);
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let nl = b.block_param(header, U32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c286])));
+        let gt = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: nl,
+                r: c2,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: gt,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: nl,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        let diff = b.op(
+            exit,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: nl,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(exit, RTerm::Return(Some(diff)));
+        let func = finished(b);
+        let smi = nonneg_i31_u32_values(&func, &tbl, &interns, None);
+        assert!(
+            smi.contains(&diff),
+            "downward loop `while nl > 2 {{ nl -= 1 }}` must preserve nl >= 2 so nl - 2 is SmiI31"
+        );
+    }
+
+    // 3. Max-update `nl = 2; for i in 0..286 { if i > nl { nl = i } }` preserves `nl.lo() == 2`
+    //    because Round-0 infeasibility ignores the unreachable `then` edge when `i = [0, 0]`.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let c0 = constant(&mut b, entry, 0);
+        let c2 = constant(&mut b, entry, 2);
+        let c1 = constant(&mut b, entry, 1);
+        let c286 = constant(&mut b, entry, 286);
+        let header = b.block();
+        let body = b.block();
+        let then_b = b.block();
+        let else_b = b.block();
+        let latch = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, NO_ORIGIN);
+        let nl = b.block_param(header, U32, NO_ORIGIN);
+        let nl_next = b.block_param(latch, U32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c0, c2])));
+        let lt = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: c286,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: lt,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let gt = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: i,
+                r: nl,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: gt,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, else_b)],
+                default: BlockTarget::bare(then_b),
+            },
+        );
+        b.terminate(then_b, RTerm::Goto(BlockTarget::new(latch, vec![i])));
+        b.terminate(else_b, RTerm::Goto(BlockTarget::new(latch, vec![nl])));
+        let i_next = b.op(
+            latch,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            latch,
+            RTerm::Goto(BlockTarget::new(header, vec![i_next, nl_next])),
+        );
+        let diff = b.op(
+            exit,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: nl,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(exit, RTerm::Return(Some(diff)));
+        let func = finished(b);
+        let smi = nonneg_i31_u32_values(&func, &tbl, &interns, None);
+        assert!(
+            smi.contains(&diff),
+            "`if i > nl {{ nl = i }}` must preserve nl >= 2 so nl - 2 is SmiI31"
+        );
+    }
+}
+
+#[test]
+fn signed_to_unsigned_int_to_int_bridge_proves_smi_i31_and_rejects_negative() {
+    let mut tbl = table();
+    const I32: TypeId = TypeId(140);
+    const BOOL: TypeId = TypeId(141);
+    let sized = LayoutFacts::unknown(true);
+    let mut i32_js = JsFacts {
+        int: Some(IntFacts {
+            signed: true,
+            width: mires_object::jir::types::IntWidth::W32,
+        }),
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: I32,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: sized,
+        js: i32_js.clone(),
+    });
+    i32_js.int = None;
+    i32_js.peeled = BOOL;
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: i32_js,
+    });
+    let interns = Interns::new();
+
+    // Positive: `if s >= 0 { let u = s as u32; }` -> `u` is in `[0, i32::MAX]` (`SmiI31`).
+    let mut b_pos = builder();
+    let entry = FuncBuilder::ENTRY;
+    let s = b_pos.param(I32, NO_ORIGIN);
+    let z_i32 = b_pos.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        I32,
+        NO_ORIGIN,
+    );
+    let ge = b_pos.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Ge,
+            l: s,
+            r: z_i32,
+            ty: I32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    let pos_blk = b_pos.block();
+    let neg_blk = b_pos.block();
+    b_pos.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: ge,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, neg_blk)],
+            default: BlockTarget::bare(pos_blk),
+        },
+    );
+    let u_pos = b_pos.op(
+        pos_blk,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: s,
+            from: I32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b_pos.terminate(pos_blk, RTerm::Return(Some(u_pos)));
+    let u_neg = b_pos.op(
+        neg_blk,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: s,
+            from: I32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b_pos.terminate(neg_blk, RTerm::Return(Some(u_neg)));
+    let func = finished(b_pos);
+    let smi = nonneg_i31_u32_values(&func, &tbl, &interns, None);
+    assert!(
+        smi.contains(&u_pos),
+        "non-negative i32 -> u32 cast must be SmiI31"
+    );
+    assert!(
+        !smi.contains(&u_neg),
+        "negative i32 -> u32 cast must NOT be SmiI31"
+    );
+}
+
+#[test]
+fn post_push_vec_len_ge_1_and_vec_from_elem_with_drop() {
+    use crate::jir::semantic::DropGlue;
+    use crate::jir::types::{AllocatorIdentity, RepresentationCandidate};
+
+    let mut tbl = table();
+    const VEC_U8: TypeId = TypeId(150);
+    const MUT_REF_VEC_U8: TypeId = TypeId(151);
+    const REF_VEC_U8: TypeId = TypeId(152);
+    let sized = LayoutFacts::unknown(true);
+    let mk_js = |peeled: TypeId, is_indirect: bool| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: VEC_U8,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 150,
+            },
+            args: vec![U8],
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: StrId(0),
+                fields: Vec::new(),
+            },
+            meta: mires_object::jir::types::AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: mk_js(VEC_U8, true),
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_VEC_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: VEC_U8,
+            mutable: true,
+        },
+        layout: sized,
+        js: mk_js(MUT_REF_VEC_U8, false),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_VEC_U8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: VEC_U8,
+            mutable: false,
+        },
+        layout: sized,
+        js: mk_js(REF_VEC_U8, false),
+    });
+    let interns = Interns::new();
+
+    // 1. Post-push `v.len() >= 1` makes `v.len() - 1` SmiI31!
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let v_ref = b.param(MUT_REF_VEC_U8, NO_ORIGIN);
+        let x = b.param(U8, NO_ORIGIN);
+        let c1 = constant(&mut b, entry, 1);
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 151,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![v_ref, x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            NO_ORIGIN,
+        );
+        let n = b.op(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 152,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![v_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecLen),
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let last = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: n,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(last)));
+        let func = finished(b);
+        let smi = nonneg_i31_u32_values(&func, &tbl, &interns, None);
+        assert!(
+            smi.contains(&last),
+            "post-push `v.len() - 1` must be non-underflowing SmiI31"
+        );
+    }
+
+    // 2. SSA `VecFromElem(0, m)` with whole-Vec `DropGlue::Direct` still unifies `best.len() == m`!
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let m = b.param(U32, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+        let z = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            U8,
+            NO_ORIGIN,
+        );
+        let best = b.op(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 153,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![z, m],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecFromElem),
+            },
+            VEC_U8,
+            NO_ORIGIN,
+        );
+        let guard = compare(&mut b, entry, BinaryOp::Lt, idx, m);
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: guard,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let best_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(best),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_VEC_U8,
+            NO_ORIGIN,
+        );
+        let sl = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 154,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![best_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            REF_SLICE,
+            NO_ORIGIN,
+        );
+        let sl_len = metadata(&mut b, body, sl);
+        bounds_assert(&mut b, body, idx, sl_len);
+        b.effect(
+            body,
+            OpKind::Drop {
+                root: Root::Value(best),
+                path: Vec::new(),
+                glue: DropGlue::Direct(mires_object::jir::semantic::DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 155,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                }),
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Return(Some(idx)));
+        b.terminate(exit, RTerm::Return(Some(m)));
+        let mut func = finished(b);
+        let mut ws = Vec::new();
+        let stats = run(&mut func, &tbl, &mut ws);
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "SSA VecFromElem with whole-Vec Drop must unify length with m"
+        );
+        super::super::witness::check_all(&ws, &func, &tbl)
+            .expect("SSA VecFromElem witness must verify");
+    }
+}
+
+#[test]
+fn single_predecessor_min_diamond_proves_chain_with_witness() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(160);
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::unknown(true),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: BOOL,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    // Single predecessor `entry` branches on `a < len` and passes `(len, a)` directly to `merge(m)`.
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let sl = b.param(REF_SLICE, NO_ORIGIN);
+    let a = b.param(U32, NO_ORIGIN);
+    let i = b.param(U32, NO_ORIGIN);
+    let len = metadata(&mut b, entry, sl);
+    let lt = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: a,
+            r: len,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    let merge = b.block();
+    let body = b.block();
+    let exit = b.block();
+    let m = b.block_param(merge, U32, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: lt,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::new(0, BlockTarget::new(merge, vec![len]))],
+            default: BlockTarget::new(merge, vec![a]),
+        },
+    );
+    let i_lt_m = b.op(
+        merge,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: i,
+            r: m,
+            ty: U32,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        merge,
+        RTerm::Switch {
+            scrut: i_lt_m,
+            scrut_ty: BOOL,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
+        },
+    );
+    bounds_assert(&mut b, body, i, len);
+    b.terminate(body, RTerm::Return(Some(i)));
+    b.terminate(exit, RTerm::Return(Some(m)));
+
+    let mut func = finished(b);
+    let mut ws = Vec::new();
+    let stats = run(&mut func, &tbl, &mut ws);
+    assert_eq!(
+        stats.asserts_removed, 1,
+        "single-predecessor min(a, len) diamond must prove i < m <= len"
+    );
+    assert!(
+        ws.iter().any(|w| matches!(
+            w,
+            Witness::BoundsRemoved {
+                fact: BoundsFact::Chain(steps),
+                ..
+            } if steps.iter().any(|s| matches!(s, ChainStep::MinParam { .. }))
+        )),
+        "expected MinParam chain witness, got {ws:?}"
+    );
+    super::super::witness::check_all(&ws, &func, &tbl)
+        .expect("single-predecessor MinParam witness must verify");
+}
+
+#[test]
+fn native_map_with_capacity_range_check_elision_and_witness() {
+    use crate::jir::repr::{NativeMapKind, NativeMapMeta, NativeMapOp};
+
+    let tbl = table();
+    let mk_meta = |kind: NativeMapKind| NativeMapMeta {
+        map_ty: U32,
+        key_ty: U32,
+        val_ty: Some(U32),
+        kind,
+        unboxed_values: true,
+        preserve_key: false,
+        tier1_key_code: 0,
+        tier1_val_code: 4,
+        tier1_key_is_bool: false,
+        is_btree_str: false,
+        checks_hash_capacity: true,
+    };
+
+    // Positive 1: JsMap with `cap <= 1024` clears `checks_hash_capacity` AND rewrites to `New`.
+    let build = |kind: NativeMapKind, guarded: bool| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let cap = b.param(U32, NO_ORIGIN);
+        let lim = constant(&mut b, entry, 1024);
+        let work = b.block();
+        let exit = b.block();
+        if guarded {
+            let le = compare(&mut b, entry, BinaryOp::Le, cap, lim);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: le,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(work),
+                },
+            );
+        } else {
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(work)));
+        }
+        let m = b.op(
+            work,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: mk_meta(kind),
+                action: NativeMapAction::WithCapacity { cap },
+            })),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(work, RTerm::Return(Some(m)));
+        b.terminate(exit, RTerm::Return(Some(cap)));
+        (finished(b), work, cap)
+    };
+
+    let (mut f_js, work_js, _) = build(NativeMapKind::JsMap, true);
+    let mut w_js = Vec::new();
+    let stats_js = run(&mut f_js, &tbl, &mut w_js);
+    assert_eq!(stats_js.comparisons_folded, 1);
+    match &f_js.blocks[work_js].plain_ops[0].kind {
+        OpKind::NativeMap(m) => {
+            assert!(!m.meta.checks_hash_capacity);
+            assert_eq!(m.action, NativeMapAction::New);
+        }
+        other => panic!("expected NativeMap, got {other:?}"),
+    }
+    super::super::witness::check_all(&w_js, &f_js, &tbl)
+        .expect("JsMap HashCapacityCheckElided witness must verify");
+
+    // Positive 2: Tier1Map clears `checks_hash_capacity` while preserving `WithCapacity { cap }`.
+    let (mut f_t1, work_t1, cap_t1) = build(NativeMapKind::Tier1Map, true);
+    let mut w_t1 = Vec::new();
+    let stats_t1 = run(&mut f_t1, &tbl, &mut w_t1);
+    assert_eq!(stats_t1.comparisons_folded, 1);
+    match &f_t1.blocks[work_t1].plain_ops[0].kind {
+        OpKind::NativeMap(m) => {
+            assert!(!m.meta.checks_hash_capacity);
+            assert_eq!(m.action, NativeMapAction::WithCapacity { cap: cap_t1 });
+        }
+        other => panic!("expected NativeMap, got {other:?}"),
+    }
+    super::super::witness::check_all(&w_t1, &f_t1, &tbl)
+        .expect("Tier1Map HashCapacityCheckElided witness must verify");
+
+    // Negative 1: unconstrained `u32` capacity must keep `checks_hash_capacity == true`.
+    let (mut f_unb, work_unb, cap_unb) = build(NativeMapKind::JsMap, false);
+    let mut w_unb = Vec::new();
+    let stats_unb = run(&mut f_unb, &tbl, &mut w_unb);
+    assert_eq!(stats_unb.comparisons_folded, 0);
+    match &f_unb.blocks[work_unb].plain_ops[0].kind {
+        OpKind::NativeMap(m) => assert!(m.meta.checks_hash_capacity),
+        other => panic!("expected NativeMap, got {other:?}"),
+    }
+
+    // Negative 2: corrupted witness (`cap_hi > 0x2fff_ffff` or unconstrained entry param) fails.
+    assert!(super::super::witness::check_all(
+        &[Witness::HashCapacityCheckElided {
+            block: work_unb,
+            cap: cap_unb,
+            cap_hi: 1024,
+        }],
+        &f_unb,
+        &tbl,
+    )
+    .is_err());
+    assert!(super::super::witness::check_all(
+        &[Witness::HashCapacityCheckElided {
+            block: work_js,
+            cap: cap_t1,
+            cap_hi: 0x3000_0000,
+        }],
+        &f_js,
+        &tbl,
+    )
+    .is_err());
+}

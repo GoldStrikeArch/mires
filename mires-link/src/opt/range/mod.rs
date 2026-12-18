@@ -43,8 +43,8 @@ use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    BlockTarget, CellId, Dominators, Func, OpKind, RAssertMessage, RBlockId, RTerm, SwitchCase,
-    ValueId,
+    BlockTarget, CellId, Dominators, Func, NativeMapAction, OpKind, RAssertMessage, RBlockId,
+    RTerm, SwitchCase, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DefinitionId, ItemId, TypeId, UnaryOp};
 use crate::jir::types::{IntRepr, TypeDescriptor, TypeKind};
@@ -310,8 +310,8 @@ pub fn nonneg_i31_u32_values(
             continue;
         };
         let hi = analysis
-            .interval(v)
-            .map_or(local_iv.hi(), |canon_iv| local_iv.hi().min(canon_iv.hi()));
+            .interval_at(v, analysis.def_blocks[v])
+            .map_or(local_iv.hi(), |dom_iv| local_iv.hi().min(dom_iv.hi()));
         if hi <= i31_max {
             out.insert(v);
         }
@@ -329,6 +329,10 @@ struct RangeInputs<'a> {
     effects: Option<&'a EffectsSummaries>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-phase range driver: bounds-check proof, comparison/switch folding, and hash-capacity check elision"
+)]
 fn run_impl(
     func: &mut Func,
     table: &TypeTable,
@@ -341,6 +345,7 @@ fn run_impl(
     let mut any_bounds_assert = false;
     let mut any_int_cmp = false;
     let mut any_int_switch = false;
+    let mut any_native_map_with_cap = false;
     let mut has_signed_cmp_or_switch = false;
     for block in &func.blocks {
         for op in block.all_ops() {
@@ -350,6 +355,12 @@ fn run_impl(
                     msg: RAssertMessage::BoundsCheck { .. },
                     ..
                 } => any_bounds_assert = true,
+                OpKind::NativeMap(m)
+                    if m.meta.checks_hash_capacity
+                        && matches!(m.action, NativeMapAction::WithCapacity { .. }) =>
+                {
+                    any_native_map_with_cap = true;
+                }
                 OpKind::Binary { op, ty, .. }
                     if (!any_int_cmp || !has_signed_cmp_or_switch)
                         && CmpOp::from_binary(*op).is_some() =>
@@ -378,7 +389,7 @@ fn run_impl(
             }
         }
     }
-    if !any_bounds_assert && !any_int_cmp && !any_int_switch {
+    if !any_bounds_assert && !any_int_cmp && !any_int_switch && !any_native_map_with_cap {
         return RangeStats::default();
     }
     let mut analysis = Analysis::of(
@@ -423,6 +434,7 @@ fn run_impl(
     let mut op_witnesses: Vec<Witness> = Vec::new();
     let mut folded_bools: BTreeMap<ValueId, bool> = BTreeMap::new();
     let mut folded_switches: Vec<(RBlockId, BlockTarget, Witness, bool)> = Vec::new();
+    let mut elided_hash_caps: Vec<(RBlockId, usize, ValueId, u128)> = Vec::new();
 
     for &block_id in &analysis.doms.rpo {
         let block = &func.blocks[block_id];
@@ -501,6 +513,34 @@ fn run_impl(
             }
         }
 
+        if any_native_map_with_cap {
+            const HASH_MAX_ITEMS_32: u128 = 0x2fff_ffff;
+            for (index, op) in block.plain_ops.iter().enumerate() {
+                let OpKind::NativeMap(m) = &op.kind else {
+                    continue;
+                };
+                if !m.meta.checks_hash_capacity {
+                    continue;
+                }
+                let NativeMapAction::WithCapacity { cap } = m.action else {
+                    continue;
+                };
+                let (active_facts, active_ne) = analysis.active_facts_at(block_id, index, &deleted);
+                let bound_hi = analysis
+                    .interval_under_in(cap, block_id, &active_facts, &active_ne)
+                    .map(Iv::hi)
+                    .filter(|&hi| hi <= HASH_MAX_ITEMS_32)
+                    .or_else(|| {
+                        analysis
+                            .container_len_upper_bound(func, table, interns, cap)
+                            .filter(|&hi| hi <= HASH_MAX_ITEMS_32)
+                    });
+                if let Some(cap_hi) = bound_hi {
+                    elided_hash_caps.push((block_id, index, cap, cap_hi));
+                }
+            }
+        }
+
         if let RTerm::Switch {
             scrut,
             scrut_ty,
@@ -570,6 +610,17 @@ fn run_impl(
                     func.blocks[block].term = prev;
                 }
             }
+        }
+    }
+
+    for &(block, index, cap, cap_hi) in &elided_hash_caps {
+        if let OpKind::NativeMap(m) = &mut func.blocks[block].plain_ops[index].kind {
+            m.meta.checks_hash_capacity = false;
+            if !m.meta.kind.is_tier1() {
+                m.action = NativeMapAction::New;
+            }
+            witnesses.push(Witness::HashCapacityCheckElided { block, cap, cap_hi });
+            stats.comparisons_folded += 1;
         }
     }
 
@@ -889,6 +940,29 @@ impl ProtectedBoundsInfo {
                                 protect_val(sub_guard.cond);
                                 protect_val(lhs);
                                 protect_val(minuend);
+                                if let Some((mid, mid_guard)) = bridge_min {
+                                    info.guard_blocks.insert(mid_guard.block);
+                                    info.blocks.insert(mid_guard.block);
+                                    let min_blk = analysis.def_blocks[mid];
+                                    info.blocks.insert(min_blk);
+                                    info.dominance_pairs.push((min_blk, *block));
+                                    protect_val(mid_guard.cond);
+                                    protect_val(mid);
+                                }
+                            }
+                            ChainStep::AddSubMonotone {
+                                lhs,
+                                base,
+                                sub_guard,
+                                bridge_min,
+                                ..
+                            } => {
+                                info.guard_blocks.insert(sub_guard.block);
+                                info.blocks.insert(sub_guard.block);
+                                info.dominance_pairs.push((sub_guard.block, *block));
+                                protect_val(sub_guard.cond);
+                                protect_val(lhs);
+                                protect_val(base);
                                 if let Some((mid, mid_guard)) = bridge_min {
                                     info.guard_blocks.insert(mid_guard.block);
                                     info.blocks.insert(mid_guard.block);
@@ -1247,6 +1321,8 @@ struct Analysis {
     ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
     /// Certified `min(a, b)` merge block parameter bounds (`param <= rhs`).
     min_param_facts: Vec<MinParamFact>,
+    /// Length-read values proven `>= 1` by a dominating or same-block `Vec::push`.
+    nonempty_vec_lens: BTreeSet<ValueId>,
     /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
     mode: RangeMode,
 }

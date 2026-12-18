@@ -2738,6 +2738,9 @@ impl Analysis {
             return false;
         }
         let info = &self.nodes[node];
+        if matches!(info.origin, NodeOrigin::CopyOf(src) if self.node_of(src).is_none()) {
+            return false;
+        }
         let NodeLayout::Single { variant, fields } = &info.layout else {
             return false;
         };
@@ -3648,6 +3651,58 @@ impl Analysis {
             }
         }
 
+        // A `CopyOf(call_result)` node (`self.node_of(source).is_none()`) splits a real call return
+        // value into baseline `Field(0..N)` reads. Only virtualize one when `func` actually
+        // accesses a field of that node; otherwise leave `OpKind::Copy(call_result)` intact so we
+        // neither fabricate redundant field splits nor break opaque native carriers (e.g. native
+        // collection iterators) whose runtime fields differ from baseline Rust structs.
+        let has_call_copy = self.nodes.iter().any(
+            |node| matches!(node.origin, NodeOrigin::CopyOf(src) if self.node_of(src).is_none()),
+        );
+        let node_has_field_access = if has_call_copy {
+            let mut flags = vec![false; self.nodes.len()];
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+                            if let Some(n) = self.node_of(*base) {
+                                flags[n] = true;
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(v),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(v),
+                            path,
+                            ..
+                        } if path.iter().any(|p| {
+                            matches!(
+                                p,
+                                Proj::Field { .. }
+                                    | Proj::Index(_)
+                                    | Proj::ConstantIndex { .. }
+                                    | Proj::Downcast { .. }
+                            )
+                        }) =>
+                        {
+                            if let Some(n) = self.node_of(*v) {
+                                flags[n] = true;
+                            } else if let Some(vw) = self.view_of(*v) {
+                                flags[vw.node()] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        };
+
         // A copy of an object that escaped reads its fields back out, which needs `Field` to name
         // them; a copy that escapes itself needs the original to still exist.
         for (id, node) in self.nodes.iter().enumerate() {
@@ -3665,6 +3720,9 @@ impl Analysis {
                 NodeOrigin::CopyOf(source) => {
                     // Sharing the field values is a duplicate only when no field is an object of its own.
                     let Some(from) = self.node_of(source) else {
+                        if !node_has_field_access[id] {
+                            constraints.seed_node(id);
+                        }
                         continue;
                     };
                     if table

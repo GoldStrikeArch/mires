@@ -412,6 +412,18 @@ impl SoaFuncAuditor<'_> {
                     }
                 }
             }
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Rc | RepresentationCandidate::Arc
+            ) {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&inner) = args.first() {
+                        if let Some(t) = is_soa_slice(self.types, inner, self.candidates) {
+                            bad_types.insert(t);
+                        }
+                    }
+                }
+            }
             if let Some(tail) = desc.js.unsized_tail {
                 if let Some(t) = is_soa_slice(self.types, tail.ty, self.candidates) {
                     bad_types.insert(t);
@@ -1029,6 +1041,30 @@ impl SoaFuncAuditor<'_> {
                     }
                     return;
                 }
+                StandardOperation::RcFromBox => {
+                    let direct_target_bad = args.len() != 1
+                        || args
+                            .first()
+                            .and_then(|&a| self.func.values.get(a))
+                            .and_then(|d| value::pointee_of(self.types, d.ty))
+                            .is_none_or(|pt| {
+                                is_soa_elem(self.types, pt, self.candidates).is_some()
+                                    || is_soa_slice(self.types, pt, self.candidates).is_some()
+                            });
+                    if direct_target_bad {
+                        for &arg in args {
+                            if let Some(d) = self.func.values.get(arg) {
+                                self.collect_any_mentions(d.ty, to_disqualify);
+                            }
+                        }
+                        if let Some(res) = op.result {
+                            if let Some(d) = self.func.values.get(res) {
+                                self.collect_any_mentions(d.ty, to_disqualify);
+                            }
+                        }
+                        return;
+                    }
+                }
                 StandardOperation::NativeVecFromRawParts
                 | StandardOperation::SliceSort
                 | StandardOperation::SliceSortCmp
@@ -1038,7 +1074,9 @@ impl SoaFuncAuditor<'_> {
                 | StandardOperation::TypedDeallocRaw
                 | StandardOperation::BoxDrop
                 | StandardOperation::RcAllocSlice
-                | StandardOperation::ArcAllocSlice => {
+                | StandardOperation::ArcAllocSlice
+                | StandardOperation::RcFromVec
+                | StandardOperation::RcFromSliceCopy => {
                     for &arg in args {
                         if let Some(d) = self.func.values.get(arg) {
                             self.collect_any_mentions(d.ty, to_disqualify);

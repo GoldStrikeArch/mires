@@ -17,8 +17,8 @@ use super::eligibility::{
     is_core_encode_utf8_const_link_name, is_core_ptr_swap_nonoverlapping_link_name,
     is_core_slice_align_to_link_name, is_core_slice_cmp_link_name, is_core_slice_reverse_link_name,
     is_core_slice_revswap_link_name, is_direct_alloc_call, is_host_boundary_op,
-    is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver, location_param_fields,
-    unused_caller_location,
+    is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
+    location_param_fields, unused_caller_location,
 };
 use super::remap::{InternsView, MetaRef};
 use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, InlineStats, Site};
@@ -68,9 +68,17 @@ impl SiteCollector<'_> {
                 })
             })
         });
-        let caller_requires_bytes = self.config.allow_std_post_repr
-            && !self.config.fat_str
+        let caller_locally_requires_bytes = !self.config.fat_str
             && crate::analysis::host_str_region::func_locally_requires_bytes(func, caller_interns);
+        let caller_requires_bytes =
+            self.config.allow_std_post_repr && caller_locally_requires_bytes;
+        let caller_preserve_host_str = !self.config.fat_str
+            && crate::analysis::host_str_region::env_enabled()
+            && !caller_locally_requires_bytes
+            && crate::analysis::host_str_region::func_has_host_win_or_non_bridgeable_str_sig(
+                func,
+                caller_interns,
+            );
         let cx = CollectSiteCx {
             caller,
             func,
@@ -85,6 +93,7 @@ impl SiteCollector<'_> {
             },
             caller_has_c0_anchor,
             caller_requires_bytes,
+            caller_preserve_host_str,
         };
         let mut sites = Vec::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
@@ -198,6 +207,18 @@ impl SiteCollector<'_> {
         }
         if callee_func.sig.abi.inline.is_never() {
             return Some(Err(InlineDecline::Never));
+        }
+        if cx.caller_preserve_host_str {
+            let callee_base = callee_interns.base_interns();
+            if crate::analysis::host_str_region::is_sig_h2b_bridgeable(
+                &callee_func.sig,
+                &callee_base.types,
+            ) && crate::analysis::host_str_region::func_locally_requires_bytes(
+                callee_func,
+                callee_base,
+            ) {
+                return Some(Err(InlineDecline::SemanticBoundary));
+            }
         }
         if self.is_protected_callee(
             &callee,
@@ -317,6 +338,12 @@ impl SiteCollector<'_> {
                         && args.first().is_some_and(|&recv| {
                             is_ta_vec_resize_receiver(caller_interns, func.values[recv].ty)
                         }))
+                    && !(!self.config.fat_str
+                        && is_u16_utf16_str_op_site(
+                            caller_interns,
+                            *std_op,
+                            args.first().map(|&v| func.values[v].ty),
+                        ))
             }
             _ => false,
         }
@@ -517,6 +544,12 @@ impl SiteCollector<'_> {
                         && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
                             is_ta_vec_resize_receiver(callee_interns.base_interns(), arg_ty)
                         }))
+                    || (!self.config.fat_str
+                        && is_u16_utf16_str_op_site(
+                            callee_interns.base_interns(),
+                            op,
+                            callee_func.sig.arguments.first().copied(),
+                        ))
             })
     }
 
@@ -892,6 +925,41 @@ impl SiteCollector<'_> {
     }
 }
 
+/// Whether `block` lies inside a natural loop of `func` without dominating all backedge latches
+/// of any enclosing natural loop (i.e. sits in a conditional branch inside a loop).
+///
+/// Blocks outside all loops or in irreducible cycles return `false` conservatively.
+pub(super) fn is_conditional_loop_block(func: &Func, block: RBlockId) -> bool {
+    if func.blocks.len() < 3 {
+        return false;
+    }
+    let cfg = crate::opt::cfg::Cfg::of(func);
+    let mut in_natural_loop = false;
+    for &header in &cfg.doms.rpo {
+        let mut latches = Vec::new();
+        for pred in cfg.reachable_preds(header) {
+            if cfg.doms.dominates(header, pred) {
+                latches.push(pred);
+            }
+        }
+        if latches.is_empty() {
+            continue;
+        }
+        let nat = cfg.natural_loop(header);
+        if !nat.contains(&block) {
+            continue;
+        }
+        in_natural_loop = true;
+        if latches
+            .iter()
+            .all(|&latch| cfg.doms.dominates(block, latch))
+        {
+            return false;
+        }
+    }
+    in_natural_loop
+}
+
 /// Shared caller-level inputs for [`InlineCx::collect_sites`] and its helper checks.
 pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller: &'a JsName,
@@ -903,4 +971,5 @@ pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) direct_site_counts: BTreeMap<&'a str, usize>,
     pub(super) caller_has_c0_anchor: bool,
     pub(super) caller_requires_bytes: bool,
+    pub(super) caller_preserve_host_str: bool,
 }

@@ -213,6 +213,7 @@ pub enum ScrutRepr {
         enum_ty: TypeId,
         sentinel_variant: u32,
         payload_variant: u32,
+        deferred_err: Option<ValueId>,
     },
     /// Scalarized 64-bit zero-niche `NullNiche` enum (`lo | hi === 0` <=> `none_variant`).
     NullNicheI64 {
@@ -366,7 +367,16 @@ impl Emitter<'_, '_> {
             Region::Seq(regions) => {
                 out.reserve(regions.len());
                 for region in regions {
+                    let before = out.len();
                     self.region_into(region, out)?;
+                    if out.len() > before
+                        && matches!(
+                            out.iter().rev().find(|s| !matches!(s, Stmt::Loc(_))),
+                            Some(Stmt::Return(_))
+                        )
+                    {
+                        break;
+                    }
                 }
             }
             Region::Block(payload) => self.cx.payload_into(&payload, out)?,
@@ -449,7 +459,13 @@ impl Emitter<'_, '_> {
             }
             Region::Break(label) => out.push(Stmt::Break(label.map(label_name))),
             Region::Continue(label) => out.push(Stmt::Continue(label.map(label_name))),
-            Region::Return => out.push(self.cx.return_stmt()?),
+            Region::Return => {
+                if self.cx.state.skip_next_return {
+                    self.cx.state.skip_next_return = false;
+                } else {
+                    out.push(self.cx.return_stmt()?);
+                }
+            }
             Region::Unreachable => {
                 if !matches!(
                     out.iter().rev().find(|s| !matches!(s, Stmt::Loc(_))),
@@ -532,6 +548,10 @@ impl<'a> JsCx<'a> {
         let emit_locs = self.emit_locs;
         let mut last: Option<Loc> = None;
         if let BlockPayload::Block { id, op_count, .. } = *payload {
+            if self.is_eliminated_sentinel_return_block(id) {
+                self.state.skip_next_return = true;
+                return Ok(());
+            }
             out.reserve(op_count as usize);
             let has_fresh_allocs = !self.plan.fresh_allocs.is_empty();
             let has_invoke = self.has_invoke();
@@ -663,7 +683,19 @@ impl<'a> JsCx<'a> {
             }
         }
         if let Some(edge) = payload.edge() {
-            if let Some(copies) = self.plan.copies.get(&edge) {
+            if let Some(ret_stmt) = self.try_emit_trivial_sentinel_return_edge(edge)? {
+                if emit_locs {
+                    if let Some(copies) = self.plan.copies.get(&edge) {
+                        if let Some(CopyOperand::Value(value)) = copies.first().map(|c| c.src) {
+                            if self.is_inline(value) {
+                                let loc = self.def_of(value).and_then(|op| self.op_loc(op));
+                                self.mark(out, &mut last, loc);
+                            }
+                        }
+                    }
+                }
+                out.push(ret_stmt);
+            } else if let Some(copies) = self.plan.copies.get(&edge) {
                 let mut word32_temps: Vec<u32> = Vec::new();
                 for copy in copies {
                     // An expression fused into an edge assignment has no standalone op marker.
@@ -911,36 +943,53 @@ impl<'a> JsCx<'a> {
         match self.state.special_value(anchor) {
             Some(super::SpecialValueRepr::VirtualSentinel(vs)) => {
                 let vs = vs.clone();
+                let shares_err = vs.shape.shares_err_slot();
+                let ok_lanes = vs.shape.ok_lanes() as usize;
                 match (copy.dst, copy.src) {
                     (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
-                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
+                        let super::VirtualSentinelRep::Slot {
+                            lane_vars, err_var, ..
+                        } = vs.rep
+                        else {
                             return Err(decline(
                                 OpClass::Terminator,
                                 "virtual sentinel edge copy target has no slot",
                             ));
                         };
                         out.extend(self.emit_assign_virtual_sentinel(
-                            &val_var,
+                            &lane_vars,
                             err_var.as_deref(),
+                            shares_err,
                             src_v,
                         )?);
                         return Ok(true);
                     }
                     (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
-                        let dst_val = self.copy_operand_name(copy.dst)?;
-                        let dst_err = vs
-                            .shape
-                            .err_field
-                            .map(|_| self.copy_temp_lane_var(tmp_idx, 1));
+                        let mut dst_lanes = Vec::with_capacity(ok_lanes);
+                        dst_lanes.push(self.copy_operand_name(copy.dst)?);
+                        for lane_idx in 1..ok_lanes {
+                            dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
+                        }
+                        let dst_err = if shares_err {
+                            Some(dst_lanes[1].clone())
+                        } else {
+                            vs.shape
+                                .err_field
+                                .map(|_| self.copy_temp_lane_var(tmp_idx, ok_lanes))
+                        };
                         out.extend(self.emit_assign_virtual_sentinel(
-                            &dst_val,
+                            &dst_lanes,
                             dst_err.as_deref(),
+                            shares_err,
                             src_v,
                         )?);
                         return Ok(true);
                     }
                     (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
-                        let super::VirtualSentinelRep::Slot { val_var, err_var } = vs.rep else {
+                        let super::VirtualSentinelRep::Slot {
+                            lane_vars, err_var, ..
+                        } = vs.rep
+                        else {
                             return Err(decline(
                                 OpClass::Terminator,
                                 "virtual sentinel edge copy target has no slot",
@@ -948,12 +997,24 @@ impl<'a> JsCx<'a> {
                         };
                         let src_val = jsast::id(self.copy_operand_name(copy.src)?);
                         out.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(val_var),
+                            jsast::AssignTarget::ident(lane_vars[0].clone()),
                             src_val,
                         ));
-                        if let Some(de) = err_var {
-                            let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, 1));
-                            out.push(jsast::assign_stmt(jsast::AssignTarget::ident(de), src_err));
+                        for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
+                            let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(dst_var.clone()),
+                                jsast::id(src_var),
+                            ));
+                        }
+                        if !shares_err {
+                            if let Some(de) = err_var {
+                                let src_err = jsast::id(self.copy_temp_lane_var(tmp_idx, ok_lanes));
+                                out.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(de),
+                                    src_err,
+                                ));
+                            }
                         }
                         return Ok(true);
                     }

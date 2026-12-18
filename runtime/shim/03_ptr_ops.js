@@ -130,19 +130,20 @@ globalThis.__rt.ptr_eq = (a, b) => {
   if (typeof b === "number") b = b >>> 0;
   if (a === b) return true;
   if (typeof a === "object" && typeof b === "object" &&
-      a.$b === b.$b && typeof a.$b === "object" && a.$b !== null &&
+      a.$b === b.$b && ((typeof a.$b === "object" && a.$b !== null) || typeof a.$b === "string") &&
       a.$s === b.$s && a.$w === b.$w && a.$es === b.$es) {
     if (a.$pr === undefined && b.$pr === undefined) {
       if (a.$o === b.$o) return true;
       if (
         a.$bo === undefined && b.$bo === undefined &&
         typeof a.$o === "number" && typeof b.$o === "number" &&
-        (!_has_views || a.$b[globalThis.__rt._view_sym] === undefined)
+        (typeof a.$b === "string" || !_has_views || a.$b[globalThis.__rt._view_sym] === undefined)
       ) {
         if (a.$o >= 0 && b.$o >= 0 && a.$o <= a.$b.length && b.$o <= a.$b.length) return false;
         let step;
         if (a.$s !== undefined) step = 1;
         else if (a.$es !== undefined) step = a.$es;
+        else if (typeof a.$b === "string") step = 2;
         else if (ArrayBuffer.isView(a.$b) && a.$b.BYTES_PER_ELEMENT) step = a.$b.BYTES_PER_ELEMENT;
         else {
           const blk = globalThis.__rt._blk_get(a.$b);
@@ -150,7 +151,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
         }
         return (Math.imul(a.$o, step) >>> 0) === (Math.imul(b.$o, step) >>> 0);
       }
-      if (a.$bo === undefined && b.$bo === undefined && (!_has_views || a.$b[globalThis.__rt._view_sym] === undefined)) {
+      if (a.$bo === undefined && b.$bo === undefined && (typeof a.$b === "string" || !_has_views || a.$b[globalThis.__rt._view_sym] === undefined)) {
         return false;
       }
     }

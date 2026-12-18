@@ -948,11 +948,30 @@ pub fn ty_effectively_needs_drop(
     native_string: bool,
     native_vec_no_raw: bool,
 ) -> bool {
+    ty_effectively_needs_drop_with_rcfree(
+        table,
+        ty,
+        native_string,
+        native_vec_no_raw,
+        &BTreeSet::new(),
+    )
+}
+
+/// Like [`ty_effectively_needs_drop`], also treating `Rc<T>`/`Arc<T>` types committed to
+/// `rcfree` (`committed_rcfree`) as having zero observable drop effect.
+pub fn ty_effectively_needs_drop_with_rcfree(
+    table: &TypeTable,
+    ty: TypeId,
+    native_string: bool,
+    native_vec_no_raw: bool,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
     fn go(
         table: &TypeTable,
         ty: TypeId,
         native_string: bool,
         native_vec_no_raw: bool,
+        committed_rcfree: &BTreeSet<TypeId>,
         visiting: &mut BTreeSet<TypeId>,
         known_no_drop: &mut BTreeSet<TypeId>,
     ) -> bool {
@@ -963,7 +982,11 @@ pub fn ty_effectively_needs_drop(
         let Some(desc) = table.get(ty) else {
             return true;
         };
-        if !desc.layout.needs_drop() || known_no_drop.contains(&ty) {
+        if !desc.layout.needs_drop()
+            || known_no_drop.contains(&ty)
+            || (!committed_rcfree.is_empty()
+                && (committed_rcfree.contains(&ty) || committed_rcfree.contains(&table.peeled(ty))))
+        {
             return false;
         }
         if !visiting.insert(ty) {
@@ -980,6 +1003,7 @@ pub fn ty_effectively_needs_drop(
                             elem,
                             native_string,
                             native_vec_no_raw,
+                            committed_rcfree,
                             visiting,
                             known_no_drop,
                         )
@@ -1001,6 +1025,7 @@ pub fn ty_effectively_needs_drop(
                                 e,
                                 native_string,
                                 native_vec_no_raw,
+                                committed_rcfree,
                                 visiting,
                                 known_no_drop,
                             )
@@ -1011,6 +1036,7 @@ pub fn ty_effectively_needs_drop(
                     *element,
                     native_string,
                     native_vec_no_raw,
+                    committed_rcfree,
                     visiting,
                     known_no_drop,
                 ),
@@ -1028,6 +1054,7 @@ pub fn ty_effectively_needs_drop(
                                 f.ty,
                                 native_string,
                                 native_vec_no_raw,
+                                committed_rcfree,
                                 visiting,
                                 known_no_drop,
                             )
@@ -1048,6 +1075,7 @@ pub fn ty_effectively_needs_drop(
                                     f.ty,
                                     native_string,
                                     native_vec_no_raw,
+                                    committed_rcfree,
                                     visiting,
                                     known_no_drop,
                                 )
@@ -1070,6 +1098,7 @@ pub fn ty_effectively_needs_drop(
         ty,
         native_string,
         native_vec_no_raw,
+        committed_rcfree,
         &mut visiting,
         &mut known_no_drop,
     )
@@ -1094,13 +1123,33 @@ pub fn is_noop_global_vec_drop_glue(
     native_string: bool,
     native_vec_no_raw: bool,
 ) -> bool {
+    is_noop_global_vec_drop_glue_with_rcfree(
+        item,
+        native_string,
+        native_vec_no_raw,
+        &BTreeSet::new(),
+    )
+}
+
+pub fn is_noop_global_vec_drop_glue_with_rcfree(
+    item: Option<&LinkItem>,
+    native_string: bool,
+    native_vec_no_raw: bool,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
     let Some(item) = item else {
         return false;
     };
     match item.jir.semantic() {
         Some(BodySemantic::DropGlue { ty, .. }) => item.jir.interns().is_some_and(|interns| {
             is_direct_global_vec_ty(&interns.types, ty)
-                && !ty_effectively_needs_drop(&interns.types, ty, native_string, native_vec_no_raw)
+                && !ty_effectively_needs_drop_with_rcfree(
+                    &interns.types,
+                    ty,
+                    native_string,
+                    native_vec_no_raw,
+                    committed_rcfree,
+                )
         }),
         _ => false,
     }
@@ -1133,6 +1182,32 @@ pub fn drop_targets_noop_native_vec(
     native_string: bool,
     native_vec_no_raw: bool,
 ) -> bool {
+    drop_targets_noop_native_vec_with_rcfree(
+        func,
+        table,
+        interns,
+        root,
+        path,
+        native_string,
+        native_vec_no_raw,
+        &BTreeSet::new(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors drop_targets_noop_native_vec with committed rcfree set"
+)]
+pub fn drop_targets_noop_native_vec_with_rcfree(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    root: &Root,
+    path: &[Proj],
+    native_string: bool,
+    native_vec_no_raw: bool,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
     let (ty, crosses_vec_buf) =
         place_ty_and_forbidden_field_proj(func, table, root, path, |cur, field| {
             is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
@@ -1142,7 +1217,13 @@ pub fn drop_targets_noop_native_vec(
     }
     ty.is_some_and(|t| {
         is_direct_global_vec_ty(table, t)
-            && !ty_effectively_needs_drop(table, t, native_string, native_vec_no_raw)
+            && !ty_effectively_needs_drop_with_rcfree(
+                table,
+                t,
+                native_string,
+                native_vec_no_raw,
+                committed_rcfree,
+            )
     })
 }
 

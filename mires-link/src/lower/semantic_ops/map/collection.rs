@@ -12,7 +12,7 @@ use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SemanticDecline, 
 use crate::ptr;
 
 use super::classify::{
-    collection_ty_from_sig, validate_collection_desc, value_is_provably_non_undefined,
+    collection_ty_from_sig, validate_collection_desc_with_rcfree, value_is_provably_non_undefined,
     CloneValKind, KeyKind, ValidatedCollection,
 };
 use super::key_layout::{
@@ -176,6 +176,17 @@ pub(crate) fn rewrite_collection_with_config(
     opts: MapRewriteOpts,
     cfg: MapLowerConfig,
 ) -> Result<CollectionRewrite, SemanticDecline> {
+    rewrite_collection_with_config_and_rcfree(cx, kind, op, opts, cfg, &BTreeSet::new())
+}
+
+pub(crate) fn rewrite_collection_with_config_and_rcfree(
+    cx: &LowerCx<'_>,
+    kind: NativeCollectionKind,
+    op: MapOp,
+    opts: MapRewriteOpts,
+    cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Result<CollectionRewrite, SemanticDecline> {
     if cx.sig.abi.spread.is_some() {
         return Err(SemanticDecline::SpreadAbi);
     }
@@ -271,7 +282,7 @@ pub(crate) fn rewrite_collection_with_config(
         }
     }
 
-    let validated = validate_collection_desc(cx, kind, map_ty)?;
+    let validated = validate_collection_desc_with_rcfree(cx, kind, map_ty, committed_rcfree)?;
     let mut helpers = BTreeSet::new();
     let mut refs = BTreeSet::new();
     let statements =
@@ -338,10 +349,8 @@ pub(super) fn emit_collection_op(
             {
                 return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
             }
-            if matches!(
-                op,
-                MapOp::GetMut | MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut
-            ) && opts.unboxed_values
+            if matches!(op, MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
+                && opts.unboxed_values
                 && !v_desc.js.is_indirect
             {
                 return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
@@ -573,7 +582,52 @@ pub(super) fn emit_collection_op(
                 &lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind)?,
                 helpers,
             );
-            let (recv, _) = receiver_access(cx)?;
+            let (recv, recv_is_ident) = receiver_access(cx)?;
+            if mutable && opts.unboxed_values && !val_is_zst && !v_desc.js.is_indirect {
+                let mut stmts = Vec::new();
+                let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
+                if let Some(s) = setup {
+                    stmts.push(s);
+                }
+                stmts.push(jsast::const_("$nmk", key));
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::method_call(map_expr.clone(), "get", vec![jsast::id("$nmk")]),
+                        jsast::undefined(),
+                    ),
+                    vec![jsast::ret(none_expr(cx, none_idx)?)],
+                ));
+                let null_proto =
+                    || jsast::method_call(jsast::id("Object"), "create", vec![jsast::null()]);
+                stmts.push(jsast::const_("$nmd", null_proto()));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(jsast::id("$nmd"), "get"),
+                    jsast::arrow(
+                        vec![],
+                        jsast::method_call(map_expr.clone(), "get", vec![jsast::id("$nmk")]),
+                    ),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(jsast::id("$nmd"), "set"),
+                    jsast::arrow(
+                        vec!["$v".to_owned()],
+                        jsast::method_call(
+                            map_expr,
+                            "set",
+                            vec![jsast::id("$nmk"), jsast::id("$v")],
+                        ),
+                    ),
+                ));
+                let slot_obj = jsast::method_call(
+                    jsast::id("Object"),
+                    "defineProperty",
+                    vec![null_proto(), jsast::string("_"), jsast::id("$nmd")],
+                );
+                let payload = ptr::slot(slot_obj, jsast::string("_"));
+                stmts.push(jsast::ret(some_expr(cx, some_idx, some_field, payload)?));
+                return Ok(stmts);
+            }
             let payload = if val_is_zst {
                 zst_ref_expr(v_desc)
             } else if v_desc.js.is_indirect {
@@ -1146,6 +1200,18 @@ pub(crate) fn rewrite_hash_aux(
     opts: MapRewriteOpts,
     cfg: MapLowerConfig,
 ) -> Result<CollectionRewrite, SemanticDecline> {
+    rewrite_hash_aux_with_rcfree(cx, kind, map_ty, aux_op, opts, cfg, &BTreeSet::new())
+}
+
+pub(crate) fn rewrite_hash_aux_with_rcfree(
+    cx: &LowerCx<'_>,
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    aux_op: HashAuxOp,
+    opts: MapRewriteOpts,
+    cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> Result<CollectionRewrite, SemanticDecline> {
     if cx.sig.abi.spread.is_some() {
         return Err(SemanticDecline::SpreadAbi);
     }
@@ -1168,7 +1234,17 @@ pub(crate) fn rewrite_hash_aux(
     let statements = if let Some(layout) = opts.tier1 {
         emit_tier1_aux_op(cx, kind, map_ty, aux_op, layout, &mut helpers, &mut refs)?
     } else {
-        emit_tier2_aux_op(cx, kind, map_ty, aux_op, opts, cfg, &mut helpers, &mut refs)?
+        emit_tier2_aux_op(
+            cx,
+            kind,
+            map_ty,
+            aux_op,
+            opts,
+            cfg,
+            committed_rcfree,
+            &mut helpers,
+            &mut refs,
+        )?
     };
     let parameters = (0..expected_params)
         .map(|i| format!("$native{i}"))
@@ -1193,10 +1269,11 @@ fn emit_tier2_aux_op(
     aux_op: HashAuxOp,
     opts: MapRewriteOpts,
     cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
     helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
-    let validated = validate_collection_desc(cx, kind, map_ty)?;
+    let validated = validate_collection_desc_with_rcfree(cx, kind, map_ty, committed_rcfree)?;
     let is_set = kind == NativeCollectionKind::StdHashSet;
     let e = receiver();
 

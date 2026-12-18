@@ -1149,6 +1149,14 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
         }
         if policy.allow_deletions {
             let p = cache.presence(func, table);
+            if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) {
+                let collapsed = const_fold::collapse_exhaustive_enum_switches(func, table);
+                if matches!(collapsed, CfgMutation::CfgChanged) {
+                    cfg_mutated = true;
+                }
+                round |= cache.record_ops(cfg.record(collapsed), 0);
+            }
+            let p = cache.presence(func, table);
             if p.has(OpPresence::SWITCH)
                 && p.has(OpPresence::NON_ENTRY_PARAMS)
                 && p.has(OpPresence::DISCR)

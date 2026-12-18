@@ -121,6 +121,7 @@ impl InterceptedOpPolicy {
             | S::NativeStrPush
             | S::NativeStrClear
             | S::NativeStrTruncate
+            | S::NativeStrPop
             | S::NativeStrReserve
             | S::NativeStrShrinkTo
             | S::NativeStrFromVec
@@ -299,6 +300,7 @@ impl InterceptedOpPolicy {
             | S::EncodeUtf16Count
             | S::VecFromEncodeUtf16
             | S::VecExtendEncodeUtf16
+            | S::VecExtendFromVec
             | S::StrEqIgnoreAsciiCase
             | S::StrTrimAscii
             | S::StrTrimAsciiStart
@@ -315,12 +317,23 @@ impl InterceptedOpPolicy {
             | S::CharsSizeHint
             | S::SliceContainsU8
             | S::SliceStartsWithU8
-            | S::SliceEndsWithU8 => OpInterception::Ordinary,
+            | S::SliceEndsWithU8
+            | S::SliceReverse
+            | S::SliceStartsWithU16
+            | S::SliceEndsWithU16
+            | S::SliceEqU16
+            | S::SliceCmpU16 => OpInterception::Ordinary,
 
             S::RcNew
             | S::RcClone
             | S::RcDeref
             | S::RcDrop
+            | S::RcFromVec
+            | S::RcFromSliceCopy
+            | S::RcFromBox
+            | S::RcFromStr
+            | S::RcFromString
+            | S::RcSameAlloc
             | S::RefCellNew
             | S::RefCellBorrow
             | S::RefCellBorrowMut

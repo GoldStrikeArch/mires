@@ -568,7 +568,20 @@ pub fn plan(
     interns: &Interns,
     opts: &Opts,
 ) -> Plan {
-    let mut planner = Planner::new(func, origins, table, interns, opts);
+    plan_with_utf16_str(func, origins, table, interns, opts, false)
+}
+
+/// Like [`plan`], also honoring whole-program `Utf16StrPlan` so `&[u16]` / `Box<[u16]>` /
+/// `Rc<[u16]>` bare JS string carriers are never split into 3-lane `(buf, off, len)` slices.
+pub fn plan_with_utf16_str(
+    func: &Func,
+    origins: Option<&OriginTable>,
+    table: &TypeTable,
+    interns: &Interns,
+    opts: &Opts,
+    utf16_str_enabled: bool,
+) -> Plan {
+    let mut planner = Planner::new(func, origins, table, interns, opts, utf16_str_enabled);
     // Materialize operands before the protected operation. Fusion must not move
     // an earlier effect or property read inside a different exception boundary.
     if !planner.has_invoke {
@@ -681,6 +694,7 @@ struct Planner<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
     opts: &'a Opts,
+    utf16_str_enabled: bool,
     /// Cached feature flags collected during the single initial scan.
     has_invoke: bool,
     has_host_call: bool,
@@ -732,6 +746,7 @@ impl<'a> Planner<'a> {
         table: &'a TypeTable,
         interns: &'a Interns,
         opts: &'a Opts,
+        utf16_str_enabled: bool,
     ) -> Self {
         let n = func.values.len();
         let mut has_invoke = false;
@@ -940,6 +955,7 @@ impl<'a> Planner<'a> {
             table,
             interns,
             opts,
+            utf16_str_enabled,
             has_invoke,
             has_host_call,
             has_extern_host,
@@ -970,6 +986,13 @@ impl<'a> Planner<'a> {
     #[inline]
     fn is_slice_value(&self, v: ValueId) -> bool {
         self.func.ty(v).is_some_and(|ty| {
+            if self.utf16_str_enabled
+                && (crate::analysis::utf16_str::is_utf16_str_slice_carrier(self.table, ty)
+                    || crate::analysis::utf16_str::is_u16_mut_slice_ref(self.table, ty)
+                    || crate::analysis::utf16_str::is_u16_slice_ty(self.table, ty))
+            {
+                return false;
+            }
             self.table.pointer_form(ty) == Some(PointerForm::FatSlice)
                 || matches!(
                     self.table.get(self.table.peeled(ty)).map(|d| &d.kind),
@@ -3511,10 +3534,10 @@ mod tests {
         let earlier: [&[&str]; 3] = [&[], &["$invoke1", "$exception$1"], &["$caught$2"]];
         for interns in [&indexed, &from_entries, &appended, &empty] {
             for taken in earlier {
-                let mut eager = Planner::new(&func, None, &table, interns, &opts);
+                let mut eager = Planner::new(&func, None, &table, interns, &opts, false);
                 seed(&mut eager, taken);
                 let expected = eager_catch_names(&mut eager);
-                let mut lazy = Planner::new(&func, None, &table, interns, &opts);
+                let mut lazy = Planner::new(&func, None, &table, interns, &opts, false);
                 seed(&mut lazy, taken);
                 lazy.name_invokes();
                 assert_eq!(

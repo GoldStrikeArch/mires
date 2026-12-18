@@ -896,6 +896,32 @@ pub enum StandardOperation {
     SliceStartsWithU8,
     /// `core::slice::<impl [u8]>::ends_with(&self, needle: &[u8]) -> bool`.
     SliceEndsWithU8,
+    /// `<Rc<[T], Global> as From<Vec<T, Global>>>::from` (and `Arc` equivalent).
+    RcFromVec,
+    /// `Rc::copy_from_slice(&[T]) -> Rc<[T]>` (and `Arc` equivalent, `T: TrivialClone`).
+    RcFromSliceCopy,
+    /// `<Rc<T, Global> as From<Box<T, Global>>>::from` (and `Arc` equivalent; sized, `[U]`, or `str`).
+    RcFromBox,
+    /// `<Rc<str> as From<&str>>::from` (and `Arc` equivalent).
+    RcFromStr,
+    /// `<Rc<str> as From<String>>::from` (and `Arc` equivalent).
+    RcFromString,
+    /// Internal `mires_rc_same_alloc` / `mires_arc_same_alloc` reflexive equality fast-path seam.
+    RcSameAlloc,
+    /// `alloc::string::String::pop(&mut self) -> Option<char>`.
+    NativeStrPop,
+    /// `core::slice::<impl [T]>::reverse(&mut self)`.
+    SliceReverse,
+    /// `core::slice::<impl [u16]>::starts_with(&self, needle: &[u16]) -> bool`.
+    SliceStartsWithU16,
+    /// `core::slice::<impl [u16]>::ends_with(&self, needle: &[u16]) -> bool`.
+    SliceEndsWithU16,
+    /// `<[u16] as core::cmp::PartialEq<[u16]>>::eq(&self, other: &[u16]) -> bool`.
+    SliceEqU16,
+    /// `<[u16] as core::cmp::Ord>::cmp(&self, other: &[u16]) -> core::cmp::Ordering`.
+    SliceCmpU16,
+    /// `<alloc::vec::Vec<u16, Global> as core::iter::Extend<u16>>::extend(&mut self, other: Vec<u16, Global>)`.
+    VecExtendFromVec,
 }
 
 /// Intrinsics lowered natively by `mires-link` in every profile without ever calling their
@@ -980,6 +1006,7 @@ impl StandardOperation {
                 | Self::NativeStrToAsciiLowercase
                 | Self::NativeStrToAsciiUppercase
                 | Self::NativeStrRepeat
+                | Self::NativeStrPop
         )
     }
 

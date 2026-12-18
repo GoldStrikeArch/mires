@@ -152,7 +152,10 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let mut switches = 0u8;
     let mut asserts = 0u8;
 
-    for block in &func.blocks {
+    for (block_idx, block) in func.blocks.iter().enumerate() {
+        if block_idx > 0 && block.params.len() >= 2 {
+            return true;
+        }
         if matches!(block.term, RTerm::Switch { .. }) {
             switches = switches.saturating_add(1);
             if switches >= 2 || asserts >= 1 || has_eq_ne {
@@ -418,6 +421,7 @@ pub(crate) fn run_with_dynamic_witness(
                     if let Some((scrut_key, bits, bytes)) = edge_fact {
                         state.record_known_value(func, scrut_key, bits, bytes);
                     }
+                    state.unify_lockstep_iv_params(func, &cfg, bb);
 
                     state.process_block(func, bb, witnesses);
 
@@ -1829,6 +1833,158 @@ impl GvnState<'_> {
             }
         } else {
             self.loads.insert(key, res);
+        }
+    }
+
+    /// Unifies congruent lockstep loop-header induction-variable block parameters `(p1, p2)`
+    /// that have identical integer type, identical entry arguments on every non-back-edge, and
+    /// identical single-step `± k` (or unchanged) recurrences on every back-edge.
+    fn unify_lockstep_iv_params(&mut self, func: &Func, cfg: &Cfg, bb: RBlockId) {
+        if bb.0 == 0 || func.blocks[bb].params.len() < 2 {
+            return;
+        }
+        let mut entry_edges: Vec<&[ValueId]> = Vec::new();
+        let mut back_edges: Vec<&[ValueId]> = Vec::new();
+        for pred in cfg.reachable_preds(bb) {
+            let is_back = cfg.doms.dominates(bb, pred);
+            for (target, args) in func.blocks[pred].term.edges() {
+                if target != bb {
+                    continue;
+                }
+                if is_back {
+                    back_edges.push(args);
+                } else {
+                    entry_edges.push(args);
+                }
+            }
+        }
+        if entry_edges.is_empty() || back_edges.is_empty() {
+            return;
+        }
+
+        #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+        enum IvStep {
+            Unchanged,
+            Add(OperandKey),
+            Sub(OperandKey),
+        }
+
+        let classify_step = |param: ValueId, ty: TypeId, arg: ValueId| -> Option<IvStep> {
+            let karg = self.key_val(func, arg);
+            if karg == param {
+                return Some(IvStep::Unchanged);
+            }
+            let match_add = |l: ValueId, r: ValueId| -> Option<IvStep> {
+                if self.key_val(func, l) == param {
+                    Some(IvStep::Add(self.operand_key(func, r)))
+                } else if self.key_val(func, r) == param {
+                    Some(IvStep::Add(self.operand_key(func, l)))
+                } else {
+                    None
+                }
+            };
+            let match_sub = |l: ValueId, r: ValueId| -> Option<IvStep> {
+                if self.key_val(func, l) == param {
+                    Some(IvStep::Sub(self.operand_key(func, r)))
+                } else {
+                    None
+                }
+            };
+            match self.def_kind(func, karg)? {
+                OpKind::Binary {
+                    op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                    l,
+                    r,
+                    ty: op_ty,
+                } if *op_ty == ty => match_add(*l, *r),
+                OpKind::Binary {
+                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                    l,
+                    r,
+                    ty: op_ty,
+                } if *op_ty == ty => match_sub(*l, *r),
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                } => match self.def_kind(func, self.key_val(func, *base))? {
+                    OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        l,
+                        r,
+                        ty: op_ty,
+                    } if *op_ty == ty => match_add(*l, *r),
+                    OpKind::Binary {
+                        op: BinaryOp::SubWithOverflow,
+                        l,
+                        r,
+                        ty: op_ty,
+                    } if *op_ty == ty => match_sub(*l, *r),
+                    _ => None,
+                },
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 2
+                        && func.values[args[0]].ty == ty
+                        && func.values[args[1]].ty == ty =>
+                {
+                    match self.interns.and_then(|i| i.str(*name)) {
+                        Some("wrapping_add" | "unchecked_add") => match_add(args[0], args[1]),
+                        Some("wrapping_sub" | "unchecked_sub") => match_sub(args[0], args[1]),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        type LockstepKey = (TypeId, Vec<OperandKey>, Vec<IvStep>);
+        let mut seen: BTreeMap<LockstepKey, ValueId> = BTreeMap::new();
+        let mut unified: Vec<(ValueId, ValueId)> = Vec::new();
+        for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
+            let def = func.values[param];
+            if def.carrier != Carrier::Baseline
+                || self.table.int_info(def.ty).is_none()
+                || self.is_excluded(param)
+                || self.shadow_vals.contains(&param)
+            {
+                continue;
+            }
+            let mut entry_keys = Vec::with_capacity(entry_edges.len());
+            let mut ok = true;
+            for args in &entry_edges {
+                let Some(&a) = args.get(pos) else {
+                    ok = false;
+                    break;
+                };
+                entry_keys.push(self.operand_key(func, a));
+            }
+            if !ok {
+                continue;
+            }
+            let mut back_steps = Vec::with_capacity(back_edges.len());
+            for args in &back_edges {
+                let Some(&a) = args.get(pos) else {
+                    ok = false;
+                    break;
+                };
+                let Some(step) = classify_step(param, def.ty, a) else {
+                    ok = false;
+                    break;
+                };
+                back_steps.push(step);
+            }
+            if !ok {
+                continue;
+            }
+            let key = (def.ty, entry_keys, back_steps);
+            if let Some(&canon_param) = seen.get(&key) {
+                unified.push((param, canon_param));
+            } else {
+                seen.insert(key, param);
+            }
+        }
+        for (param, canon_param) in unified {
+            self.subst.insert(param, canon_param);
         }
     }
 
@@ -6684,5 +6840,153 @@ mod tests {
                 from_end: false,
             }]
         );
+    }
+
+    #[test]
+    fn unifies_congruent_lockstep_iv_params_and_rejects_mismatched_steps() {
+        let table = make_table();
+        let build_loop = |init2: u128, step2: u128| {
+            let mut b = builder(vec![U32], U32);
+            let entry = FuncBuilder::ENTRY;
+            let lim = b.param(U32, O);
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c_init2 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: init2,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c_step2 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: step2,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let p1 = b.block_param(header, U32, O);
+            let p2 = b.block_param(header, U32, O);
+            b.terminate(
+                entry,
+                RTerm::Goto(BlockTarget::new(header, vec![c0, c_init2])),
+            );
+
+            let lt = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: p1,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: lt,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+
+            let next1 = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p1,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let next2 = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p2,
+                    r: c_step2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget::new(header, vec![next1, next2])),
+            );
+            let ret = b.op(
+                exit,
+                OpKind::Binary {
+                    op: BinaryOp::BitXor,
+                    l: p1,
+                    r: p2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(exit, RTerm::Return(Some(ret)));
+            (b.finish(), exit, p1, p2)
+        };
+
+        // Positive: identical entry args (0, 0) and identical +1 backedge steps -> unify p2 -> p1.
+        let (mut f_eq, exit_eq, p1_eq, _p2_eq) = build_loop(0, 1);
+        assert!(run(&mut f_eq, &table, None));
+        f_eq.verify(&table).expect("unified loop verifies");
+        match &f_eq.blocks[exit_eq].plain_ops[0].kind {
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l,
+                r,
+                ..
+            } => {
+                assert_eq!(*l, p1_eq);
+                assert_eq!(*r, p1_eq, "lockstep p2 must be substituted with p1");
+            }
+            other => panic!("expected BitXor, got {other:?}"),
+        }
+
+        // Negative 1: different entry args (0 vs 1) must NOT unify.
+        let (mut f_init, exit_init, p1_init, p2_init) = build_loop(1, 1);
+        run(&mut f_init, &table, None);
+        match &f_init.blocks[exit_init].plain_ops[0].kind {
+            OpKind::Binary { l, r, .. } => {
+                assert_eq!((*l, *r), (p1_init, p2_init));
+            }
+            other => panic!("expected BitXor, got {other:?}"),
+        }
+
+        // Negative 2: different step (+1 vs +2) must NOT unify.
+        let (mut f_step, exit_step, p1_step, p2_step) = build_loop(0, 2);
+        run(&mut f_step, &table, None);
+        match &f_step.blocks[exit_step].plain_ops[0].kind {
+            OpKind::Binary { l, r, .. } => {
+                assert_eq!((*l, *r), (p1_step, p2_step));
+            }
+            other => panic!("expected BitXor, got {other:?}"),
+        }
     }
 }

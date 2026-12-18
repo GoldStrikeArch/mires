@@ -106,7 +106,7 @@ fn scalar_items_bounds(
     let max_val = width_max(bits);
     let mut lo = u128::MAX;
     let mut hi = 0u128;
-    let mut small = (items.len() <= 64).then(|| Vec::with_capacity(items.len()));
+    let mut small = (items.len() <= 512).then(|| Vec::with_capacity(items.len()));
     for elem in items {
         let ConstTree::Scalar { bits: raw, bytes } = elem else {
             return (None, None);

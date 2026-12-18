@@ -513,6 +513,7 @@ fn box_drop_preserves_pointee_glue_without_allocator_machinery() {
         native_string_enabled: false,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     let plain_rewrite = rewrite(&plain, &[Carrier::NativeBox]).expect("plain Box drop lowers");
     assert_eq!(plain_rewrite.operation, StandardOperation::BoxDrop);
@@ -542,6 +543,7 @@ fn box_drop_preserves_pointee_glue_without_allocator_machinery() {
         native_string_enabled: false,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     let rewrite = rewrite(&droppy, &[Carrier::NativeBox]).expect("structural Box drop lowers");
     assert_eq!(
@@ -578,6 +580,7 @@ fn box_drop_requires_proven_structural_pointee_glue() {
         native_string_enabled: false,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     assert_eq!(
         rewrite(&droppy, &[Carrier::NativeBox]).err(),
@@ -598,6 +601,7 @@ fn box_drop_requires_proven_structural_pointee_glue() {
         native_string_enabled: false,
         native_vec_enabled: false,
         fat_str: false,
+        utf16_str_enabled: false,
     };
     assert_eq!(
         rewrite(&own, &[Carrier::NativeBox]).err(),

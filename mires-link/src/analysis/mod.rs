@@ -22,3 +22,4 @@ pub mod refs;
 pub mod std_index;
 pub mod str_provenance;
 pub(crate) mod type_escape;
+pub mod utf16_str;

@@ -35,8 +35,10 @@ use super::witness::Witness;
 
 const MAX_LOOP_BLOCKS: usize = 160;
 const MAX_LOOP_OPS: usize = 650;
+const MAX_MULTI_CHECK_LOOP_BLOCKS: usize = 220;
+const MAX_MULTI_CHECK_LOOP_OPS: usize = 900;
 const MAX_PRECONDS_PER_LOOP: usize = 8;
-const MAX_VERSIONED_LOOPS_PER_FUNC: usize = 4;
+const MAX_VERSIONED_LOOPS_PER_FUNC: usize = 8;
 /// Headroom below `i32::MAX` for 32-bit trip-limit bounds so stepped backedges (`iv + step` with
 /// `step <= 65536`, e.g. match lengths or unrolled chunks) stay strictly within `[0, i32::MAX]`
 /// without unsigned wrap while keeping every buffer up to 2.147 GB on the fast path.
@@ -94,8 +96,26 @@ struct TripGuard {
     k: u128,
     cmp_op: BinaryOp,
     lim: ValueId,
+    lim_const: Option<u128>,
     int_ty: TypeId,
     bits: u32,
+}
+
+impl TripGuard {
+    const fn lim_operand(self) -> PrecondOperand {
+        match self.lim_const {
+            Some(c) => PrecondOperand::Const(c),
+            None => PrecondOperand::Val(self.lim),
+        }
+    }
+}
+
+fn width_max(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
 }
 
 /// Runs witness-verified loop versioning over eligible natural loops in `func`.
@@ -129,26 +149,11 @@ pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> 
         return false;
     }
 
-    // Order outermost-first so versioning an outer loop covers its inner loops without duplicating
-    // inner loops twice.
-    let mut loops: Vec<(RBlockId, BTreeSet<RBlockId>)> = loop_info
-        .loops
-        .into_iter()
-        .map(|(header, blocks)| (header, blocks.into_iter().collect()))
-        .collect();
-    loops.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-
-    let mut versioned_blocks: BTreeSet<RBlockId> = BTreeSet::new();
-    let mut versioned_count = 0usize;
-
-    for (header, loop_blocks) in loops {
-        if versioned_count >= MAX_VERSIONED_LOOPS_PER_FUNC {
-            break;
-        }
-        if versioned_blocks.contains(&header)
-            || loop_blocks.len() > MAX_LOOP_BLOCKS
-            || loop_blocks.iter().any(|b| versioned_blocks.contains(b))
-        {
+    let (init_defs, init_def_block) = index_defs(func);
+    let mut candidates: Vec<(usize, RBlockId, BTreeSet<RBlockId>)> = Vec::new();
+    for (header, blocks_vec) in loop_info.loops {
+        let loop_blocks: BTreeSet<RBlockId> = blocks_vec.into_iter().collect();
+        if loop_blocks.len() > MAX_MULTI_CHECK_LOOP_BLOCKS {
             continue;
         }
         let total_ops: usize = loop_blocks
@@ -158,7 +163,83 @@ pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> 
                     + usize::from(func.blocks[b].term.invoke_op().is_some())
             })
             .sum();
-        if total_ops > MAX_LOOP_OPS {
+        if total_ops > MAX_MULTI_CHECK_LOOP_OPS {
+            continue;
+        }
+        let Some((preheader_edge, init_args)) =
+            find_single_preheader_edge(func, &cfg, header, &loop_blocks)
+        else {
+            continue;
+        };
+        let pred_block = preheader_edge.pred();
+        if !cfg.doms.dominates(pred_block, header) {
+            continue;
+        }
+        if loop_blocks.iter().any(|&b| {
+            matches!(
+                &func.blocks[b].term,
+                RTerm::Invoke { normal, .. } if !loop_blocks.contains(&normal.block)
+            )
+        }) {
+            continue;
+        }
+        let is_invariant = |v: ValueId| -> bool {
+            let db = init_def_block[v];
+            !loop_blocks.contains(&db) && cfg.doms.dominates(db, pred_block)
+        };
+        let trip_guard = find_trip_guard(
+            func,
+            table,
+            &cfg,
+            header,
+            &loop_blocks,
+            &init_defs,
+            &init_args,
+            &is_invariant,
+        );
+        let (preconds, _, hoistable_checks) = synthesize_preconds(
+            func,
+            table,
+            &cfg,
+            header,
+            &loop_blocks,
+            &init_defs,
+            &init_def_block,
+            trip_guard,
+            &is_invariant,
+        );
+        if preconds.is_empty() || preconds.len() > MAX_PRECONDS_PER_LOOP || hoistable_checks == 0 {
+            continue;
+        }
+        let (max_blocks, max_ops) = if hoistable_checks >= 2 {
+            (MAX_MULTI_CHECK_LOOP_BLOCKS, MAX_MULTI_CHECK_LOOP_OPS)
+        } else {
+            (MAX_LOOP_BLOCKS, MAX_LOOP_OPS)
+        };
+        if loop_blocks.len() > max_blocks || total_ops > max_ops {
+            continue;
+        }
+        candidates.push((hoistable_checks, header, loop_blocks));
+    }
+
+    // Prioritize loops with the most hoistable bounds checks, then outermost (largest block count)
+    // first so hot multi-check loops are never starved by cold 1-check loops.
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.2.len().cmp(&a.2.len()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let mut versioned_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut versioned_count = 0usize;
+
+    for (_hoistable_checks, header, loop_blocks) in candidates {
+        if versioned_count >= MAX_VERSIONED_LOOPS_PER_FUNC {
+            break;
+        }
+        if versioned_blocks.contains(&header)
+            || loop_blocks.iter().any(|b| versioned_blocks.contains(b))
+        {
             continue;
         }
 
@@ -238,7 +319,7 @@ fn version_one_loop(
         &init_args,
         &is_invariant,
     );
-    let (preconds, guard_origin) = synthesize_preconds(
+    let (preconds, guard_origin, _) = synthesize_preconds(
         func,
         table,
         cfg,
@@ -716,7 +797,9 @@ fn find_trip_guard(
         _ => return None,
     };
     let lim = peel_copy(func, defs, rhs);
-    if !is_invariant(lim) {
+    let max = width_max(bits);
+    let lim_const = const_u128(func, defs, lim).map(|c| c.min(max));
+    if lim_const.is_none() && !is_invariant(lim) {
         return None;
     }
     let (iv, k) = peel_iv_plus_const(func, table, defs, header, lhs, *ty)?;
@@ -731,6 +814,7 @@ fn find_trip_guard(
         k,
         cmp_op,
         lim,
+        lim_const,
         int_ty: *ty,
         bits,
     })
@@ -807,6 +891,9 @@ fn same_invariant_len(
     let bp = peel_copy(func, defs, b);
     if ap == bp {
         return true;
+    }
+    if let (Some(ca), Some(cb)) = (const_u128(func, defs, ap), const_u128(func, defs, bp)) {
+        return ca == cb;
     }
     matches!(
         (def_kind(func, defs, ap), def_kind(func, defs, bp)),
@@ -950,6 +1037,9 @@ fn find_sum_cancel_hi(
     is_invariant: &impl Fn(ValueId) -> bool,
 ) -> Option<ValueId> {
     let (defs, def_block) = def_info;
+    if tg.lim_const.is_some() || !is_invariant(tg.lim) {
+        return None;
+    }
     let lim = tg.lim;
     let int_ty = tg.int_ty;
     if let Some(hi) = peel_sub_base(func, defs, lim, base, int_ty) {
@@ -997,9 +1087,303 @@ fn find_sum_cancel_hi(
     None
 }
 
+fn extract_add_operands(
+    func: &Func,
+    defs: &OpDefMap,
+    v: ValueId,
+    expected_ty: TypeId,
+) -> Option<(ValueId, ValueId)> {
+    match def_kind(func, defs, peel_copy(func, defs, v)) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Add | BinaryOp::AddUnchecked,
+            l,
+            r,
+            ty,
+        }) if *ty == expected_ty => Some((*l, *r)),
+        Some(OpKind::Field {
+            base,
+            variant: None,
+            field: 0,
+        }) => match def_kind(func, defs, peel_copy(func, defs, *base)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l,
+                r,
+                ty,
+            }) if *ty == expected_ty => Some((*l, *r)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_sub_operands(
+    func: &Func,
+    defs: &OpDefMap,
+    v: ValueId,
+    expected_ty: TypeId,
+) -> Option<(ValueId, ValueId)> {
+    match def_kind(func, defs, peel_copy(func, defs, v)) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+            l,
+            r,
+            ty,
+        }) if *ty == expected_ty => Some((*l, *r)),
+        Some(OpKind::Field {
+            base,
+            variant: None,
+            field: 0,
+        }) => match def_kind(func, defs, peel_copy(func, defs, *base)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l,
+                r,
+                ty,
+            }) if *ty == expected_ty => Some((*l, *r)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_mul_operands(
+    func: &Func,
+    defs: &OpDefMap,
+    v: ValueId,
+    expected_ty: TypeId,
+) -> Option<(ValueId, ValueId)> {
+    match def_kind(func, defs, peel_copy(func, defs, v)) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Mul | BinaryOp::MulUnchecked,
+            l,
+            r,
+            ty,
+        }) if *ty == expected_ty => Some((*l, *r)),
+        Some(OpKind::Field {
+            base,
+            variant: None,
+            field: 0,
+        }) => match def_kind(func, defs, peel_copy(func, defs, *base)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::MulWithOverflow,
+                l,
+                r,
+                ty,
+            }) if *ty == expected_ty => Some((*l, *r)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Recognizes strided affine indices `s * iv + d` (`s >= 1`, `d >= 0`) over `tg.iv`.
+fn peel_strided_affine(
+    func: &Func,
+    defs: &OpDefMap,
+    idx: ValueId,
+    tg: TripGuard,
+) -> Option<(u128, u128)> {
+    let max = width_max(tg.bits);
+    let idx_p = peel_copy(func, defs, idx);
+    let (inner, d) = if let Some((al, ar)) = extract_add_operands(func, defs, idx_p, tg.int_ty) {
+        let (alp, arp) = (peel_copy(func, defs, al), peel_copy(func, defs, ar));
+        if let Some(c) = const_u128(func, defs, arp) {
+            (alp, c.min(max))
+        } else if let Some(c) = const_u128(func, defs, alp) {
+            (arp, c.min(max))
+        } else {
+            (idx_p, 0)
+        }
+    } else {
+        (idx_p, 0)
+    };
+    let inner_p = peel_copy(func, defs, inner);
+    if inner_p == tg.iv {
+        return Some((1, d));
+    }
+    if let Some((ml, mr)) = extract_mul_operands(func, defs, inner_p, tg.int_ty) {
+        let (mlp, mrp) = (peel_copy(func, defs, ml), peel_copy(func, defs, mr));
+        if mlp == tg.iv {
+            let s = const_u128(func, defs, mrp)?.min(max);
+            if s >= 1 {
+                return Some((s, d));
+            }
+        }
+        if mrp == tg.iv {
+            let s = const_u128(func, defs, mlp)?.min(max);
+            if s >= 1 {
+                return Some((s, d));
+            }
+        }
+    }
+    if let Some(OpKind::Binary {
+        op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
+        l,
+        r,
+        ty,
+    }) = def_kind(func, defs, inner_p)
+    {
+        if *ty == tg.int_ty && peel_copy(func, defs, *l) == tg.iv {
+            let sh = (const_u128(func, defs, *r)? as u32) & (tg.bits - 1);
+            if sh < tg.bits && sh < 128 {
+                return Some((1u128 << sh, d));
+            }
+        }
+    }
+    if let Some((al, ar)) = extract_add_operands(func, defs, inner_p, tg.int_ty) {
+        if peel_copy(func, defs, al) == tg.iv && peel_copy(func, defs, ar) == tg.iv {
+            return Some((2, d));
+        }
+    }
+    None
+}
+
+/// Recognizes backward offset `iv - const_k` (`k >= 1`) over `tg.iv`.
+fn peel_iv_minus_const(func: &Func, defs: &OpDefMap, idx: ValueId, tg: TripGuard) -> Option<u128> {
+    let max = width_max(tg.bits);
+    let (sl, sr) = extract_sub_operands(func, defs, idx, tg.int_ty)?;
+    if peel_copy(func, defs, sl) != tg.iv {
+        return None;
+    }
+    const_u128(func, defs, sr)
+        .map(|k| k.min(max))
+        .filter(|&k| k >= 1)
+}
+
+/// Checks whether every backedge into `header` advances `tg.iv` by a constant step `>= 1` that
+/// cannot wrap given `tg.iv <= iv_max` (or leaves `tg.iv` unchanged), certifying `tg.iv >= iv_init`.
+fn is_upward_nonwrapping_iv(
+    func: &Func,
+    cfg: &Cfg,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+    defs: &OpDefMap,
+    tg: TripGuard,
+    iv_max: u128,
+) -> bool {
+    let Some(iv_pos) = func.blocks[header].params.iter().position(|&p| p == tg.iv) else {
+        return false;
+    };
+    let max = width_max(tg.bits);
+    let mut saw_back = false;
+    for &pred in &cfg.preds[header] {
+        if !loop_blocks.contains(&pred) {
+            continue;
+        }
+        for (target, args) in func.blocks[pred].term.edges() {
+            if target != header {
+                continue;
+            }
+            let Some(&arg) = args.get(iv_pos) else {
+                return false;
+            };
+            let arg_p = peel_copy(func, defs, arg);
+            if arg_p == tg.iv {
+                saw_back = true;
+                continue;
+            }
+            let Some((al, ar)) = extract_add_operands(func, defs, arg_p, tg.int_ty) else {
+                return false;
+            };
+            let (alp, arp) = (peel_copy(func, defs, al), peel_copy(func, defs, ar));
+            let step = if alp == tg.iv {
+                const_u128(func, defs, arp).map(|c| c.min(max))
+            } else if arp == tg.iv {
+                const_u128(func, defs, alp).map(|c| c.min(max))
+            } else {
+                None
+            };
+            let Some(step) = step.filter(|&s| s >= 1) else {
+                return false;
+            };
+            if iv_max.checked_add(step).is_none_or(|s| s > max) {
+                return false;
+            }
+            saw_back = true;
+        }
+    }
+    saw_back
+}
+
+/// Checks whether a dominating guard inside `func` proves `tg.iv >= k` at `block`.
+fn dominating_iv_ge_const(
+    func: &Func,
+    cfg: &Cfg,
+    defs: &OpDefMap,
+    block: RBlockId,
+    tg: TripGuard,
+    k: u128,
+) -> bool {
+    let max = width_max(tg.bits);
+    let mut cur = Some(block);
+    while let Some(b) = cur {
+        if b.0 != 0 {
+            if let [pred] = cfg.preds[b].as_slice() {
+                if let RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } = &func.blocks[*pred].term
+                {
+                    let mut entering: Vec<Option<u128>> = cases
+                        .iter()
+                        .filter(|c| c.target.block == b)
+                        .map(|c| Some(c.value))
+                        .collect();
+                    if default.block == b {
+                        entering.push(None);
+                    }
+                    let positive = match entering.as_slice() {
+                        [Some(0)] => Some(false),
+                        [Some(1)] => Some(true),
+                        [None] if cases.iter().all(|c| c.value == 0) => Some(true),
+                        _ => None,
+                    };
+                    if let (Some(pos), Some(OpKind::Binary { op, l, r, ty })) = (
+                        positive,
+                        def_kind(func, defs, peel_copy(func, defs, *scrut)),
+                    ) {
+                        if *ty == tg.int_ty {
+                            let (lp, rp) = (peel_copy(func, defs, *l), peel_copy(func, defs, *r));
+                            let ge_bound = match (op, pos) {
+                                (BinaryOp::Ge, true) | (BinaryOp::Lt, false) if lp == tg.iv => {
+                                    const_u128(func, defs, rp).map(|c| c.min(max))
+                                }
+                                (BinaryOp::Le, true) | (BinaryOp::Gt, false) if rp == tg.iv => {
+                                    const_u128(func, defs, lp).map(|c| c.min(max))
+                                }
+                                (BinaryOp::Gt, true) | (BinaryOp::Le, false) if lp == tg.iv => {
+                                    const_u128(func, defs, rp)
+                                        .and_then(|c| c.min(max).checked_add(1))
+                                }
+                                (BinaryOp::Lt, true) | (BinaryOp::Ge, false) if rp == tg.iv => {
+                                    const_u128(func, defs, lp)
+                                        .and_then(|c| c.min(max).checked_add(1))
+                                }
+                                _ => None,
+                            };
+                            if ge_bound.is_some_and(|lo| lo >= k) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = cfg.doms.idom[b];
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "synthesizes loop-invariant bitmask, trip-limit, and sum-cancel preconditions"
+    reason = "synthesizes loop-invariant bitmask, trip-limit, strided, backward, and sum-cancel preconditions"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass synthesis across bitmask, trip-limit, strided/backward constant-limit, and sum-cancel families"
 )]
 fn synthesize_preconds(
     func: &Func,
@@ -1011,7 +1395,7 @@ fn synthesize_preconds(
     def_block: &IndexVec<ValueId, RBlockId>,
     trip_guard: Option<TripGuard>,
     is_invariant: &impl Fn(ValueId) -> bool,
-) -> (Vec<Precond>, OriginId) {
+) -> (Vec<Precond>, OriginId, usize) {
     let mut preconds: Vec<Precond> = Vec::new();
     let mut seen: BTreeSet<Precond> = BTreeSet::new();
     let mut push = |p: Precond| {
@@ -1019,11 +1403,44 @@ fn synthesize_preconds(
             preconds.push(p);
         }
     };
+    let mut const_len_guards: Vec<(ValueId, u128, TypeId, u8)> = Vec::new();
+    let mut record_const_len_guard = |len_p: ValueId, max_idx: u128, int_ty: TypeId, bytes: u8| {
+        if let Some(entry) =
+            const_len_guards
+                .iter_mut()
+                .find(|(existing_len, _, existing_ty, _)| {
+                    *existing_ty == int_ty && same_invariant_len(func, defs, *existing_len, len_p)
+                })
+        {
+            entry.1 = entry.1.max(max_idx);
+        } else {
+            const_len_guards.push((len_p, max_idx, int_ty, bytes));
+        }
+    };
+
     let mut first_origin = OriginId(0);
     let mut saw_origin = false;
     let has_lim_minus_iv =
         trip_guard.is_some_and(|tg| loop_has_lim_minus_iv(func, defs, loop_blocks, tg));
     let mut trip_triggered = false;
+    let mut hoistable_checks = 0usize;
+
+    let const_iv_max = trip_guard.and_then(|tg| {
+        let c_lim = tg.lim_const?;
+        if tg.k != 0 {
+            return None;
+        }
+        match tg.cmp_op {
+            BinaryOp::Lt => c_lim.checked_sub(1),
+            BinaryOp::Le => Some(c_lim),
+            _ => None,
+        }
+    });
+    let upward_nonwrap = trip_guard.zip(const_iv_max).is_some_and(|(tg, iv_max)| {
+        is_upward_nonwrapping_iv(func, cfg, header, loop_blocks, defs, tg, iv_max)
+    });
+    let iv_init_const = trip_guard
+        .and_then(|tg| const_u128(func, defs, tg.iv_init).map(|c| c.min(width_max(tg.bits))));
 
     for &bb in loop_blocks {
         for op in func.blocks[bb].all_ops() {
@@ -1066,11 +1483,8 @@ fn synthesize_preconds(
             if !is_invariant(len_p) || const_u128(func, defs, len_p).is_some() {
                 continue;
             }
-            let max = if bits == 128 {
-                u128::MAX
-            } else {
-                (1u128 << bits) - 1
-            };
+            let max = width_max(bits);
+            let mut check_hoisted = false;
 
             // Family 1: Bitmask bound `(x & m) < len` -> `m < len`.
             let idx_p = peel_copy(func, defs, idx);
@@ -1090,13 +1504,8 @@ fn synthesize_preconds(
                         if let Some(mc) = const_u128(func, defs, mask_v) {
                             let m = mc.min(max);
                             if m < max {
-                                push(Precond {
-                                    lhs: PrecondOperand::Const(m),
-                                    op: PrecondOp::Lt,
-                                    rhs: PrecondOperand::Val(len_p),
-                                    int_ty,
-                                    bytes,
-                                });
+                                record_const_len_guard(len_p, m, int_ty, bytes);
+                                check_hoisted = true;
                             }
                         } else if !is_len_minus_one(func, defs, mask_v, len_p) {
                             push(Precond {
@@ -1106,6 +1515,7 @@ fn synthesize_preconds(
                                 int_ty,
                                 bytes,
                             });
+                            check_hoisted = true;
                         }
                     }
                 }
@@ -1119,106 +1529,162 @@ fn synthesize_preconds(
                     } else {
                         PrecondOp::Lt
                     };
-                    if idx_matches_trip_iv(func, defs, idx, tg, has_lim_minus_iv, 0) {
+                    if let Some(iv_max) = const_iv_max {
+                        // Constant-limit trip guard with `k == 0`: coalesce strided affine
+                        // `s * iv + d` and proven non-underflowing `iv - const_k` into a single
+                        // `Const(max_idx) < len` guard per slice length.
+                        if let Some((s, d)) = peel_strided_affine(func, defs, idx, tg) {
+                            if let Some(max_idx) = s
+                                .checked_mul(iv_max)
+                                .and_then(|v| v.checked_add(d))
+                                .filter(|&m| m < max)
+                            {
+                                record_const_len_guard(len_p, max_idx, int_ty, bytes);
+                                trip_triggered = true;
+                                check_hoisted = true;
+                            }
+                        } else if tg.cmp_op == BinaryOp::Lt {
+                            if let Some(sub_k) = peel_iv_minus_const(func, defs, idx, tg) {
+                                let ge_proven = (upward_nonwrap
+                                    && iv_init_const.is_some_and(|c0| c0 >= sub_k))
+                                    || dominating_iv_ge_const(func, cfg, defs, bb, tg, sub_k);
+                                if ge_proven && sub_k <= iv_max {
+                                    let max_idx = iv_max - sub_k;
+                                    if max_idx < max {
+                                        record_const_len_guard(len_p, max_idx, int_ty, bytes);
+                                        trip_triggered = true;
+                                        check_hoisted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !check_hoisted
+                        && idx_matches_trip_iv(func, defs, idx, tg, has_lim_minus_iv, 0)
+                    {
                         if !same_invariant_len(func, defs, tg.lim, len_p) {
                             push(Precond {
-                                lhs: PrecondOperand::Val(tg.lim),
+                                lhs: tg.lim_operand(),
                                 op: needed_op,
                                 rhs: PrecondOperand::Val(len_p),
                                 int_ty,
                                 bytes,
                             });
                             trip_triggered = true;
+                            check_hoisted = true;
                         } else if tg.k > 0 || tg.cmp_op == BinaryOp::Le {
                             trip_triggered = true;
+                            check_hoisted = true;
                         }
-                    } else if let Some(OpKind::Binary {
-                        op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                        l: al,
-                        r: ar,
-                        ty: aty,
-                    }) = def_kind(func, defs, idx_p)
-                    {
-                        // Family 2b: Affine `base + iv < len` where `lim <= hi - base`
-                        // (e.g. `lim = min(hi - base, C)`). Hoists `base <= hi`, `hi <= len`,
-                        // and 32-bit Smi headroom `hi <= i32::MAX - headroom` so `range` proves
-                        // `SumCancel` (`base + iv < hi <= len`) and non-wrapping Smi arithmetic.
-                        if *aty == int_ty && tg.k == 0 {
-                            let (alp, arp) =
-                                (peel_copy(func, defs, *al), peel_copy(func, defs, *ar));
-                            let base_opt = if alp == tg.iv && is_invariant(arp) {
-                                Some(arp)
-                            } else if arp == tg.iv && is_invariant(alp) {
-                                Some(alp)
-                            } else {
-                                None
-                            };
-                            if let Some(base_v) = base_opt {
-                                if let Some(hi_v) = find_sum_cancel_hi(
-                                    func,
-                                    cfg,
-                                    header,
-                                    (defs, def_block),
-                                    tg,
-                                    base_v,
-                                    is_invariant,
-                                ) {
-                                    push(Precond {
-                                        lhs: PrecondOperand::Val(base_v),
-                                        op: PrecondOp::Le,
-                                        rhs: PrecondOperand::Val(hi_v),
-                                        int_ty,
-                                        bytes,
-                                    });
-                                    if !same_invariant_len(func, defs, hi_v, len_p) {
+                    } else if !check_hoisted {
+                        if let Some(OpKind::Binary {
+                            op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                            l: al,
+                            r: ar,
+                            ty: aty,
+                        }) = def_kind(func, defs, idx_p)
+                        {
+                            // Family 2b: Affine `base + iv < len` where `lim <= hi - base`
+                            // (e.g. `lim = min(hi - base, C)`). Hoists `base <= hi`, `hi <= len`,
+                            // and 32-bit Smi headroom `hi <= i32::MAX - headroom` so `range` proves
+                            // `SumCancel` (`base + iv < hi <= len`) and non-wrapping Smi arithmetic.
+                            if *aty == int_ty && tg.k == 0 {
+                                let (alp, arp) =
+                                    (peel_copy(func, defs, *al), peel_copy(func, defs, *ar));
+                                let base_opt = if alp == tg.iv && is_invariant(arp) {
+                                    Some(arp)
+                                } else if arp == tg.iv && is_invariant(alp) {
+                                    Some(alp)
+                                } else {
+                                    None
+                                };
+                                if let Some(base_v) = base_opt {
+                                    if let Some(hi_v) = find_sum_cancel_hi(
+                                        func,
+                                        cfg,
+                                        header,
+                                        (defs, def_block),
+                                        tg,
+                                        base_v,
+                                        is_invariant,
+                                    ) {
                                         push(Precond {
-                                            lhs: PrecondOperand::Val(hi_v),
-                                            op: needed_op,
-                                            rhs: PrecondOperand::Val(len_p),
+                                            lhs: PrecondOperand::Val(base_v),
+                                            op: PrecondOp::Le,
+                                            rhs: PrecondOperand::Val(hi_v),
                                             int_ty,
                                             bytes,
                                         });
-                                    }
-                                    if tg.bits == 32 {
-                                        let max_hi =
-                                            (i32::MAX as u128).saturating_sub(SAFE_I31_HEADROOM);
-                                        if !const_u128(func, defs, hi_v)
-                                            .is_some_and(|c| c <= max_hi)
-                                        {
+                                        if !same_invariant_len(func, defs, hi_v, len_p) {
                                             push(Precond {
                                                 lhs: PrecondOperand::Val(hi_v),
-                                                op: PrecondOp::Le,
-                                                rhs: PrecondOperand::Const(max_hi),
+                                                op: needed_op,
+                                                rhs: PrecondOperand::Val(len_p),
                                                 int_ty,
                                                 bytes,
                                             });
                                         }
+                                        if tg.bits == 32 {
+                                            let max_hi = (i32::MAX as u128)
+                                                .saturating_sub(SAFE_I31_HEADROOM);
+                                            if !const_u128(func, defs, hi_v)
+                                                .is_some_and(|c| c <= max_hi)
+                                            {
+                                                push(Precond {
+                                                    lhs: PrecondOperand::Val(hi_v),
+                                                    op: PrecondOp::Le,
+                                                    rhs: PrecondOperand::Const(max_hi),
+                                                    int_ty,
+                                                    bytes,
+                                                });
+                                            }
+                                        }
+                                        trip_triggered = true;
+                                        check_hoisted = true;
                                     }
-                                    trip_triggered = true;
                                 }
                             }
                         }
                     }
                 }
             }
+            if check_hoisted {
+                hoistable_checks += 1;
+            }
         }
+    }
+
+    for (len_p, max_idx, int_ty, bytes) in const_len_guards {
+        push(Precond {
+            lhs: PrecondOperand::Const(max_idx),
+            op: PrecondOp::Lt,
+            rhs: PrecondOperand::Val(len_p),
+            int_ty,
+            bytes,
+        });
     }
 
     if trip_triggered {
         if let Some(tg) = trip_guard {
             let bytes = (tg.bits / 8) as u8;
-            if const_u128(func, defs, tg.iv_init) != Some(0) {
+            let init_le_lim_static = iv_init_const == Some(0)
+                || iv_init_const.zip(tg.lim_const).is_some_and(|(a, b)| a <= b);
+            if !init_le_lim_static {
+                let lhs = match iv_init_const {
+                    Some(c) => PrecondOperand::Const(c),
+                    None => PrecondOperand::Val(tg.iv_init),
+                };
                 push(Precond {
-                    lhs: PrecondOperand::Val(tg.iv_init),
+                    lhs,
                     op: PrecondOp::Le,
-                    rhs: PrecondOperand::Val(tg.lim),
+                    rhs: tg.lim_operand(),
                     int_ty: tg.int_ty,
                     bytes,
                 });
             }
             if tg.bits == 32 {
                 let max_lim = (i32::MAX as u128).saturating_sub(SAFE_I31_HEADROOM.max(tg.k));
-                if !const_u128(func, defs, tg.lim).is_some_and(|c| c <= max_lim) {
+                if tg.lim_const.is_none() {
                     push(Precond {
                         lhs: PrecondOperand::Val(tg.lim),
                         op: PrecondOp::Le,
@@ -1231,7 +1697,7 @@ fn synthesize_preconds(
         }
     }
 
-    (preconds, first_origin)
+    (preconds, first_origin, hoistable_checks)
 }
 
 #[cfg(test)]
@@ -1594,5 +2060,749 @@ mod tests {
             smi.contains(&fast_i_plus_2),
             "fast-loop `i + 2` must be proven non-negative Smi <= i32::MAX"
         );
+    }
+
+    #[test]
+    fn merge_param_lim_and_add_sub_monotone_elide_with_inductive_loop_witness() {
+        let table = make_table();
+        let interns = Interns::default();
+        // `lim` is a non-entry merge block parameter (`if custom == 0 { dat.len() } else { custom }`),
+        // and the loop checks `i < dat.len()`, `i + 1 < dat.len()`, and `if dif <= i { (i - dif) + 1 < dat.len() }`.
+        let mut b = make_builder(vec![REF_SLICE_U8, U32, U32, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let dat = b.param(REF_SLICE_U8, O);
+        let start = b.param(U32, O);
+        let custom = b.param(U32, O);
+        let dif = b.param(U32, O);
+        let dat_len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: dat,
+                ty: REF_SLICE_U8,
+            },
+            U32,
+            O,
+        );
+        let merge = b.block();
+        let lim = b.block_param(merge, U32, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: custom,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::new(0, BlockTarget::new(merge, vec![dat_len]))],
+                default: BlockTarget::new(merge, vec![custom]),
+            },
+        );
+        let header = b.block();
+        let body = b.block();
+        let sub_blk = b.block();
+        let latch = b.block();
+        let exit = b.block();
+        let i = b.block_param(header, U32, O);
+        b.terminate(merge, RTerm::Goto(BlockTarget::new(header, vec![start])));
+
+        let two = b.op(
+            header,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            U32,
+            O,
+        );
+        let i_plus_2 = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: two,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i_plus_2,
+                r: lim,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let c0 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: dat_len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond: c0,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    index: i,
+                    length: dat_len,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let i_plus_1 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let c1 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i_plus_1,
+                r: dat_len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond: c1,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    index: i_plus_1,
+                    length: dat_len,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        let ge = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: i,
+                r: dif,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: ge,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, latch)],
+                default: BlockTarget::bare(sub_blk),
+            },
+        );
+
+        let prev = b.op(
+            sub_blk,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: i,
+                r: dif,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let prev_plus_1 = b.op(
+            sub_blk,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: prev,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let c2 = b.op(
+            sub_blk,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: prev_plus_1,
+                r: dat_len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            sub_blk,
+            OpKind::Assert {
+                cond: c2,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    index: prev_plus_1,
+                    length: dat_len,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        b.terminate(sub_blk, RTerm::Goto(BlockTarget::bare(latch)));
+        b.terminate(latch, RTerm::Goto(BlockTarget::new(header, vec![i_plus_1])));
+        b.terminate(exit, RTerm::Return(Some(i)));
+
+        let mut func = b.finish();
+        let mut hoist_witnesses = Vec::new();
+        assert!(run(&mut func, &table, &mut hoist_witnesses));
+        witness::check_all(&hoist_witnesses, &func, &table).expect("LoopVersioned verifies");
+
+        let mut range_witnesses = Vec::new();
+        let stats = range::run(&mut func, &table, &mut range_witnesses);
+        assert_eq!(
+            stats.asserts_removed, 4,
+            "all 3 fast-loop bounds checks plus slow-loop AddSubMonotone must elide (got {stats:?})"
+        );
+        witness::check_all(&range_witnesses, &func, &table)
+            .expect("inductive loop-header upper bound must certify AddSubMonotone witness");
+
+        let smi = range::nonneg_i31_u32_values(&func, &table, &interns, None);
+        let Witness::LoopVersioned { fast_header, .. } = &hoist_witnesses[0] else {
+            unreachable!();
+        };
+        let fast_i_plus_2 = func.blocks[*fast_header]
+            .plain_ops
+            .iter()
+            .find_map(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        ..
+                    }
+                )
+                .then_some(op.result?)
+            })
+            .expect("fast header has i + 2");
+        assert!(smi.contains(&fast_i_plus_2));
+    }
+
+    #[test]
+    fn hoists_const_lim_strided_affine_0_to_16_and_eliminates_with_witness() {
+        let table = make_table();
+        let mut b = make_builder(vec![REF_SLICE_U8], U32);
+        let entry = FuncBuilder::ENTRY;
+        let sl = b.param(REF_SLICE_U8, O);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: sl,
+                ty: REF_SLICE_U8,
+            },
+            U32,
+            O,
+        );
+        let c0 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c16 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c1 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c2 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c3 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c4 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let iv = b.block_param(header, U32, O);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: iv,
+                r: c16,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        // `4 * iv` via Mul and `(iv << 2) + 3` via Shl + Add (max index = 63).
+        let idx0 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Mul,
+                l: iv,
+                r: c4,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let chk0 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx0,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond: chk0,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    index: idx0,
+                    length: len,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        let shl = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Shl,
+                l: iv,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let idx3 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: shl,
+                r: c3,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let chk3 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx3,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond: chk3,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    index: idx3,
+                    length: len,
+                },
+                track_caller: CallerLocation::NotTracked,
+            },
+            O,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: iv,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(c0)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-hoist verifies");
+
+        let mut hoist_w = Vec::new();
+        assert!(run(&mut func, &table, &mut hoist_w));
+        func.verify(&table).expect("post-hoist verifies");
+        assert_eq!(hoist_w.len(), 1);
+        witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
+        // Single coalesced guard `63 < len` (no headroom guard for const lim = 16).
+        let Witness::LoopVersioned { guard_blocks, .. } = &hoist_w[0] else {
+            unreachable!();
+        };
+        assert_eq!(
+            guard_blocks.len(),
+            1,
+            "strided 0..16 loop should coalesce into 1 guard `Const(63) < len`"
+        );
+
+        let mut range_w = Vec::new();
+        let stats = range::run(&mut func, &table, &mut range_w);
+        assert_eq!(
+            stats.asserts_removed, 2,
+            "both strided fast-loop bounds checks must be eliminated: {stats:?}"
+        );
+        witness::check_all(&range_w, &func, &table)
+            .expect("strided fast-loop BoundsRemoved witnesses verify");
+    }
+
+    #[test]
+    fn hoists_const_lim_backward_offset_16_to_64_and_eliminates_with_witness() {
+        let table = make_table();
+        let mut b = make_builder(vec![REF_SLICE_U8], U32);
+        let entry = FuncBuilder::ENTRY;
+        let sl = b.param(REF_SLICE_U8, O);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: sl,
+                ty: REF_SLICE_U8,
+            },
+            U32,
+            O,
+        );
+        let c16 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c64 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c1 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c2 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c15 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+            U32,
+            O,
+        );
+
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let j = b.block_param(header, U32, O);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c16])));
+
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j,
+                r: c64,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        for k in [c15, c2, c16] {
+            let idx = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: j,
+                    r: k,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: idx,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: idx,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+        }
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: j,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(c16)));
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-hoist verifies");
+
+        let mut hoist_w = Vec::new();
+        assert!(run(&mut func, &table, &mut hoist_w));
+        func.verify(&table).expect("post-hoist verifies");
+        witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
+
+        let mut range_w = Vec::new();
+        let stats = range::run(&mut func, &table, &mut range_w);
+        assert!(
+            stats.asserts_removed >= 3,
+            "all 3 backward-offset fast-loop bounds checks must be eliminated: {stats:?}"
+        );
+        let Witness::LoopVersioned { block_pairs, .. } = &hoist_w[0] else {
+            unreachable!();
+        };
+        let fast_asserts: usize = block_pairs
+            .iter()
+            .map(|&(fb, _)| {
+                func.blocks[fb]
+                    .all_ops()
+                    .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+                    .count()
+            })
+            .sum();
+        assert_eq!(
+            fast_asserts, 0,
+            "fast loop must have 0 remaining bounds-check asserts"
+        );
+        witness::check_all(&range_w, &func, &table)
+            .expect("backward-offset fast-loop BoundsRemoved witnesses verify");
+    }
+
+    #[test]
+    fn prioritizes_multi_check_loops_when_hitting_per_func_budget() {
+        let table = make_table();
+        let mut b = make_builder(vec![REF_SLICE_U8, REF_SLICE_U8, REF_SLICE_U8, U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let sl0 = b.param(REF_SLICE_U8, O);
+        let sl1 = b.param(REF_SLICE_U8, O);
+        let sl2 = b.param(REF_SLICE_U8, O);
+        let n = b.param(U32, O);
+        let lens = [sl0, sl1, sl2].map(|sl| {
+            b.op(
+                entry,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: sl,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            )
+        });
+        let c0 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        let c1 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+
+        // Chain 9 sequential loops: first 8 have 1 hoistable check each, 9th has 3 hoistable
+        // checks (against 3 distinct slices). With MAX_VERSIONED_LOOPS_PER_FUNC = 8, prioritizing
+        // by hoistable check count must pick the 9th loop (3 checks) + 7 single-check loops = 10.
+        let mut prev_exit = entry;
+        let mut hot_loop_checks_total = 0u32;
+        for loop_idx in 0..9usize {
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let iv = b.block_param(header, U32, O);
+            b.terminate(prev_exit, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: iv,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let n_checks = if loop_idx == 8 { 3 } else { 1 };
+            hot_loop_checks_total += n_checks;
+            for k in 0..n_checks {
+                let len = lens[k as usize];
+                let chk = b.op(
+                    body,
+                    OpKind::Binary {
+                        op: BinaryOp::Lt,
+                        l: iv,
+                        r: len,
+                        ty: U32,
+                    },
+                    BOOL,
+                    O,
+                );
+                b.effect(
+                    body,
+                    OpKind::Assert {
+                        cond: chk,
+                        expected: true,
+                        msg: RAssertMessage::BoundsCheck {
+                            index: iv,
+                            length: len,
+                        },
+                        track_caller: CallerLocation::NotTracked,
+                    },
+                    O,
+                );
+            }
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: iv,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+            prev_exit = exit;
+        }
+        b.terminate(prev_exit, RTerm::Return(Some(c0)));
+        assert_eq!(hot_loop_checks_total, 11);
+
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-hoist verifies");
+        let mut hoist_w = Vec::new();
+        assert!(run(&mut func, &table, &mut hoist_w));
+        assert_eq!(
+            hoist_w.len(),
+            MAX_VERSIONED_LOOPS_PER_FUNC,
+            "should version exactly MAX_VERSIONED_LOOPS_PER_FUNC=8 loops"
+        );
+        witness::check_all(&hoist_w, &func, &table).expect("all LoopVersioned witnesses verify");
+
+        let mut range_w = Vec::new();
+        let stats = range::run(&mut func, &table, &mut range_w);
+        assert_eq!(
+            stats.asserts_removed, 10,
+            "3-check loop + 7 single-check loops = 10 hoisted checks (not 8!): {stats:?}"
+        );
+        witness::check_all(&range_w, &func, &table).expect("all range witnesses verify");
     }
 }

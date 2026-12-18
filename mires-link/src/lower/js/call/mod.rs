@@ -35,15 +35,19 @@ mod typed_heap;
 mod tests;
 
 use crate::jir::decline::OpClass;
+use crate::plan::rc_cell::{
+    build_rc_same_alloc_expr, build_rc_slice_copy_stmts, wrap_rc_target, RcPayloadKind,
+};
 use mires_jir_ssa::repr::{Op, OpKind, Proj, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
 use mires_object::jir::semantic::{CallSemantic, DropGlue, ItemId, StandardOperation};
+use mires_runtime::rt_helper::ShimHelper;
 
 use super::ptr::sequenced;
-use super::{decline, emit, host, intrinsics, value, JsCx, Res, CALLER_LOCATION_PARAM};
+use super::{decline, emit, host, intrinsics, shim_call, value, JsCx, Res, CALLER_LOCATION_PARAM};
 
 pub(super) use native_vec::resolve_vec_call_target;
 
@@ -377,6 +381,10 @@ impl JsCx<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single dispatch table for all committed rcfree Rc/Arc and cell_form RefCell/Mutex/RwLock inline ops"
+    )]
     fn try_lower_rc_cell_call(
         &mut self,
         callee: &RCallee,
@@ -461,6 +469,213 @@ impl JsCx<'_> {
                 }
             }
             StandardOperation::RcDrop => Ok(Some(Lowered::Done(Vec::new()))),
+            StandardOperation::RcFromVec => {
+                let [v_arg] = args else {
+                    return Ok(None);
+                };
+                let Some(RcPayloadKind::Slice {
+                    elem_zst,
+                    elem_align,
+                    elem_utf16_str,
+                    ..
+                }) = inline.rc_payload
+                else {
+                    return Ok(None);
+                };
+                let v = self.expr_of(*v_arg)?;
+                if elem_utf16_str {
+                    return Ok(Some(Lowered::value(wrap_rc_target(
+                        inline.rc_direct,
+                        jsast::member(v, "buf"),
+                    ))));
+                }
+                let mut prelude = Vec::new();
+                let v_ref = if matches!(&v, Expr::Ident(_)) {
+                    v
+                } else {
+                    let (stmt, id) = self.temp(v);
+                    prelude.push(stmt);
+                    id
+                };
+                let buf = if elem_zst {
+                    jsast::num(elem_align as f64)
+                } else {
+                    jsast::member(v_ref.clone(), "buf")
+                };
+                let target = ptr::fat_slice(buf, jsast::num(0), jsast::member(v_ref, "len"));
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, target),
+                )))
+            }
+            StandardOperation::RcFromSliceCopy => {
+                let [s_arg] = args else {
+                    return Ok(None);
+                };
+                let Some(RcPayloadKind::Slice {
+                    elem_zst,
+                    elem_align,
+                    elem_ta,
+                    elem_utf16_str,
+                    ..
+                }) = inline.rc_payload
+                else {
+                    return Ok(None);
+                };
+                let s = self.expr_of(*s_arg)?;
+                if elem_utf16_str {
+                    return Ok(Some(Lowered::value(wrap_rc_target(inline.rc_direct, s))));
+                }
+                if elem_zst {
+                    let target = ptr::fat_slice(
+                        jsast::num(elem_align as f64),
+                        jsast::num(0),
+                        ptr::slot_len(s),
+                    );
+                    return Ok(Some(Lowered::value(wrap_rc_target(
+                        inline.rc_direct,
+                        target,
+                    ))));
+                }
+                let mut prelude = Vec::new();
+                let s_ref = if matches!(&s, Expr::Ident(_)) {
+                    s
+                } else {
+                    let (stmt, id) = self.temp(s);
+                    prelude.push(stmt);
+                    id
+                };
+                let l_name = self.alloc_temp();
+                let dst_name = self.alloc_temp();
+                let sb_name = self.alloc_temp();
+                let so_name = self.alloc_temp();
+                let i_name = self.alloc_temp();
+                let (mut copy_stmts, target) = build_rc_slice_copy_stmts(
+                    s_ref, elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name,
+                );
+                prelude.append(&mut copy_stmts);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, target),
+                )))
+            }
+            StandardOperation::RcFromBox => {
+                let [b_arg] = args else {
+                    return Ok(None);
+                };
+                let Some(payload) = inline.rc_payload else {
+                    return Ok(None);
+                };
+                let b = self.expr_of(*b_arg)?;
+                let mut prelude = Vec::new();
+                let target = match payload {
+                    RcPayloadKind::Slice { .. }
+                    | RcPayloadKind::Sized {
+                        indirect: false,
+                        zst: false,
+                    } => b,
+                    RcPayloadKind::Str => {
+                        let b_ref = if matches!(&b, Expr::Ident(_)) {
+                            b
+                        } else {
+                            let (stmt, id) = self.temp(b);
+                            prelude.push(stmt);
+                            id
+                        };
+                        shim_call(
+                            ShimHelper::BstrOf,
+                            vec![
+                                ptr::slot_buf(b_ref.clone()),
+                                ptr::slot_off(b_ref.clone()),
+                                ptr::slot_len(b_ref),
+                            ],
+                        )
+                    }
+                    RcPayloadKind::Sized { zst: true, .. } => {
+                        if !jsast::is_droppable(&b) {
+                            prelude.push(jsast::expr_stmt(b));
+                        }
+                        ptr::slot(jsast::array(vec![jsast::undefined()]), jsast::num(0))
+                    }
+                    RcPayloadKind::Sized { indirect: true, .. } => {
+                        let b_ref = if matches!(&b, Expr::Ident(_)) {
+                            b
+                        } else {
+                            let (stmt, id) = self.temp(b);
+                            prelude.push(stmt);
+                            id
+                        };
+                        ptr::slot_element(b_ref)
+                    }
+                };
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, target),
+                )))
+            }
+            StandardOperation::RcFromStr => {
+                let [s_arg] = args else {
+                    return Ok(None);
+                };
+                let s = self.expr_of(*s_arg)?;
+                Ok(Some(Lowered::value(wrap_rc_target(inline.rc_direct, s))))
+            }
+            StandardOperation::RcFromString => {
+                let [s_arg] = args else {
+                    return Ok(None);
+                };
+                let s = self.expr_of(*s_arg)?;
+                Ok(Some(Lowered::value(wrap_rc_target(
+                    inline.rc_direct,
+                    jsast::member(s, "s"),
+                ))))
+            }
+            StandardOperation::RcSameAlloc => {
+                let [a_arg, b_arg] = args else {
+                    return Ok(None);
+                };
+                let Some(payload) = inline.rc_payload else {
+                    return Ok(None);
+                };
+                let a = self.expr_of(*a_arg)?;
+                let b = self.expr_of(*b_arg)?;
+                let mut prelude = Vec::new();
+                let unwrap = |this: &mut Self, arg: Expr, pre: &mut Vec<Stmt>| -> Expr {
+                    if inline.rc_direct {
+                        let r = if matches!(&arg, Expr::Ident(_)) {
+                            arg
+                        } else {
+                            let (stmt, id) = this.temp(arg);
+                            pre.push(stmt);
+                            id
+                        };
+                        jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r))
+                    } else {
+                        jsast::member(arg, "ptr")
+                    }
+                };
+                let ta = unwrap(self, a, &mut prelude);
+                let tb = unwrap(self, b, &mut prelude);
+                let (ta_id, tb_id) = match payload {
+                    RcPayloadKind::Str
+                    | RcPayloadKind::Sized { indirect: true, .. }
+                    | RcPayloadKind::Slice {
+                        elem_utf16_str: true,
+                        ..
+                    } => (ta, tb),
+                    _ => {
+                        let (sa, ida) = self.temp(ta);
+                        let (sb, idb) = self.temp(tb);
+                        prelude.push(sa);
+                        prelude.push(sb);
+                        (ida, idb)
+                    }
+                };
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    build_rc_same_alloc_expr(payload, ta_id, tb_id),
+                )))
+            }
             StandardOperation::RefCellNew
             | StandardOperation::MutexNew
             | StandardOperation::RwLockNew => {
@@ -691,7 +906,20 @@ impl JsCx<'_> {
                     StandardOperation::StrToLowercase | StandardOperation::StrToUppercase
                 ))
         {
-            if let Some(lowered) = self.lower_native_string_call(*operation, args)? {
+            let nstr_result = match op.result {
+                Some(r) => native_string::NativeStrResult::Typed(self.ty_of(r)?),
+                None => native_string::NativeStrResult::Unused,
+            };
+            if let Some(lowered) =
+                self.lower_native_string_call_with_result(*operation, args, nstr_result)?
+            {
+                return Ok(Some(lowered));
+            }
+        }
+
+        // Whole-program lossless UTF-16 JS-string container hooks (`Utf16StrPlan`).
+        if self.utf16_str_enabled() {
+            if let Some(lowered) = self.lower_utf16_str_vec_or_slice_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
         }

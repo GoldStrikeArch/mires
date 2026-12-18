@@ -12,13 +12,39 @@ use super::{
     SPEED_REPR_SOLE_CALLEE_FOOTPRINT, SPEED_REPR_SOLE_CALLER_CAP, SPEED_SMALL_SOLE_CALLER_CAP,
 };
 
+/// Whether `callee` contains multiple natural loops (`>= 2` loop headers, covering both sibling
+/// and nested loops). Single-loop helpers and 0-loop leaves return `false`.
+pub(super) fn callee_is_multi_loop(callee: &Func) -> bool {
+    if callee.blocks.len() < 2 {
+        return false;
+    }
+    let cfg = crate::opt::cfg::Cfg::of(callee);
+    let mut loop_headers = 0usize;
+    for &header in &cfg.doms.rpo {
+        if cfg
+            .reachable_preds(header)
+            .any(|pred| cfg.doms.dominates(header, pred))
+        {
+            loop_headers += 1;
+            if loop_headers >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether a callee qualifies for the speed-first hot-loop exemption (standard leaf up to
 /// `SPEED_LOOP_CALLEE_FOOTPRINT`, or a multi-return spill-avoiding leaf/wrapper).
 pub(super) fn is_speed_hot_loop_callee(
     callee_func: &Func,
     callee_bytes: u64,
     callee_has_multi_ret: bool,
+    conditional_in_loop: bool,
 ) -> bool {
+    if conditional_in_loop && callee_is_multi_loop(callee_func) {
+        return false;
+    }
     let callee_is_leaf = callee_is_inline_leaf(callee_func);
     (callee_is_leaf && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
         || (callee_has_multi_ret
@@ -63,6 +89,7 @@ pub(super) struct SiteCostInput<'a> {
     pub(super) is_sole: bool,
     pub(super) caller_recursive: bool,
     pub(super) in_loop: bool,
+    pub(super) conditional_in_loop: bool,
     pub(super) limit: u64,
     pub(super) bytes: u64,
     pub(super) after: u64,
@@ -82,6 +109,7 @@ pub(super) struct SpeedExemptQuery<'a> {
     pub(super) is_sole: bool,
     pub(super) caller_recursive: bool,
     pub(super) in_loop: bool,
+    pub(super) conditional_in_loop: bool,
     pub(super) has_track_caller: bool,
     pub(super) trivial_leaf: bool,
     pub(super) repr_sole_exempt: bool,
@@ -148,16 +176,26 @@ impl CostModel {
             return SpeedExemptFacts::default();
         }
         let callee_is_leaf = callee_is_inline_leaf(q.callee_func);
+        let cold_branch_multi_loop =
+            q.in_loop && q.conditional_in_loop && callee_is_multi_loop(q.callee_func);
         let speed_tiny_exempt = is_speed_tiny_exempt(q.callee_func, q.callee_bytes, q.trivial_leaf);
         let speed_hot_loop = q.in_loop
-            && is_speed_hot_loop_callee(q.callee_func, q.callee_bytes, q.callee_has_multi_ret);
+            && !cold_branch_multi_loop
+            && is_speed_hot_loop_callee(
+                q.callee_func,
+                q.callee_bytes,
+                q.callee_has_multi_ret,
+                q.conditional_in_loop,
+            );
         let speed_tiny_leaf = speed_tiny_exempt
             || (callee_is_leaf
                 && (q.callee_bytes <= 180
                     || ((q.callee_func.sig.abi.inline.wants_inline() || q.has_track_caller)
                         && q.callee_bytes <= 384)));
         let speed_sole_loop = q.is_sole
-            && ((q.in_loop && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
+            && ((q.in_loop
+                && !cold_branch_multi_loop
+                && q.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
                 || (q.caller_recursive && q.callee_bytes <= SPEED_SOLE_RECURSIVE_FOOTPRINT));
         let repr_sole_exempt = q.repr_sole_exempt
             && q.is_sole
@@ -205,6 +243,14 @@ impl CostModel {
         }
         let delta = input.after as i64 - input.bytes as i64;
         let net = delta.saturating_sub(input.removed.min(i64::MAX as u64) as i64);
+        if speed
+            && input.in_loop
+            && input.conditional_in_loop
+            && callee_is_multi_loop(input.callee_func)
+            && input.callee_bytes > SPEED_LOOP_CALLEE_FOOTPRINT
+        {
+            return Err(InlineDecline::CostRejected);
+        }
         let tiny_accessor_slack = if matches!(input.criterion, Criterion::SmallCallee)
             && input.callee_bytes <= 36
             && net > 0
@@ -281,6 +327,7 @@ impl CostModel {
             is_sole: input.is_sole,
             caller_recursive: input.caller_recursive,
             in_loop: input.in_loop,
+            conditional_in_loop: input.conditional_in_loop,
             has_track_caller: input.site.has_track_caller,
             trivial_leaf: input.trivial_leaf,
             repr_sole_exempt: input.repr_sole_exempt,
@@ -305,8 +352,11 @@ impl CostModel {
             input.callee_bytes
         };
 
+        let cold_branch_multi_loop =
+            input.in_loop && input.conditional_in_loop && callee_is_multi_loop(input.callee_func);
         let small_sole_exempt = speed
             && input.is_sole
+            && !cold_branch_multi_loop
             && (input.in_loop
                 || input.caller_recursive
                 || delta <= SPEED_NON_LOOP_TINY_DELTA
@@ -347,7 +397,11 @@ impl CostModel {
             } else {
                 input.limit
             }
-        } else if speed && input.is_sole && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT {
+        } else if speed
+            && input.is_sole
+            && !cold_branch_multi_loop
+            && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT
+        {
             input.limit.max(SPEED_CALLER_CAP)
         } else {
             input.limit
@@ -479,6 +533,7 @@ mod tests {
             is_sole: true,
             caller_recursive,
             in_loop,
+            conditional_in_loop: false,
             limit: cost.caller_limit(bytes),
             bytes,
             after,
@@ -526,5 +581,192 @@ mod tests {
         assert!(size_cost
             .evaluate_site(&mk(&size_cost, 4_025, 4_600, 600, false, false, false))
             .is_ok());
+    }
+
+    fn func_with_natural_loops(loop_count: usize) -> Func {
+        use crate::jir::repr::{BlockTarget, SwitchCase};
+        let ty = TypeId(1);
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 910 + loop_count as u64,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ty],
+            result: ty,
+        };
+        let mut b = FuncBuilder::new(item, sig);
+        let p = b.param(ty, OriginId(0));
+        let mut cur = FuncBuilder::ENTRY;
+        for _ in 0..loop_count {
+            let hdr = b.block();
+            let body = b.block();
+            let next = b.block();
+            b.terminate(cur, RTerm::Goto(BlockTarget::bare(hdr)));
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: ty,
+                    cases: vec![SwitchCase::bare(0, next)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(hdr)));
+            cur = next;
+        }
+        b.terminate(cur, RTerm::Return(Some(p)));
+        b.finish()
+    }
+
+    #[test]
+    fn cold_branch_multi_loop_callee_loses_speed_loop_exemptions_only_in_conditional_loop_branch() {
+        use super::super::sites::is_conditional_loop_block;
+        use crate::jir::repr::{BlockTarget, SwitchCase};
+
+        let zero_loop = dummy_leaf_func();
+        let one_loop = func_with_natural_loops(1);
+        let two_loop = func_with_natural_loops(2);
+        assert!(!callee_is_multi_loop(&zero_loop));
+        assert!(!callee_is_multi_loop(&one_loop));
+        assert!(callee_is_multi_loop(&two_loop));
+
+        // Build an outer loop with an unconditional body block and a conditional branch block.
+        let ty = TypeId(1);
+        let caller_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 920,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ty],
+            result: ty,
+        };
+        let mut cb = FuncBuilder::new(caller_item, sig);
+        let p = cb.param(ty, OriginId(0));
+        let hdr = cb.block();
+        let uncond_body = cb.block();
+        let cold_branch = cb.block();
+        let latch = cb.block();
+        let exit = cb.block();
+        cb.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+        cb.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: ty,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(uncond_body),
+            },
+        );
+        cb.terminate(
+            uncond_body,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: ty,
+                cases: vec![SwitchCase::bare(1, cold_branch)],
+                default: BlockTarget::bare(latch),
+            },
+        );
+        cb.terminate(cold_branch, RTerm::Goto(BlockTarget::bare(latch)));
+        cb.terminate(latch, RTerm::Goto(BlockTarget::bare(hdr)));
+        cb.terminate(exit, RTerm::Return(Some(p)));
+        let caller_func = cb.finish();
+
+        assert!(!is_conditional_loop_block(&caller_func, FuncBuilder::ENTRY));
+        assert!(!is_conditional_loop_block(&caller_func, hdr));
+        assert!(!is_conditional_loop_block(&caller_func, uncond_body));
+        assert!(is_conditional_loop_block(&caller_func, cold_branch));
+        assert!(!is_conditional_loop_block(&caller_func, latch));
+        assert!(!is_conditional_loop_block(&caller_func, exit));
+
+        let speed_cost = CostModel::new(CostPolicy::SpeedFirst, 100_000);
+        let query = |callee_func: &Func, conditional_in_loop: bool| {
+            speed_cost.speed_exempt_facts(&SpeedExemptQuery {
+                callee_func,
+                callee_bytes: 500,
+                is_sole: true,
+                caller_recursive: false,
+                in_loop: true,
+                conditional_in_loop,
+                has_track_caller: false,
+                trivial_leaf: false,
+                repr_sole_exempt: false,
+                callee_has_multi_ret: false,
+                caller_bytes: 17_000,
+            })
+        };
+
+        // Multi-loop callee in conditional branch loses `speed_sole_loop` and `speed_budget_free`.
+        let cold_multi = query(&two_loop, true);
+        assert!(!cold_multi.speed_sole_loop);
+        assert!(!cold_multi.speed_budget_free);
+        assert!(!is_speed_hot_loop_callee(&two_loop, 500, false, true));
+
+        // Same multi-loop callee in unconditional loop body keeps full exemptions.
+        let hot_multi = query(&two_loop, false);
+        assert!(hot_multi.speed_sole_loop);
+        assert!(hot_multi.speed_budget_free);
+        assert!(is_speed_hot_loop_callee(&two_loop, 500, false, false));
+
+        // Single-loop and leaf helpers in a conditional branch keep full exemptions.
+        for simple in [&zero_loop, &one_loop] {
+            let facts = query(simple, true);
+            assert!(facts.speed_sole_loop);
+            assert!(facts.speed_budget_free);
+            assert!(is_speed_hot_loop_callee(simple, 500, false, true));
+        }
+
+        // `evaluate_site` rejects growing a caller past `SPEED_CALLER_CAP` for a conditional-branch
+        // multi-loop sole callee (`small_sole_exempt` suppressed too), while accepting unconditional.
+        let caller_name = JsName::new("dflt_like".to_owned());
+        let site = Site {
+            block: cold_branch,
+            op: 0,
+            callee: JsName::new("huff_multi_loop".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let mk_input = |conditional_in_loop: bool| SiteCostInput {
+            caller: &caller_name,
+            site: &site,
+            criterion: Criterion::SoleCaller,
+            is_sole: true,
+            caller_recursive: false,
+            in_loop: true,
+            conditional_in_loop,
+            limit: speed_cost.caller_limit(17_000),
+            bytes: 17_000,
+            after: 17_500,
+            callee_bytes: 500,
+            removed: 0,
+            trivial_leaf: false,
+            iterator_step: false,
+            repr_sole_exempt: false,
+            cold_diverging: false,
+            callee_has_multi_ret: false,
+            callee_func: &two_loop,
+        };
+        assert_eq!(
+            speed_cost.evaluate_site(&mk_input(true)).err(),
+            Some(InlineDecline::CostRejected)
+        );
+        assert!(speed_cost.evaluate_site(&mk_input(false)).is_ok());
     }
 }

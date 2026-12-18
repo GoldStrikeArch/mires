@@ -4305,6 +4305,12 @@ impl<'a> JsCx<'a> {
             }
             return Ok(value);
         }
+        if self.utf16_str_enabled()
+            && crate::analysis::utf16_str::is_u16_slice_ty(table, from)
+            && crate::analysis::utf16_str::is_u16_ty(table, to)
+        {
+            return Ok(ptr::slot(value, jsast::num(0)));
+        }
         if table.is_zst(to) {
             // A slice of zero-sized elements holds them nowhere: its `buf` is the data pointer it
             // was built from, which is the one address every element has (`place.rs`,

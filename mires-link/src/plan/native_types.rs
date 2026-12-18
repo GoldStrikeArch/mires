@@ -33,12 +33,12 @@ use mires_jsast::jsast;
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DropGlue, GlobalReference,
+    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
     HostPayload, StandardOperation, VtableMethod,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, FieldKey, NominalAbi, PinnedBoundary, RepresentationCandidate,
-    TypeDescriptor, TypeId, TypeKind, TypeTable, TypeWalk,
+    AdtKind, AllocatorIdentity, BoundaryKind, FieldKey, NominalAbi, PinnedBoundary,
+    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable, TypeWalk,
 };
 
 use crate::analysis::type_escape::TypeTableKey;
@@ -83,8 +83,14 @@ pub(crate) struct ReprOutcome {
     /// representation was committed to a native JS carrier, so Phase B2 `abi_flat` never expands
     /// their baseline Rust struct fields.
     pub committed_native_types: BTreeSet<TypeId>,
+    /// Committed native map iterator and entry `TypeId`s whose runtime JS objects use native
+    /// cursor shapes (`{ a, i, e }`, `{ a, i }`, `{ it, n }`, `{ m, i }`) rather than baseline
+    /// Rust fields, so `value::clone_struct_inline` clones them via `shallow_clone`.
+    pub committed_iter_types: BTreeSet<TypeId>,
     /// Committed `Rc`/`Arc` (`rcfree`) and `RefCell`/`Ref`/`RefMut` (`cell_form`) `TypeId`s.
     pub committed_rc_cell_types: BTreeSet<TypeId>,
+    /// Committed `Rc`/`Arc` (`rcfree` ONLY — never `RefCell`/`Mutex`/`RwLock`) `TypeId`s.
+    pub committed_rcfree_types: BTreeSet<TypeId>,
     /// Committed no-op drop glues (`DropGlue(Rc/Arc)`, `RcDrop`, `DropGlue(Ref/RefMut)`, and
     /// drop-free `DropGlue(RefCell)`) seeded into `opt::prune_drops`.
     pub noop_drop_glues: BTreeSet<JsName>,
@@ -93,6 +99,12 @@ pub(crate) struct ReprOutcome {
     /// Direct call-site lowering metadata for committed `StdHashMap::entry` + `OccupiedEntry` /
     /// `VacantEntry` methods, enabling Phase C zero-alloc non-escaping `entry()` scalarization.
     pub map_inline_ops: BTreeMap<JsName, MapInlineOp>,
+    /// Committed `WithHasher` (arg 0) / `WithCapacityAndHasher` (arg 1) callees whose hasher
+    /// argument is completely ignored by native JS `Map`/`Set` lowering.
+    pub discarding_hasher_callees: BTreeMap<JsName, usize>,
+    /// Reachable authenticated `RandomState::{new, default}` constructors eligible for dead/
+    /// discarded-only elimination after native `HashMap`/`HashSet` commitment.
+    pub authenticated_random_state_ctors: BTreeSet<JsName>,
 }
 
 impl ReprOutcome {
@@ -134,10 +146,14 @@ impl ReprOutcome {
             ssa_bodies: BTreeMap::new(),
             committed_collections: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
+            committed_iter_types: BTreeSet::new(),
             committed_rc_cell_types: BTreeSet::new(),
+            committed_rcfree_types: BTreeSet::new(),
             noop_drop_glues: BTreeSet::new(),
             rc_cell_ops: BTreeMap::new(),
             map_inline_ops: BTreeMap::new(),
+            discarding_hasher_callees: BTreeMap::new(),
+            authenticated_random_state_ctors: BTreeSet::new(),
         }
     }
 }
@@ -789,7 +805,7 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     );
 
     // 4. Commit surviving collection -> JS `Map` / `Set` plans and record decisions.
-    commit_collections(
+    let committed_map_configs = commit_collections(
         &index.maps,
         &index.iter_to_map,
         &final_map_items,
@@ -800,6 +816,24 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
 
     // 5. Plan and commit whole-type `rcfree` (`Rc`/`Arc`) and `cell_form` (`RefCell`).
     crate::plan::rc_cell::plan_and_commit(table, funcs, live, cx, default_allocator, &mut outcome);
+
+    // 5b. Refine committed collection `Drop` / `Clear` / `IterDrop` bodies whose element drop
+    //     glue became a no-op once `Rc`/`Arc` payloads committed to `rcfree`.
+    refine_drops_after_rcfree(
+        table,
+        &index.maps,
+        &final_map_items,
+        &index.supported_map_items,
+        &committed_map_configs,
+        cx,
+        &mut outcome,
+    );
+
+    // 6. Authenticate reachable `RandomState::{new, default}` constructors for dead/discarded
+    //    elimination right before post-repr Phase O.
+    if cx.opts.is_optimized() {
+        outcome.authenticated_random_state_ctors = authenticate_random_state_ctors(table, live);
+    }
 
     outcome.block.applied = outcome.block.committed;
     outcome
@@ -813,15 +847,18 @@ struct TypeAudit {
     /// host boundary, export signature, or unlowered/declined item (either directly or through
     /// any of a `BTreeMap`'s `Iter`/`Keys`/`Values`/`IntoIter` iterator types).
     disqualified_maps: BTreeSet<TypeId>,
-    /// Map TypeIds whose `get_mut`, `entry`, `iter_mut`, or `values_mut` operation is reachable
-    /// (must keep `[v]` boxed slots for direct `V` on Tier-2 JS `Map`).
-    maps_with_get_mut: BTreeSet<TypeId>,
+    /// Map TypeIds whose `entry`, `iter_mut`, `values_mut`, or non-local/escaping `get_mut`
+    /// operation requires `[v]` boxed slots for direct `V` on Tier-2 JS `Map`.
+    maps_with_mut_handle: BTreeSet<TypeId>,
     /// Map TypeIds whose `get` result (`Option<&V>`) may have its reference identity observed
     /// (must keep `[v]` boxed slots for direct `V` on Tier-2 JS `Map`).
     maps_with_get_identity: BTreeSet<TypeId>,
     /// `HostHashMap` TypeIds observed through inlined raw `mires.map.*` ops (`new`/`len`/`has`),
     /// which assume JS `Map` representation and therefore must stay on Tier-2 (never Tier-1).
     maps_with_inlined_raw_map: BTreeSet<TypeId>,
+    /// Map TypeIds whose native iterator appears in `OpKind::Deref` or a multi-use `OpKind::Copy`,
+    /// requiring snapshot `{ a, i }` iterators so shallow copies remain independent cursors.
+    maps_with_iter_copy: BTreeSet<TypeId>,
 }
 
 fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
@@ -1954,6 +1991,668 @@ fn vtable_is_audited<F>(
     true
 }
 
+/// Closed-world `FnPtr` audit result built in Pass 0 of [`audit_reachable_items`].
+#[derive(Default)]
+struct FnPtrAudit {
+    all_unaudited: bool,
+    audited: BTreeSet<TypeId>,
+    unaudited: BTreeSet<TypeId>,
+}
+
+impl FnPtrAudit {
+    fn is_sig_audited(&self, types: &TypeTable, signature: TypeId) -> bool {
+        if self.all_unaudited {
+            return false;
+        }
+        let sig_p = types.peeled(signature);
+        matches!(
+            types.get(sig_p).map(|d| &d.kind),
+            Some(TypeKind::FnPtr { .. })
+        ) && self.audited.contains(&sig_p)
+            && !self.unaudited.contains(&sig_p)
+    }
+}
+
+fn collect_fn_ptrs_in_ty(types: &TypeTable, root_ty: TypeId, out: &mut BTreeSet<TypeId>) {
+    let mut visited = HashSet::new();
+    visit_types_with_memo(
+        types,
+        root_ty,
+        TypeWalk::WithAdtArgs,
+        ZstPolicy::Traverse,
+        &mut visited,
+        &mut |current| {
+            let peeled = types.peeled(current);
+            if matches!(
+                types.get(peeled).map(|d| &d.kind),
+                Some(TypeKind::FnPtr { .. })
+            ) {
+                out.insert(peeled);
+            }
+        },
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "type-directed ConstTree walk audits FnPtr reifications into audited/unaudited sets"
+)]
+fn audit_fn_ptr_const_tree(
+    tree: &ConstTree,
+    ty: TypeId,
+    types: &TypeTable,
+    interns: &Interns,
+    is_audited_fn_ptr_target: &dyn Fn(&str) -> bool,
+    audited: &mut BTreeSet<TypeId>,
+    unaudited: &mut BTreeSet<TypeId>,
+    depth: u32,
+) {
+    if depth >= 16 {
+        collect_fn_ptrs_in_ty(types, ty, unaudited);
+        return;
+    }
+    let peeled = types.peeled(ty);
+    if let Some(TypeKind::Adt {
+        kind: AdtKind::Union { .. },
+        ..
+    }) = types.get(peeled).map(|d| &d.kind)
+    {
+        match tree {
+            ConstTree::Unit => return,
+            ConstTree::Aggregate(fields) if fields.is_empty() => return,
+            _ => {
+                collect_fn_ptrs_in_ty(types, ty, unaudited);
+                return;
+            }
+        }
+    }
+    if matches!(
+        types.get(peeled).map(|d| &d.kind),
+        Some(TypeKind::FnPtr { .. })
+    ) {
+        match tree {
+            ConstTree::Global {
+                target: GlobalReference::Function(r),
+                offset: 0,
+            } if interns
+                .str(r.link_name)
+                .is_some_and(is_audited_fn_ptr_target) =>
+            {
+                audited.insert(peeled);
+            }
+            _ => {
+                unaudited.insert(peeled);
+            }
+        }
+        return;
+    }
+    if matches!(tree, ConstTree::Unit) {
+        return;
+    }
+    match tree {
+        ConstTree::Scalar { .. }
+        | ConstTree::Str(_)
+        | ConstTree::Address(_)
+        | ConstTree::SliceAddress { .. }
+        | ConstTree::StaticField { .. }
+        | ConstTree::StaticSlice { .. }
+        | ConstTree::Global { .. } => {
+            collect_fn_ptrs_in_ty(types, ty, unaudited);
+        }
+        ConstTree::Aggregate(fields) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct {
+                    fields: sfields, ..
+                },
+                ..
+            }) if sfields.len() == fields.len() => {
+                for (sub, fd) in fields.iter().zip(sfields) {
+                    audit_fn_ptr_const_tree(
+                        sub,
+                        fd.ty,
+                        types,
+                        interns,
+                        is_audited_fn_ptr_target,
+                        audited,
+                        unaudited,
+                        depth + 1,
+                    );
+                }
+            }
+            Some(TypeKind::Tuple(elems)) if elems.len() == fields.len() => {
+                for (sub, &et) in fields.iter().zip(elems) {
+                    audit_fn_ptr_const_tree(
+                        sub,
+                        et,
+                        types,
+                        interns,
+                        is_audited_fn_ptr_target,
+                        audited,
+                        unaudited,
+                        depth + 1,
+                    );
+                }
+            }
+            Some(TypeKind::Array { element, .. }) => {
+                for sub in fields {
+                    audit_fn_ptr_const_tree(
+                        sub,
+                        *element,
+                        types,
+                        interns,
+                        is_audited_fn_ptr_target,
+                        audited,
+                        unaudited,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => collect_fn_ptrs_in_ty(types, ty, unaudited),
+        },
+        ConstTree::Variant { variant, fields } => {
+            if let Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) = types.get(peeled).map(|d| &d.kind)
+            {
+                if let Some(vdesc) = variants.get(*variant as usize) {
+                    if vdesc.fields.len() == fields.len() {
+                        for (sub, fd) in fields.iter().zip(&vdesc.fields) {
+                            audit_fn_ptr_const_tree(
+                                sub,
+                                fd.ty,
+                                types,
+                                interns,
+                                is_audited_fn_ptr_target,
+                                audited,
+                                unaudited,
+                                depth + 1,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            collect_fn_ptrs_in_ty(types, ty, unaudited);
+        }
+        ConstTree::Slice(elems) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) => {
+                for sub in elems {
+                    audit_fn_ptr_const_tree(
+                        sub,
+                        *elem,
+                        types,
+                        interns,
+                        is_audited_fn_ptr_target,
+                        audited,
+                        unaudited,
+                        depth + 1,
+                    );
+                }
+            }
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                let elem = match types.get(types.peeled(*pointee)).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                    _ => *pointee,
+                };
+                for sub in elems {
+                    audit_fn_ptr_const_tree(
+                        sub,
+                        elem,
+                        types,
+                        interns,
+                        is_audited_fn_ptr_target,
+                        audited,
+                        unaudited,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => collect_fn_ptrs_in_ty(types, ty, unaudited),
+        },
+        ConstTree::ConstSlot { elements, .. } => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                let elem = match types.get(types.peeled(*pointee)).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                    _ => *pointee,
+                };
+                for sub in elements {
+                    audit_fn_ptr_const_tree(
+                        sub,
+                        elem,
+                        types,
+                        interns,
+                        is_audited_fn_ptr_target,
+                        audited,
+                        unaudited,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => collect_fn_ptrs_in_ty(types, ty, unaudited),
+        },
+        ConstTree::Reference(inner) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                audit_fn_ptr_const_tree(
+                    inner,
+                    *pointee,
+                    types,
+                    interns,
+                    is_audited_fn_ptr_target,
+                    audited,
+                    unaudited,
+                    depth + 1,
+                );
+            }
+            _ => collect_fn_ptrs_in_ty(types, ty, unaudited),
+        },
+        ConstTree::Dyn { data, concrete, .. } => {
+            audit_fn_ptr_const_tree(
+                data,
+                *concrete,
+                types,
+                interns,
+                is_audited_fn_ptr_target,
+                audited,
+                unaudited,
+                depth + 1,
+            );
+        }
+        ConstTree::Unit => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "closed-world FnPtr audit scans reachable items once to mirror audited_vtables/audited_traits"
+)]
+fn compute_fn_ptr_audit<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    reachable: &BTreeSet<JsName>,
+    heap: &crate::analysis::heap::HeapPlan,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    active_maps: &BTreeSet<TypeId>,
+    audited_vtable_names: &BTreeSet<JsName>,
+    audited_traits: &BTreeSet<DefinitionId>,
+    unaudited_traits: &BTreeSet<DefinitionId>,
+) -> FnPtrAudit {
+    let mut out = FnPtrAudit::default();
+    let mut subtype_edges: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
+    let is_audited_fn = |target_str: &str| {
+        item_is_audited_callable(
+            target_str,
+            table,
+            funcs,
+            reachable,
+            heap,
+            supported_map_items,
+            active_maps,
+        )
+    };
+    // Never admit reified native collection methods as Tier-B FnPtr targets so indirect calls
+    // cannot bypass `Get` / `GetMut` escape tracking.
+    let is_audited_fn_ptr_target = |target_str: &str| {
+        is_audited_fn(target_str) && !supported_map_items.contains_key(target_str)
+    };
+
+    for name in reachable {
+        let Some(item) = table.get(name) else {
+            out.all_unaudited = true;
+            return out;
+        };
+        let Some(interns) = item.jir.interns() else {
+            if item.kind == crate::item::ItemKind::Fn {
+                out.all_unaudited = true;
+                return out;
+            }
+            continue;
+        };
+        let types = &interns.types;
+
+        if item.linkage.is_exported() || item.linkage.is_root() {
+            if let Some(body) = item.jir.body_ref() {
+                if let Some(sig) = body.fn_signature() {
+                    for &ty in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+                        collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                    }
+                } else if let Some(st) = body.as_static() {
+                    collect_fn_ptrs_in_ty(types, st.ty, &mut out.unaudited);
+                } else if let Some(vt) = body.as_vtable() {
+                    collect_fn_ptrs_in_ty(types, vt.concrete, &mut out.unaudited);
+                }
+            }
+        }
+
+        if supported_map_items
+            .get(name)
+            .is_some_and(|info| active_maps.contains(&info.map_ty))
+            || crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
+            || audited_vtable_names.contains(name)
+        {
+            continue;
+        }
+
+        let func: &Func = match funcs.get(name) {
+            Some(Ok(func)) => func.borrow(),
+            _ => {
+                match item.jir.body() {
+                    Some(Body::Static(st)) => {
+                        audit_fn_ptr_const_tree(
+                            &st.init,
+                            st.ty,
+                            types,
+                            interns,
+                            &is_audited_fn_ptr_target,
+                            &mut out.audited,
+                            &mut out.unaudited,
+                            0,
+                        );
+                    }
+                    Some(Body::Vtable(vt)) => {
+                        collect_fn_ptrs_in_ty(types, vt.concrete, &mut out.unaudited);
+                    }
+                    Some(Body::Function(fn_body)) => {
+                        for &ty in fn_body
+                            .signature
+                            .arguments
+                            .iter()
+                            .chain(std::iter::once(&fn_body.signature.result))
+                            .chain(fn_body.locals.iter().map(|l| &l.ty))
+                        {
+                            collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                        }
+                    }
+                    None if item.kind == crate::item::ItemKind::Fn => {
+                        out.all_unaudited = true;
+                        return out;
+                    }
+                    None => {}
+                }
+                continue;
+            }
+        };
+
+        let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let res_ty = op.result.and_then(val_ty);
+                match &op.kind {
+                    OpKind::Const(tree) => {
+                        if let Some(ty) = res_ty {
+                            audit_fn_ptr_const_tree(
+                                tree,
+                                ty,
+                                types,
+                                interns,
+                                &is_audited_fn_ptr_target,
+                                &mut out.audited,
+                                &mut out.unaudited,
+                                0,
+                            );
+                        }
+                    }
+                    OpKind::Cast { kind, from, to, .. } => match kind {
+                        CastKind::PointerCoercion => {
+                            let to_p = types.peeled(*to);
+                            if matches!(
+                                types.get(to_p).map(|d| &d.kind),
+                                Some(TypeKind::FnPtr { .. })
+                            ) {
+                                let target_ok =
+                                    match types.get(types.peeled(*from)).map(|d| &d.kind) {
+                                        Some(
+                                            TypeKind::FnDef {
+                                                instance: Some(r), ..
+                                            }
+                                            | TypeKind::Closure {
+                                                fn_pointer_shim: Some(r),
+                                                ..
+                                            },
+                                        ) => interns
+                                            .str(r.link_name)
+                                            .is_some_and(is_audited_fn_ptr_target),
+                                        _ => false,
+                                    };
+                                if target_ok {
+                                    out.audited.insert(to_p);
+                                } else {
+                                    out.unaudited.insert(to_p);
+                                }
+                            }
+                        }
+                        CastKind::Subtype => {
+                            let fp = types.peeled(*from);
+                            let tp = types.peeled(*to);
+                            if fp != tp {
+                                let from_is_fnptr = matches!(
+                                    types.get(fp).map(|d| &d.kind),
+                                    Some(TypeKind::FnPtr { .. })
+                                );
+                                let to_is_fnptr = matches!(
+                                    types.get(tp).map(|d| &d.kind),
+                                    Some(TypeKind::FnPtr { .. })
+                                );
+                                if from_is_fnptr && to_is_fnptr {
+                                    subtype_edges.entry(fp).or_default().insert(tp);
+                                } else {
+                                    collect_fn_ptrs_in_ty(types, *to, &mut out.unaudited);
+                                }
+                            }
+                        }
+                        CastKind::Transmute
+                        | CastKind::FnPtrToPtr
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerWithExposedProvenance => {
+                            collect_fn_ptrs_in_ty(types, *from, &mut out.unaudited);
+                            collect_fn_ptrs_in_ty(types, *to, &mut out.unaudited);
+                        }
+                        _ => {}
+                    },
+                    OpKind::Intrinsic {
+                        name: iname,
+                        types: targs,
+                        args,
+                        ..
+                    } => {
+                        if matches!(
+                            interns.str(*iname),
+                            Some("transmute" | "transmute_unchecked")
+                        ) {
+                            for &a in args {
+                                if let Some(ty) = val_ty(a) {
+                                    collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                                }
+                            }
+                            for &ty in targs {
+                                collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                            }
+                            if let Some(ty) = res_ty {
+                                collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                            }
+                        }
+                    }
+                    OpKind::Host { args, .. } => {
+                        for &a in args {
+                            if let Some(ty) = val_ty(a) {
+                                collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                            }
+                        }
+                        if let Some(ty) = res_ty {
+                            collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                        }
+                    }
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        let taints_fn_ptrs = if semantic.is_host() {
+                            true
+                        } else {
+                            match callee {
+                                RCallee::Foreign { .. } | RCallee::Runtime { .. } => true,
+                                RCallee::Direct { link_name, .. } => {
+                                    !interns.str(*link_name).is_some_and(is_audited_fn)
+                                }
+                                RCallee::Virtual { receiver, .. } => {
+                                    !virtual_receiver_principal(types, *receiver).is_some_and(|t| {
+                                        audited_traits.contains(&t)
+                                            && !unaudited_traits.contains(&t)
+                                    })
+                                }
+                                RCallee::Indirect { .. } | RCallee::Nop => false,
+                            }
+                        };
+                        if taints_fn_ptrs {
+                            for &a in args {
+                                if let Some(ty) = val_ty(a) {
+                                    collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                                }
+                            }
+                            if let Some(ty) = res_ty {
+                                collect_fn_ptrs_in_ty(types, ty, &mut out.unaudited);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Propagate `FnPtr` `Subtype` coercions to fixpoint.
+    if !subtype_edges.is_empty() {
+        let mut work: VecDeque<TypeId> = out
+            .audited
+            .iter()
+            .chain(out.unaudited.iter())
+            .copied()
+            .collect();
+        while let Some(src) = work.pop_front() {
+            let src_audited = out.audited.contains(&src);
+            let src_unaudited = out.unaudited.contains(&src);
+            if let Some(dsts) = subtype_edges.get(&src) {
+                for &dst in dsts {
+                    let mut changed = false;
+                    if src_audited && out.audited.insert(dst) {
+                        changed = true;
+                    }
+                    if src_unaudited && out.unaudited.insert(dst) {
+                        changed = true;
+                    }
+                    if changed {
+                        work.push_back(dst);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a map from block parameters of single-predecessor blocks to their sole incoming edge arg.
+fn build_single_pred_params(func: &Func) -> BTreeMap<ValueId, ValueId> {
+    let n = func.blocks.len();
+    let mut pred_count: Vec<u32> = vec![0; n];
+    let mut single_edge: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ei, (target, _)) in block.term.edges().into_iter().enumerate() {
+            let ti = target.0 as usize;
+            if let Some(cnt) = pred_count.get_mut(ti) {
+                *cnt = cnt.saturating_add(1);
+                if *cnt == 1 {
+                    single_edge[ti] = Some((bi, ei));
+                } else {
+                    single_edge[ti] = None;
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (ti, edge) in single_edge.into_iter().enumerate() {
+        let Some((src_bi, ei)) = edge else {
+            continue;
+        };
+        let params = &func.blocks[RBlockId(ti as u32)].params;
+        if params.is_empty() {
+            continue;
+        }
+        let edges = func.blocks[RBlockId(src_bi as u32)].term.edges();
+        if let Some((_, args)) = edges.get(ei) {
+            for (&param, &arg) in params.iter().zip(args.iter()) {
+                out.insert(param, arg);
+            }
+        }
+    }
+    out
+}
+
+/// Tier-A local constant-target resolution for `RCallee::Indirect { function, .. }`: traces
+/// `function` through `Copy`/`Move`/`Cast(PointerCoercion|Subtype)` and single-predecessor block
+/// parameters to a known constant function symbol.
+fn resolve_indirect_fn_target<'a>(
+    func: &Func,
+    types: &TypeTable,
+    interns: &'a Interns,
+    def_map: &[Option<&OpKind>],
+    single_pred_params: &BTreeMap<ValueId, ValueId>,
+    function: ValueId,
+) -> Option<&'a str> {
+    let mut cur = function;
+    let mut visited = BTreeSet::new();
+    for _ in 0..16 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if let Some(ty) = func.values.get(cur).map(|d| types.peeled(d.ty)) {
+            if let Some(TypeKind::FnDef {
+                instance: Some(r), ..
+            }) = types.get(ty).map(|d| &d.kind)
+            {
+                return interns.str(r.link_name);
+            }
+        }
+        match def_map.get(cur.0 as usize).copied().flatten() {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => {
+                cur = *src;
+            }
+            Some(OpKind::Cast {
+                kind: CastKind::PointerCoercion | CastKind::Subtype,
+                v,
+                from,
+                ..
+            }) => match types.get(types.peeled(*from)).map(|d| &d.kind) {
+                Some(
+                    TypeKind::FnDef {
+                        instance: Some(r), ..
+                    }
+                    | TypeKind::Closure {
+                        fn_pointer_shim: Some(r),
+                        ..
+                    },
+                ) => return interns.str(r.link_name),
+                _ => cur = *v,
+            },
+            Some(OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Function(r),
+                offset: 0,
+            })) => {
+                return interns.str(r.link_name);
+            }
+            None => {
+                let &incoming = single_pred_params.get(&cur)?;
+                cur = incoming;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -1999,11 +2698,48 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                 if let Some(trait_def) = vtable.trait_ref {
                     audited_traits.insert(trait_def);
                 }
+                for method in &vtable.methods {
+                    if let VtableMethod::Method(r) = method {
+                        if let Some(info) = interns
+                            .str(r.link_name)
+                            .and_then(|s| supported_map_items.get(s))
+                        {
+                            if active_maps.contains(&info.map_ty) {
+                                match info.op {
+                                    CollectionItemOp::Basic(
+                                        MapOp::GetMut
+                                        | MapOp::Entry
+                                        | MapOp::IterMut
+                                        | MapOp::ValuesMut,
+                                    ) => {
+                                        audit.maps_with_mut_handle.insert(info.map_ty);
+                                    }
+                                    CollectionItemOp::Basic(MapOp::Get) => {
+                                        audit.maps_with_get_identity.insert(info.map_ty);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
             } else if let Some(trait_def) = vtable.trait_ref {
                 unaudited_traits.insert(trait_def);
             }
         }
     }
+
+    let fn_ptr_audit = compute_fn_ptr_audit(
+        table,
+        funcs,
+        reachable,
+        heap,
+        supported_map_items,
+        active_maps,
+        &audited_vtable_names,
+        &audited_traits,
+        &unaudited_traits,
+    );
 
     let core_crate_id = table.values().find_map(|item| {
         let id = item.jir.body_item_id()?;
@@ -2061,11 +2797,9 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             if active_maps.contains(&info.map_ty) {
                 if matches!(
                     info.op,
-                    CollectionItemOp::Basic(
-                        MapOp::GetMut | MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut
-                    )
+                    CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
                 ) {
-                    audit.maps_with_get_mut.insert(info.map_ty);
+                    audit.maps_with_mut_handle.insert(info.map_ty);
                 }
                 continue;
             }
@@ -2172,6 +2906,7 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             &audited_vtables,
             &audited_traits,
             &unaudited_traits,
+            &fn_ptr_audit,
             &is_audited_fn,
             &mut memo,
             active_iter_types,
@@ -2204,7 +2939,7 @@ fn mires_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
 /// Per-value use index built lazily only when a function needs fine-grained escape auditing
 /// (either a `MapOp::Get` call or an inlined `HostHashMap` field read).
 struct FuncUses<'a> {
-    op_uses: Vec<Vec<&'a Op>>,
+    op_uses: Vec<Vec<(RBlockId, usize, &'a Op)>>,
     term_uses: Vec<Vec<RBlockId>>,
 }
 
@@ -2223,14 +2958,14 @@ enum UseStep {
 impl<'a> FuncUses<'a> {
     fn build(func: &'a Func) -> Self {
         let n = func.values.len();
-        let mut op_uses: Vec<Vec<&'a Op>> = vec![Vec::new(); n];
+        let mut op_uses: Vec<Vec<(RBlockId, usize, &'a Op)>> = vec![Vec::new(); n];
         let mut term_uses: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
         for (bi, block) in func.blocks.iter().enumerate() {
             let b_id = RBlockId(bi as u32);
-            for op in block.all_ops() {
+            for (oi, op) in block.all_ops().enumerate() {
                 for u in op.kind.uses() {
                     if let Some(slot) = op_uses.get_mut(u.0 as usize) {
-                        slot.push(op);
+                        slot.push((b_id, oi, op));
                     }
                 }
             }
@@ -2285,7 +3020,7 @@ impl<'a> FuncUses<'a> {
                     _ => return false,
                 }
             }
-            for &op in self.op_uses.get(v.0 as usize).into_iter().flatten() {
+            for &(_, _, op) in self.op_uses.get(v.0 as usize).into_iter().flatten() {
                 let step = match &op.kind {
                     OpKind::Drop {
                         root: Root::Value(r),
@@ -2379,7 +3114,7 @@ fn get_result_is_identity_free(func: &Func, uses: &FuncUses<'_>, opt_ref: ValueI
             }
         }
 
-        for &op in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+        for &(_, _, op) in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
             match (kind, &op.kind) {
                 (
                     _,
@@ -2458,6 +3193,238 @@ fn get_result_is_identity_free(func: &Func, uses: &FuncUses<'_>, opt_ref: ValueI
                     }
                 }
                 _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// True when `opt_ref` (an `Option<&mut V>` returned by `map.get_mut(&k)` at `(call_bb, call_idx)`)
+/// only unpacks, reads (`Deref`), or writes (`StoreThrough`) locally without escaping or crossing
+/// any rehash / mutation barrier, so Tier-2 JS `Map` may keep direct `V` unboxed and fold
+/// `StoreThrough(SlotReadRef, val)` directly into `m.set(k, val)`.
+fn get_mut_result_is_local_only(
+    func: &Func,
+    uses: &FuncUses<'_>,
+    call_bb: RBlockId,
+    call_idx: usize,
+    opt_ref: ValueId,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(opt_ref, GetRefAuditKind::Option)];
+    visited.insert((opt_ref, GetRefAuditKind::Option));
+    let mut access_locs: Vec<(RBlockId, usize)> = Vec::new();
+    let mut tracked_stores: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+
+    while let Some((v, kind)) = stack.pop() {
+        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
+            let term = &func.blocks[b_id].term;
+            match term {
+                RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    if let RTerm::Switch { scrut, .. } = *term {
+                        if scrut == v {
+                            return false;
+                        }
+                    }
+                    for (target, args) in term.edges() {
+                        for (idx, &arg) in args.iter().enumerate() {
+                            if arg == v {
+                                let Some(&param) = func.blocks[target].params.get(idx) else {
+                                    return false;
+                                };
+                                if visited.insert((param, kind)) {
+                                    stack.push((param, kind));
+                                }
+                            }
+                        }
+                    }
+                }
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => return false,
+            }
+        }
+
+        for &(use_bb, use_idx, op) in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+            match (kind, &op.kind) {
+                (
+                    _,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        glue: DropGlue::None,
+                        ..
+                    },
+                ) if *r == v => {}
+                (_, OpKind::Copy(src) | OpKind::Move(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, kind)) {
+                        stack.push((res, kind));
+                    }
+                }
+                (GetRefAuditKind::Option, OpKind::Discriminant(src)) if *src == v => {}
+                (GetRefAuditKind::Option, OpKind::Field { base, .. }) if *base == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, GetRefAuditKind::Direct)) {
+                        stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                (
+                    GetRefAuditKind::Option,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    },
+                ) if *r == v => {
+                    let next_kind = match path.as_slice() {
+                        [Proj::Field { .. }] | [Proj::Downcast { .. }, Proj::Field { .. }] => {
+                            GetRefAuditKind::Double
+                        }
+                        [Proj::Field { .. }, Proj::Deref]
+                        | [Proj::Downcast { .. }, Proj::Field { .. }, Proj::Deref] => {
+                            GetRefAuditKind::Direct
+                        }
+                        _ => return false,
+                    };
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, next_kind)) {
+                        stack.push((res, next_kind));
+                    }
+                }
+                (GetRefAuditKind::Double, OpKind::Deref(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, GetRefAuditKind::Direct)) {
+                        stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                (GetRefAuditKind::Direct, OpKind::Deref(src)) if *src == v => {
+                    access_locs.push((use_bb, use_idx));
+                }
+                (GetRefAuditKind::Direct, OpKind::StoreThrough { ptr, v: val })
+                    if *ptr == v && *val != v =>
+                {
+                    access_locs.push((use_bb, use_idx));
+                    tracked_stores.insert((use_bb, use_idx));
+                }
+                (
+                    GetRefAuditKind::Direct,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    },
+                ) if *r == v && path.as_slice() == [Proj::Deref] => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, GetRefAuditKind::Direct)) {
+                        stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    if access_locs.is_empty() {
+        return true;
+    }
+
+    // Verify no path from `(call_bb, call_idx)` to any `Deref` or `StoreThrough` crosses a
+    // call, host op, drop, cell/field/other-pointer store, or mutating `NativeMap` op.
+    let is_barrier = |bb: RBlockId, oi: usize, op: &Op| -> bool {
+        match &op.kind {
+            OpKind::Call { .. }
+            | OpKind::Host { .. }
+            | OpKind::SetField { .. }
+            | OpKind::CellStore { .. } => true,
+            OpKind::Drop { glue, .. } => *glue != DropGlue::None,
+            OpKind::StoreThrough { .. } => !tracked_stores.contains(&(bb, oi)),
+            OpKind::Intrinsic { name, .. } => {
+                // Conservatively treat all intrinsics as barriers; local scalar updates use
+                // ordinary SSA ops (`Deref`, `Binary`, `Unary`, `Cast`, `Assert`, `StoreThrough`).
+                let _ = name;
+                true
+            }
+            OpKind::NativeMap(nm) => !matches!(
+                nm.action,
+                mires_jir_ssa::repr::NativeMapAction::SlotIsHit { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadVal { .. }
+                    | mires_jir_ssa::repr::NativeMapAction::SlotReadRef { .. }
+            ),
+            _ => false,
+        }
+    };
+
+    let n_blocks = func.blocks.len();
+    let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n_blocks];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let src = RBlockId(bi as u32);
+        for (target, _) in block.term.edges() {
+            if let Some(p) = preds.get_mut(target.0 as usize) {
+                p.push(src);
+            }
+        }
+    }
+
+    for &(use_bb, use_idx) in &access_locs {
+        if use_bb == call_bb && use_idx > call_idx {
+            for (oi, op) in func.blocks[use_bb]
+                .all_ops()
+                .enumerate()
+                .skip(call_idx + 1)
+                .take(use_idx.saturating_sub(call_idx + 1))
+            {
+                if is_barrier(use_bb, oi, op) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        for (oi, op) in func.blocks[use_bb].all_ops().enumerate().take(use_idx) {
+            if is_barrier(use_bb, oi, op) {
+                return false;
+            }
+        }
+        let mut work: Vec<RBlockId> = Vec::new();
+        let mut seen_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+        let start_preds = &preds[use_bb.0 as usize];
+        if start_preds.is_empty() {
+            return false;
+        }
+        for &p in start_preds {
+            if seen_blocks.insert(p) {
+                work.push(p);
+            }
+        }
+        while let Some(bb) = work.pop() {
+            if bb == call_bb {
+                for (oi, op) in func.blocks[bb].all_ops().enumerate().skip(call_idx + 1) {
+                    if is_barrier(bb, oi, op) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            for (oi, op) in func.blocks[bb].all_ops().enumerate() {
+                if is_barrier(bb, oi, op) {
+                    return false;
+                }
+            }
+            let bb_preds = &preds[bb.0 as usize];
+            if bb_preds.is_empty() {
+                return false;
+            }
+            for &p in bb_preds {
+                if seen_blocks.insert(p) {
+                    work.push(p);
+                }
             }
         }
     }
@@ -2782,6 +3749,7 @@ fn audit_func(
     audited_vtables: &BTreeSet<(TypeId, Option<DefinitionId>)>,
     audited_traits: &BTreeSet<DefinitionId>,
     unaudited_traits: &BTreeSet<DefinitionId>,
+    fn_ptr_audit: &FnPtrAudit,
     is_audited_fn: &dyn Fn(&str) -> bool,
     memo: &mut AuditTypeMemo,
     active_iter_types: &BTreeMap<TypeId, TypeId>,
@@ -2835,6 +3803,7 @@ fn audit_func(
     }
 
     let mut lazy_uses: Option<FuncUses<'_>> = None;
+    let mut lazy_single_pred_params: Option<BTreeMap<ValueId, ValueId>> = None;
     let disqualify_all_maps = |ty: TypeId, memo: &mut AuditTypeMemo, audit: &mut TypeAudit| {
         memo.collect_collections(types, ty, &mut audit.disqualified_maps);
         memo.collect_iter_maps_with_adt_args(
@@ -2848,7 +3817,8 @@ fn audit_func(
         memo.collect_boxes(types, ty, &mut audit.disqualified_boxes);
     };
 
-    for block in &func.blocks {
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let b_id = RBlockId(bi as u32);
         for (op_idx, op) in block.all_ops().enumerate() {
             let before_op = if repr_debug() {
                 audit.disqualified_maps.clone()
@@ -2876,26 +3846,36 @@ fn audit_func(
                     }
                 }
                 OpKind::Copy(src) | OpKind::Deref(src) => {
-                    // `value::clone_expr_with` guards native collection carriers via
-                    // `nested_clone.map`, but NOT `BTreeMap` iterator structs (`{ a, i, e }`):
-                    // cloning one by baseline fields would read `.range` / `.length`.
-                    if let Some(ty) = val_ty(*src) {
-                        if matches!(op.kind, OpKind::Copy(_)) {
+                    // `value::clone_struct_inline` clones committed native iterators via
+                    // `shallow_clone` (`Object.assign({}, v)`). Single-use `OpKind::Copy` is a
+                    // move-equivalent transfer safe for any iterator shape; `OpKind::Deref` or
+                    // multi-use `OpKind::Copy` forces snapshot `{ a, i }` iterators so cloned
+                    // cursors remain independent.
+                    let needs_snapshot = matches!(op.kind, OpKind::Deref(_)) || {
+                        let u = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                        u.op_uses.get(src.0 as usize).map_or(0, Vec::len)
+                            + u.term_uses.get(src.0 as usize).map_or(0, Vec::len)
+                            > 1
+                    };
+                    if needs_snapshot {
+                        if let Some(ty) = val_ty(*src) {
+                            if matches!(op.kind, OpKind::Copy(_)) {
+                                memo.collect_iter_maps_by_value(
+                                    types,
+                                    ty,
+                                    active_iter_types,
+                                    &mut audit.maps_with_iter_copy,
+                                );
+                            }
+                        }
+                        if let Some(ty) = res_ty {
                             memo.collect_iter_maps_by_value(
                                 types,
                                 ty,
                                 active_iter_types,
-                                &mut audit.disqualified_maps,
+                                &mut audit.maps_with_iter_copy,
                             );
                         }
-                    }
-                    if let Some(ty) = res_ty {
-                        memo.collect_iter_maps_by_value(
-                            types,
-                            ty,
-                            active_iter_types,
-                            &mut audit.disqualified_maps,
-                        );
                     }
                 }
                 OpKind::Repeat { v, .. } => {
@@ -3327,13 +4307,22 @@ fn audit_func(
                                 if matches!(
                                     op_kind,
                                     CollectionItemOp::Basic(
-                                        MapOp::GetMut
-                                            | MapOp::Entry
-                                            | MapOp::IterMut
-                                            | MapOp::ValuesMut
+                                        MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut
                                     )
                                 ) {
-                                    audit.maps_with_get_mut.insert(map_ty);
+                                    audit.maps_with_mut_handle.insert(map_ty);
+                                } else if op_kind == CollectionItemOp::Basic(MapOp::GetMut)
+                                    && active_maps.contains(&map_ty)
+                                {
+                                    if let Some(res) = op.result {
+                                        let uses =
+                                            lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                                        if !get_mut_result_is_local_only(
+                                            func, uses, b_id, op_idx, res,
+                                        ) {
+                                            audit.maps_with_mut_handle.insert(map_ty);
+                                        }
+                                    }
                                 } else if op_kind == CollectionItemOp::Basic(MapOp::Get)
                                     && active_maps.contains(&map_ty)
                                 {
@@ -3374,9 +4363,70 @@ fn audit_func(
                                 }
                             }
                         }
-                        RCallee::Indirect { .. }
-                        | RCallee::Runtime { .. }
-                        | RCallee::Foreign { .. } => {
+                        RCallee::Indirect {
+                            function,
+                            signature,
+                        } => {
+                            // Tier A: local constant-target resolution (traces `Copy`/`Move`/
+                            // `Cast(PointerCoercion|Subtype)` and single-pred block params to a
+                            // known audited function symbol).
+                            let sp = lazy_single_pred_params
+                                .get_or_insert_with(|| build_single_pred_params(func));
+                            let tier_a_target = resolve_indirect_fn_target(
+                                func, types, interns, &def_map, sp, *function,
+                            );
+                            let indirect_audited = if let Some(target_str) = tier_a_target {
+                                if is_audited_fn(target_str) {
+                                    if let Some(info) = supported_map_items.get(target_str) {
+                                        if active_maps.contains(&info.map_ty) {
+                                            match info.op {
+                                                CollectionItemOp::Basic(
+                                                    MapOp::GetMut
+                                                    | MapOp::Entry
+                                                    | MapOp::IterMut
+                                                    | MapOp::ValuesMut,
+                                                ) => {
+                                                    audit.maps_with_mut_handle.insert(info.map_ty);
+                                                }
+                                                CollectionItemOp::Basic(MapOp::Get) => {
+                                                    if let Some(res) = op.result {
+                                                        let uses =
+                                                            lazy_uses.get_or_insert_with(|| {
+                                                                FuncUses::build(func)
+                                                            });
+                                                        if !get_result_is_identity_free(
+                                                            func, uses, res,
+                                                        ) {
+                                                            audit
+                                                                .maps_with_get_identity
+                                                                .insert(info.map_ty);
+                                                        }
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                // Tier B: closed-world `FnPtr` signature audit.
+                                fn_ptr_audit.is_sig_audited(types, *signature)
+                            };
+                            if !indirect_audited {
+                                for &arg in args {
+                                    if let Some(ty) = val_ty(arg) {
+                                        disqualify_all_maps(ty, memo, audit);
+                                    }
+                                }
+                                if let Some(ty) = res_ty {
+                                    disqualify_all_maps(ty, memo, audit);
+                                }
+                            }
+                        }
+                        RCallee::Runtime { .. } | RCallee::Foreign { .. } => {
                             for &arg in args {
                                 if let Some(ty) = val_ty(arg) {
                                     disqualify_all_maps(ty, memo, audit);
@@ -3845,6 +4895,7 @@ fn plan_box_drops(
             native_string_enabled: cx.heap.native_string_enabled,
             native_vec_enabled: cx.heap.native_vec_enabled,
             fat_str: cx.heap.fat_str,
+            utf16_str_enabled: cx.heap.utf16_str_enabled,
         };
         let pointee_drop = match semantic_ops::drop::required_box_pointee_drop(&probe_cx) {
             Ok(drop_ty) => drop_ty,
@@ -3883,6 +4934,7 @@ fn plan_box_drops(
             native_string_enabled: cx.heap.native_string_enabled,
             native_vec_enabled: cx.heap.native_vec_enabled,
             fat_str: cx.heap.fat_str,
+            utf16_str_enabled: cx.heap.utf16_str_enabled,
         };
         let rewrite = match semantic_ops::rewrite(&lcx, &[Carrier::NativeBox]) {
             Ok(rewrite) => rewrite,
@@ -4038,6 +5090,9 @@ struct ValidatedMapRewrites {
     noop_drops: Vec<JsName>,
     tier1: Option<Tier1Layout>,
     inline_ops: Vec<(JsName, MapInlineOp)>,
+    opts: MapRewriteOpts,
+    cfg: MapLowerConfig,
+    discarding_hasher_callees: Vec<(JsName, usize)>,
 }
 
 #[expect(
@@ -4109,28 +5164,28 @@ fn validate_collection_items(
                 _ => false,
             })
     });
-    let has_get_mut = audit.maps_with_get_mut.contains(&map_ty)
+    let has_mut_handle = audit.maps_with_mut_handle.contains(&map_ty)
         || items_for_map.iter().any(|name| {
             supported_map_items.get(name).is_some_and(|info| {
                 matches!(
                     info.op,
-                    CollectionItemOp::Basic(
-                        MapOp::GetMut | MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut
-                    ) | CollectionItemOp::HashAux(
-                        HashAuxOp::OccupiedGetMut
-                            | HashAuxOp::OccupiedIntoMut
-                            | HashAuxOp::OccupiedInsert
-                            | HashAuxOp::VacantInsert
-                            | HashAuxOp::VacantInsertEntry
-                    )
+                    CollectionItemOp::Basic(MapOp::Entry | MapOp::IterMut | MapOp::ValuesMut)
+                        | CollectionItemOp::HashAux(
+                            HashAuxOp::OccupiedGetMut
+                                | HashAuxOp::OccupiedIntoMut
+                                | HashAuxOp::OccupiedInsert
+                                | HashAuxOp::VacantInsert
+                                | HashAuxOp::VacantInsertEntry
+                        )
                 )
             })
         });
-    let iter_snapshot = items_for_map.iter().any(|name| {
-        supported_map_items.get(name).is_some_and(|info| {
-            matches!(info.op, CollectionItemOp::HashAux(HashAuxOp::IterClone(_)))
-        })
-    });
+    let iter_snapshot = audit.maps_with_iter_copy.contains(&map_ty)
+        || items_for_map.iter().any(|name| {
+            supported_map_items.get(name).is_some_and(|info| {
+                matches!(info.op, CollectionItemOp::HashAux(HashAuxOp::IterClone(_)))
+            })
+        });
     let has_host_iter = kind == NativeCollectionKind::HostHashMap
         && items_for_map.iter().any(|name| {
             supported_map_items.get(name).is_some_and(|info| {
@@ -4158,7 +5213,7 @@ fn validate_collection_items(
     };
     let unboxed_values = tier1.is_none()
         && !preserve_key
-        && !has_get_mut
+        && !has_mut_handle
         && !get_identity
         && !has_value_ref_iter
         && sample_interns.is_some_and(|interns| {
@@ -4182,6 +5237,7 @@ fn validate_collection_items(
     let mut ssa_bodies: Vec<(JsName, VerifiedFunc<PreAbi>)> = Vec::new();
     let mut noop_drops: Vec<JsName> = Vec::new();
     let mut inline_ops: Vec<(JsName, MapInlineOp)> = Vec::new();
+    let mut discarding_hasher_callees: Vec<(JsName, usize)> = Vec::new();
     for name in items_for_map {
         let Some(item) = table.get(name) else {
             return Err("legality.missing-item missing collection item".to_owned());
@@ -4200,10 +5256,13 @@ fn validate_collection_items(
             let abi_ok = desc.abi() == NominalAbi::Rust
                 || (kind == NativeCollectionKind::HostHashMap
                     && desc.abi() == NominalAbi::Transparent);
+            let boundary_ok = desc.boundary() == PinnedBoundary::None
+                || (kind == NativeCollectionKind::HostHashMap
+                    && desc.boundary() == PinnedBoundary::Host);
             if !abi_ok
+                || !boundary_ok
                 || (kind == NativeCollectionKind::BTreeMap
                     && desc.allocator() != AllocatorIdentity::Global)
-                || desc.boundary() != PinnedBoundary::None
                 || !desc.layout.is_sized()
                 || desc.layout.is_zst()
             {
@@ -4226,11 +5285,17 @@ fn validate_collection_items(
             native_string_enabled: cx.heap.native_string_enabled,
             native_vec_enabled: cx.heap.native_vec_enabled,
             fat_str: cx.heap.fat_str,
+            utf16_str_enabled: cx.heap.utf16_str_enabled,
         };
         let native_body = match info.op {
             CollectionItemOp::Basic(map_op) if kind == NativeCollectionKind::BTreeMap => {
                 match semantic_ops::rewrite_map_with_opts(&lcx, map_cfg, opts.unboxed_values) {
                     Ok(rewrite) => {
+                        if map_op == MapOp::WithHasher {
+                            discarding_hasher_callees.push((name.clone(), 0));
+                        } else if map_op == MapOp::WithCapacityAndHasher {
+                            discarding_hasher_callees.push((name.clone(), 1));
+                        }
                         if map_op == MapOp::Drop && element_glue.is_none() {
                             noop_drops.push(name.clone());
                         }
@@ -4260,6 +5325,11 @@ fn validate_collection_items(
             CollectionItemOp::Basic(map_op) => {
                 match map::rewrite_collection_with_config(&lcx, kind, map_op, opts, map_cfg) {
                     Ok(rewrite) => {
+                        if map_op == MapOp::WithHasher {
+                            discarding_hasher_callees.push((name.clone(), 0));
+                        } else if map_op == MapOp::WithCapacityAndHasher {
+                            discarding_hasher_callees.push((name.clone(), 1));
+                        }
                         if map_op == MapOp::Drop && element_glue.is_none() {
                             noop_drops.push(name.clone());
                         }
@@ -4326,6 +5396,9 @@ fn validate_collection_items(
         noop_drops,
         tier1,
         inline_ops,
+        opts,
+        cfg: map_cfg,
+        discarding_hasher_callees,
     })
 }
 
@@ -4336,7 +5409,8 @@ fn commit_collections(
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     mut validated_rewrites: BTreeMap<TypeId, ValidatedMapRewrites>,
     outcome: &mut ReprOutcome,
-) {
+) -> BTreeMap<TypeId, (MapRewriteOpts, MapLowerConfig)> {
+    let mut committed_configs: BTreeMap<TypeId, (MapRewriteOpts, MapLowerConfig)> = BTreeMap::new();
     for (&map_ty, entry) in maps {
         let kind = entry.kind;
         outcome.block.candidates += 1;
@@ -4375,6 +5449,7 @@ fn commit_collections(
                 for (&iter_ty, &owner) in iter_to_map {
                     if owner == map_ty {
                         outcome.committed_native_types.insert(iter_ty);
+                        outcome.committed_iter_types.insert(iter_ty);
                     }
                 }
                 if repr_debug() {
@@ -4407,6 +5482,12 @@ fn commit_collections(
                 for (name, inline_op) in validated.inline_ops {
                     outcome.map_inline_ops.insert(name, inline_op);
                 }
+                for (name, hasher_arg_idx) in validated.discarding_hasher_callees {
+                    outcome
+                        .discarding_hasher_callees
+                        .insert(name, hasher_arg_idx);
+                }
+                committed_configs.insert(map_ty, (validated.opts, validated.cfg));
                 continue;
             }
         }
@@ -4431,6 +5512,565 @@ fn commit_collections(
                 item_set,
             ));
     }
+    committed_configs
+}
+
+/// Refines committed collection `Drop` / `Clear` / `IterDrop` items whose element drop glue is
+/// now provably a no-op because its `Rc`/`Arc` payload committed to `rcfree`.
+fn refine_drops_after_rcfree(
+    table: &BTreeMap<JsName, LinkItem>,
+    maps: &BTreeMap<TypeId, MapPlanEntry>,
+    final_map_items: &BTreeMap<TypeId, Vec<JsName>>,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    committed_map_configs: &BTreeMap<TypeId, (MapRewriteOpts, MapLowerConfig)>,
+    cx: &ReprCx<'_>,
+    outcome: &mut ReprOutcome,
+) {
+    if outcome.committed_rcfree_types.is_empty() || committed_map_configs.is_empty() {
+        return;
+    }
+    let committed_rcfree = outcome.committed_rcfree_types.clone();
+    for (&map_ty, &(opts, map_cfg)) in committed_map_configs {
+        let Some(entry) = maps.get(&map_ty) else {
+            continue;
+        };
+        if entry.active_drop_glue().is_none() {
+            continue;
+        }
+        let Some(items_for_map) = final_map_items.get(&map_ty) else {
+            continue;
+        };
+        let Some(sample_interns) = items_for_map
+            .iter()
+            .filter_map(|name| table.get(name)?.jir.interns())
+            .find(|interns| interns.types.get(map_ty).is_some())
+        else {
+            continue;
+        };
+        if !matches!(
+            map::required_value_drop_ty_with_rcfree(
+                &sample_interns.types,
+                sample_interns,
+                entry.kind,
+                map_ty,
+                &committed_rcfree,
+            ),
+            Ok(None)
+        ) {
+            continue;
+        }
+
+        for name in items_for_map {
+            let Some(info) = supported_map_items.get(name) else {
+                continue;
+            };
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            let (Some(fn_semantic), Some(fn_signature), Some(interns)) = (
+                item.jir.semantic(),
+                item.jir.fn_signature(),
+                item.jir.interns(),
+            ) else {
+                continue;
+            };
+            let lcx = LowerCx {
+                semantic: fn_semantic,
+                sig: fn_signature,
+                table: &interns.types,
+                interns,
+                element_glue: None,
+                native_string_enabled: cx.heap.native_string_enabled,
+                native_vec_enabled: cx.heap.native_vec_enabled,
+                fat_str: cx.heap.fat_str,
+                utf16_str_enabled: cx.heap.utf16_str_enabled,
+            };
+            match info.op {
+                CollectionItemOp::Basic(map_op @ (MapOp::Drop | MapOp::Clear)) => {
+                    if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
+                        map::try_build_ssa_op(item_id, &lcx, entry.kind, map_op, opts, map_cfg)
+                    }) {
+                        outcome.bodies.remove(name);
+                        outcome.ssa_bodies.insert(name.clone(), ssa_func);
+                        if map_op == MapOp::Drop {
+                            outcome.noop_drop_glues.insert(name.clone());
+                        }
+                    } else if entry.kind != NativeCollectionKind::BTreeMap {
+                        if let Ok(rewrite) = map::rewrite_collection_with_config_and_rcfree(
+                            &lcx,
+                            entry.kind,
+                            map_op,
+                            opts,
+                            map_cfg,
+                            &committed_rcfree,
+                        ) {
+                            outcome.bodies.insert(
+                                name.clone(),
+                                NativeBody {
+                                    parameters: rewrite.parameters,
+                                    statements: rewrite.statements,
+                                },
+                            );
+                            if map_op == MapOp::Drop {
+                                outcome.noop_drop_glues.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                CollectionItemOp::HashAux(aux_op @ HashAuxOp::IterDrop(_)) => {
+                    if let Ok(rewrite) = map::rewrite_hash_aux_with_rcfree(
+                        &lcx,
+                        entry.kind,
+                        map_ty,
+                        aux_op,
+                        opts,
+                        map_cfg,
+                        &committed_rcfree,
+                    ) {
+                        outcome.bodies.insert(
+                            name.clone(),
+                            NativeBody {
+                                parameters: rewrite.parameters,
+                                statements: rewrite.statements,
+                            },
+                        );
+                        outcome.noop_drop_glues.insert(name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Builds a pure zero-initialized `ConstTree` for a scalar/ZST-only struct such as `RandomState`.
+/// Returns `None` (fail closed) if any field is not a scalar integer, bool, or ZST.
+fn zero_const_tree_for_scalar_struct(
+    types: &TypeTable,
+    ty: TypeId,
+    depth: u8,
+) -> Option<ConstTree> {
+    if depth >= 8 {
+        return None;
+    }
+    let desc = types.get(ty)?;
+    if !desc.layout.is_sized() || desc.layout.needs_drop() {
+        return None;
+    }
+    if desc.layout.is_zst() {
+        return Some(ConstTree::Unit);
+    }
+    if let Some(inner) = desc.js.transparent {
+        return zero_const_tree_for_scalar_struct(types, inner.ty, depth + 1);
+    }
+    match &desc.kind {
+        TypeKind::Bool => Some(ConstTree::Scalar { bits: 0, bytes: 1 }),
+        TypeKind::Integer { width, .. } => Some(ConstTree::Scalar {
+            bits: 0,
+            bytes: (width.bits() / 8) as u8,
+        }),
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            let mut out = Vec::with_capacity(fields.len());
+            for field in fields {
+                out.push(zero_const_tree_for_scalar_struct(
+                    types,
+                    field.ty,
+                    depth + 1,
+                )?);
+            }
+            Some(ConstTree::Aggregate(out))
+        }
+        _ => None,
+    }
+}
+
+/// Authenticates reachable `RandomState::{new, default}` constructors fail-closed against the
+/// `crate_id`s of canonical `BoundaryKind::StdHashMap | BoundaryKind::StdHashSet` ADTs.
+pub(crate) fn authenticate_random_state_ctors(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    let mut std_hash_crates: BTreeSet<u64> = BTreeSet::new();
+    let mut scanned_tables: HashSet<TypeTableKey> = HashSet::new();
+    for name in live {
+        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+            continue;
+        };
+        if !scanned_tables.insert(TypeTableKey::of(&interns.types)) {
+            continue;
+        }
+        for desc in interns.types.iter() {
+            if matches!(
+                desc.boundary_kind(),
+                BoundaryKind::StdHashMap | BoundaryKind::StdHashSet
+            ) {
+                if let TypeKind::Adt { def, .. } = &desc.kind {
+                    std_hash_crates.insert(def.crate_id);
+                }
+            }
+        }
+    }
+    if std_hash_crates.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut out = BTreeSet::new();
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if !item.zombies.is_empty() {
+            continue;
+        }
+        let (Some(body_ref), Some(interns)) = (item.jir.body_ref(), item.jir.interns()) else {
+            continue;
+        };
+        let Some(sig) = body_ref.fn_signature() else {
+            continue;
+        };
+        if !sig.arguments.is_empty()
+            || sig.abi.parameters != 0
+            || sig.abi.spread.is_some()
+            || sig.abi.caller_location
+        {
+            continue;
+        }
+        let item_crate_id = body_ref.item().definition.crate_id;
+        if !std_hash_crates.contains(&item_crate_id) {
+            continue;
+        }
+        if !map::is_default_random_state(&interns.types, interns, item_crate_id, sig.result) {
+            continue;
+        }
+        let (_, path) = semantic_ops::item_origin_info(item, interns);
+        let sym = name.as_str();
+        let is_ctor_path = path.ends_with("RandomState::new")
+            || path.ends_with("RandomState::default")
+            || (path.contains("RandomState") && path.ends_with("Default>::default"))
+            || path.ends_with("::new")
+            || path.ends_with("::default")
+            || sym.contains("_new$h")
+            || sym.contains("_default$h");
+        if !is_ctor_path {
+            continue;
+        }
+        if zero_const_tree_for_scalar_struct(&interns.types, sig.result, 0).is_some() {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
+fn value_has_any_use(uses: &FuncUses<'_>, v: ValueId) -> bool {
+    uses.op_uses
+        .get(v.0 as usize)
+        .is_some_and(|u| !u.is_empty())
+        || uses
+            .term_uses
+            .get(v.0 as usize)
+            .is_some_and(|u| !u.is_empty())
+}
+
+/// True when every transitive use of `root_val` (following `Copy`/`Move`, edge params, and
+/// non-address-taken local `CellStore` -> `CellLoad`) is solely the ignored hasher argument of a
+/// `discarding_hasher_callees` call or `Drop(DropGlue::None)`.
+fn random_state_only_feeds_discarding_hasher(
+    func: &Func,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    root_val: ValueId,
+    discarding_hasher_callees: &BTreeMap<JsName, usize>,
+) -> bool {
+    if discarding_hasher_callees.is_empty() {
+        return false;
+    }
+    let mut cell_addr_taken = vec![false; func.cells.len()];
+    let mut cell_loads: Vec<Vec<ValueId>> = vec![Vec::new(); func.cells.len()];
+    let mut cell_other_uses = vec![false; func.cells.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    if let Some(slot) = cell_addr_taken.get_mut(c.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                OpKind::CellLoad(c) => {
+                    if let Some(res) = op.result {
+                        if let Some(loads) = cell_loads.get_mut(c.0 as usize) {
+                            loads.push(res);
+                        }
+                    } else if let Some(slot) = cell_other_uses.get_mut(c.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if *glue != DropGlue::None => {
+                    if let Some(slot) = cell_other_uses.get_mut(c.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut visited_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut visited_cells: BTreeSet<mires_jir_ssa::repr::CellId> = BTreeSet::new();
+    let mut stack: Vec<ValueId> = vec![root_val];
+    visited_vals.insert(root_val);
+
+    while let Some(v) = stack.pop() {
+        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
+            let term = &func.blocks[b_id].term;
+            match term {
+                RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    if let RTerm::Switch { scrut, .. } = *term {
+                        if scrut == v {
+                            return false;
+                        }
+                    }
+                    for (target, args) in term.edges() {
+                        for (idx, &arg) in args.iter().enumerate() {
+                            if arg == v {
+                                let Some(&param) = func.blocks[target].params.get(idx) else {
+                                    return false;
+                                };
+                                if visited_vals.insert(param) {
+                                    stack.push(param);
+                                }
+                            }
+                        }
+                    }
+                }
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => return false,
+            }
+        }
+
+        for &(_, _, op) in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+            match &op.kind {
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    glue: DropGlue::None,
+                    ..
+                } if *r == v => {}
+                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited_vals.insert(res) {
+                        stack.push(res);
+                    }
+                }
+                OpKind::CellStore { cell, v: stored } if *stored == v => {
+                    let idx = cell.0 as usize;
+                    if cell_addr_taken.get(idx).copied().unwrap_or(true)
+                        || cell_other_uses.get(idx).copied().unwrap_or(true)
+                    {
+                        return false;
+                    }
+                    if visited_cells.insert(*cell) {
+                        for &loaded in cell_loads.get(idx).into_iter().flatten() {
+                            if visited_vals.insert(loaded) {
+                                stack.push(loaded);
+                            }
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    ..
+                } => {
+                    let Some(&hasher_idx) = interns
+                        .str(*link_name)
+                        .and_then(|s| discarding_hasher_callees.get(s))
+                    else {
+                        return false;
+                    };
+                    if args.get(hasher_idx) != Some(&v)
+                        || args
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &a)| i != hasher_idx && a == v)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Eliminates dead (0-use) and discarded-only calls to authenticated `RandomState::{new, default}`
+/// constructors without marking `RandomState::new` pure in `effects.rs` (so live calls are never
+/// CSE'd or LICM-hoisted).
+pub(crate) fn eliminate_dead_random_state_calls(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    authenticated_ctors: &BTreeSet<JsName>,
+    discarding_hasher_callees: &BTreeMap<JsName, usize>,
+) -> BTreeSet<JsName> {
+    if authenticated_ctors.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut modified = BTreeSet::new();
+    let names: Vec<JsName> = funcs.keys().cloned().collect();
+    for name in names {
+        let Some(interns) = table.get(&name).and_then(|item| item.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(verified)) = funcs.get(&name) else {
+            continue;
+        };
+        let func = verified.as_func();
+        let is_auth_rs_call = |op: &Op| -> bool {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    ..
+                } if args.is_empty()
+                    && interns
+                        .str(*link_name)
+                        .is_some_and(|s| authenticated_ctors.contains(s))
+            )
+        };
+        let has_candidate = func.blocks.iter().any(|b| b.all_ops().any(is_auth_rs_call));
+        if !has_candidate {
+            continue;
+        }
+
+        let uses = FuncUses::build(func);
+        let mut rewritten = func.clone();
+        let mut changed = false;
+        let mut cfg_changed = false;
+
+        for block in &mut rewritten.blocks {
+            let mut new_plain = Vec::with_capacity(block.plain_ops.len());
+            for mut op in std::mem::take(&mut block.plain_ops) {
+                if is_auth_rs_call(&op) {
+                    match op.result {
+                        None => {
+                            changed = true;
+                            continue;
+                        }
+                        Some(res) if !value_has_any_use(&uses, res) => {
+                            changed = true;
+                            continue;
+                        }
+                        Some(res)
+                            if random_state_only_feeds_discarding_hasher(
+                                func,
+                                interns,
+                                &uses,
+                                res,
+                                discarding_hasher_callees,
+                            ) =>
+                        {
+                            if let Some(res_ty) = func.ty(res) {
+                                if let Some(zero_tree) =
+                                    zero_const_tree_for_scalar_struct(&interns.types, res_ty, 0)
+                                {
+                                    op.kind = OpKind::Const(zero_tree);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                new_plain.push(op);
+            }
+            block.plain_ops = new_plain;
+
+            if let RTerm::Invoke {
+                op,
+                normal,
+                unwind: _,
+            } = &block.term
+            {
+                let raw_op = op.as_op();
+                if is_auth_rs_call(raw_op) {
+                    match raw_op.result {
+                        None => {
+                            let target = normal.clone();
+                            block.term = RTerm::Goto(target);
+                            changed = true;
+                            cfg_changed = true;
+                        }
+                        Some(res) if !value_has_any_use(&uses, res) => {
+                            let target = normal.clone();
+                            block.term = RTerm::Goto(target);
+                            changed = true;
+                            cfg_changed = true;
+                        }
+                        Some(res)
+                            if random_state_only_feeds_discarding_hasher(
+                                func,
+                                interns,
+                                &uses,
+                                res,
+                                discarding_hasher_callees,
+                            ) =>
+                        {
+                            if let Some(res_ty) = func.ty(res) {
+                                if let Some(zero_tree) =
+                                    zero_const_tree_for_scalar_struct(&interns.types, res_ty, 0)
+                                {
+                                    let const_op = Op {
+                                        result: Some(res),
+                                        kind: OpKind::Const(zero_tree),
+                                        origin: raw_op.origin,
+                                    };
+                                    let target = normal.clone();
+                                    block.plain_ops.push(const_op);
+                                    block.term = RTerm::Goto(target);
+                                    changed = true;
+                                    cfg_changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            continue;
+        }
+        if cfg_changed {
+            let cfg = crate::opt::dce::CfgCache::new();
+            let _ = crate::opt::dce::jump_thread::remove_unreachable_blocks(&mut rewritten, &cfg);
+        }
+        crate::opt::dce::cleanup::compact_values(&mut rewritten);
+        let carriers = crate::opt::observed_carriers(&rewritten);
+        if let Ok(verified_new) =
+            rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
+        {
+            funcs.insert(name.clone(), Ok(verified_new));
+            modified.insert(name);
+        }
+    }
+    modified
 }
 
 #[cfg(test)]
@@ -5021,10 +6661,15 @@ mod tests {
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         });
 
-        // 2. OpKind::Copy on Iter
-        run_case("copy_iter", mk_sig(vec![f.iter_ty], f.unit), &|b| {
+        // 2. OpKind::Repeat on Iter (bulk repeat not supported for native iterators)
+        run_case("repeat_iter", mk_sig(vec![f.iter_ty], f.unit), &|b| {
             let p = b.param(f.iter_ty, O);
-            let _ = b.op(FuncBuilder::ENTRY, OpKind::Copy(p), f.iter_ty, O);
+            let _ = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Repeat { v: p, count: 2 },
+                f.unit,
+                O,
+            );
             b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         });
 
@@ -5286,5 +6931,1507 @@ mod tests {
             &mut with_args_out,
         );
         assert_eq!(with_args_out, BTreeSet::from([f.map_ty]));
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper constructs a LinkItem with explicit origin path and signature"
+    )]
+    fn mk_item_with_path(
+        name: &str,
+        crate_id: u64,
+        id_hash: u64,
+        debug_path: &str,
+        path_id: mires_object::jir::StrId,
+        interns: &Interns,
+        semantic: BodySemantic,
+        sig: Signature,
+        refs: Vec<&str>,
+        root: bool,
+    ) -> LinkItem {
+        let mut item = mk_item(name, id_hash, interns, semantic, sig.clone(), refs, root);
+        item.debug_path = debug_path.to_owned();
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash: id_hash,
+            },
+            instantiation: u128::from(id_hash),
+        };
+        item.jir = crate::item::LinkJir::from_decoded(
+            crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id),
+            ),
+            Body::Function(FnBody {
+                item: item_id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic,
+                signature: sig,
+            }),
+            crate::jir::origin::OriginTable::empty(path_id),
+            std::sync::Arc::new(interns.clone()),
+        );
+        item
+    }
+
+    #[test]
+    fn indirect_call_tier_a_and_tier_b_audit_and_fail_closed() {
+        let mut f = build_plan_fixture();
+        let helper_link = f.interns.intern_str("audited_helper");
+        let disp_link = f.interns.intern_str("tier_b_dispatch");
+        let helper_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 500,
+            },
+            instantiation: 500,
+        };
+        let helper_ref = mires_object::jir::semantic::DirectItemRef {
+            item: helper_item_id,
+            link_name: helper_link,
+        };
+        let fn_def_ty = TypeId(200);
+        let fn_ptr_ty = TypeId(201);
+        let mut fn_def_desc = mk_desc(
+            200,
+            TypeKind::FnDef {
+                def: helper_item_id.definition,
+                instance: Some(helper_ref),
+                sig: mires_object::jir::SigId(0),
+            },
+            0,
+            false,
+        );
+        fn_def_desc.layout = LayoutFacts::zst();
+        f.interns.types.insert(fn_def_desc);
+        f.interns.types.insert(mk_desc(
+            201,
+            TypeKind::FnPtr {
+                sig: mires_object::jir::SigId(0),
+            },
+            4,
+            false,
+        ));
+
+        let drop_glue = DropGlueIndex::default();
+        let heap = HeapPlan {
+            native_string_enabled: true,
+            ..HeapPlan::default()
+        };
+        let opts = Opts::default();
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+
+        let add_helper = |prog: &mut TestProgram| {
+            let sig = mk_sig(vec![f.iter_ref], f.unit);
+            let item = mk_item(
+                "audited_helper",
+                500,
+                &f.interns,
+                BodySemantic::Ordinary,
+                sig.clone(),
+                vec![],
+                false,
+            );
+            let mut b = FuncBuilder::new(helper_item_id, sig);
+            let _ = b.param(f.iter_ref, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.live.insert(item.name.clone());
+            prog.table.insert(item.name.clone(), item);
+            prog.funcs
+                .insert(JsName::new("audited_helper".to_owned()), Ok(b.finish()));
+        };
+
+        // 1. Tier A: local constant target `Global(Function(audited_helper))` via `Copy` -> COMMITS!
+        {
+            let mut prog = build_base_program(&f, Some("tier_a_caller"));
+            add_helper(&mut prog);
+            let sig = mk_sig(vec![f.iter_ref], f.unit);
+            let item = mk_item(
+                "tier_a_caller",
+                501,
+                &f.interns,
+                BodySemantic::Ordinary,
+                sig.clone(),
+                vec!["audited_helper"],
+                false,
+            );
+            let mut b = FuncBuilder::new(item.jir.body().unwrap().item(), sig);
+            let p = b.param(f.iter_ref, O);
+            let fn_c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(helper_ref),
+                    offset: 0,
+                }),
+                fn_ptr_ty,
+                O,
+            );
+            let fn_cp = b.op(FuncBuilder::ENTRY, OpKind::Copy(fn_c), fn_ptr_ty, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fn_cp,
+                        signature: fn_ptr_ty,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.live.insert(item.name.clone());
+            prog.table.insert(item.name.clone(), item);
+            prog.funcs
+                .insert(JsName::new("tier_a_caller".to_owned()), Ok(b.finish()));
+
+            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
+            assert!(
+                out.has_native_map(),
+                "Tier-A indirect call to local constant audited function must commit BTreeMap"
+            );
+        }
+
+        // 2. Tier B: closed-world `FnPtr` reified only from `FnDef(audited_helper)` and dispatched
+        //    through an opaque parameter -> COMMITS; adding a `Transmute` to `fn_ptr_ty` FAILS CLOSED!
+        for taint_with_transmute in [false, true] {
+            let mut prog = build_base_program(&f, Some("tier_b_reifier"));
+            add_helper(&mut prog);
+            let disp_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 503,
+                },
+                instantiation: 503,
+            };
+            let disp_sig = mk_sig(vec![fn_ptr_ty, f.iter_ref], f.unit);
+            let disp_item = mk_item(
+                "tier_b_dispatch",
+                503,
+                &f.interns,
+                BodySemantic::Ordinary,
+                disp_sig.clone(),
+                vec![],
+                false,
+            );
+            let mut db = FuncBuilder::new(disp_id, disp_sig);
+            let fp_param = db.param(fn_ptr_ty, O);
+            let it_param = db.param(f.iter_ref, O);
+            db.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fp_param,
+                        signature: fn_ptr_ty,
+                    },
+                    args: vec![it_param],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            db.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.live.insert(disp_item.name.clone());
+            prog.table.insert(disp_item.name.clone(), disp_item);
+            prog.funcs
+                .insert(JsName::new("tier_b_dispatch".to_owned()), Ok(db.finish()));
+
+            let reifier_sig = mk_sig(vec![f.iter_ref], f.unit);
+            let reifier_item = mk_item(
+                "tier_b_reifier",
+                502,
+                &f.interns,
+                BodySemantic::Ordinary,
+                reifier_sig.clone(),
+                vec!["audited_helper", "tier_b_dispatch"],
+                false,
+            );
+            let mut rb = FuncBuilder::new(reifier_item.jir.body().unwrap().item(), reifier_sig);
+            let it_p = rb.param(f.iter_ref, O);
+            let zst_fn = rb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Unit),
+                fn_def_ty,
+                O,
+            );
+            let fp = rb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: zst_fn,
+                    from: fn_def_ty,
+                    to: fn_ptr_ty,
+                },
+                fn_ptr_ty,
+                O,
+            );
+            let call_fp = if taint_with_transmute {
+                let raw = rb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    f.usize_ty,
+                    O,
+                );
+                rb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: raw,
+                        from: f.usize_ty,
+                        to: fn_ptr_ty,
+                    },
+                    fn_ptr_ty,
+                    O,
+                )
+            } else {
+                fp
+            };
+            rb.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: disp_id,
+                        link_name: disp_link,
+                    },
+                    args: vec![call_fp, it_p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            rb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.live.insert(reifier_item.name.clone());
+            prog.table.insert(reifier_item.name.clone(), reifier_item);
+            prog.funcs
+                .insert(JsName::new("tier_b_reifier".to_owned()), Ok(rb.finish()));
+
+            let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
+            if taint_with_transmute {
+                assert!(
+                    !out.has_native_map(),
+                    "Tier-B FnPtr tainted by Transmute must fail closed"
+                );
+            } else {
+                assert!(
+                    out.has_native_map(),
+                    "Tier-B closed-world audited FnPtr must commit BTreeMap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "full end-to-end fixture testing HashMap<u32, Rc<[u16]>> post-rc_cell drop refinement and transparent-Drop soundness"
+    )]
+    fn post_rc_cell_drop_refinement_eliminates_map_drop_loop_for_rcfree_values() {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let u16_ty = TypeId(3);
+        let slice_u16 = TypeId(4);
+        let vec_u16 = TypeId(5);
+        let rc_u16 = TypeId(6);
+        let rc_u16_mut = TypeId(7);
+        let opt_rc_u16 = TypeId(8);
+        let rs_ty = TypeId(9);
+        let map_ty = TypeId(10);
+        let map_mut = TypeId(11);
+        let custom_drop_wrap = TypeId(12);
+
+        let rs_name = interns.intern_str("RandomState");
+        let k0_name = interns.intern_str("k0");
+        let hm_name = interns.intern_str("HashMap");
+        let p_new = "std::collections::HashMap::new";
+        let p_ins = "std::collections::HashMap::insert";
+        let p_clr = "std::collections::HashMap::clear";
+        let p_drp = "<std::collections::HashMap as core::ops::Drop>::drop";
+        let p_dg = "core::ptr::drop_in_place";
+        let p_rc_fv = "alloc::rc::Rc::from";
+        let id_new = interns.intern_str(p_new);
+        let id_ins = interns.intern_str(p_ins);
+        let id_clr = interns.intern_str(p_clr);
+        let id_drp = interns.intern_str(p_drp);
+        let id_dg = interns.intern_str(p_dg);
+        let id_rc_fv = interns.intern_str(p_rc_fv);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W16,
+            },
+            2,
+            false,
+        ));
+        let mut sl = mk_desc(4, TypeKind::Slice(u16_ty), 0, true);
+        sl.layout = LayoutFacts::unknown(false);
+        interns.types.insert(sl);
+
+        let mut vec_d = mk_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 5,
+                },
+                args: vec![u16_ty],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        vec_d.layout = vec_d
+            .layout
+            .with_drop(mires_object::jir::types::DropKind::Own);
+        vec_d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        vec_d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(vec_d);
+
+        let mut rc_d = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 6,
+                },
+                args: vec![slice_u16],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            8,
+            true,
+        );
+        rc_d.layout = rc_d
+            .layout
+            .with_drop(mires_object::jir::types::DropKind::Own);
+        rc_d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Rc;
+        rc_d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(rc_d);
+        let _ = mk_ref(&mut interns, 7, rc_u16, true);
+        let _ = mk_option(&mut interns, 8, rc_u16);
+
+        // `#[repr(transparent)] struct CustomDropRc(Rc<[u16]>)` with its own `impl Drop`.
+        let mut wrap_d = mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 12,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: rc_u16,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            8,
+            true,
+        );
+        wrap_d.layout = wrap_d
+            .layout
+            .with_drop(mires_object::jir::types::DropKind::Own);
+        wrap_d.js.peeled = rc_u16;
+        wrap_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: rc_u16,
+        });
+        interns.types.insert(wrap_d);
+
+        let std_crate = 7u64;
+        interns.types.insert(mk_desc(
+            9,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 9,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: rs_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(k0_name),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            true,
+        ));
+        let mut hm_d = mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 10,
+                },
+                args: vec![u32_ty, rc_u16, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        hm_d.layout = hm_d
+            .layout
+            .with_drop(mires_object::jir::types::DropKind::Own);
+        hm_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(hm_d);
+        let _ = mk_ref(&mut interns, 11, map_ty, true);
+
+        let mk_dref = |interns: &mut Interns, name: &str, crate_id: u64, h: u64| {
+            mires_object::jir::semantic::DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash: h,
+                    },
+                    instantiation: u128::from(h),
+                },
+                link_name: interns.intern_str(name),
+            }
+        };
+        let r_hm_new = mk_dref(&mut interns, "hm_new", std_crate, 101);
+        let r_hm_ins = mk_dref(&mut interns, "hm_insert", std_crate, 102);
+        let r_hm_clr = mk_dref(&mut interns, "hm_clear", std_crate, 103);
+        let r_hm_drp = mk_dref(&mut interns, "hm_drop", std_crate, 104);
+        let r_hm_dg = mk_dref(&mut interns, "hm_dg", std_crate, 105);
+        let r_rc_fv = mk_dref(&mut interns, "rc_fv", 2, 201);
+
+        let entry_sig = mk_sig(vec![vec_u16, u32_ty], unit);
+        let mut eb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            entry_sig.clone(),
+        );
+        let p_vec = eb.param(vec_u16, O);
+        let p_key = eb.param(u32_ty, O);
+        let m = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_hm_new.item,
+                    link_name: r_hm_new.link_name,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            map_ty,
+            O,
+        );
+        let rc_v = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_rc_fv.item,
+                    link_name: r_rc_fv.link_name,
+                },
+                args: vec![p_vec],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromVec),
+            },
+            rc_u16,
+            O,
+        );
+        let m_ref = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(m),
+                path: vec![],
+                mutable: true,
+            },
+            map_mut,
+            O,
+        );
+        let _old = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_hm_ins.item,
+                    link_name: r_hm_ins.link_name,
+                },
+                args: vec![m_ref, p_key, rc_v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            opt_rc_u16,
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_hm_clr.item,
+                    link_name: r_hm_clr.link_name,
+                },
+                args: vec![m_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_hm_drp.item,
+                    link_name: r_hm_drp.link_name,
+                },
+                args: vec![m_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        eb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Drop {
+                root: Root::Value(m),
+                path: vec![],
+                glue: DropGlue::Direct(r_hm_dg),
+            },
+            O,
+        );
+        eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let items = vec![
+            mk_item(
+                "entry",
+                1,
+                &interns,
+                BodySemantic::Ordinary,
+                entry_sig,
+                vec![
+                    "hm_new",
+                    "hm_insert",
+                    "hm_clear",
+                    "hm_drop",
+                    "hm_dg",
+                    "rc_fv",
+                    "rc_dg",
+                ],
+                true,
+            ),
+            mk_item_with_path(
+                "hm_new",
+                std_crate,
+                101,
+                p_new,
+                id_new,
+                &interns,
+                BodySemantic::Ordinary,
+                mk_sig(vec![], map_ty),
+                vec![],
+                false,
+            ),
+            mk_item_with_path(
+                "hm_insert",
+                std_crate,
+                102,
+                p_ins,
+                id_ins,
+                &interns,
+                BodySemantic::Ordinary,
+                mk_sig(vec![map_mut, u32_ty, rc_u16], opt_rc_u16),
+                vec![],
+                false,
+            ),
+            mk_item_with_path(
+                "hm_clear",
+                std_crate,
+                103,
+                p_clr,
+                id_clr,
+                &interns,
+                BodySemantic::Ordinary,
+                mk_sig(vec![map_mut], unit),
+                vec![],
+                false,
+            ),
+            mk_item_with_path(
+                "hm_drop",
+                std_crate,
+                104,
+                p_drp,
+                id_drp,
+                &interns,
+                BodySemantic::Ordinary,
+                mk_sig(vec![map_mut], unit),
+                vec![],
+                false,
+            ),
+            mk_item_with_path(
+                "hm_dg",
+                std_crate,
+                105,
+                p_dg,
+                id_dg,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: map_ty,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![map_mut], unit),
+                vec![],
+                false,
+            ),
+            mk_item_with_path(
+                "rc_fv",
+                2,
+                201,
+                p_rc_fv,
+                id_rc_fv,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcFromVec),
+                mk_sig(vec![vec_u16], rc_u16),
+                vec![],
+                false,
+            ),
+            mk_item_with_path(
+                "rc_dg",
+                2,
+                202,
+                p_dg,
+                id_dg,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_u16,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_u16_mut], unit),
+                vec![],
+                false,
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+
+        let mut drop_glue = DropGlueIndex::default();
+        drop_glue.insert(rc_u16, "rc_dg".to_owned());
+        let heap = HeapPlan {
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap,
+        };
+        let out = plan_and_commit(&table, &funcs, &live, &cx);
+
+        assert!(
+            out.committed_rcfree_types.contains(&rc_u16),
+            "Rc<[u16]> must commit to rcfree"
+        );
+        assert!(out.has_native_map(), "HashMap<u32, Rc<[u16]>> must commit");
+        for name in ["hm_clear", "hm_drop", "hm_dg"] {
+            assert!(
+                out.ssa_bodies.contains_key(name),
+                "post-rc_cell drop refinement must promote {name} to SSA body"
+            );
+            assert!(
+                !out.bodies.contains_key(name),
+                "post-rc_cell drop refinement must remove stale NativeBody for {name}"
+            );
+        }
+        assert!(
+            out.noop_drop_glues.contains("hm_drop") && out.noop_drop_glues.contains("hm_dg"),
+            "refined HashMap Drop and DropGlue must be seeded into noop_drop_glues"
+        );
+
+        // Soundness guard: a `#[repr(transparent)]` newtype with its own `impl Drop` wrapping an
+        // rcfree `Rc<[u16]>` must NOT be classified as trivially nonthrowing.
+        let mut fake_map = mk_desc(
+            13,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 13,
+                },
+                args: vec![u32_ty, custom_drop_wrap, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        fake_map.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(fake_map);
+        assert_eq!(
+            map::required_value_drop_ty_with_rcfree(
+                &interns.types,
+                &interns,
+                NativeCollectionKind::StdHashMap,
+                TypeId(13),
+                &out.committed_rcfree_types,
+            ),
+            Ok(Some(custom_drop_wrap)),
+            "transparent wrapper with custom impl Drop must still require drop glue"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests local get_mut unboxed_values admission vs escaping get_mut fail-closed boxing"
+    )]
+    fn local_get_mut_allows_unboxed_values_and_escaping_get_mut_stays_boxed() {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let u32_mut = TypeId(3);
+        let opt_u32_mut = TypeId(4);
+        let str_ty = TypeId(5);
+        let str_ref = TypeId(6);
+        let str_ref_ref = TypeId(7);
+        let rs_ty = TypeId(8);
+        let map_ty = TypeId(9);
+        let map_mut = TypeId(10);
+        let bool_ty = TypeId(11);
+
+        let rs_name = interns.intern_str("RandomState");
+        let k0_name = interns.intern_str("k0");
+        let hm_name = interns.intern_str("HashMap");
+        let p_new = "std::collections::HashMap::new";
+        let p_gm = "std::collections::HashMap::get_mut";
+        let p_drp = "<std::collections::HashMap as core::ops::Drop>::drop";
+        let id_new = interns.intern_str(p_new);
+        let id_gm = interns.intern_str(p_gm);
+        let id_drp = interns.intern_str(p_drp);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let _ = mk_ref(&mut interns, 3, u32_ty, true);
+        let _ = mk_option(&mut interns, 4, u32_mut);
+        let mut str_d = mk_desc(5, TypeKind::Str, 0, true);
+        str_d.layout = LayoutFacts::unknown(false);
+        interns.types.insert(str_d);
+        let _ = mk_ref(&mut interns, 6, str_ty, false);
+        let _ = mk_ref(&mut interns, 7, str_ref, false);
+        interns.types.insert(mk_desc(11, TypeKind::Bool, 1, false));
+
+        let std_crate = 7u64;
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 8,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: rs_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(k0_name),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            true,
+        ));
+        let mut hm_d = mk_desc(
+            9,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 9,
+                },
+                args: vec![str_ref, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        hm_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(hm_d);
+        let _ = mk_ref(&mut interns, 10, map_ty, true);
+
+        let mk_dref = |interns: &mut Interns, name: &str, crate_id: u64, h: u64| {
+            mires_object::jir::semantic::DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash: h,
+                    },
+                    instantiation: u128::from(h),
+                },
+                link_name: interns.intern_str(name),
+            }
+        };
+        let r_new = mk_dref(&mut interns, "hm_new", std_crate, 101);
+        let r_gm = mk_dref(&mut interns, "hm_get_mut", std_crate, 102);
+        let r_drp = mk_dref(&mut interns, "hm_drop", std_crate, 103);
+        let r_sink = mk_dref(&mut interns, "escape_sink", 1, 200);
+
+        let run = |escape_ref: bool| -> ReprOutcome {
+            let entry_sig = mk_sig(vec![str_ref_ref], unit);
+            let mut eb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                entry_sig.clone(),
+            );
+            let k_ref = eb.param(str_ref_ref, O);
+            let m = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_new.item,
+                        link_name: r_new.link_name,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                map_ty,
+                O,
+            );
+            let m_ref = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(m),
+                    path: vec![],
+                    mutable: true,
+                },
+                map_mut,
+                O,
+            );
+            let opt = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_gm.item,
+                        link_name: r_gm.link_name,
+                    },
+                    args: vec![m_ref, k_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                opt_u32_mut,
+                O,
+            );
+            let discr = eb.op(FuncBuilder::ENTRY, OpKind::Discriminant(opt), u32_ty, O);
+            let bb_some = eb.block();
+            let bb_end = eb.block();
+            eb.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: discr,
+                    scrut_ty: u32_ty,
+                    cases: vec![mires_jir_ssa::repr::SwitchCase {
+                        value: 1,
+                        target: mires_jir_ssa::repr::BlockTarget::bare(bb_some),
+                    }],
+                    default: mires_jir_ssa::repr::BlockTarget::bare(bb_end),
+                },
+            );
+            let r_val = eb.op(
+                bb_some,
+                OpKind::Field {
+                    base: opt,
+                    variant: Some(1),
+                    field: 0,
+                },
+                u32_mut,
+                O,
+            );
+            if escape_ref {
+                eb.effect(
+                    bb_some,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: r_sink.item,
+                            link_name: r_sink.link_name,
+                        },
+                        args: vec![r_val],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    O,
+                );
+            } else {
+                let cur = eb.op(bb_some, OpKind::Deref(r_val), u32_ty, O);
+                let one = eb.op(
+                    bb_some,
+                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    u32_ty,
+                    O,
+                );
+                let next = eb.op(
+                    bb_some,
+                    OpKind::Binary {
+                        op: mires_object::jir::semantic::BinaryOp::Add,
+                        l: cur,
+                        r: one,
+                        ty: u32_ty,
+                    },
+                    u32_ty,
+                    O,
+                );
+                eb.effect(
+                    bb_some,
+                    OpKind::StoreThrough {
+                        ptr: r_val,
+                        v: next,
+                    },
+                    O,
+                );
+            }
+            eb.terminate(
+                bb_some,
+                RTerm::Goto(mires_jir_ssa::repr::BlockTarget::bare(bb_end)),
+            );
+            eb.effect(
+                bb_end,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_drp.item,
+                        link_name: r_drp.link_name,
+                    },
+                    args: vec![m_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            eb.terminate(bb_end, RTerm::Return(None));
+
+            let sink_sig = mk_sig(vec![u32_mut], unit);
+            let mut sb = FuncBuilder::new(r_sink.item, sink_sig.clone());
+            let _ = sb.param(u32_mut, O);
+            sb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+            let mut refs = vec!["hm_new", "hm_get_mut", "hm_drop"];
+            if escape_ref {
+                refs.push("escape_sink");
+            }
+            let mut items = vec![
+                mk_item(
+                    "entry",
+                    1,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    entry_sig,
+                    refs,
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    std_crate,
+                    101,
+                    p_new,
+                    id_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], map_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "hm_get_mut",
+                    std_crate,
+                    102,
+                    p_gm,
+                    id_gm,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![map_mut, str_ref_ref], opt_u32_mut),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "hm_drop",
+                    std_crate,
+                    103,
+                    p_drp,
+                    id_drp,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![map_mut], unit),
+                    vec![],
+                    false,
+                ),
+            ];
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+            if escape_ref {
+                items.push(mk_item(
+                    "escape_sink",
+                    200,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sink_sig,
+                    vec![],
+                    false,
+                ));
+                funcs.insert(JsName::new("escape_sink".to_owned()), Ok(sb.finish()));
+            }
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            for item in items {
+                live.insert(item.name.clone());
+                table.insert(item.name.clone(), item);
+            }
+            let drop_glue = DropGlueIndex::default();
+            let heap = HeapPlan::default();
+            let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let cx = ReprCx {
+                opts: &opts,
+                drop_glue: &drop_glue,
+                heap: &heap,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        let _ = bool_ty;
+        let out_local = run(false);
+        assert!(out_local.has_native_map());
+        let gm_ssa_local = &out_local.ssa_bodies["hm_get_mut"];
+        let is_unboxed = |f: &VerifiedFunc<PreAbi>| {
+            f.blocks.iter().any(|b| {
+                b.plain_ops
+                    .iter()
+                    .any(|op| matches!(&op.kind, OpKind::NativeMap(nm) if nm.meta.unboxed_values))
+            })
+        };
+        assert!(
+            is_unboxed(gm_ssa_local),
+            "local-only get_mut on Tier-2 JsMap with non-undefined direct V must enable unboxed_values"
+        );
+
+        let out_escape = run(true);
+        assert!(out_escape.has_native_map());
+        let gm_ssa_escape = &out_escape.ssa_bodies["hm_get_mut"];
+        assert!(
+            !is_unboxed(gm_ssa_escape),
+            "escaping get_mut reference must fail closed to boxed [v] values"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests RandomState::{new, default} authentication, 0-use Invoke deletion, discarded hasher replacement, and live preservation"
+    )]
+    fn dead_and_discarded_random_state_ctors_eliminated_while_live_preserved() {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let rs_ty = TypeId(3);
+        let map_ty = TypeId(4);
+
+        let rs_name = interns.intern_str("RandomState");
+        let k0_name = interns.intern_str("k0");
+        let k1_name = interns.intern_str("k1");
+        let hm_name = interns.intern_str("HashMap");
+        let p_rs_new = "mires_std::collections::hash_map::RandomState::new";
+        let p_with_hasher = "mires_std::collections::hash_map::HashMap::with_hasher";
+        let id_rs_new = interns.intern_str(p_rs_new);
+        let id_with_hasher = interns.intern_str(p_with_hasher);
+
+        let std_crate = 7u64;
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 3,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: rs_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k0_name),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k1_name),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        let mut hm_d = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 4,
+                },
+                args: vec![u32_ty, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        hm_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(hm_d);
+
+        let rs_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 100,
+            },
+            instantiation: 100,
+        };
+        let rs_link = interns.intern_str("rs_new");
+        let wh_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 101,
+            },
+            instantiation: 101,
+        };
+        let wh_link = interns.intern_str("hm_with_hasher");
+
+        // 1. Caller with: (a) dead 0-use Invoke to rs_new, and (b) rs_new -> CellStore -> CellLoad
+        //    -> hm_with_hasher(arg 0).
+        let dead_caller_sig = mk_sig(vec![], map_ty);
+        let dead_caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 200,
+            },
+            instantiation: 200,
+        };
+        let mut db = FuncBuilder::new(dead_caller_id, dead_caller_sig.clone());
+        let bb_norm = db.block();
+        let bb_unw = db.block();
+        let _dead_rs = db.invoke_op(
+            FuncBuilder::ENTRY,
+            mires_jir_ssa::repr::ThrowingOpKind::try_from(OpKind::Call {
+                callee: RCallee::Direct {
+                    item: rs_item_id,
+                    link_name: rs_link,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            })
+            .expect("call is throwing op"),
+            rs_ty,
+            O,
+            mires_jir_ssa::repr::BlockTarget::bare(bb_norm),
+            mires_jir_ssa::repr::BlockTarget::bare(bb_unw),
+        );
+        db.terminate(bb_unw, RTerm::Unreachable);
+        let rs_val = db.op(
+            bb_norm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: rs_item_id,
+                    link_name: rs_link,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            rs_ty,
+            O,
+        );
+        let cell = db.cell(rs_ty, false, O);
+        db.effect(bb_norm, OpKind::CellAlloc(cell), O);
+        db.effect(bb_norm, OpKind::CellStore { cell, v: rs_val }, O);
+        let loaded = db.op(bb_norm, OpKind::CellLoad(cell), rs_ty, O);
+        let map_val = db.op(
+            bb_norm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: wh_item_id,
+                    link_name: wh_link,
+                },
+                args: vec![loaded],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            map_ty,
+            O,
+        );
+        db.terminate(bb_norm, RTerm::Return(Some(map_val)));
+        let dead_caller_vf = db
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("valid dead_caller");
+
+        // 2. Live caller returning RandomState directly: must NOT be eliminated!
+        let live_caller_sig = mk_sig(vec![], rs_ty);
+        let live_caller_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 201,
+        };
+        let mut lb = FuncBuilder::new(live_caller_id, live_caller_sig.clone());
+        let live_rs = lb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: rs_item_id,
+                    link_name: rs_link,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            rs_ty,
+            O,
+        );
+        lb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(live_rs)));
+        let live_caller_vf = lb
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("valid live_caller");
+
+        let rs_item = mk_item_with_path(
+            "rs_new",
+            std_crate,
+            100,
+            p_rs_new,
+            id_rs_new,
+            &interns,
+            BodySemantic::Ordinary,
+            mk_sig(vec![], rs_ty),
+            vec![],
+            false,
+        );
+        let mut fake_zombie_rs = mk_item_with_path(
+            "rs_new_zombie",
+            std_crate,
+            102,
+            p_rs_new,
+            id_rs_new,
+            &interns,
+            BodySemantic::Ordinary,
+            mk_sig(vec![], rs_ty),
+            vec![],
+            false,
+        );
+        fake_zombie_rs.zombies.push(crate::item::Zombie {
+            loc: String::new(),
+            message: "diag".to_owned(),
+        });
+        let wrong_crate_rs = mk_item_with_path(
+            "rs_new_wrong_crate",
+            999,
+            103,
+            p_rs_new,
+            id_rs_new,
+            &interns,
+            BodySemantic::Ordinary,
+            mk_sig(vec![], rs_ty),
+            vec![],
+            false,
+        );
+        let wh_item = mk_item_with_path(
+            "hm_with_hasher",
+            std_crate,
+            101,
+            p_with_hasher,
+            id_with_hasher,
+            &interns,
+            BodySemantic::Ordinary,
+            mk_sig(vec![rs_ty], map_ty),
+            vec![],
+            false,
+        );
+        let dead_caller_item = mk_item(
+            "dead_caller",
+            200,
+            &interns,
+            BodySemantic::Ordinary,
+            dead_caller_sig,
+            vec!["rs_new", "hm_with_hasher"],
+            true,
+        );
+        let live_caller_item = mk_item(
+            "live_caller",
+            201,
+            &interns,
+            BodySemantic::Ordinary,
+            live_caller_sig,
+            vec!["rs_new"],
+            true,
+        );
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in [
+            rs_item,
+            fake_zombie_rs,
+            wrong_crate_rs,
+            wh_item,
+            dead_caller_item,
+            live_caller_item,
+        ] {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+
+        let auth = authenticate_random_state_ctors(&table, &live);
+        assert!(auth.contains("rs_new"));
+        assert!(
+            !auth.contains("rs_new_zombie"),
+            "RandomState::new with diagnostics must not be authenticated"
+        );
+        assert!(
+            !auth.contains("rs_new_wrong_crate"),
+            "RandomState::new from foreign crate must not be authenticated"
+        );
+
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::new("dead_caller".to_owned()), Ok(dead_caller_vf));
+        funcs.insert(JsName::new("live_caller".to_owned()), Ok(live_caller_vf));
+        let discarding = BTreeMap::from([(JsName::new("hm_with_hasher".to_owned()), 0usize)]);
+
+        let modified = eliminate_dead_random_state_calls(&table, &mut funcs, &auth, &discarding);
+        assert_eq!(
+            modified,
+            BTreeSet::from([JsName::new("dead_caller".to_owned())]),
+            "only dead_caller should be rewritten; live_caller must remain intact"
+        );
+
+        let dead_after = funcs["dead_caller"].as_ref().unwrap();
+        let has_rs_call = |f: &VerifiedFunc<PreAbi>| {
+            f.blocks.iter().any(|b| {
+                b.all_ops().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } if interns.str(*link_name) == Some("rs_new")
+                    )
+                })
+            })
+        };
+        assert!(
+            !has_rs_call(dead_after),
+            "both 0-use Invoke and discarded-hasher rs_new calls must be eliminated"
+        );
+        assert!(
+            !dead_after.has_invoke(),
+            "0-use Invoke to rs_new must become Goto(normal)"
+        );
+        let has_zero_agg = dead_after.blocks.iter().any(|b| {
+            b.plain_ops.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Const(ConstTree::Aggregate(fields))
+                        if fields == &[
+                            ConstTree::Scalar { bits: 0, bytes: 4 },
+                            ConstTree::Scalar { bits: 0, bytes: 4 },
+                        ]
+                )
+            })
+        });
+        assert!(
+            has_zero_agg,
+            "discarded-hasher rs_new call must be replaced with zero-initialized ConstTree::Aggregate"
+        );
+        let live_after = funcs["live_caller"].as_ref().unwrap();
+        assert!(
+            has_rs_call(live_after),
+            "live RandomState::new returning to caller must never be eliminated"
+        );
+        let _ = unit;
     }
 }

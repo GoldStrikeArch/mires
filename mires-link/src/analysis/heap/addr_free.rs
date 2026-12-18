@@ -141,6 +141,7 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::VecTruncate
         | S::VecSwapRemove
         | S::VecExtendFromSlice
+        | S::VecExtendFromVec
         | S::VecClone
         | S::VecRangeIndex
         | S::VecRangeIndexMut
@@ -170,6 +171,7 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::NativeStrCapacity
         | S::NativeStrClear
         | S::NativeStrTruncate
+        | S::NativeStrPop
         | S::NativeStrReserve
         | S::NativeStrShrinkTo
         | S::NativeStrPush
@@ -242,6 +244,10 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::SliceContainsU8
         | S::SliceStartsWithU8
         | S::SliceEndsWithU8
+        | S::SliceStartsWithU16
+        | S::SliceEndsWithU16
+        | S::SliceEqU16
+        | S::SliceCmpU16
         | S::StrLen
         | S::StrIsCharBoundary
         | S::StrStartsWith
@@ -372,11 +378,18 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::StringFmtWriteFmt
         | S::SliceSort
         | S::SliceSortCmp
+        | S::SliceReverse
         | S::BoxDrop
         | S::RcNew
         | S::RcClone
         | S::RcDeref
         | S::RcDrop
+        | S::RcFromVec
+        | S::RcFromSliceCopy
+        | S::RcFromBox
+        | S::RcFromStr
+        | S::RcFromString
+        | S::RcSameAlloc
         | S::RefCellNew
         | S::RefCellBorrow
         | S::RefCellBorrowMut

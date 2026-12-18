@@ -52,6 +52,8 @@ pub(in super::super) fn resolve_vec_call_target(
 enum NativeVecStorage {
     /// Zero-sized element (`{ buf: undefined, len }`, capacity = `u32::MAX`).
     Zst,
+    /// Lossless UTF-16 JS `string` backing (`Utf16StrPlan`: `{ buf: string, len }`, `buf.length === len`).
+    Utf16Str,
     /// Numeric ES2018 TypedArray (`{ buf: new <TA>(cap), len }`; never needs drop or tracking).
     TypedArray(TypedArrayKind),
     /// Plain JavaScript `Array` (`{ buf, len }`).
@@ -98,6 +100,8 @@ impl NativeVecInfo {
         let peeled_elem = table.peeled(elem_ty);
         let storage = if is_zst {
             NativeVecStorage::Zst
+        } else if cx.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_ty(table, elem_ty) {
+            NativeVecStorage::Utf16Str
         } else if let Some(kind) = TypedArrayKind::from_native_vec_elem(table, cx.interns, elem_ty)
         {
             NativeVecStorage::TypedArray(kind)
@@ -145,7 +149,7 @@ impl JsCx<'_> {
         };
         match info.storage {
             NativeVecStorage::Zst => return Ok(None),
-            NativeVecStorage::TypedArray(_) => {}
+            NativeVecStorage::Utf16Str | NativeVecStorage::TypedArray(_) => {}
             NativeVecStorage::JsArray { tracked: true, .. }
             | NativeVecStorage::JsArray {
                 needs_drop: true, ..
@@ -188,6 +192,46 @@ impl JsCx<'_> {
 
         match info.storage {
             NativeVecStorage::Zst => unreachable!("filtered above"),
+            NativeVecStorage::Utf16Str => {
+                let grow_body = vec![
+                    jsast::if_(
+                        jsast::binary(
+                            jsast::BinOp::Gt,
+                            nl.clone(),
+                            jsast::num(info.max_elems as f64),
+                        ),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::JsAbort,
+                            vec![jsast::string("capacity overflow")],
+                        ))],
+                    ),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(v.clone(), "buf"),
+                        jsast::method_call(
+                            jsast::method_call(jsast::id("String"), "fromCharCode", vec![val]),
+                            "repeat",
+                            vec![jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone())],
+                        ),
+                    )),
+                ];
+                let shrink_body = vec![jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "buf"),
+                    jsast::method_call(
+                        jsast::member(v.clone(), "buf"),
+                        "slice",
+                        vec![jsast::num(0), nl.clone()],
+                    ),
+                )];
+                setup.push(jsast::if_else(
+                    jsast::binary(jsast::BinOp::Gt, nl.clone(), ol.clone()),
+                    grow_body,
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::Lt, nl.clone(), ol),
+                        shrink_body,
+                    )],
+                ));
+            }
             NativeVecStorage::TypedArray(kind) => {
                 let grow_body = vec![
                     jsast::if_(
@@ -307,7 +351,7 @@ impl JsCx<'_> {
 
     /// Lowers universal flat `Vec<T, Global>` hooks (`StandardOperation::is_native_vec`) directly
     /// at call sites when `self.heap().native_vec_enabled` holds.
-    pub(super) fn lower_native_vec_call(
+    pub(in super::super) fn lower_native_vec_call(
         &mut self,
         op: &Op,
         operation: StandardOperation,
@@ -420,6 +464,7 @@ impl JsCx<'_> {
             if c <= u128::from(info.max_elems) {
                 let buf = match info.storage {
                     NativeVecStorage::Zst => unreachable!("handled above"),
+                    NativeVecStorage::Utf16Str => jsast::string(""),
                     NativeVecStorage::TypedArray(kind) => kind.new_expr(jsast::num(c as f64)),
                     NativeVecStorage::JsArray { packed: true, .. } => jsast::array(Vec::new()),
                     NativeVecStorage::JsArray { packed: false, .. } => {
@@ -435,6 +480,21 @@ impl JsCx<'_> {
         let cap = self.expr_of(*cap_v)?;
         match info.storage {
             NativeVecStorage::Zst => unreachable!("handled above"),
+            NativeVecStorage::Utf16Str => {
+                let mut setup = Vec::new();
+                let cap = self.bind_atom(cap, &mut setup);
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                ));
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", jsast::string("")), ("len", jsast::num(0))]),
+                )))
+            }
             NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
                 kind.with_cap_helper(),
                 vec![cap, jsast::num(info.max_elems as f64)],
@@ -483,6 +543,53 @@ impl JsCx<'_> {
                     ("buf", jsast::undefined()),
                     ("len", n),
                 ]))))
+            }
+            NativeVecStorage::Utf16Str => {
+                if let Some(c) = self.const_scalar_u128(*n_v) {
+                    if c == 0 {
+                        return Ok(Some(Lowered::value(jsast::object_of(vec![
+                            ("buf", jsast::string("")),
+                            ("len", jsast::num(0)),
+                        ]))));
+                    }
+                    if c <= u128::from(info.max_elems) {
+                        return Ok(Some(Lowered::value(jsast::object_of(vec![
+                            (
+                                "buf",
+                                jsast::method_call(
+                                    jsast::string("\0"),
+                                    "repeat",
+                                    vec![jsast::num(c as f64)],
+                                ),
+                            ),
+                            ("len", jsast::num(c as f64)),
+                        ]))));
+                    }
+                }
+                let mut setup = Vec::new();
+                let n = self.expr_of(*n_v)?;
+                let n_atom = self.bind_atom(n, &mut setup);
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        n_atom.clone(),
+                        jsast::num(info.max_elems as f64),
+                    ),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                ));
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![
+                        (
+                            "buf",
+                            jsast::method_call(jsast::string("\0"), "repeat", vec![n_atom.clone()]),
+                        ),
+                        ("len", n_atom),
+                    ]),
+                )))
             }
             NativeVecStorage::TypedArray(kind) => {
                 if crate::analysis::heap::ta_zero_is_numeric_zero(
@@ -668,10 +775,82 @@ impl JsCx<'_> {
         let arr_expr = self.expr_of(*arr_v)?;
         match info.storage {
             NativeVecStorage::Zst => unreachable!("handled above"),
-            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(jsast::object_of(vec![
-                ("buf", kind.new_expr(arr_expr)),
-                ("len", jsast::num(len as f64)),
-            ])))),
+            NativeVecStorage::Utf16Str => {
+                if let Expr::Array(elems) = arr_expr {
+                    if elems.len() <= 32
+                        && elems
+                            .iter()
+                            .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+                    {
+                        let args: Vec<Expr> = elems
+                            .into_iter()
+                            .map(|e| match e {
+                                jsast::ArgOrElem::Value(v) => v,
+                                _ => unreachable!("checked above"),
+                            })
+                            .collect();
+                        let s = jsast::method_call(jsast::id("String"), "fromCharCode", args);
+                        return Ok(Some(Lowered::value(jsast::object_of(vec![
+                            ("buf", s),
+                            ("len", jsast::num(len as f64)),
+                        ]))));
+                    }
+                    return Ok(Some(Lowered::value(jsast::object_of(vec![
+                        (
+                            "buf",
+                            call_rt(
+                                ShimHelper::U16Key,
+                                vec![Expr::Array(elems), jsast::num(0), jsast::num(len as f64)],
+                            ),
+                        ),
+                        ("len", jsast::num(len as f64)),
+                    ]))));
+                }
+                Ok(Some(Lowered::value(jsast::object_of(vec![
+                    (
+                        "buf",
+                        call_rt(
+                            ShimHelper::U16Key,
+                            vec![arr_expr, jsast::num(0), jsast::num(len as f64)],
+                        ),
+                    ),
+                    ("len", jsast::num(len as f64)),
+                ]))))
+            }
+            NativeVecStorage::TypedArray(kind) => {
+                if let Expr::Array(elems) = arr_expr {
+                    if elems.len() <= 8
+                        && elems
+                            .iter()
+                            .all(|e| matches!(e, jsast::ArgOrElem::Value(_)))
+                    {
+                        let mut setup = Vec::with_capacity(elems.len() + 1);
+                        let (bind, buf) = self.temp(kind.new_expr(jsast::num(len as f64)));
+                        setup.push(bind);
+                        for (i, elem) in elems.into_iter().enumerate() {
+                            let jsast::ArgOrElem::Value(expr) = elem else {
+                                unreachable!("checked above");
+                            };
+                            setup.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(buf.clone(), jsast::num(i as f64)),
+                                expr,
+                            ));
+                        }
+                        return Ok(Some(Lowered::Value(
+                            setup,
+                            jsast::object_of(vec![("buf", buf), ("len", jsast::num(len as f64))]),
+                        )));
+                    }
+                    return Ok(Some(Lowered::value(jsast::object_of(vec![
+                        ("buf", kind.new_expr(Expr::Array(elems))),
+                        ("len", jsast::num(len as f64)),
+                    ]))));
+                }
+                Ok(Some(Lowered::value(jsast::object_of(vec![
+                    ("buf", kind.new_expr(arr_expr)),
+                    ("len", jsast::num(len as f64)),
+                ]))))
+            }
             NativeVecStorage::JsArray { tracked, .. } => {
                 let fresh_owned = {
                     let mut cur = *arr_v;
@@ -730,6 +909,10 @@ impl JsCx<'_> {
                     jsast::object_of(vec![("buf", jsast::undefined()), ("len", len)]),
                 )))
             }
+            NativeVecStorage::Utf16Str => Err(super::super::decline(
+                crate::jir::decline::OpClass::Call,
+                "Vec::from_raw_parts on Utf16Str Vec<u16>",
+            )),
             NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
                 ShimHelper::NvFromRawTa,
                 vec![ptr, len, cap, jsast::num(f64::from(kind.raw_tag()))],
@@ -750,6 +933,18 @@ impl JsCx<'_> {
         let [v_v] = args else {
             return Ok(None);
         };
+        if matches!(info.storage, NativeVecStorage::Utf16Str) {
+            return match operation {
+                StandardOperation::NativeVecAsSlice => {
+                    let v = self.expr_of(*v_v)?;
+                    Ok(Some(Lowered::value(jsast::member(v, "buf"))))
+                }
+                _ => Err(super::super::decline(
+                    crate::jir::decline::OpClass::Call,
+                    "forbidden capacity/raw/mut-slice op on Utf16Str Vec<u16>",
+                )),
+            };
+        }
         let is_zst = matches!(info.storage, NativeVecStorage::Zst);
         match operation {
             StandardOperation::NativeVecCapacity => {
@@ -841,7 +1036,9 @@ impl JsCx<'_> {
         let used = self.expr_of(*used_v)?;
         let add = self.expr_of(*add_v)?;
         match info.storage {
-            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+            NativeVecStorage::Zst
+            | NativeVecStorage::Utf16Str
+            | NativeVecStorage::JsArray { packed: true, .. } => {
                 let limit = if matches!(info.storage, NativeVecStorage::Zst) {
                     4_294_967_295.0
                 } else {
@@ -932,7 +1129,9 @@ impl JsCx<'_> {
         let used = self.expr_of(*used_v)?;
         let add = self.expr_of(*add_v)?;
         match info.storage {
-            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+            NativeVecStorage::Zst
+            | NativeVecStorage::Utf16Str
+            | NativeVecStorage::JsArray { packed: true, .. } => {
                 let limit = if matches!(info.storage, NativeVecStorage::Zst) {
                     4_294_967_295.0
                 } else {
@@ -990,7 +1189,9 @@ impl JsCx<'_> {
         let target = self.expr_of(*target_v)?;
         let mut setup = Vec::new();
         match info.storage {
-            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+            NativeVecStorage::Zst
+            | NativeVecStorage::Utf16Str
+            | NativeVecStorage::JsArray { packed: true, .. } => {
                 if !jsast::is_droppable(&v) {
                     setup.push(jsast::expr_stmt(v));
                 }
@@ -1028,7 +1229,9 @@ impl JsCx<'_> {
         };
         let v = self.expr_of(*v_v)?;
         match info.storage {
-            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+            NativeVecStorage::Zst
+            | NativeVecStorage::Utf16Str
+            | NativeVecStorage::JsArray { packed: true, .. } => {
                 let limit = if matches!(info.storage, NativeVecStorage::Zst) {
                     4_294_967_295.0
                 } else {
@@ -1079,7 +1282,21 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
-        let val_expr = self.expr_of(*val_v)?;
+        let modular_ta_bits = if !is_mut {
+            match info.storage {
+                NativeVecStorage::TypedArray(TypedArrayKind::U8 | TypedArrayKind::I8) => Some(8),
+                NativeVecStorage::TypedArray(TypedArrayKind::U16 | TypedArrayKind::I16) => Some(16),
+                NativeVecStorage::TypedArray(TypedArrayKind::U32 | TypedArrayKind::I32) => Some(32),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let val_expr = if let Some(bits) = modular_ta_bits {
+            self.expr_for_modular_ta_store(*val_v, bits)?
+        } else {
+            self.expr_of(*val_v)?
+        };
         match info.storage {
             NativeVecStorage::Zst => {
                 if !jsast::is_droppable(&val_expr) {
@@ -1107,6 +1324,28 @@ impl JsCx<'_> {
                 } else {
                     Ok(Some(Lowered::Done(setup)))
                 }
+            }
+            NativeVecStorage::Utf16Str => {
+                if is_mut {
+                    return Err(super::super::decline(
+                        crate::jir::decline::OpClass::Call,
+                        "Vec::push_mut on Utf16Str Vec<u16>",
+                    ));
+                }
+                setup.push(jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(v.clone(), "buf"),
+                    jsast::method_call(jsast::id("String"), "fromCharCode", vec![val_expr]),
+                )));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    jsast::binary(
+                        jsast::BinOp::BitOr,
+                        jsast::binary(jsast::BinOp::Add, jsast::member(v, "len"), jsast::num(1)),
+                        jsast::num(0),
+                    ),
+                ));
+                Ok(Some(Lowered::Done(setup)))
             }
             NativeVecStorage::JsArray {
                 packed: true,
@@ -1340,6 +1579,18 @@ impl JsCx<'_> {
                 ));
                 match storage {
                     NativeVecStorage::Zst => jsast::undefined(),
+                    NativeVecStorage::Utf16Str => {
+                        let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                        some_body.push(bb);
+                        let (be, e) =
+                            self.temp(jsast::method_call(b.clone(), "charCodeAt", vec![l.clone()]));
+                        some_body.push(be);
+                        some_body.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member(v.clone(), "buf"),
+                            jsast::method_call(b, "slice", vec![jsast::num(0), l]),
+                        ));
+                        e
+                    }
                     NativeVecStorage::JsArray {
                         needs_drop: true, ..
                     } => {
@@ -1404,6 +1655,10 @@ impl JsCx<'_> {
             let v_expr = self.expr_of(*v_v)?;
             return Ok(Some(self.lower_soa_into_boxed_slice(layout, v_expr)));
         }
+        if matches!(info.storage, NativeVecStorage::Utf16Str) {
+            let v_expr = self.expr_of(*v_v)?;
+            return Ok(Some(Lowered::value(jsast::member(v_expr, "buf"))));
+        }
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
@@ -1420,7 +1675,7 @@ impl JsCx<'_> {
         let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(bl);
         let buf = match info.storage {
-            NativeVecStorage::Zst => unreachable!("handled above"),
+            NativeVecStorage::Zst | NativeVecStorage::Utf16Str => unreachable!("handled above"),
             NativeVecStorage::TypedArray(kind) => {
                 let (bb, b) = self.temp(jsast::member(v, "buf"));
                 setup.push(bb);
@@ -1482,6 +1737,328 @@ impl JsCx<'_> {
             setup,
             ptr::fat_slice(buf, jsast::num(0), l),
         )))
+    }
+
+    /// Lowers lossless UTF-16 JS-string `Vec<u16>` and `&[u16]` standard operations when
+    /// `Utf16StrPlan` is active (`self.utf16_str_enabled()`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches all Utf16Str Vec<u16> and &[u16] standard operations in one place"
+    )]
+    pub(super) fn lower_utf16_str_vec_or_slice_call(
+        &mut self,
+        op: &Op,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        use crate::analysis::utf16_str::{
+            is_u16_mut_slice_ref, is_u16_shared_slice_ref, is_u16_vec_ty, Utf16ReverseRange,
+        };
+        let table = self.table;
+        let is_u16_vec_ref = |v: ValueId| -> Res<bool> {
+            let ty = self.ty_of(v)?;
+            Ok(value::pointee_of(table, ty).is_some_and(|p| is_u16_vec_ty(table, p)))
+        };
+        match operation {
+            StandardOperation::VecTruncate => {
+                let [v_v, n_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let v_e = self.expr_of(*v_v)?;
+                let v = self.bind_atom(v_e, &mut setup);
+                let n_e = self.expr_of(*n_v)?;
+                let n = self.bind_atom(n_e, &mut setup);
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::Lt, n.clone(), jsast::member(v.clone(), "len")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::member(v.clone(), "buf"),
+                            jsast::method_call(
+                                jsast::member(v.clone(), "buf"),
+                                "slice",
+                                vec![jsast::num(0), n.clone()],
+                            ),
+                        ),
+                        jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n),
+                    ],
+                ));
+                Ok(Some(Lowered::Done(setup)))
+            }
+            StandardOperation::VecClear => {
+                let [v_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let v_e = self.expr_of(*v_v)?;
+                let v = self.bind_atom(v_e, &mut setup);
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "buf"),
+                    jsast::string(""),
+                ));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v, "len"),
+                    jsast::num(0),
+                ));
+                Ok(Some(Lowered::Done(setup)))
+            }
+            StandardOperation::VecExtendFromSlice => {
+                let [v_v, s_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let v_e = self.expr_of(*v_v)?;
+                let v = self.bind_atom(v_e, &mut setup);
+                let s_e = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_e, &mut setup);
+                setup.push(jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(v.clone(), "buf"),
+                    s.clone(),
+                )));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    jsast::binary(
+                        jsast::BinOp::BitOr,
+                        jsast::binary(
+                            jsast::BinOp::Add,
+                            jsast::member(v, "len"),
+                            jsast::member(s, "length"),
+                        ),
+                        jsast::num(0),
+                    ),
+                ));
+                Ok(Some(Lowered::Done(setup)))
+            }
+            StandardOperation::VecExtendFromVec => {
+                let [v_v, o_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let o_ty = self.ty_of(*o_v)?;
+                if !is_u16_vec_ty(table, o_ty) {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let v_e = self.expr_of(*v_v)?;
+                let v = self.bind_atom(v_e, &mut setup);
+                let o_e = self.expr_of(*o_v)?;
+                let o = self.bind_atom(o_e, &mut setup);
+                setup.push(jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::member(v.clone(), "buf"),
+                    jsast::member(o.clone(), "buf"),
+                )));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    jsast::binary(
+                        jsast::BinOp::BitOr,
+                        jsast::binary(
+                            jsast::BinOp::Add,
+                            jsast::member(v, "len"),
+                            jsast::member(o, "len"),
+                        ),
+                        jsast::num(0),
+                    ),
+                ));
+                Ok(Some(Lowered::Done(setup)))
+            }
+            StandardOperation::VecClone => {
+                let [v_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_vec_ref(*v_v)? {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let v_e = self.expr_of(*v_v)?;
+                let v = self.bind_atom(v_e, &mut setup);
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![
+                        ("buf", jsast::member(v.clone(), "buf")),
+                        ("len", jsast::member(v, "len")),
+                    ]),
+                )))
+            }
+            StandardOperation::SliceToVec => {
+                let [s_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_shared_slice_ref(table, self.ty_of(*s_v)?) {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let s_e = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_e, &mut setup);
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![
+                        ("buf", s.clone()),
+                        ("len", jsast::member(s, "length")),
+                    ]),
+                )))
+            }
+            StandardOperation::SliceStartsWithU16 => {
+                let [a_v, b_v] = args else {
+                    return Ok(None);
+                };
+                let a = self.expr_of(*a_v)?;
+                let b = self.expr_of(*b_v)?;
+                Ok(Some(Lowered::value(jsast::method_call(
+                    a,
+                    "startsWith",
+                    vec![b],
+                ))))
+            }
+            StandardOperation::SliceEndsWithU16 => {
+                let [a_v, b_v] = args else {
+                    return Ok(None);
+                };
+                let a = self.expr_of(*a_v)?;
+                let b = self.expr_of(*b_v)?;
+                Ok(Some(Lowered::value(jsast::method_call(
+                    a,
+                    "endsWith",
+                    vec![b],
+                ))))
+            }
+            StandardOperation::SliceEqU16 => {
+                let [a_v, b_v] = args else {
+                    return Ok(None);
+                };
+                let a = self.expr_of(*a_v)?;
+                let b = self.expr_of(*b_v)?;
+                Ok(Some(Lowered::value(jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    a,
+                    b,
+                ))))
+            }
+            StandardOperation::SliceCmpU16 => {
+                let [a_v, b_v] = args else {
+                    return Ok(None);
+                };
+                let Some(res) = op.result else {
+                    return Ok(None);
+                };
+                let ordering_ty = self.ty_of(res)?;
+                let variant = |name: &str| -> Option<Expr> {
+                    let index = table
+                        .variants(table.peeled(ordering_ty))
+                        .iter()
+                        .position(|v| value::variant_name(self.interns, v) == name)?;
+                    value::enum_value(table, self.interns, ordering_ty, index as u32, Vec::new())
+                };
+                let (Some(less), Some(equal), Some(greater)) =
+                    (variant("Less"), variant("Equal"), variant("Greater"))
+                else {
+                    return Ok(None);
+                };
+                let mut setup = Vec::new();
+                let a_e = self.expr_of(*a_v)?;
+                let a = self.bind_atom(a_e, &mut setup);
+                let b_e = self.expr_of(*b_v)?;
+                let b = self.bind_atom(b_e, &mut setup);
+                // JS `<` compares UTF-16 code units lexicographically, matching `<[u16] as Ord>::cmp`
+                // bit-for-bit (including lone surrogates and supplementary plane code units).
+                let cmp = jsast::cond(
+                    jsast::binary(jsast::BinOp::Lt, a.clone(), b.clone()),
+                    less,
+                    jsast::cond(jsast::binary(jsast::BinOp::StrictEq, a, b), equal, greater),
+                );
+                Ok(Some(Lowered::Value(setup, cmp)))
+            }
+            StandardOperation::SliceReverse => {
+                let [ms_v] = args else {
+                    return Ok(None);
+                };
+                if !is_u16_mut_slice_ref(table, self.ty_of(*ms_v)?) {
+                    return Ok(None);
+                }
+                let Some(chain) = self.utf16_chains.reverse_chains.get(ms_v).copied() else {
+                    return Err(super::super::decline(
+                        crate::jir::decline::OpClass::Call,
+                        "unmatched &[mut u16] SliceReverse under Utf16StrPlan",
+                    ));
+                };
+                let mut setup = Vec::new();
+                let v_e = self.expr_of(chain.vec_ref)?;
+                let v = self.bind_atom(v_e, &mut setup);
+                match chain.range {
+                    Utf16ReverseRange::Whole => {
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member(v.clone(), "buf"),
+                            call_rt(
+                                ShimHelper::UstrReverse,
+                                vec![
+                                    jsast::member(v.clone(), "buf"),
+                                    jsast::num(0),
+                                    jsast::member(v, "len"),
+                                ],
+                            ),
+                        ));
+                    }
+                    Utf16ReverseRange::Dynamic { start, len } => {
+                        let len_e = self.expr_of(len)?;
+                        let (start_expr, end_expr) = if let Some(s_v) = start {
+                            let s_e = self.expr_of(s_v)?;
+                            let s = self.bind_atom(s_e, &mut setup);
+                            let end = jsast::binary(
+                                jsast::BinOp::BitOr,
+                                jsast::binary(jsast::BinOp::Add, s.clone(), len_e),
+                                jsast::num(0),
+                            );
+                            (s, end)
+                        } else {
+                            (jsast::num(0), len_e)
+                        };
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member(v.clone(), "buf"),
+                            call_rt(
+                                ShimHelper::UstrReverse,
+                                vec![jsast::member(v, "buf"), start_expr, end_expr],
+                            ),
+                        ));
+                    }
+                    Utf16ReverseRange::ConstSubslice { from, to, from_end } => {
+                        let end_expr = if from_end {
+                            if to == 0 {
+                                jsast::member(v.clone(), "len")
+                            } else {
+                                jsast::binary(
+                                    jsast::BinOp::Sub,
+                                    jsast::member(v.clone(), "len"),
+                                    jsast::num(to as f64),
+                                )
+                            }
+                        } else {
+                            jsast::num(to as f64)
+                        };
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member(v.clone(), "buf"),
+                            call_rt(
+                                ShimHelper::UstrReverse,
+                                vec![jsast::member(v, "buf"), jsast::num(from as f64), end_expr],
+                            ),
+                        ));
+                    }
+                }
+                Ok(Some(Lowered::Done(setup)))
+            }
+            _ => Ok(None),
+        }
     }
 }
 

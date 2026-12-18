@@ -1018,6 +1018,7 @@ mod tests {
             native_string_enabled: false,
             string_capacity_observed: false,
             native_vec_enabled: false,
+            utf16_str_enabled: false,
             rc_retype_reachable: false,
             raw_alloc_reachable: true,
             non_rc_raw_alloc_reachable: true,

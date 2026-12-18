@@ -47,11 +47,15 @@ pub(super) use btree::{
 pub(crate) use classify::{
     classify_entry_meta, classify_tier1_layout, collection_kind_of, collection_value_ty,
     deref_collection_kind, is_default_random_state, is_u16_ty, is_u8_ty, native_vec_string_field,
-    required_value_drop_ty, value_is_provably_non_undefined, BaselineStringLayout, PackedTupleSpec,
+    required_value_drop_ty, required_value_drop_ty_with_rcfree, value_is_provably_non_undefined,
+    BaselineStringLayout, PackedTupleSpec,
 };
 #[cfg(test)]
 pub(crate) use collection::rewrite_collection;
-pub(crate) use collection::{rewrite_collection_with_config, rewrite_hash_aux};
+pub(crate) use collection::{
+    rewrite_collection_with_config, rewrite_collection_with_config_and_rcfree, rewrite_hash_aux,
+    rewrite_hash_aux_with_rcfree,
+};
 pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple};
 pub(crate) use ssa::try_build_ssa_op;
 
@@ -250,8 +254,10 @@ pub(crate) enum EntryKeyEncoding {
     PackedTuple(PackedTupleSpec),
     /// Native `{ s, cap }` `String`.
     NativeString,
-    /// Native `{ buf, len }` `Vec<u16>`.
+    /// Native `{ buf, len }` `Vec<u16>` backed by `Uint16Array`.
     NativeVecU16,
+    /// Native `{ buf, len }` `Vec<u16>` backed by a JS string (`Utf16StrPlan`).
+    NativeUtf16StrVec,
     /// Native `{ buf, len }` `Vec<u8>`.
     NativeVecU8,
     /// Borrowed `&[u16]` fat slice.

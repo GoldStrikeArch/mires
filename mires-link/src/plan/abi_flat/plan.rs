@@ -36,11 +36,12 @@ use super::shapes::{
     build_ref_pointees, by_value_opt_ref_result_shape, by_value_ref_result_shape, find_u32_type,
     flat_param_fallback_without_closure_flat, flat_param_with_opaque, flat_result_with_opaque,
     has_store_view_ty, niche_payload_needs_clone, niche_product_result_shape_with_opaque,
-    recursive_shape_with_opaque, scalar_leaf_op, scalar_leaf_result, sentinel_result_shape,
-    shape_agrees_with_ref_check, signature_shape, slice_param_with_u32, slice_result_shape,
-    tagged_result_shape_with_opaque, ByValueOptRefResultShape, ClosureNode, FlatParam,
-    FlatParamKind, FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent,
-    NicheProductResultShape, ParamAccess, ProductNode, SentinelResultShape,
+    recursive_shape_with_opaque, scalar_leaf_op, scalar_leaf_result,
+    sentinel_result_shape_with_opaque, shape_agrees_with_ref_check, signature_shape,
+    slice_param_with_u32, slice_result_shape_with_opaque, tagged_result_shape_with_opaque,
+    ByValueOptRefResultShape, ClosureNode, FlatParam, FlatParamKind, FlatResult, FlatResultKind,
+    FlatReturnMode, FlatSig, LaneComponent, NicheProductResultShape, ParamAccess, ProductNode,
+    SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
 use super::{FastMap, FastSet};
@@ -2211,8 +2212,10 @@ fn record_physical_summaries(
                     if def.carrier == Carrier::Baseline {
                         return false;
                     }
-                    slice_param_with_u32(func, types, param, def.ty, || cached_table.u32_ty())
-                        .is_some()
+                    slice_param_with_u32(func, types, param, def.ty, opaque_types, || {
+                        cached_table.u32_ty()
+                    })
+                    .is_some()
                         || flat_param_with_opaque(Some(func), types, def.ty, true, opaque_types)
                             .is_some()
                 }) {
@@ -2610,8 +2613,10 @@ fn build_potential_params(
                     return None;
                 }
                 let ty = def.ty;
-                let shape = slice_param_with_u32(func, types, param, ty, || cached_table.u32_ty())
-                    .or_else(|| flat_param_with_opaque(Some(func), types, ty, true, opaque_types));
+                let shape = slice_param_with_u32(func, types, param, ty, opaque_types, || {
+                    cached_table.u32_ty()
+                })
+                .or_else(|| flat_param_with_opaque(Some(func), types, ty, true, opaque_types));
                 any_some |= shape.is_some();
                 shape
             })
@@ -4671,13 +4676,16 @@ fn caller_result_shape_agrees(
     match &result.kind {
         FlatResultKind::I64Pair => crate::lower::js::i64_pair::is_i64(types, result.ty),
         FlatResultKind::Sentinel(sentinel) => {
-            sentinel_result_shape(types, result.ty).as_ref() == Some(sentinel)
+            sentinel_result_shape_with_opaque(types, result.ty, opaque_types).as_ref()
+                == Some(sentinel)
         }
         FlatResultKind::NicheProduct(niche) => {
             niche_product_result_shape_with_opaque(types, result.ty, opaque_types).as_ref()
                 == Some(niche)
         }
-        FlatResultKind::Slice { .. } => slice_result_shape(types, result.ty).is_some(),
+        FlatResultKind::Slice { .. } => {
+            slice_result_shape_with_opaque(types, result.ty, opaque_types).is_some()
+        }
         FlatResultKind::ByValueRef { pointee } => {
             by_value_ref_result_shape(types, interns, result.ty).is_some_and(
                 |r| matches!(r.kind, FlatResultKind::ByValueRef { pointee: p } if p == *pointee),
@@ -5086,12 +5094,7 @@ fn sentinel_result_site_unboxed(
     sentinel: &SentinelResultShape,
     caller_returns_same_sentinel: bool,
 ) -> bool {
-    let payload_needs_clone = sentinel
-        .ok_field
-        .is_some_and(|(_, ty)| types.needs_clone(ty))
-        || sentinel
-            .err_field
-            .is_some_and(|(_, ty)| types.needs_clone(ty));
+    let payload_needs_clone = sentinel.payload_needs_clone(types);
     let (aliases, queue) =
         collect_block_param_aliases(func, caller_index, value, !payload_needs_clone);
     if queue.iter().any(|&alias| {
@@ -5134,7 +5137,7 @@ fn sentinel_result_site_unboxed(
                         .and_then(|r| func.ty(r))
                         .is_some_and(|t| types.is_zst(t));
                     let valid = (v == sentinel.ok_variant
-                        && (sentinel.ok_field.is_some_and(|(f, _)| f == *field) || res_zst))
+                        && (sentinel.ok_payload.field() == Some(*field) || res_zst))
                         || (v == sentinel.err_variant
                             && (sentinel.err_field.is_some_and(|(f, _)| f == *field) || res_zst));
                     if !valid {

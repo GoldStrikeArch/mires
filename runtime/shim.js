@@ -1957,19 +1957,20 @@ globalThis.__rt.ptr_eq = (a, b) => {
   if (typeof b === "number") b = b >>> 0;
   if (a === b) return true;
   if (typeof a === "object" && typeof b === "object" &&
-      a.$b === b.$b && typeof a.$b === "object" && a.$b !== null &&
+      a.$b === b.$b && ((typeof a.$b === "object" && a.$b !== null) || typeof a.$b === "string") &&
       a.$s === b.$s && a.$w === b.$w && a.$es === b.$es) {
     if (a.$pr === undefined && b.$pr === undefined) {
       if (a.$o === b.$o) return true;
       if (
         a.$bo === undefined && b.$bo === undefined &&
         typeof a.$o === "number" && typeof b.$o === "number" &&
-        (!_has_views || a.$b[globalThis.__rt._view_sym] === undefined)
+        (typeof a.$b === "string" || !_has_views || a.$b[globalThis.__rt._view_sym] === undefined)
       ) {
         if (a.$o >= 0 && b.$o >= 0 && a.$o <= a.$b.length && b.$o <= a.$b.length) return false;
         let step;
         if (a.$s !== undefined) step = 1;
         else if (a.$es !== undefined) step = a.$es;
+        else if (typeof a.$b === "string") step = 2;
         else if (ArrayBuffer.isView(a.$b) && a.$b.BYTES_PER_ELEMENT) step = a.$b.BYTES_PER_ELEMENT;
         else {
           const blk = globalThis.__rt._blk_get(a.$b);
@@ -1977,7 +1978,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
         }
         return (Math.imul(a.$o, step) >>> 0) === (Math.imul(b.$o, step) >>> 0);
       }
-      if (a.$bo === undefined && b.$bo === undefined && (!_has_views || a.$b[globalThis.__rt._view_sym] === undefined)) {
+      if (a.$bo === undefined && b.$bo === undefined && (typeof a.$b === "string" || !_has_views || a.$b[globalThis.__rt._view_sym] === undefined)) {
         return false;
       }
     }
@@ -11696,6 +11697,74 @@ globalThis.__rt.bstr_slice_ends_with = (s, off, len, nbuf, noff, nlen) => {
     if (s.charCodeAt(base + i) !== (nbuf[noff + i] & 255)) return false;
   }
   return true;
+};
+
+globalThis.__rt.bstr_pop_non_ascii = (s) => {
+  const n = s.length;
+  let i = n - 1;
+  const b0 = s.charCodeAt(i);
+  if (b0 < 0x80) return (b0 << 3) | 1;
+  i--;
+  const b1 = s.charCodeAt(i);
+  if ((b1 & 0xc0) !== 0x80) {
+    return ((((b1 & 0x1f) << 6) | (b0 & 0x3f)) << 3) | 2;
+  }
+  i--;
+  const b2 = s.charCodeAt(i);
+  if ((b2 & 0xc0) !== 0x80) {
+    return ((((b2 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b0 & 0x3f)) << 3) | 3;
+  }
+  i--;
+  const b3 = s.charCodeAt(i);
+  return ((((b3 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b1 & 0x3f) << 6) | (b0 & 0x3f)) << 3) | 4;
+};
+
+globalThis.__rt.hstr_is_well_formed = (s) => {
+  const n = s.length;
+  for (let i = 0; i < n; i++) {
+    const u = s.charCodeAt(i);
+    if (u >= 0xd800 && u <= 0xdfff) {
+      if (u <= 0xdbff && i + 1 < n) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      return false;
+    }
+  }
+  return true;
+};
+
+globalThis.__rt.hstr_to_well_formed = (s) => {
+  const n = s.length;
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < n; i++) {
+    const u = s.charCodeAt(i);
+    if (u >= 0xd800 && u <= 0xdfff) {
+      if (u <= 0xdbff && i + 1 < n) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      out += s.slice(last, i) + "\ufffd";
+      last = i + 1;
+    }
+  }
+  return last === 0 ? s : out + s.slice(last);
+};
+
+globalThis.__rt.ustr_reverse = (s, start, end) => {
+  if (end - start <= 1) return s;
+  let mid = "";
+  for (let i = end - 1; i >= start; i--) {
+    mid += s.charAt(i);
+  }
+  return (start > 0 ? s.slice(0, start) : "") + mid + (end < s.length ? s.slice(end) : "");
 };
 
 // ---------------------------------------------------------------------------

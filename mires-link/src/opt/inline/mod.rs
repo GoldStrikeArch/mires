@@ -332,6 +332,12 @@ pub(super) fn is_pre_repr_protected_map_callee(
                 | StandardOperation::RcClone
                 | StandardOperation::RcDeref
                 | StandardOperation::RcDrop
+                | StandardOperation::RcFromVec
+                | StandardOperation::RcFromSliceCopy
+                | StandardOperation::RcFromBox
+                | StandardOperation::RcFromStr
+                | StandardOperation::RcFromString
+                | StandardOperation::RcSameAlloc
                 | StandardOperation::RefCellNew
                 | StandardOperation::RefCellBorrow
                 | StandardOperation::RefCellBorrowMut
@@ -442,6 +448,29 @@ pub(super) fn is_pre_repr_protected_map_callee(
         is_candidate_desc(callee_func.sig.result).is_some_and(|cid| cid == callee_crate);
     if recv_match || ret_match {
         return true;
+    }
+    // Protect `RandomState::{new, default}` from pre-repr Phase O inlining so Phase B1 can
+    // eliminate dead/discarded hasher constructors cleanly after HashMap/HashSet commit.
+    if callee_func.sig.arguments.is_empty() {
+        let ret_peeled = table.peeled(callee_func.sig.result);
+        if let Some(desc) = table.get(ret_peeled) {
+            if desc.layout.is_sized() && !desc.layout.needs_drop() {
+                if let TypeKind::Adt {
+                    def,
+                    args,
+                    kind: AdtKind::Struct { name, .. },
+                    ..
+                } = &desc.kind
+                {
+                    if def.crate_id == callee_crate
+                        && args.is_empty()
+                        && callee_interns.str(*name) == Some("RandomState")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     // Also protect auxiliary collection Entry/iterator methods during pre-repr Phase O so
     // `OccupiedEntry`/`VacantEntry`/`Iter` bodies stay intact for `plan/native_types.rs`.
