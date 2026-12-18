@@ -5126,3 +5126,232 @@ fn byte_loop_slice_view_preserves_loop_carried_only_when_offset() {
     ));
     assert!(!offset_plan.string_provenance_observed());
 }
+
+#[test]
+fn mutually_recursive_ast_types_do_not_blow_up_leaf_or_subslice_walks() {
+    use super::demand::{count_type_str_leaves_cached, ty_carries_str_subslice, StrLeafCount};
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts,
+        TypeDescriptor, VariantDescriptor,
+    };
+
+    let mut interns = Interns::new();
+    let v_name = interns.intern_str("V");
+    let f_name = interns.intern_str("_0");
+    let str_ty = TypeId(1);
+    let ref_str_ty = TypeId(2);
+    let u32_ty = TypeId(3);
+
+    let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: is_indirect,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unknown(false),
+        js: mk_js(str_ty, false),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ref_str_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(ref_str_ty, false),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(u32_ty, false),
+    });
+
+    // Build a 24-node complete mutually-recursive enum clique with NO `&str` leaves
+    // (24! simple paths — exponential without memoization, linear with worklist fixpoint).
+    let base_zero = 100u128;
+    let n = 24u128;
+    for i in 0..n {
+        let mut variants = Vec::new();
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            variants.push(VariantDescriptor {
+                name: v_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(f_name),
+                    ty: TypeId(base_zero + j),
+                    offset: 0,
+                }],
+                logical_discr: j as i128,
+            });
+        }
+        variants.push(VariantDescriptor {
+            name: v_name,
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Name(f_name),
+                ty: u32_ty,
+                offset: 0,
+            }],
+            logical_discr: n as i128,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: TypeId(base_zero + i),
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 99,
+                    local_hash: (base_zero + i) as u64,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::unknown(true),
+            js: mk_js(TypeId(base_zero + i), true),
+        });
+    }
+
+    // Recursive `enum List<'a> { Nil, Cons(&'a str, &'a List<'a>) }` holds arbitrarily many `&str`s.
+    let list_ty = TypeId(200);
+    let ref_list_ty = TypeId(201);
+    interns.types.insert(TypeDescriptor {
+        id: ref_list_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: list_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(ref_list_ty, false),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: list_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 99,
+                local_hash: 200,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: v_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v_name,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(f_name),
+                                ty: ref_str_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(f_name),
+                                ty: ref_list_ty,
+                                offset: 8,
+                            },
+                        ],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(list_ty, true),
+    });
+
+    // Acyclic `enum OptStr<'a> { None, Some(&'a str) }` holds at most one `&str`.
+    let opt_str_ty = TypeId(202);
+    interns.types.insert(TypeDescriptor {
+        id: opt_str_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 99,
+                local_hash: 202,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: v_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f_name),
+                            ty: ref_str_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(opt_str_ty, true),
+    });
+
+    let mut leaf_cache = BTreeMap::new();
+    assert_eq!(
+        count_type_str_leaves_cached(&interns.types, TypeId(base_zero), &mut leaf_cache),
+        StrLeafCount::Zero
+    );
+    assert_eq!(
+        count_type_str_leaves_cached(&interns.types, list_ty, &mut leaf_cache),
+        StrLeafCount::Many
+    );
+    assert_eq!(
+        count_type_str_leaves_cached(&interns.types, opt_str_ty, &mut leaf_cache),
+        StrLeafCount::One
+    );
+
+    let mut subslice_cache = BTreeMap::new();
+    assert!(!ty_carries_str_subslice(
+        &interns.types,
+        TypeId(base_zero),
+        &mut subslice_cache
+    ));
+    assert!(ty_carries_str_subslice(
+        &interns.types,
+        list_ty,
+        &mut subslice_cache
+    ));
+}

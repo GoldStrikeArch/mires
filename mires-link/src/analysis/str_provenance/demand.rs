@@ -15,6 +15,7 @@ use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 use crate::analysis::dataflow::{solve_ssa_dataflow, DataflowState, SsaFlowGraph, ValueTransfer};
 use crate::analysis::graph::Lattice;
 use crate::analysis::std_index::{visit_const_fn_names, visit_const_tree};
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 
@@ -534,68 +535,75 @@ fn is_dynamic_str_subslice_op(
     }
 }
 
-fn ty_carries_str_subslice(
+pub(super) fn ty_carries_str_subslice(
     table: &TypeTable,
     ty: TypeId,
     cache: &mut BTreeMap<TypeId, bool>,
 ) -> bool {
-    fn walk(table: &TypeTable, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
-        let peeled = table.peeled(ty);
+    let root = table.peeled(ty);
+    if let Some(&cached) = cache.get(&root) {
+        return cached;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        let peeled = table.peeled(cur);
+        if let Some(&cached) = cache.get(&peeled) {
+            if cached {
+                cache.insert(root, true);
+                return true;
+            }
+            continue;
+        }
         if is_str_ref_or_ptr(table, peeled) {
+            cache.insert(peeled, true);
+            cache.insert(root, true);
             return true;
         }
-        if !seen.insert(peeled) {
-            return false;
+        if !visited.insert(peeled) {
+            continue;
         }
         let Some(desc) = table.get(peeled) else {
-            return false;
+            continue;
         };
-        let found = match &desc.kind {
+        match &desc.kind {
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                walk(table, *pointee, seen)
+                stack.push(*pointee);
             }
-            TypeKind::Tuple(elems) => elems.iter().any(|&e| walk(table, e, seen)),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
             TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-                walk(table, *element, seen)
+                stack.push(*element);
             }
             TypeKind::Adt { kind, .. } => {
-                if is_owned_string(table, peeled) {
-                    false
-                } else {
+                if !is_owned_string(table, peeled) {
                     match kind {
                         AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                            fields.iter().any(|f| walk(table, f.ty, seen))
+                            stack.extend(fields.iter().map(|f| f.ty));
                         }
-                        AdtKind::Enum { variants, .. } => variants
-                            .iter()
-                            .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen))),
-                        AdtKind::Opaque => false,
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                stack.extend(v.fields.iter().map(|f| f.ty));
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
                 }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
-                upvars.iter().any(|&u| walk(table, u, seen))
+                stack.extend(upvars.iter().copied());
             }
-            TypeKind::Coroutine(coro) => coro
-                .upvars
-                .iter()
-                .copied()
-                .chain(coro.saved_locals.iter().map(|s| s.ty))
-                .any(|u| walk(table, u, seen)),
-            _ => false,
-        };
-        seen.remove(&peeled);
-        found
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            _ => {}
+        }
     }
-
-    let peeled = table.peeled(ty);
-    if let Some(&cached) = cache.get(&peeled) {
-        return cached;
+    // Every node in `visited` was fully expanded without reaching `is_str_ref_or_ptr`.
+    for v in visited {
+        cache.insert(v, false);
     }
-    let mut seen = BTreeSet::new();
-    let res = walk(table, peeled, &mut seen);
-    cache.insert(peeled, res);
-    res
+    false
 }
 
 struct ByteLoopAnalyzer<'a> {
@@ -1451,110 +1459,192 @@ impl StrLeafCount {
         }
     }
 
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Many, _) | (_, Self::Many) => Self::Many,
+            (Self::One, _) | (_, Self::One) => Self::One,
+            (Self::Zero, Self::Zero) => Self::Zero,
+        }
+    }
+
+    fn many_if_nonzero(self) -> Self {
+        if self == Self::Zero {
+            Self::Zero
+        } else {
+            Self::Many
+        }
+    }
+
     pub(super) fn is_many(self) -> bool {
         self == Self::Many
     }
 }
 
-fn count_type_str_leaves(
+#[derive(Default)]
+pub(super) struct StrLeafCache {
+    by_table: BTreeMap<TypeTableKey, BTreeMap<TypeId, StrLeafCount>>,
+}
+
+fn for_each_str_leaf_child(table: &TypeTable, peeled: TypeId, mut visit: impl FnMut(TypeId)) {
+    if is_const_str_ref(table, peeled) {
+        return;
+    }
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Str | TypeKind::Dynamic { .. }) | None => {}
+        Some(TypeKind::Reference { pointee, mutable }) => {
+            if !(*mutable && value::is_str(table, *pointee)) {
+                visit(table.peeled(*pointee));
+            }
+        }
+        Some(TypeKind::RawPointer { pointee, .. }) => visit(table.peeled(*pointee)),
+        Some(TypeKind::Closure { upvars, .. }) => {
+            for &u in upvars {
+                visit(table.peeled(u));
+            }
+        }
+        Some(TypeKind::Slice(elem)) => visit(table.peeled(*elem)),
+        Some(TypeKind::Array { element, length }) => {
+            if *length > 0 {
+                visit(table.peeled(*element));
+            }
+        }
+        Some(TypeKind::Tuple(elems)) => {
+            for &e in elems {
+                visit(table.peeled(e));
+            }
+        }
+        Some(TypeKind::Adt { kind, args, .. }) => {
+            if is_owned_string(table, peeled) {
+                return;
+            }
+            match kind {
+                AdtKind::Opaque => {
+                    for &a in args {
+                        visit(table.peeled(a));
+                    }
+                }
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        visit(table.peeled(f.ty));
+                    }
+                }
+                AdtKind::Enum { variants, .. } if variants.is_empty() => {
+                    for &a in args {
+                        visit(table.peeled(a));
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            visit(table.peeled(f.ty));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_str_leaf_count(
     table: &TypeTable,
-    ty: TypeId,
-    seen: &mut BTreeSet<TypeId>,
+    peeled: TypeId,
+    mut lookup: impl FnMut(TypeId) -> StrLeafCount,
 ) -> StrLeafCount {
-    let peeled = table.peeled(ty);
     if is_const_str_ref(table, peeled) {
         return StrLeafCount::One;
     }
-    if !seen.insert(peeled) {
-        return StrLeafCount::Zero;
-    }
-    let count = match table.get(peeled).map(|d| &d.kind) {
+    match table.get(peeled).map(|d| &d.kind) {
         Some(TypeKind::Str) => StrLeafCount::One,
         Some(TypeKind::Reference { pointee, mutable }) => {
             if *mutable && value::is_str(table, *pointee) {
                 StrLeafCount::Zero
             } else {
-                count_type_str_leaves(table, *pointee, seen)
+                lookup(table.peeled(*pointee))
             }
         }
         Some(TypeKind::RawPointer { pointee, .. }) => {
-            if count_type_str_leaves(table, *pointee, seen) == StrLeafCount::Zero {
-                StrLeafCount::Zero
-            } else {
-                StrLeafCount::Many
-            }
+            lookup(table.peeled(*pointee)).many_if_nonzero()
         }
         Some(TypeKind::Closure { upvars, .. }) => {
-            upvars.iter().fold(StrLeafCount::Zero, |acc, &u| {
-                acc.add(count_type_str_leaves(table, u, seen))
-            })
+            let mut acc = StrLeafCount::Zero;
+            for &u in upvars {
+                acc = acc.add(lookup(table.peeled(u)));
+                if acc.is_many() {
+                    break;
+                }
+            }
+            acc
         }
         Some(TypeKind::Dynamic { .. }) => StrLeafCount::Many,
-        Some(TypeKind::Slice(elem)) => {
-            if count_type_str_leaves(table, *elem, seen) == StrLeafCount::Zero {
-                StrLeafCount::Zero
-            } else {
-                StrLeafCount::Many
-            }
-        }
+        Some(TypeKind::Slice(elem)) => lookup(table.peeled(*elem)).many_if_nonzero(),
         Some(TypeKind::Array { element, length }) => {
             if *length == 0 {
                 StrLeafCount::Zero
             } else {
-                let inner = count_type_str_leaves(table, *element, seen);
-                if inner == StrLeafCount::Zero {
-                    StrLeafCount::Zero
-                } else if *length == 1 {
+                let inner = lookup(table.peeled(*element));
+                if *length == 1 {
                     inner
                 } else {
-                    StrLeafCount::Many
+                    inner.many_if_nonzero()
                 }
             }
         }
-        Some(TypeKind::Tuple(elems)) => elems.iter().fold(StrLeafCount::Zero, |acc, &e| {
-            acc.add(count_type_str_leaves(table, e, seen))
-        }),
+        Some(TypeKind::Tuple(elems)) => {
+            let mut acc = StrLeafCount::Zero;
+            for &e in elems {
+                acc = acc.add(lookup(table.peeled(e)));
+                if acc.is_many() {
+                    break;
+                }
+            }
+            acc
+        }
         Some(TypeKind::Adt { kind, args, .. }) => {
             if is_owned_string(table, peeled) {
                 StrLeafCount::Zero
             } else {
                 match kind {
-                    AdtKind::Opaque => args.iter().fold(StrLeafCount::Zero, |acc, &a| {
-                        if count_type_str_leaves(table, a, seen) == StrLeafCount::Zero {
-                            acc
-                        } else {
-                            StrLeafCount::Many
+                    AdtKind::Opaque => {
+                        for &a in args {
+                            if lookup(table.peeled(a)) != StrLeafCount::Zero {
+                                return StrLeafCount::Many;
+                            }
                         }
-                    }),
+                        StrLeafCount::Zero
+                    }
                     AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                        fields.iter().fold(StrLeafCount::Zero, |acc, f| {
-                            acc.add(count_type_str_leaves(table, f.ty, seen))
-                        })
+                        let mut acc = StrLeafCount::Zero;
+                        for f in fields {
+                            acc = acc.add(lookup(table.peeled(f.ty)));
+                            if acc.is_many() {
+                                break;
+                            }
+                        }
+                        acc
                     }
                     AdtKind::Enum { variants, .. } if variants.is_empty() => {
-                        args.iter().fold(StrLeafCount::Zero, |acc, &a| {
-                            if count_type_str_leaves(table, a, seen) == StrLeafCount::Zero {
-                                acc
-                            } else {
-                                StrLeafCount::Many
+                        for &a in args {
+                            if lookup(table.peeled(a)) != StrLeafCount::Zero {
+                                return StrLeafCount::Many;
                             }
-                        })
+                        }
+                        StrLeafCount::Zero
                     }
                     AdtKind::Enum { variants, .. } => {
                         let mut worst = StrLeafCount::Zero;
                         for v in variants {
-                            let v_count = v.fields.iter().fold(StrLeafCount::Zero, |acc, f| {
-                                acc.add(count_type_str_leaves(table, f.ty, seen))
-                            });
-                            worst = match (worst, v_count) {
-                                (StrLeafCount::Many, _) | (_, StrLeafCount::Many) => {
-                                    StrLeafCount::Many
+                            let mut v_count = StrLeafCount::Zero;
+                            for f in &v.fields {
+                                v_count = v_count.add(lookup(table.peeled(f.ty)));
+                                if v_count.is_many() {
+                                    break;
                                 }
-                                (StrLeafCount::One, _) | (_, StrLeafCount::One) => {
-                                    StrLeafCount::One
-                                }
-                                (StrLeafCount::Zero, StrLeafCount::Zero) => StrLeafCount::Zero,
-                            };
+                            }
+                            worst = worst.join(v_count);
+                            if worst.is_many() {
+                                break;
+                            }
                         }
                         worst
                     }
@@ -1562,24 +1652,127 @@ fn count_type_str_leaves(
             }
         }
         _ => StrLeafCount::Zero,
-    };
-    seen.remove(&peeled);
-    count
+    }
 }
 
-pub(super) fn func_param_str_leaves(af: &ActiveFunc<'_>) -> StrLeafCount {
+/// Computes the least fixed point of `StrLeafCount` on the finite monotone lattice
+/// `Zero < One < Many` over the closed uncached reachable subgraph of `ty`.
+///
+/// Using an iterative worklist over reverse edges guarantees $O(|V| + |E|)$ time and zero stack
+/// recursion even on mutually recursive AST enums (e.g. `sqlparser::ast::Statement`).
+pub(super) fn count_type_str_leaves_cached(
+    table: &TypeTable,
+    ty: TypeId,
+    cache: &mut BTreeMap<TypeId, StrLeafCount>,
+) -> StrLeafCount {
+    let root = table.peeled(ty);
+    if let Some(&cached) = cache.get(&root) {
+        return cached;
+    }
+
+    // 1. Collect the closed uncached reachable subgraph and its reverse edges iteratively.
+    let mut nodes: Vec<TypeId> = vec![root];
+    let mut node_idx: BTreeMap<TypeId, usize> = BTreeMap::new();
+    node_idx.insert(root, 0);
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new()];
+
+    let mut cursor = 0;
+    while cursor < nodes.len() {
+        let cur = nodes[cursor];
+        for_each_str_leaf_child(table, cur, |child| {
+            if cache.contains_key(&child) {
+                return;
+            }
+            let ci = match node_idx.get(&child) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = nodes.len();
+                    nodes.push(child);
+                    dependents.push(Vec::new());
+                    node_idx.insert(child, idx);
+                    idx
+                }
+            };
+            if dependents[ci].last() != Some(&cursor) {
+                dependents[ci].push(cursor);
+            }
+        });
+        cursor += 1;
+    }
+
+    // 2. Compute the least fixed point starting from `Zero`. Each node can increase at most twice
+    //    (`Zero -> One -> Many`), so every edge is traversed at most twice.
+    let n = nodes.len();
+    let mut values = vec![StrLeafCount::Zero; n];
+    let mut in_queue = vec![false; n];
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+
+    for i in (0..n).rev() {
+        let next = eval_str_leaf_count(table, nodes[i], |c| {
+            cache.get(&c).copied().unwrap_or_else(|| {
+                node_idx
+                    .get(&c)
+                    .map_or(StrLeafCount::Zero, |&ci| values[ci])
+            })
+        });
+        if next != values[i] {
+            values[i] = next;
+            for &dep in &dependents[i] {
+                if values[dep] != StrLeafCount::Many && !in_queue[dep] {
+                    in_queue[dep] = true;
+                    worklist.push_back(dep);
+                }
+            }
+        }
+    }
+
+    while let Some(i) = worklist.pop_front() {
+        in_queue[i] = false;
+        if values[i] == StrLeafCount::Many {
+            continue;
+        }
+        let next = eval_str_leaf_count(table, nodes[i], |c| {
+            cache.get(&c).copied().unwrap_or_else(|| {
+                node_idx
+                    .get(&c)
+                    .map_or(StrLeafCount::Zero, |&ci| values[ci])
+            })
+        });
+        if next != values[i] {
+            values[i] = next;
+            for &dep in &dependents[i] {
+                if values[dep] != StrLeafCount::Many && !in_queue[dep] {
+                    in_queue[dep] = true;
+                    worklist.push_back(dep);
+                }
+            }
+        }
+    }
+
+    for (ty_id, val) in nodes.into_iter().zip(values) {
+        cache.insert(ty_id, val);
+    }
+    cache[&root]
+}
+
+pub(super) fn func_param_str_leaves_cached(
+    af: &ActiveFunc<'_>,
+    cache: &mut StrLeafCache,
+) -> StrLeafCount {
     let table = &af.interns.types;
-    af.func
-        .params()
-        .iter()
-        .fold(StrLeafCount::Zero, |acc, &param| {
-            let mut seen = BTreeSet::new();
-            acc.add(count_type_str_leaves(
-                table,
-                af.func.values[param].ty,
-                &mut seen,
-            ))
-        })
+    let table_cache = cache.by_table.entry(TypeTableKey::of(table)).or_default();
+    let mut acc = StrLeafCount::Zero;
+    for &param in af.func.params() {
+        acc = acc.add(count_type_str_leaves_cached(
+            table,
+            af.func.values[param].ty,
+            table_cache,
+        ));
+        if acc.is_many() {
+            break;
+        }
+    }
+    acc
 }
 
 fn collect_table_address_taken_funcs(table: &BTreeMap<JsName, LinkItem>) -> HashSet<&str> {
@@ -1684,12 +1877,13 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
 
     // Collect every function in the upward provenance cone where parameters can carry multiple
     // `&str` leaves or observed provenance across arguments.
+    let mut leaf_cache = StrLeafCache::default();
     let mut multi_leaf_cone: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<&str> = VecDeque::new();
     for name in trigger_funcs {
         if let Some(&af) = by_name.get(name.as_str()) {
             let sum = summaries.get(name.as_str());
-            let needs_caller = func_param_str_leaves(af).is_many()
+            let needs_caller = func_param_str_leaves_cached(af, &mut leaf_cache).is_many()
                 || sum.is_some_and(|s| s.param_solo_obs != 0 || !s.param_pair_obs.is_empty());
             if needs_caller {
                 if address_taken.contains(af.name.as_str()) {
@@ -1732,7 +1926,7 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
                     }
                 }
                 let sum = summaries.get(caller.name.as_str());
-                let needs_caller = func_param_str_leaves(caller).is_many()
+                let needs_caller = func_param_str_leaves_cached(caller, &mut leaf_cache).is_many()
                     || sum.is_some_and(|s| s.param_solo_obs != 0 || !s.param_pair_obs.is_empty());
                 if needs_caller {
                     if address_taken.contains(caller.name.as_str()) {

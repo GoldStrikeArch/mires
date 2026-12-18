@@ -2626,15 +2626,27 @@ impl<'a> JsCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
     use super::*;
 
     fn run_node(tag: &str, script: &str) {
-        let out = Command::new("node")
-            .args(["-e", script])
-            .output()
+        let mut child = Command::new("node")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .expect("node executable must be available");
+        child
+            .stdin
+            .take()
+            .expect("stdin piped")
+            .write_all(script.as_bytes())
+            .expect("failed to write JS test script to node stdin");
+        let out = child
+            .wait_with_output()
+            .expect("node process must complete");
         assert!(
             out.status.success(),
             "node `{tag}` failed:\nstdout:\n{}\nstderr:\n{}",

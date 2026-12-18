@@ -3273,8 +3273,9 @@ fn cells_touched(kind: &OpKind) -> Option<CellId> {
 
 /// Whether `kind` uses `value` as storage rather than only reading it: it writes a field or the
 /// variant of `value` in place (`SetField`/`SetDiscriminant` with `value` as `base`), or it takes
-/// a view of a place inside `value` itself (a `BorrowView`/`RawView` rooted at `value` whose path
-/// never dereferences), through which a later store, or a callee handed the view, may write.
+/// a view of a place inside `value` itself (a `BorrowView`/`RawView`/`Drop` rooted at `value`
+/// whose path never dereferences), through which a later store, or a callee/drop glue handed the
+/// view, may write.
 ///
 /// Such a use needs `value` declared. Inlining substitutes a value's defining expression for its
 /// name, which is sound for a read: the expression evaluates to the value. A write lands in
@@ -3282,7 +3283,8 @@ fn cells_touched(kind: &OpKind) -> Option<CellId> {
 /// own to designate. The expression of a `Copy` that clones is a fresh `{ x: s.x, y: s.y }`, which
 /// `jsast::member`'s read-only fold turns into the source's own field (`s.x = 99`); a `Copy` that
 /// does not clone, or an `Aggregate`, spells the very names and places it was built from, so the
-/// write overwrites one of them (`n = 99`, `table[i] = 99`).
+/// write overwrites one of them (`n = 99`, `table[i] = 99`) or fails to form a slot for a direct
+/// field (e.g. a field-projected `Drop` after `drop_inline`).
 ///
 /// A view counts whatever its mutability. A shared reference writes through interior mutability
 /// (`Cell::set`, `RefCell::borrow_mut`, an atomic store, `UnsafeCell::get`), and a raw pointer is
@@ -3298,6 +3300,11 @@ fn uses_as_storage(kind: &OpKind, value: ValueId) -> bool {
             ..
         }
         | OpKind::RawView {
+            root: Root::Value(root),
+            path,
+            ..
+        }
+        | OpKind::Drop {
             root: Root::Value(root),
             path,
             ..
@@ -3864,6 +3871,177 @@ mod tests {
         assert!(
             !p.inline.contains(&v_removed),
             "effectful call feeding DropGlue::None must stay materialized so its side effect is never dropped"
+        );
+    }
+
+    #[test]
+    fn direct_drop_with_field_path_keeps_aggregate_root_declared() {
+        use crate::jir::repr::FuncBuilder;
+        use mires_object::jir::semantic::{
+            AbiSignature, DefinitionId, DirectItemRef, DropGlue, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            TypeDescriptor, TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let drop_name = interns.intern_str("drop_g$h0000000000000001");
+        let struct_name = interns.intern_str("HoldsG");
+        let g_field = interns.intern_str("_g");
+        let k_field = interns.intern_str("k");
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let holds_ty = TypeId(3);
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: unit_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(g_field),
+                ty: u32_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(k_field),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ];
+        table.insert(TypeDescriptor {
+            id: holds_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: struct_name,
+                    fields: fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: holds_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields,
+            },
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![u32_ty, u32_ty],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let o = OriginId(0);
+        let b0 = FuncBuilder::ENTRY;
+        let n = b.param(u32_ty, o);
+        let k = b.param(u32_ty, o);
+        let agg = b.op(
+            b0,
+            OpKind::Aggregate {
+                ty: holds_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![n, k],
+            },
+            holds_ty,
+            o,
+        );
+        b.effect(
+            b0,
+            OpKind::Drop {
+                root: Root::Value(agg),
+                path: vec![Proj::Field {
+                    field: 0,
+                    ty: u32_ty,
+                }],
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 3,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: drop_name,
+                }),
+            },
+            o,
+        );
+        b.terminate(b0, RTerm::Return(None));
+
+        let func = b.finish();
+        let on_opts = mires_object::opts::Opts {
+            optimizer: mires_object::opts::OptimizerConfig::on(),
+            ..mires_object::opts::Opts::default()
+        };
+        let p = plan(&func, None, &table, &interns, &on_opts);
+        assert!(
+            !p.inline.contains(&agg),
+            "Aggregate dropped via field path must stay declared so step_field forms a real slot instead of folding to the direct field operand"
         );
     }
 

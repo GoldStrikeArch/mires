@@ -20,8 +20,8 @@ use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
 
 use super::demand::{
-    check_demand_op, func_param_str_leaves, propagate_bool_origin, propagate_demand_taint,
-    BoolOriginMode, LazyFlags,
+    check_demand_op, func_param_str_leaves_cached, propagate_bool_origin, propagate_demand_taint,
+    BoolOriginMode, LazyFlags, StrLeafCache,
 };
 use super::summary::{ActiveFunc, SummaryTable};
 use super::{
@@ -31,58 +31,59 @@ use super::{
 };
 
 pub(super) fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
-    fn walk(table: &TypeTable, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
-        let peeled = table.peeled(ty);
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        let peeled = table.peeled(cur);
         if !seen.insert(peeled) {
-            return false;
+            continue;
         }
         if value::is_const_str_ptr(table, peeled) {
             return true;
         }
         let Some(desc) = table.get(peeled) else {
-            return false;
+            continue;
         };
         match &desc.kind {
-            TypeKind::Dynamic { .. } | TypeKind::FnPtr { .. } => true,
+            TypeKind::Dynamic { .. } | TypeKind::FnPtr { .. } => return true,
             // Bare unsized `str` (behind `&mut str`, `*const str`, `*mut str`, `Box<str>`,
             // `Rc<str>`, `Arc<str>`, or a DST struct tail) always uses fat-slice representation in
             // both modes; only shared `&str` (`is_const_str_ptr` above) changes across `R`/`!R`.
-            TypeKind::Str => false,
+            TypeKind::Str => {}
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                walk(table, *pointee, seen)
+                stack.push(*pointee);
             }
-            TypeKind::Tuple(elems) => elems.iter().any(|e| walk(table, *e, seen)),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
             TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-                walk(table, *element, seen)
+                stack.push(*element);
             }
             TypeKind::Adt { args, kind, .. } => {
-                if is_owned_string(table, peeled) {
-                    return false;
-                }
-                args.iter().any(|a| walk(table, *a, seen))
-                    || match kind {
+                if !is_owned_string(table, peeled) {
+                    stack.extend(args.iter().copied());
+                    match kind {
                         AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
-                            fields.iter().any(|f| walk(table, f.ty, seen))
+                            stack.extend(fields.iter().map(|f| f.ty));
                         }
-                        AdtKind::Enum { variants, .. } => variants
-                            .iter()
-                            .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen))),
-                        AdtKind::Opaque => false,
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                stack.extend(v.fields.iter().map(|f| f.ty));
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
+                }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
-                upvars.iter().any(|u| walk(table, *u, seen))
+                stack.extend(upvars.iter().copied());
             }
-            TypeKind::Coroutine(coro) => coro
-                .upvars
-                .iter()
-                .copied()
-                .chain(coro.saved_locals.iter().map(|s| s.ty))
-                .any(|u| walk(table, u, seen)),
-            _ => false,
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            _ => {}
         }
     }
-    walk(table, ty, &mut BTreeSet::new())
+    false
 }
 
 fn func_has_mut_str_param(af: &ActiveFunc<'_>) -> bool {
@@ -575,12 +576,15 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     // Valid `!R -> R` entry check: non-addr-taken, non-exported, zero or one direct `&str` param,
     // zero `&mut` `&str`-carrying params, zero `&str` in return type, and no cross-parameter or
     // absolute-address provenance observations that a `$b2f` entry adapter could alter.
-    let entry_direct_str_param = |name: &str| -> Option<Option<usize>> {
+    let mut leaf_cache = StrLeafCache::default();
+    let entry_direct_str_param = |name: &str,
+                                  leaf_cache: &mut StrLeafCache|
+     -> Option<Option<usize>> {
         let af = *by_name.get(name)?;
         if address_taken.contains(name) || is_root_or_exported(name) {
             return None;
         }
-        if func_has_mut_str_param(af) || func_param_str_leaves(af).is_many() {
+        if func_has_mut_str_param(af) || func_param_str_leaves_cached(af, leaf_cache).is_many() {
             return None;
         }
         if ty_may_carry_str(&af.interns.types, af.func.sig.result) {
@@ -650,7 +654,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     }
     let mut up_q: VecDeque<&str> = r_up.iter().copied().collect();
     while let Some(cur) = up_q.pop_front() {
-        if entry_direct_str_param(cur).is_some() {
+        if entry_direct_str_param(cur, &mut leaf_cache).is_some() {
             continue;
         }
         if address_taken.contains(cur) || is_root_or_exported(cur) {
@@ -745,7 +749,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     // shared single-`&str`-param downward callees outside `R` behind thin `$f2b` adapters instead
     // of duplicating their entire bodies into `shared_clones`.
     const EXIT_ADAPTER_MIN_BLOCKS: usize = 24;
-    let exit_direct_str_param = |name: &str| -> Option<usize> {
+    let exit_direct_str_param = |name: &str, leaf_cache: &mut StrLeafCache| -> Option<usize> {
         let af = *by_name.get(name)?;
         if r_up.contains(name)
             || address_taken.contains(name)
@@ -758,7 +762,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         {
             return None;
         }
-        if func_has_mut_str_param(af) || func_param_str_leaves(af).is_many() {
+        if func_has_mut_str_param(af) || func_param_str_leaves_cached(af, leaf_cache).is_many() {
             return None;
         }
         if ty_may_carry_str(&af.interns.types, af.func.sig.result) {
@@ -863,7 +867,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             .get(f)
             .is_some_and(|cs| cs.iter().any(|c| !r_all_pass1.contains(c)));
         if called_from_outside {
-            if let Some(pidx) = exit_direct_str_param(f) {
+            if let Some(pidx) = exit_direct_str_param(f, &mut leaf_cache) {
                 exit_candidates.insert(f, pidx);
             } else if str_prov_debug_level() >= 2
                 && by_name.get(f).is_some_and(|af| af.func.blocks.len() >= 24)
@@ -875,7 +879,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
                     r_up.contains(f),
                     address_taken.contains(f),
                     func_has_mut_str_param(af),
-                    func_param_str_leaves(af),
+                    func_param_str_leaves_cached(af, &mut leaf_cache),
                     ty_may_carry_str(&af.interns.types, af.func.sig.result),
                     summaries.get(af.name.as_str()),
                 );
@@ -1202,7 +1206,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             || bstr_fn_ptrs.contains(f);
         if r_up.contains(f) {
             if called_from_bstr {
-                let Some(param_opt) = entry_direct_str_param(f) else {
+                let Some(param_opt) = entry_direct_str_param(f, &mut leaf_cache) else {
                     if debug {
                         eprintln!(
                             "[str-prov.region] fail-closed: invalid entry `{f}` called from !R"

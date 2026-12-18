@@ -350,13 +350,25 @@ fn compile_stdlib_crates(
     Ok(())
 }
 
+fn abs_dylib_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        // Avoid `fs::canonicalize` so Windows does not get a `\\?\` prefix inside `-Zcodegen-backend=`.
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str) -> Vec<String> {
     let panic = req.panic_target.panic_mode();
     let mut flags = Vec::new();
     if panic == PanicMode::Unwind {
         flags.push("-Zunstable-options".to_owned());
     }
-    flags.push(format!("-Zcodegen-backend={}", req.dylib_path.display()));
+    let dylib_abs = abs_dylib_path(req.dylib_path);
+    flags.push(format!("-Zcodegen-backend={}", dylib_abs.display()));
     flags.push("-Zinline-mir".to_owned());
     flags.push("-Zembed-metadata=yes".to_owned());
     flags.push(format!("-Cpanic={}", panic.as_str()));
@@ -534,9 +546,10 @@ fn compile_mires_sysroot_crate(
     if panic == PanicMode::Unwind {
         cmd.arg("-Zunstable-options");
     }
+    let dylib_abs = abs_dylib_path(req.dylib_path);
     cmd.arg("--sysroot")
         .arg(install_dir)
-        .arg(format!("-Zcodegen-backend={}", req.dylib_path.display()))
+        .arg(format!("-Zcodegen-backend={}", dylib_abs.display()))
         .arg("-Zinline-mir")
         .arg(format!("-Cpanic={}", panic.as_str()))
         .arg("-Ccodegen-units=1")
@@ -1064,6 +1077,43 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--cfg", "mires_panic_fmt_minimal"]));
         assert!(min_flags.contains(&"-Copt-level=z".to_owned()));
+    }
+
+    #[test]
+    fn sysroot_rustflags_absolutizes_relative_dylib_path() {
+        let dylib_sha = Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap();
+        let rel_dylib = PathBuf::from("dist")
+            .join("stage")
+            .join("librustc_codegen_mires.so");
+        let req = SysrootBuildRequest {
+            sources_root: Path::new("/mires"),
+            cache_root: Path::new("/mires/build"),
+            sysroots_dir: Path::new("/mires/build/sysroots"),
+            dylib_path: &rel_dylib,
+            dylib_sha256: &dylib_sha,
+            channel: "nightly",
+            panic_target: PanicTarget::Abort,
+            panic_fmt: PanicFmt::Full,
+            emit_args_raw: "",
+            rust_opt_level: None,
+            clean: false,
+            verbose: false,
+        };
+        let flags = build_sysroot_rustflags(&req, "");
+        let backend_flag = flags
+            .iter()
+            .find_map(|f| f.strip_prefix("-Zcodegen-backend="))
+            .expect("missing -Zcodegen-backend flag");
+        let backend_path = Path::new(backend_flag);
+        assert!(
+            backend_path.is_absolute(),
+            "expected absolute codegen-backend path, got `{backend_flag}`"
+        );
+        assert!(
+            backend_path.ends_with(&rel_dylib),
+            "expected `{backend_flag}` to end with `{}`",
+            rel_dylib.display()
+        );
     }
 
     #[test]

@@ -5380,38 +5380,29 @@ fn map_has_owned_heap_key(
         if let Some(desc) = interns.types.get(map_ty) {
             if let TypeKind::Adt { args, .. } = &desc.kind {
                 if let Some(&k_ty) = args.first() {
-                    return interns
-                        .types
-                        .get(interns.types.peeled(k_ty))
-                        .is_some_and(|k| {
-                            if k.allocator() != AllocatorIdentity::Global || k.layout.has_own_drop()
-                            {
-                                return false;
+                    return interns.types.get(k_ty).is_some_and(|k| {
+                        if k.allocator() != AllocatorIdentity::Global || k.layout.has_own_drop() {
+                            return false;
+                        }
+                        if k.candidate() == RepresentationCandidate::String {
+                            return true;
+                        }
+                        if allow_byte_or_u16_vec && k.candidate() == RepresentationCandidate::Vec {
+                            if let TypeKind::Adt { args: vec_args, .. } = &k.kind {
+                                return vec_args.first().is_some_and(|&elem| {
+                                    matches!(
+                                        interns.types.get(elem).map(|d| &d.kind),
+                                        Some(TypeKind::Integer {
+                                            signed: false,
+                                            width: mires_object::jir::types::IntWidth::W8
+                                                | mires_object::jir::types::IntWidth::W16,
+                                        })
+                                    )
+                                });
                             }
-                            if k.candidate() == RepresentationCandidate::String {
-                                return true;
-                            }
-                            if allow_byte_or_u16_vec
-                                && k.candidate() == RepresentationCandidate::Vec
-                            {
-                                if let TypeKind::Adt { args: vec_args, .. } = &k.kind {
-                                    return vec_args.first().is_some_and(|&elem| {
-                                        matches!(
-                                            interns
-                                                .types
-                                                .get(interns.types.peeled(elem))
-                                                .map(|d| &d.kind),
-                                            Some(TypeKind::Integer {
-                                                signed: false,
-                                                width: mires_object::jir::types::IntWidth::W8
-                                                    | mires_object::jir::types::IntWidth::W16,
-                                            })
-                                        )
-                                    });
-                                }
-                            }
-                            false
-                        });
+                        }
+                        false
+                    });
                 }
             }
         }

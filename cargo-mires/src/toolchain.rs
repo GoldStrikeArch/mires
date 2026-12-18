@@ -1163,12 +1163,19 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
         )));
     }
 
-    let stage_parent = opts
+    let raw_stage_parent = opts
         .out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(env::temp_dir);
+    let stage_parent = if raw_stage_parent.is_absolute() {
+        raw_stage_parent
+    } else {
+        env::current_dir()
+            .map_err(|err| io_err("failed to determine current directory", err))?
+            .join(raw_stage_parent)
+    };
     let stage_guard = TempDirGuard::create_unique(&stage_parent, ".mires-package-stage")?;
     let stage_dir = stage_guard.path();
 
