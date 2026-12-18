@@ -4,33 +4,67 @@
 
 Your project stays on **stable Rust** (`cargo check` and `cargo test` work natively), while `cargo mires` isolates the pinned nightly toolchain used to drive the `rustc_codegen_mires` backend and `mires-link` whole-program optimizer.
 
-## 60-Second Quickstart
+## Install & 60-Second Quickstart
 
-Scaffold a ready-to-run project with `cargo mires new` (or `cargo mires init` in an existing directory):
+Install `cargo-mires` (prebuilt binaries for macOS arm64/x64, Linux x64/arm64, Windows x64) — the installer automatically runs `cargo mires setup` to fetch the prebuilt compiler toolchain and sysroots:
 
 ```sh
-# 1. Rust library -> typed ES module + npm package
-cargo mires new my-lib
-cd my-lib && cargo test && cargo mires test && cargo mires build --release --npm
-
-# 2. Rust + React 19 + TypeScript + Vite app (with Fast Refresh HMR)
-cargo mires new my-app --template vite-react
-cd my-app && npm install && npm run dev
-
-# 3. Rust + React 19 + Next.js App Router app (or esbuild bundle)
-cargo mires new my-next-app --template nextjs
-cargo mires new my-bundle --template esbuild
-
-# 4. Fullstack Rust workspace (shared domain crate + JS client + native server)
-cargo mires new my-fullstack --template fullstack
-cd my-fullstack && cargo test && cargo run -p server
+# macOS / Linux (installs cargo-mires + prebuilt compiler toolchain)
+curl -fsSL https://github.com/GoldStrikeArch/mires/releases/latest/download/install.sh | sh
 ```
 
-*(Working from a local checkout before installing releases? Pass `--mires-path /path/to/mires` to wire local path dependencies automatically.)*
+<details>
+<summary>Other install methods (Windows PowerShell, cargo-binstall, Homebrew, from source)</summary>
 
-### 1. Rust Library → Typed ES Module & npm Package
+```powershell
+# Windows (PowerShell 5.1 / 7+)
+irm https://github.com/GoldStrikeArch/mires/releases/latest/download/install.ps1 | iex
+```
 
-No `#![no_std]`, no `#[panic_handler]`, and no `serde` derives — structs, enums, `Vec`, `String`, `Option`, `Result`, and callbacks marshal automatically into idiomatic JavaScript with strict `.d.mts` typings:
+```sh
+# cargo-binstall (then run `cargo mires setup`)
+cargo binstall cargo-mires && cargo mires setup
+
+# Homebrew (macOS / Linux)
+curl -fsSLO https://github.com/GoldStrikeArch/mires/releases/latest/download/cargo-mires.rb && brew install --formula ./cargo-mires.rb && cargo mires setup
+
+# From a local checkout
+cargo install --path cargo-mires --locked
+```
+
+</details>
+
+Verify your setup and spin up a fresh project:
+
+```sh
+cargo mires doctor
+
+# New Rust library -> typed ES module + npm package
+cargo mires new my-lib
+cd my-lib && cargo test && cargo mires test --diff && cargo mires build --release --npm
+
+# New Rust + React 19 + TypeScript + Vite app (with Fast Refresh HMR)
+cargo mires new my-app --template vite-react
+cd my-app && npm install && npm run dev
+```
+
+Other greenfield templates: `--template nextjs` (Next.js App Router + Turbopack/Webpack), `--template esbuild`, and `--template fullstack` (3-crate Rust workspace: shared domain + JS client + native server). Manage installed toolchains anytime with `cargo mires setup`, `cargo mires toolchain list`, and `cargo mires toolchain clean`.
+
+---
+
+## Core Workflows
+
+### 1. Turn an Existing Rust Library into an npm Package
+
+Add Mires to any existing Rust crate without switching off stable Rust, adding `#![no_std]`, or deriving `serde`:
+
+```sh
+cd your-rust-crate
+cargo mires add                 # updates Cargo.toml safely (use --dry-run to preview)
+cargo mires doctor --project    # audits exports & flags reachable unsupported std::fs/net/thread calls
+```
+
+Annotate the functions and types you want to expose — structs, enums, `Vec`, `String`, `Option`, `Result`, and callbacks marshal automatically into idiomatic JS with strict `.d.mts` typings:
 
 ```rust
 use mires::prelude::*;
@@ -57,15 +91,28 @@ pub fn map_names(names: Vec<String>, format_name: JsCallback<(String,), String>)
 }
 ```
 
+Test natively and differentially in Node, then emit a publish-ready npm package:
+
 ```sh
-cargo mires build --release --npm
+cargo test                        # native stable Rust tests
+cargo mires test --diff           # compiles tests to JS in Node and checks parity vs native rustc
+cargo mires build --release --npm # emits target/mires/<crate>.mjs, .d.mts, README.md, package.json
 ```
 
-Emits `target/mires/my_lib.mjs`, `my_lib.d.mts` (with `@throws {Error}` for `Result`), `my_lib.mjs.map`, and `package.json` with `peerDependencies` automatically inferred from any external npm imports (overrideable in `[package.metadata.mires.npm]`).
+`--npm` writes a ready-to-publish ES module package in `target/mires/` (no Wasm bootstrap, `exports` with `types`/`import`/`default`, `@throws {Error}` JSDoc for `Result`, and `peerDependencies` inferred from external npm imports, overrideable via `[package.metadata.mires.npm]`).
 
-### 2. Rust React 19 Components inside a TypeScript / Vite App
+### 2. Use Rust React 19 Components inside an Existing React App
 
-Export React components directly from Rust with flat props, hooks, `Style`, `Callback<T>`, and `children`, then import them in TSX with full prop type-checking:
+Adopt Mires incrementally — one component at a time — inside an existing Vite, Webpack, Rollup, esbuild, Bun, or Next.js app:
+
+```sh
+cd your-react-app
+cargo init --lib                  # skip if this repo already has a Cargo.toml
+cargo mires add --react --vite    # wires Cargo.toml, package.json (unplugin-mires), and vite.config.*
+npm install && cargo mires types  # installs unplugin-mires and writes src/mires-env.d.ts for tsc / VS Code
+```
+
+Export React 19 components from Rust using React's real JSX runtime, hooks, `Style`, `Callback<T>`, and `children`:
 
 ```rust
 use mires::prelude::*;
@@ -97,7 +144,7 @@ pub fn GreetingCard(
 }
 ```
 
-With [`vite-plugin-mires`](packages/vite-plugin-mires/README.md) in `vite.config.ts`, `src/mires-env.d.ts` is auto-generated for `"virtual:mires"` and React Fast Refresh HMR works out of the box:
+Import it in TSX like any TypeScript component, with end-to-end prop type-checking and React Fast Refresh HMR (state preserved across Rust edits):
 
 ```tsx
 import { GreetingCard } from "virtual:mires";
@@ -114,13 +161,7 @@ export function App() {
 }
 ```
 
-### 3. Using Existing npm React Libraries inside Rust `rsx!`
-
-Generate typed `mires_react::extern_components!` bindings from any npm package's `.d.ts` files with `cargo mires bindgen --react`, or declare them inline:
-
-```sh
-cargo mires bindgen @mui/material --react --include Button -o src/mui.rs
-```
+You can also **compose existing npm React libraries inside Rust `rsx!`** — generate typed bindings from any package's `.d.ts` files (`cargo mires bindgen @radix-ui/react-dialog --react --strict -o src/dialog.rs`) or declare them inline:
 
 ```rust
 use mires_react::prelude::*;
@@ -147,12 +188,47 @@ pub fn Toolbar(on_save: Callback<()>) -> Element {
 }
 ```
 
-### 4. Embedding in an Existing Rust Project (`mires-build` + `cfg(mires)`)
+### 3. Port an Existing JavaScript / TypeScript Module to Rust
 
-Add `mires-build` to `[build-dependencies]` to compile a companion client crate (or `Crate::current()` for single-crate fullstack apps) from a normal stable `build.rs`. Use `.build_if_available()` (or `.if_toolchain_available()`) so `cargo check`, `cargo test`, and `rust-analyzer` keep working on machines without the Mires toolchain installed:
+Because `mires` emits plain ES modules with zero async initialization, you can replace a hot or bug-prone JS/TS module with Rust while keeping its exact caller contract and existing JS test suite:
+
+1. **Create a side-by-side Mires crate** (or drop one into your repo):
+   ```sh
+   cargo mires new my-parser
+   ```
+2. **Match the original JS API shape** using `#[js_export(name = "...")]` (camelCase names, plain structs/enums, `Vec`/`HashMap`/`Result`, and `JsCallback` for JS hooks):
+   ```rust
+   use mires::prelude::*;
+
+   #[js_export]
+   pub struct ParseResult {
+       pub tokens: Vec<String>,
+       pub line_count: usize,
+   }
+
+   #[js_export(name = "parseDocument")]
+   pub fn parse_document(input: &str) -> Result<ParseResult, String> {
+       if input.is_empty() {
+           return Err("empty document".to_owned());
+       }
+       let tokens = input.split_whitespace().map(str::to_owned).collect();
+       Ok(ParseResult { tokens, line_count: input.lines().count() })
+   }
+   ```
+3. **Call back into existing JS/npm/browser APIs where needed** with `cargo mires bindgen <pkg> -o src/bindings.rs`, `js_bindings!`, or `mires-web` (`Document`, `Window`, `fetch`, timers).
+4. **Verify parity and swap the import:**
+   ```sh
+   cargo mires test --diff             # prove Rust unit tests match native rustc in Node
+   cargo mires build --release --npm   # produces target/mires/my_parser.mjs + my_parser.d.mts
+   ```
+   Point your existing JS/TS tests (Vitest, Jest, Node test runner) at `./target/mires/my_parser.mjs` — or import directly from `"virtual:mires"` via [`unplugin-mires`](packages/unplugin-mires/README.md) — with no Wasm loader or wrapper glue to rewrite.
+
+### 4. Share Rust Logic Across a Native Server & Browser Client (`mires-build`)
+
+Keep your shared domain crate completely free of Mires dependencies, and let a stable `build.rs` compile your thin client crate automatically:
 
 ```rust
-// build.rs (runs on stable Rust)
+// server/build.rs (runs on stable Rust)
 fn main() {
     // Prevent recursion when cargo-mires compiles the current crate for JS (`cfg(mires)`).
     if mires_build::is_target_build() {
@@ -177,54 +253,22 @@ mod client_assets {
 }
 ```
 
-`mires-build` automatically emits `cargo::rustc-check-cfg=cfg(mires)` (plus any custom `.cfg(...)`), watches every transitive workspace/path dependency via `cargo:rerun-if-changed`, and supports `MIRES_SKIP_BUILD=1` for fast native-only host checks.
+`mires-build` automatically emits `cargo::rustc-check-cfg=cfg(mires)`, watches every transitive workspace/path dependency via `cargo:rerun-if-changed`, and supports `MIRES_SKIP_BUILD=1` (and `.if_toolchain_available()`) so `cargo check`, `cargo test`, and `rust-analyzer` keep working on machines without the Mires toolchain installed.
 
-Runnable examples:
+### Runnable Examples
 - [`examples/vite-react-app/`](examples/vite-react-app/) — React 19 + Vite application with Rust `#[component]`/`rsx!`, SSR, and Fast Refresh HMR.
 - [`examples/react-npm-interop/`](examples/react-npm-interop/) — bidirectional React 19 + npm UI showcase composing real `lucide-react` and `@radix-ui/react-dialog` bindings (`cargo mires bindgen --react`) inside an exported Rust `#[component(export)]` modal rendered in TSX.
 - [`examples/fullstack-workspace/`](examples/fullstack-workspace/) — 3-crate Cargo workspace (`shared`, `client`, `server`) sharing plain Rust domain types and `std::collections::HashMap` logic across native Rust and compiled ES modules.
 - [`examples/npm-markdown/`](examples/npm-markdown/) — standalone Rust-to-npm Markdown library with zero-macro `#[js_export]` marshaling, TypeScript `.d.mts` declarations, and generated `package.json`.
 - [`examples/standalone-consumer/`](examples/standalone-consumer/) — single-file `.rs` compilation driven by `mires_build::SingleFile`.
 
-## Installation & Toolchain Setup
-
-Install `cargo-mires` using prebuilt binaries (macOS arm64/x64, Linux x64/arm64, Windows x64) or from a local checkout:
-
-```sh
-# cargo-binstall
-cargo binstall cargo-mires
-
-# macOS / Linux shell installer (installs cargo-mires and runs `cargo-mires setup`)
-curl -fsSL https://github.com/GoldStrikeArch/mires/releases/latest/download/install.sh | sh
-
-# Homebrew (macOS / Linux)
-curl -fsSLO https://github.com/GoldStrikeArch/mires/releases/latest/download/cargo-mires.rb && brew install --formula ./cargo-mires.rb
-
-# From a local checkout
-cargo install --path cargo-mires --locked
-```
-
-```powershell
-# Windows (PowerShell 5.1 / 7+)
-irm https://github.com/GoldStrikeArch/mires/releases/latest/download/install.ps1 | iex
-```
-
-Download and manage the prebuilt compiler toolchain (`rustc_codegen_mires`, `mires-link`, and prebuilt sysroots):
-
-```sh
-cargo mires setup              # download prebuilt toolchain bundle + configure pinned nightly
-cargo mires doctor             # verify toolchain, pinned nightly, sysroots, Node/Bun, and project config
-cargo mires toolchain list     # inspect installed toolchains and active location
-cargo mires toolchain clean    # remove unused cached toolchains
-```
-
 ## JavaScript & Ecosystem Crates
 
 - **`mires`** — typed host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, boundary-marshaled `JsCallback` and zero-copy `JsFn`, `Future` ↔ `Promise` interop, `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `js_bindings!`, and inline `js!{}`.
-- **`mires-react`** — React 19 `#[component]`, `rsx!`, `extern_components!`, hooks (`use_state`, `use_memo`, `use_ref`, `use_effect`, `use_layout_effect`, `use_callback`, `use_reducer`, `use_transition`, `use_deferred_value`, `use_sync_external_store`, `use_context`, `use_promise`), `Suspense`, `ErrorBoundary`, `create_portal`, typed `Style`, and compiled SSR (`render_to_string`).
+- **`mires-react`** — React 19 `#[component]`, `rsx!`, `extern_components!`, hooks (`use_state`, `use_memo`, `use_ref`, `use_effect`, `use_layout_effect`, `use_callback`, `use_reducer`, `use_transition`, `use_deferred_value`, `use_sync_external_store`, `use_context`, `use_promise`), `JsContext`, `NodeRef<T>`, `Suspense`, `ErrorBoundary`, `create_portal`, typed `Style`, and compiled SSR (`render_to_string`).
 - **`mires-web`** — typed Web & DOM API bindings (`Document`, `Window`, `HtmlElement`, `fetch`, timers, events).
-- **`mires-bindgen`** (`cargo mires bindgen`) — generates `js_bindings!`, `#[js_interface]`, and (`--react`) `mires_react::extern_components!` directly from TypeScript `.d.ts` files or npm packages.
-- **`unplugin-mires`** ([`packages/unplugin-mires/`](packages/unplugin-mires/)) & **`vite-plugin-mires`** ([`packages/vite-plugin-mires/`](packages/vite-plugin-mires/)) — zero-dependency bundler plugins for **Vite** (with React Fast Refresh HMR), **Rollup**, **esbuild**, **Webpack 5**, **Next.js** (`withMires` + `getMiresTurbopackAliases`), and **Bun** (`Bun.build` + `Bun.plugin`), all sharing virtual modules (`virtual:mires`, `virtual:mires/<chunk>`), auto-generated `mires-env.d.ts`, Rust source map composition, and Rust dependency tracking.
+- **`mires-bindgen`** (`cargo mires bindgen`) — generates `js_bindings!`, `#[js_interface]`, and (`--react`) `mires_react::extern_components!` directly from TypeScript `.d.ts` files or npm packages (with `--strict` / `--check` drift checks).
+- **`unplugin-mires`** ([`packages/unplugin-mires/`](packages/unplugin-mires/)) — zero-dependency bundler plugins for **Vite** (with React Fast Refresh HMR + daemon rebuilds), **Rollup**, **esbuild**, **Webpack 5**, **Next.js** (`withMires` + live Turbopack `getMiresTurbopackConfig`), and **Bun** (`Bun.build` + `Bun.plugin`), all sharing virtual modules (`virtual:mires`, `virtual:mires/<chunk>`), auto-generated `mires-env.d.ts`, Rust source map composition, and Rust dependency tracking. (`vite-plugin-mires` is also published as a thin Vite compatibility alias.)
 
 See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `js_bindings!` descriptor, and byte-buffer copy contracts.
 
@@ -383,7 +427,7 @@ Sysroots are cached under `build/sysroots/` and keyed by backend producer hash, 
 
 | Directory | Purpose |
 | --- | --- |
-| [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`new`, `init`, `build`, `check`, `compile`, `link`, `test`, `watch`, `bindgen`, `doctor`, `sysroot`, `setup`, `toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
+| [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`new`, `init`, `add`, `build`, `check`, `types`, `compile`, `link`, `test`, `watch`, `bindgen`, `doctor`, `sysroot`, `setup`, `toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
 | [`mires-object/`](mires-object/) | Slim `rustc`-independent wire object format, JIR-S schemas, and shared options |
 | `mires-jir-ssa/`, `mires-jsast/`, `mires-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.mts`, and bundled `runtime/shim.js` emitter |

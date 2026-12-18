@@ -250,10 +250,13 @@ fn compile_stdlib_crates(
     key: &Sha256Hex,
 ) -> Result<()> {
     let panic = req.panic_target.panic_mode();
-    let core_manifest = stdlib_dir.join("library/core/Cargo.toml");
-    let builtins_manifest =
-        stdlib_dir.join("library/compiler-builtins/compiler-builtins/Cargo.toml");
-    let alloc_manifest = stdlib_dir.join("library/alloc/Cargo.toml");
+    let library_dir = stdlib_dir.join("library");
+    let core_manifest = library_dir.join("core").join("Cargo.toml");
+    let builtins_manifest = library_dir
+        .join("compiler-builtins")
+        .join("compiler-builtins")
+        .join("Cargo.toml");
+    let alloc_manifest = library_dir.join("alloc").join("Cargo.toml");
 
     // Fetch dependencies while network is allowed (with warm cache this is a no-op).
     for manifest in [&core_manifest, &builtins_manifest, &alloc_manifest] {
@@ -282,7 +285,7 @@ fn compile_stdlib_crates(
     let stamp_path = stdlib_dir.join(".backend-stamp");
     let existing_stamp = fs::read_to_string(&stamp_path).unwrap_or_default();
     if existing_stamp.trim() != key.as_str() {
-        remove_if_exists(&stdlib_dir.join("library/target"))?;
+        remove_if_exists(&library_dir.join("target"))?;
     }
 
     let rustflags_vec = build_sysroot_rustflags(req, normalized_args);
@@ -350,13 +353,25 @@ fn compile_stdlib_crates(
     Ok(())
 }
 
+fn abs_dylib_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    crate::util::strip_windows_verbatim_prefix(abs)
+}
+
 fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str) -> Vec<String> {
     let panic = req.panic_target.panic_mode();
     let mut flags = Vec::new();
     if panic == PanicMode::Unwind {
         flags.push("-Zunstable-options".to_owned());
     }
-    flags.push(format!("-Zcodegen-backend={}", req.dylib_path.display()));
+    let dylib_abs = abs_dylib_path(req.dylib_path);
+    flags.push(format!("-Zcodegen-backend={}", dylib_abs.display()));
     flags.push("-Zinline-mir".to_owned());
     flags.push("-Zembed-metadata=yes".to_owned());
     flags.push(format!("-Cpanic={}", panic.as_str()));
@@ -534,9 +549,10 @@ fn compile_mires_sysroot_crate(
     if panic == PanicMode::Unwind {
         cmd.arg("-Zunstable-options");
     }
+    let dylib_abs = abs_dylib_path(req.dylib_path);
     cmd.arg("--sysroot")
         .arg(install_dir)
-        .arg(format!("-Zcodegen-backend={}", req.dylib_path.display()))
+        .arg(format!("-Zcodegen-backend={}", dylib_abs.display()))
         .arg("-Zinline-mir")
         .arg(format!("-Cpanic={}", panic.as_str()))
         .arg("-Ccodegen-units=1")
@@ -622,14 +638,14 @@ fn resolve_target_arg(sources_root: &Path, panic_target: PanicTarget<'_>) -> Res
         PanicTarget::Unwind { target_spec } => {
             let spec = target_spec
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| sources_root.join("targets/mires32-unwind.json"));
+                .unwrap_or_else(|| sources_root.join("targets").join("mires32-unwind.json"));
             if !spec.is_file() {
                 return Err(MiresError::Toolchain(format!(
                     "unwind target spec not found at `{}`",
                     spec.display()
                 )));
             }
-            let canonical = fs::canonicalize(&spec).unwrap_or(spec);
+            let canonical = crate::util::canonicalize_clean(&spec);
             Ok(canonical.to_string_lossy().into_owned())
         }
     }
@@ -656,7 +672,12 @@ fn locate_rust_src_library(channel: &str) -> Result<PathBuf> {
         ));
     }
     let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let library = sysroot.join("lib/rustlib/src/rust/library");
+    let library = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join("src")
+        .join("rust")
+        .join("library");
     if !library.join("core").is_dir() {
         return Err(MiresError::Toolchain(format!(
             "missing `rust-src` component for `{channel}` at `{}`; \
@@ -1064,6 +1085,43 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--cfg", "mires_panic_fmt_minimal"]));
         assert!(min_flags.contains(&"-Copt-level=z".to_owned()));
+    }
+
+    #[test]
+    fn sysroot_rustflags_absolutizes_relative_dylib_path() {
+        let dylib_sha = Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap();
+        let rel_dylib = PathBuf::from("dist")
+            .join("stage")
+            .join("librustc_codegen_mires.so");
+        let req = SysrootBuildRequest {
+            sources_root: Path::new("/mires"),
+            cache_root: Path::new("/mires/build"),
+            sysroots_dir: Path::new("/mires/build/sysroots"),
+            dylib_path: &rel_dylib,
+            dylib_sha256: &dylib_sha,
+            channel: "nightly",
+            panic_target: PanicTarget::Abort,
+            panic_fmt: PanicFmt::Full,
+            emit_args_raw: "",
+            rust_opt_level: None,
+            clean: false,
+            verbose: false,
+        };
+        let flags = build_sysroot_rustflags(&req, "");
+        let backend_flag = flags
+            .iter()
+            .find_map(|f| f.strip_prefix("-Zcodegen-backend="))
+            .expect("missing -Zcodegen-backend flag");
+        let backend_path = Path::new(backend_flag);
+        assert!(
+            backend_path.is_absolute(),
+            "expected absolute codegen-backend path, got `{backend_flag}`"
+        );
+        assert!(
+            backend_path.ends_with(&rel_dylib),
+            "expected `{backend_flag}` to end with `{}`",
+            rel_dylib.display()
+        );
     }
 
     #[test]

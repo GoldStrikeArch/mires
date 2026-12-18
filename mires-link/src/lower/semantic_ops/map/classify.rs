@@ -532,7 +532,7 @@ pub(crate) fn native_vec_string_field(
 
 pub(crate) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
+        table.get(ty).map(|d| &d.kind),
         Some(TypeKind::Integer {
             signed: false,
             width: crate::jir::types::IntWidth::W16,
@@ -542,7 +542,7 @@ pub(crate) fn is_u16_ty(table: &TypeTable, ty: TypeId) -> bool {
 
 pub(crate) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
+        table.get(ty).map(|d| &d.kind),
         Some(TypeKind::Integer {
             signed: false,
             width: crate::jir::types::IntWidth::W8,
@@ -551,7 +551,7 @@ pub(crate) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
-    if !desc.layout.is_sized() || desc.layout.is_zst() {
+    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.has_own_drop() {
         return None;
     }
     match desc.kind {
@@ -560,15 +560,9 @@ pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<K
         TypeKind::Reference {
             pointee,
             mutable: false,
-        } if table
-            .get(table.peeled(pointee))
-            .is_some_and(|p| p.kind == TypeKind::Str) =>
-        {
-            Some(KeyKind::StrRef)
-        }
+        } if table.get(pointee).is_some_and(|p| p.kind == TypeKind::Str) => Some(KeyKind::StrRef),
         _ if desc.candidate() == RepresentationCandidate::String
-            && desc.allocator() == AllocatorIdentity::Global
-            && !desc.layout.has_own_drop() =>
+            && desc.allocator() == AllocatorIdentity::Global =>
         {
             Some(KeyKind::OwnedString)
         }
@@ -577,8 +571,8 @@ pub(super) fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<K
 }
 
 fn classify_packed_elem(table: &TypeTable, ty: TypeId) -> Option<(u8, bool, bool)> {
-    let desc = table.get(table.peeled(ty))?;
-    if !desc.layout.is_sized() || desc.layout.is_zst() {
+    let desc = table.get(ty)?;
+    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.has_own_drop() {
         return None;
     }
     match desc.kind {
@@ -631,7 +625,7 @@ pub(super) fn classify_key_for(
         TypeKind::Reference {
             pointee,
             mutable: false,
-        } => match table.get(table.peeled(*pointee)).map(|p| &p.kind) {
+        } => match table.get(*pointee).map(|p| &p.kind) {
             Some(TypeKind::Slice(elem)) if is_u16_ty(table, *elem) => Some(KeyKind::U16SliceRef),
             Some(TypeKind::Slice(elem)) if is_u8_ty(table, *elem) => Some(KeyKind::U8SliceRef),
             _ => None,
@@ -674,7 +668,7 @@ pub(crate) fn classify_tier1_layout(
     let TypeKind::Adt { args, .. } = &desc.kind else {
         return None;
     };
-    let k_desc = table.get(table.peeled(*args.first()?))?;
+    let k_desc = table.get(*args.first()?)?;
     let k_kind = classify_key_for(table, kind, k_desc)?;
     let (key, key_is_bool) = match k_kind {
         KeyKind::Primitive => match k_desc.kind {
@@ -759,8 +753,7 @@ pub(crate) fn classify_entry_meta(
         map_ty,
         occ_variant,
         vac_variant,
-        key_is_indirect: validated.k_desc.js.is_indirect
-            || (validated.k_kind == KeyKind::StrRef && !cx.fat_str),
+        key_is_indirect: validated.k_desc.js.is_indirect,
         val_is_indirect: v_desc.js.is_indirect,
         val_is_zst: v_desc.layout.is_zst(),
         val_align: v_desc.layout.align().unwrap_or(1).max(1),
@@ -838,7 +831,9 @@ pub(super) fn validate_collection_desc_with_rcfree<'a>(
     let Some(&k_ty) = args.first() else {
         return Err(SemanticDecline::UnknownElementLayout);
     };
-    let k_desc = type_get(cx.table, cx.table.peeled(k_ty))?;
+    // Never peel `k_ty`: newtype wrappers over primitives (e.g. `Droppable(usize)` or
+    // `Reverse<u32>`) can have custom `Drop`, `Eq`, `Hash`, or `Ord` semantics.
+    let k_desc = type_get(cx.table, k_ty)?;
     let Some(k_kind) = classify_key_for(cx.table, kind, k_desc) else {
         return Err(SemanticDecline::WrongArgumentType(1));
     };
@@ -923,7 +918,7 @@ pub(super) fn validate_kv<'a>(
     let (Some(&k_ty), Some(&raw_v_ty)) = (args.first(), args.get(1)) else {
         return Err(SemanticDecline::UnknownElementLayout);
     };
-    let k_desc = type_get(cx.table, cx.table.peeled(k_ty))?;
+    let k_desc = type_get(cx.table, k_ty)?;
     let Some(k_kind) = classify_key(cx.table, k_desc) else {
         return Err(SemanticDecline::WrongArgumentType(1));
     };

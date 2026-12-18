@@ -1577,7 +1577,15 @@ fn run_thin_lto_misses(
         || eff_heap.heap.packed_arr_vec_types != plan.heap.packed_arr_vec_types
         || eff_heap.heap.smi_u32_fields != plan.heap.smi_u32_fields
         || eff_heap.heap.split_i64_fields != plan.heap.split_i64_fields
-        || eff_heap.heap.addr_free_ref_params != plan.heap.addr_free_ref_params
+        || eff_heap.heap.addr_free_ref_params.no_addr_no_ret
+            != plan.heap.addr_free_ref_params.no_addr_no_ret
+        || eff_heap.heap.addr_free_ref_params.no_addr_may_ret
+            != plan.heap.addr_free_ref_params.no_addr_may_ret
+        // `HeapPlanExt` (`ptr_world`, per-type `Vec`/`Rc` sets) is only populated during Stage 2
+        // whole-program B1 analysis and is not read by link-time facades; under all-or-nothing
+        // `whole_program_b1_active` caching (`program_b1_key`), it must not inhibit `.part` writes.
+        || (!plan.whole_program_b1_active
+            && eff_heap.heap.addr_free_ref_params.ext != plan.heap.addr_free_ref_params.ext)
         || eff_heap.plain_box_only != plan.plain_box_only
         || eff_heap.has_int_to_ptr != plan.has_int_to_ptr
         || erased_cast_changed;

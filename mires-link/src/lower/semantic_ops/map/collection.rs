@@ -1182,7 +1182,7 @@ fn tier2_key_ref(
     cfg: MapLowerConfig,
 ) -> Result<Expr, SemanticDecline> {
     let owned = tier2_key_owned(cx, js_key, entry_expr, k_kind, cfg)?;
-    if k_desc.js.is_indirect || (k_kind == KeyKind::StrRef && !cx.fat_str) {
+    if k_desc.js.is_indirect {
         Ok(owned)
     } else {
         Ok(ptr::slot(jsast::array(vec![owned]), jsast::num(0)))
@@ -1367,9 +1367,7 @@ fn emit_tier2_aux_op(
                 emit_decode_owned_key(cx, jsast::member(e, "k"), validated.k_kind, false)
                     .ok_or(SemanticDecline::WrongReturnType)?
             };
-            let k_ref = if validated.k_desc.js.is_indirect
-                || (validated.k_kind == KeyKind::StrRef && !cx.fat_str)
-            {
+            let k_ref = if validated.k_desc.js.is_indirect {
                 owned
             } else {
                 ptr::slot(jsast::array(vec![owned]), jsast::num(0))

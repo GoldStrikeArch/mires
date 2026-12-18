@@ -2160,3 +2160,405 @@ fn tier1_packed_tuple_entry_and_transparent_host_map_lower_cleanly() {
         "NominalAbi::Transparent HostHashMap must be admitted"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic Droppable and &str HashMap type tables to verify key-peeling decline and &&str slot boxing"
+)]
+fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
+    use crate::jir::types::{AdtKind, AdtMeta, DropKind, EnumTagLayout, IntWidth, WireEnumRepr};
+
+    let mut interns = Interns::new();
+    let rs_name = interns.intern_str("RandomState");
+    let drop_name = interns.intern_str("Droppable");
+    let k_field = interns.intern_str("k");
+    let occ_name = interns.intern_str("Occupied");
+    let vac_name = interns.intern_str("Vacant");
+    let f0_name = interns.intern_str("_0");
+
+    let u32_ty = TypeId(1);
+    let droppable_ty = TypeId(2);
+    let rs_ty = TypeId(3);
+    let drop_map_ty = TypeId(4);
+    let drop_map_ref = TypeId(5);
+    let str_ty = TypeId(6);
+    let str_ref_ty = TypeId(7);
+    let str_ref_ref_ty = TypeId(8);
+    let str_map_ty = TypeId(9);
+    let str_map_mut_ref = TypeId(10);
+    let occ_ty = TypeId(11);
+    let vac_ty = TypeId(12);
+    let entry_ty = TypeId(13);
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    // Single-field newtype `struct Droppable { k: u32 }` with `impl Drop`:
+    // `js.peeled` points to `u32_ty`, mirroring real backend output.
+    let mut droppable = mk_desc(
+        2,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: drop_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(k_field),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        false,
+    );
+    droppable.layout = droppable.layout.with_drop(DropKind::Own);
+    droppable.js.peeled = u32_ty;
+    interns.types.insert(droppable);
+
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: rs_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    ));
+
+    let mut drop_hm = mk_desc(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 4,
+            },
+            args: vec![droppable_ty, u32_ty, rs_ty],
+            kind: AdtKind::Struct {
+                name: mires_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        24,
+        true,
+    );
+    drop_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    interns.types.insert(drop_hm);
+
+    let mut drop_hm_ref = mk_desc(
+        5,
+        TypeKind::Reference {
+            pointee: drop_map_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    );
+    drop_hm_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    interns.types.insert(drop_hm_ref);
+
+    let drop_len_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![drop_map_ref],
+        result: u32_ty,
+    };
+    let drop_len_cx = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        sig: &drop_len_sig,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: None,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        fat_str: false,
+        utf16_str_enabled: false,
+    };
+    assert!(
+        rewrite_collection_with_config(
+            &drop_len_cx,
+            NativeCollectionKind::StdHashMap,
+            MapOp::Len,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .is_err(),
+        "HashMap<Droppable, u32> must decline native map promotion instead of peeling Droppable to u32"
+    );
+    assert!(
+        classify_tier1_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            drop_map_ty,
+            false,
+        )
+        .is_none(),
+        "Tier-1 must also decline newtype keys without peeling"
+    );
+
+    // `HashMap<&str, u32>` under `!fat_str`: `&str` is direct (`!is_indirect`), so `&&str`
+    // returned by `OccupiedEntry::key` / `VacantEntry::key` must be a boxed slot `{$b:[k],$o:0}`.
+    interns.types.insert(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unknown(false),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            peeled: str_ty,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: false,
+            pointer_form: None,
+            fields: Vec::new(),
+        },
+    });
+    let mut str_ref = mk_desc(
+        7,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    str_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    interns.types.insert(str_ref);
+
+    let mut str_ref_ref = mk_desc(
+        8,
+        TypeKind::Reference {
+            pointee: str_ref_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    );
+    str_ref_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+    interns.types.insert(str_ref_ref);
+
+    let mut str_hm = mk_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 9,
+            },
+            args: vec![str_ref_ty, u32_ty, rs_ty],
+            kind: AdtKind::Struct {
+                name: mires_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        24,
+        true,
+    );
+    str_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+    interns.types.insert(str_hm);
+
+    let mut str_hm_mut = mk_desc(
+        10,
+        TypeKind::Reference {
+            pointee: str_map_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    );
+    str_hm_mut.js.pointer_form = Some(crate::jir::types::PointerForm::Thin);
+    interns.types.insert(str_hm_mut);
+
+    interns.types.insert(mk_desc(
+        11,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 11,
+            },
+            args: vec![str_ref_ty, u32_ty],
+            kind: AdtKind::Struct {
+                name: occ_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        12,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 12,
+            },
+            args: vec![str_ref_ty, u32_ty],
+            kind: AdtKind::Struct {
+                name: vac_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    ));
+    let mut entry = mk_desc(
+        13,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 13,
+            },
+            args: vec![str_ref_ty, u32_ty],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: occ_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: occ_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: vac_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: vac_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        true,
+    );
+    entry.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(entry);
+
+    let entry_sig = Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![str_map_mut_ref, str_ref_ty],
+        result: entry_ty,
+    };
+    let entry_cx = LowerCx {
+        semantic: BodySemantic::Ordinary,
+        sig: &entry_sig,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: None,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        fat_str: false,
+        utf16_str_enabled: false,
+    };
+    let meta = classify_entry_meta(
+        &entry_cx,
+        NativeCollectionKind::StdHashMap,
+        str_map_ty,
+        MapRewriteOpts::default(),
+        MapLowerConfig::default(),
+    )
+    .expect("HashMap<&str, u32> entry should qualify for scalarization");
+    assert!(
+        !meta.key_is_indirect,
+        "&str is direct under !fat_str so &&str must be boxed as a slot"
+    );
+
+    let occ_key_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![occ_ty],
+        result: str_ref_ref_ty,
+    };
+    let occ_key_cx = LowerCx {
+        sig: &occ_key_sig,
+        ..entry_cx
+    };
+    let occ_key_js = render_rewrite(
+        "occ_key_str",
+        rewrite_hash_aux(
+            &occ_key_cx,
+            NativeCollectionKind::StdHashMap,
+            str_map_ty,
+            HashAuxOp::OccupiedKey,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("OccupiedKey for &str"),
+    );
+    assert!(
+        occ_key_js.contains("$b:"),
+        "OccupiedEntry::key for &str under !fat_str must return a slot:\n{occ_key_js}"
+    );
+
+    let vac_key_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![vac_ty],
+        result: str_ref_ref_ty,
+    };
+    let vac_key_cx = LowerCx {
+        sig: &vac_key_sig,
+        ..entry_cx
+    };
+    let vac_key_js = render_rewrite(
+        "vac_key_str",
+        rewrite_hash_aux(
+            &vac_key_cx,
+            NativeCollectionKind::StdHashMap,
+            str_map_ty,
+            HashAuxOp::VacantKey,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("VacantKey for &str"),
+    );
+    assert!(
+        vac_key_js.contains("$b:"),
+        "VacantEntry::key for &str under !fat_str must return a slot:\n{vac_key_js}"
+    );
+}
