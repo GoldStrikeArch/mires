@@ -70,7 +70,7 @@ let fixFloat = v =>
         let ePos = String.indexOf(str, "e-")
         if ePos != -1 {
           let mant = parseFloat(String.slice(str, ~start=0, ~end=ePos))
-          let exp = String.sliceToEnd(str, ~start=ePos)
+          let exp = String.slice(str, ~start=ePos)
           parseFloat(Float.toString(roundDec(mant, ~dec)) ++ exp)
         } else {
           roundDec(v, ~dec)

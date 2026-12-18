@@ -122,6 +122,8 @@ pub struct Stats {
     pub is_vacuuming: bool,
 }
 
+type FieldPostings<'a> = Vec<(FieldId, &'a [(ShortId, u32)])>;
+
 /// The value of `JSON.parse(JSON.stringify(index))`, as references into the index.
 pub struct Serialized<'a> {
     pub document_count: usize,
@@ -133,7 +135,7 @@ pub struct Serialized<'a> {
     pub stored_fields: Vec<(ShortId, &'a [(String, Value)])>,
     pub dirt_count: usize,
     /// Terms in iteration order; each term's postings by ascending field id.
-    pub index: Vec<(Vec<u16>, Vec<(FieldId, &'a [(ShortId, u32)])>)>,
+    pub index: Vec<(Vec<u16>, FieldPostings<'a>)>,
 }
 
 #[derive(Default)]
@@ -774,7 +776,7 @@ impl MiniSearch {
     /// `termResults`: BM25+ for every posting of `data` in the boosted fields. Postings of
     /// discarded documents are skipped and recorded in `cleanup`, and lower `matchingFields` for
     /// the postings after them.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "term scoring combines per-field and per-query weights")]
     fn term_results(
         &self,
         source: &Term,
@@ -954,7 +956,7 @@ fn combine_or(mut a: RawResults, mut b: RawResults) -> RawResults {
                 a.insert(short_id, incoming);
             }
             Some(existing) => {
-                existing.score = existing.score + incoming.score;
+                existing.score += incoming.score;
                 assign_matches(&mut existing.matches, incoming.matches);
                 assign_unique_terms(&mut existing.terms, incoming.terms);
             }

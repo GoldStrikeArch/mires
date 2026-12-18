@@ -130,12 +130,9 @@ let make_js_fn : js -> js -> js =
   Js.Unsafe.pure_js_expr
     {|
     (function(arity, impl) {
-      var names = [];
-      for (var i = 0; i < arity; i++) names.push("a" + i);
-      return new Function(
-        "impl",
-        "return function(" + names.join(",") + "){var a=[];for(var i=0;i<arguments.length;i++)a[i]=arguments[i];return impl(a);}"
-      )(impl);
+      return Object.defineProperty(function() {
+        return impl(Array.prototype.slice.call(arguments));
+      }, "length", { value: arity, configurable: true });
     })
   |}
 

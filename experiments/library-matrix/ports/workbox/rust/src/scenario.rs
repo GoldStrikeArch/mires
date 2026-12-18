@@ -701,8 +701,8 @@ impl Scenario {
                 break;
             }
             count += batch.len();
-            for promise in batch {
-                let _ = await_promise(promise).await;
+            if await_promise(host::all_settled(list(&batch))).await.is_err() {
+                unreachable!("Promise.allSettled on an array cannot reject");
             }
         }
         push(self.events, list(&[text(kind), number(count)]));

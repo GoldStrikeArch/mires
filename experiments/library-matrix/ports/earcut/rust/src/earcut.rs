@@ -79,12 +79,12 @@ macro_rules! z_order_inline {
     ($x:expr, $y:expr, $min_x:expr, $min_y:expr, $inv_size:expr) => {{
         let fx = ($x - $min_x) * $inv_size;
         let fy = ($y - $min_y) * $inv_size;
-        let mut ix = if fx >= -2147483648.0 && fx <= 2147483647.0 {
+        let mut ix = if (-2147483648.0..=2147483647.0).contains(&fx) {
             (fx as i32) as u32
         } else {
             js_to_i32_slow(fx) as u32
         };
-        let mut iy = if fy >= -2147483648.0 && fy <= 2147483647.0 {
+        let mut iy = if (-2147483648.0..=2147483647.0).contains(&fy) {
             (fy as i32) as u32
         } else {
             js_to_i32_slow(fy) as u32
@@ -771,7 +771,7 @@ impl EarcutState {
     }
 
     fn build_block_index(&mut self, max_nodes: usize, num_holes: usize) {
-        let max_blocks = (max_nodes + 2 * num_holes + BLOCK_K - 1) / BLOCK_K + num_holes + 2;
+        let max_blocks = (max_nodes + 2 * num_holes).div_ceil(BLOCK_K) + num_holes + 2;
         self.block_bbox.clear();
         self.block_bbox.reserve(max_blocks * 4);
         self.block_head.clear();

@@ -131,7 +131,6 @@ bool isGecko() {
 }
 
 bool isGecko120OrNewer() {
-  final w = jsWindow;
   final n = jsNavigator;
   return countTruthy([
         hasIn(n, 'userActivation'),

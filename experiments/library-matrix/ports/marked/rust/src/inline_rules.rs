@@ -1541,26 +1541,26 @@ pub fn next_rdelim(
             None
         };
 
-        let kind = if is_p(prev_ch) && next_ch.map_or(true, is_js_space) {
+        let can_open = if pedantic {
+            is_js_space(prev_ch)
+        } else {
+            is_ps(prev_ch)
+        };
+        let can_pair = if pedantic {
+            is_p(prev_ch) || is_nps(prev_ch)
+        } else {
+            !is_und && is_nps(prev_ch)
+        };
+        let kind = if (is_p(prev_ch) && next_ch.is_none_or(is_js_space))
+            || (is_nps(prev_ch) && next_ch.is_none_or(is_ps))
+        {
             Some(RDelimKind::RightOnly)
-        } else if is_nps(prev_ch) && next_ch.map_or(true, is_ps) {
-            Some(RDelimKind::RightOnly)
-        } else if (if pedantic { is_js_space(prev_ch) } else { is_ps(prev_ch) })
-            && next_ch.is_some_and(is_nps)
+        } else if (can_open && next_ch.is_some_and(is_nps))
+            || (is_js_space(prev_ch) && next_ch.is_some_and(is_p))
         {
             Some(RDelimKind::LeftOnly)
-        } else if is_js_space(prev_ch) && next_ch.is_some_and(is_p) {
-            Some(RDelimKind::LeftOnly)
-        } else if is_p(prev_ch) && next_ch.is_some_and(is_p) {
-            Some(RDelimKind::Both)
-        } else if next_ch.is_some_and(is_nps)
-            && (if pedantic {
-                is_p(prev_ch) || is_nps(prev_ch)
-            } else if is_und {
-                false
-            } else {
-                is_nps(prev_ch)
-            })
+        } else if (is_p(prev_ch) && next_ch.is_some_and(is_p))
+            || (can_pair && next_ch.is_some_and(is_nps))
         {
             Some(RDelimKind::Both)
         } else {
@@ -1696,11 +1696,11 @@ fn match_extended_email_at(bytes: &[u8], pos: usize) -> Option<usize> {
 fn match_protocol_prefix(bytes: &[u8], pos: usize) -> Option<usize> {
     let rest = &bytes[pos..];
     if rest.len() >= 8
-        && rest[0].to_ascii_lowercase() == b'h'
-        && rest[1].to_ascii_lowercase() == b't'
-        && rest[2].to_ascii_lowercase() == b't'
-        && rest[3].to_ascii_lowercase() == b'p'
-        && rest[4].to_ascii_lowercase() == b's'
+        && rest[0].eq_ignore_ascii_case(&b'h')
+        && rest[1].eq_ignore_ascii_case(&b't')
+        && rest[2].eq_ignore_ascii_case(&b't')
+        && rest[3].eq_ignore_ascii_case(&b'p')
+        && rest[4].eq_ignore_ascii_case(&b's')
         && rest[5] == b':'
         && rest[6] == b'/'
         && rest[7] == b'/'
@@ -1708,10 +1708,10 @@ fn match_protocol_prefix(bytes: &[u8], pos: usize) -> Option<usize> {
         return Some(8);
     }
     if rest.len() >= 7
-        && rest[0].to_ascii_lowercase() == b'h'
-        && rest[1].to_ascii_lowercase() == b't'
-        && rest[2].to_ascii_lowercase() == b't'
-        && rest[3].to_ascii_lowercase() == b'p'
+        && rest[0].eq_ignore_ascii_case(&b'h')
+        && rest[1].eq_ignore_ascii_case(&b't')
+        && rest[2].eq_ignore_ascii_case(&b't')
+        && rest[3].eq_ignore_ascii_case(&b'p')
         && rest[4] == b':'
         && rest[5] == b'/'
         && rest[6] == b'/'
@@ -1719,9 +1719,9 @@ fn match_protocol_prefix(bytes: &[u8], pos: usize) -> Option<usize> {
         return Some(7);
     }
     if rest.len() >= 6
-        && rest[0].to_ascii_lowercase() == b'f'
-        && rest[1].to_ascii_lowercase() == b't'
-        && rest[2].to_ascii_lowercase() == b'p'
+        && rest[0].eq_ignore_ascii_case(&b'f')
+        && rest[1].eq_ignore_ascii_case(&b't')
+        && rest[2].eq_ignore_ascii_case(&b'p')
         && rest[3] == b':'
         && rest[4] == b'/'
         && rest[5] == b'/'

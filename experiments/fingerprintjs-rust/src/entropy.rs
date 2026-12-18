@@ -1,80 +1,66 @@
 //! Dynamic entropy-source lifecycle compatible with FingerprintJS v5.2.0.
 
-use alloc::vec::Vec;
-
-use mires::{callback, future_to_promise, invoke, try_host, JsValue};
+use mires::{callback, invoke, try_host, JsArray, JsFn, JsObject, JsValue, Promise, TypedPromise};
 
 use crate::{
-    array, call, collection_break, date_now, define_property, get, get_key, index, is_promise,
-    length, object, object_keys, promise_all, push, set, set_key, suppress_unhandled_rejection,
-    LOOP_RELEASE_INTERVAL, SOURCE_FUNCTION_NAMES, SOURCE_NAMES,
+    call, collection_break, date_now, get_key, index, is_promise, length, object, object_keys,
+    promise_all, set, set_key, suppress_unhandled_rejection, LOOP_RELEASE_INTERVAL,
+    SOURCE_FUNCTION_NAMES, SOURCE_NAMES,
 };
 
 /// Starts one source immediately and returns its reusable component getter.
 #[must_use]
 pub fn load_source(source: JsValue, source_options: JsValue) -> JsValue {
     let load_start = date_now();
-    let settle_load = move |ok: bool, value: JsValue| -> JsValue {
-        let load_duration = date_now() - load_start;
-        if !ok {
-            callback(move || resolved_component(false, value, load_duration))
-        } else if value.is_function() {
-            callback(move || {
-                let get_start = date_now();
-                component_from_action(value, get_start, load_duration)
-            })
-        } else {
-            callback(move || resolved_component(true, value, load_duration))
+    let settle_load = move |result: Result<JsValue, JsValue>| {
+        let duration = date_now() - load_start;
+        match result {
+            Ok(action) if action.is_function() => {
+                callback(move || component_from_action(action, duration))
+            }
+            _ => callback(move || Promise::resolve(component(result, duration))),
         }
     };
 
     let source_load_promise =
         match try_host(move || invoke(source, JsValue::null(), &[source_options])) {
             Ok(value) if is_promise(value) => {
-                let on_success = callback(move |value: mires::JsValue| settle_load(true, value));
-                let on_failure = callback(move |error: mires::JsValue| settle_load(false, error));
+                let on_success = callback(move |value: mires::JsValue| settle_load(Ok(value)));
+                let on_failure = callback(move |error: mires::JsValue| settle_load(Err(error)));
                 suppress_unhandled_rejection(call(value, "then", &[on_success, on_failure]))
             }
-            Ok(value) => resolved_promise(settle_load(true, value)),
-            Err(error) => resolved_promise(settle_load(false, error)),
+            result => Promise::resolve(settle_load(result)).as_value(),
         };
 
     callback(move || {
-        let finalize = callback(|finalize: mires::JsValue| invoke(finalize, JsValue::undefined(), &[]));
+        let finalize =
+            callback(|finalize: mires::JsValue| invoke(finalize, JsValue::undefined(), &[]));
         call(source_load_promise, "then", &[finalize])
     })
 }
 
-fn resolved_promise(value: JsValue) -> JsValue {
-    call(get(crate::global_this(), "Promise"), "resolve", &[value])
-}
-
-fn resolved_component(ok: bool, value: JsValue, duration: f64) -> JsValue {
-    let component = object();
-    set(component, if ok { "value" } else { "error" }, value);
-    set(component, "duration", JsValue::erase(duration));
-    resolved_promise(component)
-}
-
-fn component_from_action(action: JsValue, start: f64, load_duration: f64) -> JsValue {
+fn component_from_action(action: JsValue, load_duration: f64) -> JsValue {
+    let start = date_now();
+    let finish = move |result| component(result, load_duration + date_now() - start);
     match try_host(move || invoke(action, JsValue::undefined(), &[])) {
         Ok(value) if is_promise(value) => {
-            let on_success =
-                callback(move |value: mires::JsValue| component(true, value, load_duration + date_now() - start));
-            let on_failure =
-                callback(move |error: mires::JsValue| component(false, error, load_duration + date_now() - start));
+            let on_success = callback(move |value: JsValue| finish(Ok(value)));
+            let on_failure = callback(move |error: JsValue| finish(Err(error)));
             call(value, "then", &[on_success, on_failure])
         }
-        Ok(value) => resolved_component(true, value, load_duration + date_now() - start),
-        Err(error) => resolved_component(false, error, load_duration + date_now() - start),
+        result => Promise::resolve(finish(result)).as_value(),
     }
 }
 
-fn component(ok: bool, value: JsValue, duration: f64) -> JsValue {
-    let result = object();
-    set(result, if ok { "value" } else { "error" }, value);
-    set(result, "duration", JsValue::erase(duration));
-    result
+fn component(result: Result<JsValue, JsValue>, duration: f64) -> JsValue {
+    let (field, value) = match result {
+        Ok(value) => ("value", value),
+        Err(error) => ("error", error),
+    };
+    JsObject::new()
+        .with_prop(field, value)
+        .with_prop("duration", duration.into())
+        .as_value()
 }
 
 /// Starts all included sources and returns a reusable component collector.
@@ -84,13 +70,13 @@ pub fn load_sources(
     source_options: JsValue,
     exclude_sources: JsValue,
     loop_release_interval: JsValue,
-) -> JsValue {
+) -> JsFn<(), Promise> {
     let keys = object_keys(sources);
-    let included = array();
-    for key_index in 0..length(keys) {
-        let key = index(keys, key_index);
+    let mut included = JsArray::new();
+    for i in 0..keys.len() {
+        let key = keys.get(i);
         if !array_includes(exclude_sources, key) {
-            push(included, key);
+            included.push(key);
         }
     }
     let interval = if loop_release_interval.is_undefined() {
@@ -98,43 +84,39 @@ pub fn load_sources(
     } else {
         loop_release_interval.read::<f64>()
     };
-    let source_getters_promise = future_to_promise(async move {
-        let mut values = Vec::with_capacity(length(included));
+    let getters = TypedPromise::from_future(async move {
+        let mut values = JsArray::new();
         let mut last_release = date_now();
-        for key_index in 0..length(included) {
-            let key = index(included, key_index);
-            values.push(load_source(get_key(sources, key), source_options));
+        for i in 0..included.len() {
+            values.push(load_source(
+                get_key(sources, included.get(i)),
+                source_options,
+            ));
             collection_break(&mut last_release, interval).await;
         }
-        let host_values = array();
-        for value in values {
-            push(host_values, value);
-        }
-        Ok(host_values)
+        Ok(values)
     });
-    let source_getters_promise = suppress_unhandled_rejection(source_getters_promise);
+    let _observed = suppress_unhandled_rejection(getters.as_value());
 
-    callback(move || {
-        future_to_promise(async move {
-            let source_getters = mires::await_promise(source_getters_promise).await?;
-            let promises = array();
+    JsFn::new(move || {
+        Promise::from_future(async move {
+            let source_getters = getters.await?;
+            let mut promises = JsArray::new();
             let mut last_release = date_now();
-            for getter_index in 0..length(source_getters) {
-                let getter = index(source_getters, getter_index);
-                let promise = invoke(getter, JsValue::undefined(), &[]);
-                push(promises, suppress_unhandled_rejection(promise));
+            for i in 0..source_getters.len() {
+                let getter = source_getters.get(i).read::<JsFn<(), JsValue>>();
+                promises.push(suppress_unhandled_rejection(getter.call(())));
                 collection_break(&mut last_release, interval).await;
             }
-            let assemble = callback(move |values: mires::JsValue| {
+            let assemble = callback(move |values: JsArray<JsValue>| {
                 let result = object();
-                for key_index in 0..length(included) {
-                    set_key(result, index(included, key_index), index(values, key_index));
+                for i in 0..included.len() {
+                    set_key(result, included.get(i), values.get(i));
                 }
                 result
             });
-            // Let the host Promise adopt `Promise.all` directly. Keeping a Rust future asleep
-            // for every source result retains the entire executor graph and is unnecessary.
-            Ok(call(promise_all(promises), "then", &[assemble]))
+            // Adopt Promise.all directly so the executor needn't retain the collector.
+            Ok(call(promise_all(promises).as_value(), "then", &[assemble]))
         })
     })
 }
@@ -162,7 +144,8 @@ pub fn transform_source(source: JsValue, transform_value: JsValue) -> JsValue {
 
 fn transform_maybe_promise(value: JsValue, transform: JsValue, allow_stage: bool) -> JsValue {
     if is_promise(value) {
-        let callback = callback(move |value: mires::JsValue| transform_loaded(value, transform, allow_stage));
+        let callback =
+            callback(move |value: mires::JsValue| transform_loaded(value, transform, allow_stage));
         return call(value, "then", &[callback]);
     }
     transform_loaded(value, transform, allow_stage)
@@ -185,23 +168,9 @@ pub fn make_sources() -> JsValue {
     let screen_state = crate::ScreenFrameState::new();
     for (index, name) in SOURCE_NAMES.iter().enumerate() {
         let source = source_callback(index, screen_state.clone());
-        let descriptor = object();
-        set(
-            descriptor,
-            "value",
-            JsValue::erase(SOURCE_FUNCTION_NAMES[index]),
-        );
-        set(descriptor, "configurable", JsValue::erase(true));
-        define_property(source, "name", descriptor);
-        let length_descriptor = object();
-        let source_length = if *name == "webGlBasics" || *name == "webGlExtensions" {
-            1_f64
-        } else {
-            0_f64
-        };
-        set(length_descriptor, "value", JsValue::erase(source_length));
-        set(length_descriptor, "configurable", JsValue::erase(true));
-        define_property(source, "length", length_descriptor);
+        crate::api::set_function_name(source, SOURCE_FUNCTION_NAMES[index]);
+        let arity = u32::from(matches!(*name, "webGlBasics" | "webGlExtensions"));
+        crate::api::set_function_property(source, "length", arity.into());
         set(sources, name, source);
     }
     sources

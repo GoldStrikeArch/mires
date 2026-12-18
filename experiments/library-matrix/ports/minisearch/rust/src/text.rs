@@ -90,7 +90,7 @@ pub fn array_index(key: &[u16]) -> Option<u32> {
     }
     let mut value = 0u32;
     for &unit in key {
-        if unit < 0x30 || unit > 0x39 {
+        if !(0x30..=0x39).contains(&unit) {
             return None;
         }
         value = value.checked_mul(10)?.checked_add(u32::from(unit - 0x30))?;

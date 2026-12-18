@@ -241,7 +241,7 @@ impl Decimal {
         }
         let mode = mode as i32;
         // Upstream rounds only when sd < 1 or sd < xc.length; a NaN sd fails both.
-        if !(sd < self.digits.len() as f64) {
+        if sd.is_nan() || sd >= self.digits.len() as f64 {
             return Ok(self.clone());
         }
         let guard = if sd >= 0.0 {
@@ -335,7 +335,7 @@ impl Decimal {
             // stops after this first digit. It keeps the digit even when it is zero, at the
             // undecremented exponent, and `qi > p` rounds it to p (never for NaN). Past 2^53 the
             // exponent sums round, so only upstream's order gives upstream's result.
-            if digits.is_empty() && !(precision >= 1.0) {
+            if digits.is_empty() && (precision.is_nan() || precision < 1.0) {
                 let more = !rest.is_empty() || pos < self.digits.len();
                 let value = Self {
                     sign,

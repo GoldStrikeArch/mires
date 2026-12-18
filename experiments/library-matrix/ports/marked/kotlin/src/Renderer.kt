@@ -22,8 +22,8 @@ class Renderer(
 
     fun code(token: Token.Code): String {
         val lang = token.lang
-        val langString = if (!lang.isNullOrBlankStr()) {
-            OTHER_RULES.notSpaceStart.exec(lang.unsafeCast<String>())?.opt(0) ?: ""
+        val langString = if (!lang.isNullOrEmpty()) {
+            OTHER_RULES.notSpaceStart.exec(lang)?.opt(0) ?: ""
         } else {
             ""
         }
@@ -140,8 +140,8 @@ class Renderer(
         val href = escapeHtmlEntities(cleanHref, token.autolink)
         var out = "<a href=\"$href\""
         val title = token.title
-        if (!title.isNullOrBlankStr()) {
-            out += " title=\"${escapeHtmlEntities(title.unsafeCast<String>())}\""
+        if (!title.isNullOrEmpty()) {
+            out += " title=\"${escapeHtmlEntities(title)}\""
         }
         out += ">$parsedText</a>"
         return out
@@ -156,8 +156,8 @@ class Renderer(
         val cleanHref = cleanUrl(token.href) ?: return escapeHtmlEntities(text)
         var out = "<img src=\"${escapeHtmlEntities(cleanHref)}\" alt=\"${escapeHtmlEntities(text)}\""
         val title = token.title
-        if (!title.isNullOrBlankStr()) {
-            out += " title=\"${escapeHtmlEntities(title.unsafeCast<String>())}\""
+        if (!title.isNullOrEmpty()) {
+            out += " title=\"${escapeHtmlEntities(title)}\""
         }
         out += ">"
         return out

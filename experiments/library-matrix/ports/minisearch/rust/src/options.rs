@@ -89,6 +89,8 @@ pub struct Filter {
 
 /// Search options as one object gives them. The values behind an `Rc` are shared, never changed,
 /// so a merge copies references, as spreading a JavaScript object does.
+type TermBoosts = Rc<[(Vec<u16>, f64)]>;
+
 #[derive(Clone, Default)]
 pub struct SearchOptions {
     pub fields: Option<Rc<[String]>>,
@@ -104,7 +106,7 @@ pub struct SearchOptions {
     /// The declarative `boostDocument`: `(id) => factor of the first pair for id, else 1`.
     pub boost_document: Option<Rc<[(DocId, f64)]>>,
     /// The declarative `boostTerm`: `(term) => factor of the first pair for term, else 1`.
-    pub boost_term: Option<Rc<[(Vec<u16>, f64)]>>,
+    pub boost_term: Option<TermBoosts>,
 }
 
 impl SearchOptions {

@@ -25,14 +25,14 @@ void main() {
   for (final (text, seed, expected) in vectors) {
     final got = x64hash128(text, seed);
     if (expected.isEmpty) {
-      print('SEED17 ${got}');
+      print('SEED17 $got');
       continue;
     }
     if (got != expected) {
       print('FAIL ${text.length} chars seed=$seed expected $expected got $got');
       failed = true;
     } else {
-      print('ok ${expected}');
+      print('ok $expected');
     }
   }
   if (failed) {

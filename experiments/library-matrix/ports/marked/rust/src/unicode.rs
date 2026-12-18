@@ -234,7 +234,7 @@ fn search_u16(first: &[u16], last: &[u16], cp: u16) -> bool {
 pub fn is_js_space(ch: char) -> bool {
     let cp = ch as u32;
     if cp < 0x80 {
-        return cp == 0x20 || (cp >= 0x09 && cp <= 0x0D);
+        return cp == 0x20 || (0x09..=0x0D).contains(&cp);
     }
     matches!(
         cp,
@@ -273,9 +273,9 @@ pub fn is_open_quote(ch: char) -> bool {
 pub fn is_bmp_alnum(ch: char) -> bool {
     let cp = ch as u32;
     if cp < 0x80 {
-        return (cp >= 0x30 && cp <= 0x39)
-            || (cp >= 0x41 && cp <= 0x5A)
-            || (cp >= 0x61 && cp <= 0x7A);
+        return (0x30..=0x39).contains(&cp)
+            || (0x41..=0x5A).contains(&cp)
+            || (0x61..=0x7A).contains(&cp);
     }
     if cp > 0xFFFF {
         return false;
@@ -348,7 +348,7 @@ pub fn js_space_len_at(bytes: &[u8], pos: usize) -> usize {
     }
     let b = bytes[pos];
     if b < 0x80 {
-        if b == b' ' || (b >= 0x09 && b <= 0x0D) {
+        if b == b' ' || (0x09..=0x0D).contains(&b) {
             1
         } else {
             0

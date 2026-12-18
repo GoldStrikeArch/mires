@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
+import { copyFile, mkdir, readFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -40,7 +41,6 @@ const license = await readFile(resolve(root, 'LICENSE'), 'utf8')
 const banner = makeBanner(license)
 
 const { rollup } = await import(pathToFileURL(resolve(oracleModules, 'rollup/dist/es/rollup.js')))
-const { minify } = await import(pathToFileURL(resolve(oracleModules, 'terser/main.js')))
 const require = createRequire(resolve(oracleRoot, 'package.json'))
 const { nodeResolve } = require('@rollup/plugin-node-resolve')
 
@@ -68,41 +68,13 @@ const esm = await esmBundle.generate({
   sourcemap: false,
 })
 const esmCode = esm.output[0].code
-await writeFile(resolve(dist, 'fp.esm.js'), `${banner}\n${esmCode}`)
-
-const esmMin = await minify(esmCode, {
-  format: { comments: false },
-  safari10: true,
-  module: true,
-})
-if (!esmMin.code) throw new Error('Terser produced empty ESM output')
-await writeFile(resolve(dist, 'fp.esm.min.js'), `${banner}\n${esmMin.code}\n`)
-
-const iifeBundle = await rollup({
-  input: compiledEntry,
-  plugins,
-  onwarn(warning, warn) {
-    if (warning.code === 'THIS_IS_UNDEFINED') return
-    warn(warning)
-  },
-})
-const iife = await iifeBundle.generate({
-  format: 'iife',
-  name: 'FingerprintJS',
-  exports: 'named',
-  sourcemap: false,
-})
-const iifeMin = await minify(iife.output[0].code, {
-  format: { comments: false },
-  safari10: true,
-})
-if (!iifeMin.code) throw new Error('Terser produced empty IIFE output')
-await writeFile(resolve(dist, 'fp.min.js'), `${banner}\n${iifeMin.code}\n`)
+await esmBundle.close()
+await packageFingerprint(dist, banner, esmCode, { facade: true })
 
 // The oracle declaration is the contract; its SHA-256 must stay unchanged.
 await copyFile(oracleTypes, resolve(dist, 'fp.d.ts'))
 
-console.log('wrote dist/fp.esm.js, dist/fp.esm.min.js, dist/fp.min.js, dist/fp.d.ts')
+console.log(`fingerprintjs-rescript built ${dist}`)
 
 function makeBanner(licenseText) {
   const body = licenseText

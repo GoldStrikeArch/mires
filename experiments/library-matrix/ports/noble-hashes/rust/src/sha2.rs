@@ -72,8 +72,8 @@ fn majority(a: u32, b: u32, c: u32) -> u32 {
 }
 
 fn compress256(state: &mut [u32], block: &[u8], w: &mut [u32]) {
-    for i in 0..16 {
-        w[i] = read_be(block, i * 4);
+    for (i, word) in w[..16].iter_mut().enumerate() {
+        *word = read_be(block, i * 4);
     }
     for i in 16..64 {
         let x = w[i - 15];
@@ -334,11 +334,6 @@ pub fn sha256(data: &[u8]) -> Vec<u8> {
     h.update(data);
     h.digest()
 }
-pub fn sha512(data: &[u8]) -> Vec<u8> {
-    let mut h = Sha2::sha512();
-    h.update(data);
-    h.digest()
-}
 
 pub struct HmacSha256 {
     inner: Sha2,
@@ -373,9 +368,4 @@ impl HmacSha256 {
         self.outer.update(&inner);
         self.outer.digest()
     }
-}
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut h = HmacSha256::new(key);
-    h.update(data);
-    h.digest()
 }

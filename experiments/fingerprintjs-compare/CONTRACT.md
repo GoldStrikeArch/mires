@@ -1,9 +1,8 @@
 # FingerprintJS compiler-comparison contract
 
-Every port in this comparison implements the same public program as
-FingerprintJS 5.2.0. This file is the law for those ports. The idiomatic
-Rust experiment at `../fingerprintjs-rust` is a frozen reference, not a
-workspace to edit.
+The public FingerprintJS 5.2.0 TypeScript checkout is the frozen oracle.
+Every candidate in `ports.json`, including each Rust variant, implements
+the same public program.
 
 ## Oracle
 
@@ -21,18 +20,19 @@ Do not read or copy `../fingerprintjs/env.sh`.
 
 ## Required artifacts
 
-Each port ships at least these files under its `dist/`:
+Every registered distribution includes the following files.
 
 | File | Meaning |
 | --- | --- |
 | `fp.esm.js` | Unminified ESM |
 | `fp.esm.min.js` | Terser-minified ESM, oracle `terser.config.ts` |
-| `fp.min.js` | Minified IIFE (the gated number) |
+| `fp.js`, `fp.min.js` | Browser global, readable and minified |
+| `fp.cjs.js` | CommonJS |
+| `fp.umd.js`, `fp.umd.min.js` | UMD, readable and minified |
 | `fp.d.ts` | TypeScript declaration; the oracle file is acceptable |
 
-CJS and UMD are optional for the Melange, JSOO, and ReScript ports. Compact
-and hybrid Rust should keep the four-format wrapper if they reuse the rust
-build script.
+The shared packager counts the JavaScript export adapters in the shipped
+bundles. Default and named exports must share function objects.
 
 Every shipped file starts with the FingerprintJS MIT attribution banner.
 
@@ -293,7 +293,7 @@ Heavy sources first: `dom_blockers`, `webgl`, `audio`, `canvas`, `fonts`,
 | Implementation | Directory | Notes |
 | --- | --- | --- |
 | TypeScript oracle | `../fingerprintjs` | Frozen |
-| Idiomatic Rust | `../fingerprintjs-rust` | Frozen |
+| Idiomatic Rust | `../fingerprintjs-rust` | Rust runtime default |
 | ReScript | `../fingerprintjs-rescript` | Wave 1 |
 | Melange 7.0.1 | `../fingerprintjs-melange` | Wave 1 |
 | js_of_ocaml | `../fingerprintjs-jsoo` | Wave 1 |
@@ -316,6 +316,9 @@ attribution.
 
 ## Strict upstream-parity qualification
 
-The contract above is the historical compiler-comparison contract. Its deliberate `LoadOptions.monitoring` no-op means that a port marked complete here matches the benchmark, but is not automatically a literal 1:1 implementation of the unmodified FingerprintJS package.
-
-The strict audit in `tools/check-feature-parity-static.mjs` and `tools/run-feature-parity.mjs` additionally checks the upstream monitoring request, debug side effects, direct utility behavior, iframe rejection/cleanup, observable function metadata, IIFE namespace shape, and oracle artifact formats. See `feature-parity.md` and `../../FINGERPRINTJS-FEATURE-PARITY-AUDIT.md`.
+Static checks load every distribution format and compare namespace order,
+types, default export identity, and sample hashes. Readable ESM additionally
+requires matching public and source function names and arities. The two
+browser contracts exercise the agent, components, custom sources, monitoring,
+debug logging, direct helpers, and iframe failures and cleanup. They compare
+browser-local captures against the oracle and retain observed differences.

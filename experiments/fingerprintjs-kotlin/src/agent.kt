@@ -81,6 +81,7 @@ internal fun makeAgent(getComponents: dynamic, debug: dynamic): dynamic {
             result
         })
     }
+    namedFunction("get", jsGet(agent, "get"))
     return agent
 }
 

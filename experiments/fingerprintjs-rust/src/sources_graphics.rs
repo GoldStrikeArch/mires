@@ -1,17 +1,16 @@
 //! Canvas and WebGL entropy sources matching FingerprintJS v5.2.0.
 
 #[cfg(fingerprint_fiber)]
-use mires::future_to_promise;
-use mires::JsValue;
+use mires::Promise;
+use mires::{js_bindings, JsArray, JsObject, JsValue};
+use mires_web::{CanvasRenderingContext2D, HtmlCanvasElement, TextBaseline};
 
 use crate::host_graphics::{
-    cached_webgl_context, canvas_test_text, computed, constants_from_prototype, join_as_strings,
-    webgl_string,
+    cached_webgl_context, computed, constants_from_prototype, join_as_strings, webgl_string,
 };
 use crate::{
-    array, call, document, get, index, is_chromium, is_gecko, is_gecko_120_or_newer,
-    is_safari_webkit, is_webkit, is_webkit_616_or_newer, length, number_value, object, object_keys,
-    push, set, sort,
+    get, index, is_chromium, is_gecko, is_gecko_120_or_newer, is_safari_webkit, is_webkit,
+    is_webkit_616_or_newer, length, number_value, object, object_keys, set, sort,
 };
 
 /// WebGL context is not available.
@@ -61,7 +60,7 @@ pub fn source_canvas_for_collection(options: JsValue) -> JsValue {
     {
         let _ = options;
         let skip_images = browser_performs_anti_fingerprinting();
-        future_to_promise(async move { Ok(collect_canvas_fiber(skip_images).await) })
+        Promise::from_future(async move { Ok(collect_canvas_fiber(skip_images).await) }).as_value()
     }
     #[cfg(not(fingerprint_fiber))]
     {
@@ -71,18 +70,13 @@ pub fn source_canvas_for_collection(options: JsValue) -> JsValue {
 
 #[cfg(fingerprint_fiber)]
 async fn collect_canvas_fiber(skip_images: bool) -> JsValue {
-    let canvas = call(document(), "createElement", &[JsValue::erase("canvas")]);
-    set(canvas, "width", JsValue::erase(1.0_f64));
-    set(canvas, "height", JsValue::erase(1.0_f64));
-    let context = call(canvas, "getContext", &[JsValue::erase("2d")]);
-
-    if !context.is_truthy() || !get(canvas, "toDataURL").is_function() {
+    let Some((canvas, context)) = canvas_context() else {
         return canvas_payload(
             false,
             JsValue::erase(IMAGE_UNSUPPORTED),
             JsValue::erase(IMAGE_UNSUPPORTED),
         );
-    }
+    };
     let winding = supports_winding(context);
     if skip_images {
         return canvas_payload(
@@ -95,9 +89,9 @@ async fn collect_canvas_fiber(skip_images: bool) -> JsValue {
     let mut last_release = crate::date_now();
     render_text_image(canvas, context);
     crate::source_checkpoint(&mut last_release).await;
-    let text_image_1 = call(canvas, "toDataURL", &[]);
+    let text_image_1 = data_url(canvas);
     crate::source_checkpoint(&mut last_release).await;
-    let text_image_2 = call(canvas, "toDataURL", &[]);
+    let text_image_2 = data_url(canvas);
     crate::source_checkpoint(&mut last_release).await;
     if !text_image_1.strictly_equals(text_image_2) {
         return canvas_payload(
@@ -108,80 +102,77 @@ async fn collect_canvas_fiber(skip_images: bool) -> JsValue {
     }
     render_geometry_image(canvas, context);
     crate::source_checkpoint(&mut last_release).await;
-    canvas_payload(winding, call(canvas, "toDataURL", &[]), text_image_1)
+    canvas_payload(winding, data_url(canvas), text_image_1)
 }
 
 /// Returns the canvas fingerprint without browser-specific stabilization.
 #[must_use]
 pub fn get_unstable_canvas_fingerprint(skip_images: JsValue) -> JsValue {
-    let canvas = call(document(), "createElement", &[JsValue::erase("canvas")]);
-    set(canvas, "width", JsValue::erase(1.0_f64));
-    set(canvas, "height", JsValue::erase(1.0_f64));
-    let context = call(canvas, "getContext", &[JsValue::erase("2d")]);
-
-    let mut winding = false;
-    let (geometry, text) = if !context.is_truthy() || !get(canvas, "toDataURL").is_function() {
-        (
-            JsValue::erase(IMAGE_UNSUPPORTED),
-            JsValue::erase(IMAGE_UNSUPPORTED),
-        )
-    } else {
-        winding = supports_winding(context);
-        if skip_images.is_truthy() {
-            (JsValue::erase(IMAGE_SKIPPED), JsValue::erase(IMAGE_SKIPPED))
-        } else {
-            render_canvas_images(canvas, context)
-        }
+    let Some((canvas, context)) = canvas_context() else {
+        return canvas_payload(false, IMAGE_UNSUPPORTED.into(), IMAGE_UNSUPPORTED.into());
     };
-
+    let winding = supports_winding(context);
+    let (geometry, text) = if skip_images.is_truthy() {
+        (IMAGE_SKIPPED.into(), IMAGE_SKIPPED.into())
+    } else {
+        render_canvas_images(canvas, context)
+    };
     canvas_payload(winding, geometry, text)
 }
 
+fn canvas_context() -> Option<(HtmlCanvasElement, CanvasRenderingContext2D)> {
+    let canvas = mires_web::create_element("canvas").as_canvas();
+    canvas.set_width(1);
+    canvas.set_height(1);
+    let context = canvas.context_2d()?;
+    get(canvas.as_value(), "toDataURL")
+        .is_function()
+        .then_some((canvas, context))
+}
+
 fn canvas_payload(winding: bool, geometry: JsValue, text: JsValue) -> JsValue {
-    let result = object();
-    set(result, "winding", JsValue::erase(winding));
-    set(result, "geometry", geometry);
-    set(result, "text", text);
-    result
+    JsObject::new()
+        .with_prop("winding", winding.into())
+        .with_prop("geometry", geometry)
+        .with_prop("text", text)
+        .as_value()
 }
 
-fn supports_winding(context: JsValue) -> bool {
-    let _ = call(
-        context,
-        "rect",
-        &[
-            JsValue::erase(0.0_f64),
-            JsValue::erase(0.0_f64),
-            JsValue::erase(10.0_f64),
-            JsValue::erase(10.0_f64),
-        ],
-    );
-    let _ = call(
-        context,
-        "rect",
-        &[
-            JsValue::erase(2.0_f64),
-            JsValue::erase(2.0_f64),
-            JsValue::erase(6.0_f64),
-            JsValue::erase(6.0_f64),
-        ],
-    );
-    !call(
-        context,
-        "isPointInPath",
-        &[
-            JsValue::erase(5.0_f64),
-            JsValue::erase(5.0_f64),
-            JsValue::erase("evenodd"),
-        ],
-    )
-    .is_truthy()
+js_bindings! {
+    #[js(method = "getParameter")]
+    fn parameter(gl: JsValue, code: JsValue) -> JsValue;
+    #[js(method = "getExtension")]
+    fn extension(gl: JsValue, name: JsValue) -> JsValue;
+    #[js(method = "getSupportedExtensions")]
+    fn supported_extensions(gl: JsValue) -> JsValue;
+    #[js(method = "getContextAttributes")]
+    fn context_attributes(gl: JsValue) -> JsValue;
+    #[js(method = "getShaderPrecisionFormat")]
+    fn precision_format(gl: JsValue, shader: JsValue, precision: JsValue) -> JsValue;
+
+    #[js(method = "isPointInPath")]
+    fn point_in_path(ctx: CanvasRenderingContext2D, x: f64, y: f64, rule: &str) -> bool;
+
+    #[js(method = "fill")]
+    fn fill_with_rule(ctx: CanvasRenderingContext2D, rule: &str);
+
+    #[js(method = "toDataURL")]
+    fn data_url(canvas: HtmlCanvasElement) -> JsValue;
 }
 
-fn render_canvas_images(canvas: JsValue, context: JsValue) -> (JsValue, JsValue) {
+fn supports_winding(context: CanvasRenderingContext2D) -> bool {
+    context.rect(0.0, 0.0, 10.0, 10.0);
+    context.rect(2.0, 2.0, 6.0, 6.0);
+    !point_in_path(context, 5.0, 5.0, "evenodd")
+}
+
+fn render_canvas_images(
+    canvas: HtmlCanvasElement,
+    context: CanvasRenderingContext2D,
+) -> (JsValue, JsValue) {
     render_text_image(canvas, context);
-    let text_image_1 = call(canvas, "toDataURL", &[]);
-    let text_image_2 = call(canvas, "toDataURL", &[]);
+    let text_image_1 = data_url(canvas);
+    let text_image_2 = data_url(canvas);
     if !text_image_1.strictly_equals(text_image_2) {
         return (
             JsValue::erase(IMAGE_UNSTABLE),
@@ -189,95 +180,47 @@ fn render_canvas_images(canvas: JsValue, context: JsValue) -> (JsValue, JsValue)
         );
     }
 
-    source_checkpoint();
     render_geometry_image(canvas, context);
-    (call(canvas, "toDataURL", &[]), text_image_1)
+    (data_url(canvas), text_image_1)
 }
 
-fn render_text_image(canvas: JsValue, context: JsValue) {
-    set(canvas, "width", JsValue::erase(240.0_f64));
-    set(canvas, "height", JsValue::erase(60.0_f64));
-    set(context, "textBaseline", JsValue::erase("alphabetic"));
-    set(context, "fillStyle", JsValue::erase("#f60"));
-    let _ = call(
-        context,
-        "fillRect",
-        &[
-            JsValue::erase(100.0_f64),
-            JsValue::erase(1.0_f64),
-            JsValue::erase(62.0_f64),
-            JsValue::erase(20.0_f64),
-        ],
-    );
-    set(context, "fillStyle", JsValue::erase("#069"));
-    set(context, "font", JsValue::erase("11pt \"Times New Roman\""));
-    let printed_text = canvas_test_text();
-    let _ = call(
-        context,
-        "fillText",
-        &[
-            printed_text,
-            JsValue::erase(2.0_f64),
-            JsValue::erase(15.0_f64),
-        ],
-    );
-    set(
-        context,
-        "fillStyle",
-        JsValue::erase("rgba(102, 204, 0, 0.2)"),
-    );
-    set(context, "font", JsValue::erase("18pt Arial"));
-    let _ = call(
-        context,
-        "fillText",
-        &[
-            printed_text,
-            JsValue::erase(4.0_f64),
-            JsValue::erase(45.0_f64),
-        ],
-    );
+fn render_text_image(canvas: HtmlCanvasElement, context: CanvasRenderingContext2D) {
+    const TEXT: &str = "Cwm fjordbank gly 😃";
+    canvas.set_width(240);
+    canvas.set_height(60);
+    context.set_text_baseline(TextBaseline::Alphabetic);
+    context.set_fill_style("#f60");
+    context.fill_rect(100.0, 1.0, 62.0, 20.0);
+    context.set_fill_style("#069");
+    context.set_font(r#"11pt "Times New Roman""#);
+    context.fill_text(TEXT, 2.0, 15.0);
+    context.set_fill_style("rgba(102, 204, 0, 0.2)");
+    context.set_font("18pt Arial");
+    context.fill_text(TEXT, 4.0, 45.0);
 }
 
-fn render_geometry_image(canvas: JsValue, context: JsValue) {
-    set(canvas, "width", JsValue::erase(122.0_f64));
-    set(canvas, "height", JsValue::erase(110.0_f64));
-    set(
-        context,
-        "globalCompositeOperation",
-        JsValue::erase("multiply"),
-    );
+fn render_geometry_image(canvas: HtmlCanvasElement, context: CanvasRenderingContext2D) {
+    canvas.set_width(122);
+    canvas.set_height(110);
+    context.set_global_composite_operation("multiply");
 
     for (color, x, y) in [
         ("#f2f", 40.0, 40.0),
         ("#2ff", 80.0, 40.0),
         ("#ff2", 60.0, 80.0),
     ] {
-        set(context, "fillStyle", JsValue::erase(color));
-        let _ = call(context, "beginPath", &[]);
-        draw_arc(context, x, y, 40.0);
-        let _ = call(context, "closePath", &[]);
-        let _ = call(context, "fill", &[]);
+        context.set_fill_style(color);
+        context.begin_path();
+        context.arc_ccw(x, y, 40.0, 0.0, core::f64::consts::TAU, true);
+        context.close_path();
+        context.fill();
     }
 
-    set(context, "fillStyle", JsValue::erase("#f9c"));
-    draw_arc(context, 60.0, 60.0, 60.0);
-    draw_arc(context, 60.0, 60.0, 20.0);
-    let _ = call(context, "fill", &[JsValue::erase("evenodd")]);
-}
-
-fn draw_arc(context: JsValue, x: f64, y: f64, radius: f64) {
-    let _ = call(
-        context,
-        "arc",
-        &[
-            JsValue::erase(x),
-            JsValue::erase(y),
-            JsValue::erase(radius),
-            JsValue::erase(0.0_f64),
-            JsValue::erase(core::f64::consts::PI * 2.0),
-            JsValue::erase(true),
-        ],
-    );
+    context.set_fill_style("#f9c");
+    for radius in [60.0, 20.0] {
+        context.arc_ccw(60.0, 60.0, radius, 0.0, core::f64::consts::TAU, true);
+    }
+    fill_with_rule(context, "evenodd");
 }
 
 fn browser_performs_anti_fingerprinting() -> bool {
@@ -310,11 +253,7 @@ pub fn source_web_gl_basics(options: JsValue) -> JsValue {
     let debug_extension = if should_avoid_debug_renderer_info() {
         JsValue::null()
     } else {
-        call(
-            gl,
-            "getExtension",
-            &[JsValue::erase(RENDERER_INFO_EXTENSION)],
-        )
+        extension(gl, RENDERER_INFO_EXTENSION.into())
     };
     let result = object();
     set(
@@ -358,8 +297,8 @@ pub fn source_web_gl_basics(options: JsValue) -> JsValue {
     result
 }
 
-fn webgl_parameter_string(gl: JsValue, parameter: JsValue) -> JsValue {
-    webgl_string(call(gl, "getParameter", &[parameter]))
+fn webgl_parameter_string(gl: JsValue, code: JsValue) -> JsValue {
+    webgl_string(parameter(gl, code))
 }
 
 /// Loads the extended WebGL payload.
@@ -373,54 +312,27 @@ pub fn source_web_gl_extensions(options: JsValue) -> JsValue {
         return JsValue::erase(STATUS_GET_PARAMETER_NOT_A_FUNCTION);
     }
 
-    let extensions = call(gl, "getSupportedExtensions", &[]);
-    let context_attributes = call(gl, "getContextAttributes", &[]);
-    let attributes = array();
-    let parameters = array();
-    let extension_parameters = array();
-    let shader_precisions = array();
-    let unsupported_extensions = array();
+    let extensions = supported_extensions(gl);
+    let context_attributes = context_attributes(gl);
+    let mut attributes = JsArray::new();
+    let mut parameters = JsArray::new();
+    let mut extension_parameters = JsArray::new();
+    let mut shader_precisions = JsArray::new();
+    let mut unsupported_extensions = JsArray::new();
 
     if context_attributes.is_truthy() {
         let names = object_keys(context_attributes);
-        for name_index in 0..length(names) {
-            let name = index(names, name_index);
-            push(
-                attributes,
-                join_as_strings(&[
-                    name,
-                    JsValue::erase("="),
-                    computed(context_attributes, name),
-                ]),
-            );
+        for name_index in 0..names.len() {
+            let name = names.get(name_index);
+            attributes.push(join_as_strings(&[
+                name,
+                JsValue::erase("="),
+                computed(context_attributes, name),
+            ]));
         }
     }
 
-    let constants = constants_from_prototype(gl);
-    for constant_index in 0..length(constants) {
-        let constant = index(constants, constant_index);
-        let code = computed(gl, constant);
-        let include_value = valid_parameter(code, VALID_CONTEXT_PARAMETERS);
-        let value = if include_value {
-            call(gl, "getParameter", &[code])
-        } else {
-            JsValue::undefined()
-        };
-        let mut parts = [JsValue::undefined(); 4];
-        parts[0] = constant;
-        parts[1] = JsValue::erase("=");
-        parts[2] = code;
-        let part_count = if include_value {
-            parts[3] = join_as_strings(&[JsValue::erase("="), value]);
-            4
-        } else {
-            3
-        };
-        push(parameters, join_as_strings(&parts[..part_count]));
-        if constant_index % 32 == 31 {
-            source_checkpoint();
-        }
-    }
+    append_parameters(&mut parameters, gl, gl, VALID_CONTEXT_PARAMETERS);
 
     if extensions.is_truthy() {
         for extension_index in 0..length(extensions) {
@@ -433,81 +345,64 @@ pub fn source_web_gl_extensions(options: JsValue) -> JsValue {
                 continue;
             }
 
-            let extension = call(gl, "getExtension", &[name]);
+            let extension = extension(gl, name);
             if !extension.is_truthy() {
-                push(unsupported_extensions, name);
+                unsupported_extensions.push(name);
                 continue;
             }
 
-            let constants = constants_from_prototype(extension);
-            for constant_index in 0..length(constants) {
-                let constant = index(constants, constant_index);
-                let code = computed(extension, constant);
-                let include_value = valid_parameter(code, VALID_EXTENSION_PARAMETERS);
-                let value = if include_value {
-                    call(gl, "getParameter", &[code])
-                } else {
-                    JsValue::undefined()
-                };
-                let mut parts = [JsValue::undefined(); 4];
-                parts[0] = constant;
-                parts[1] = JsValue::erase("=");
-                parts[2] = code;
-                let part_count = if include_value {
-                    parts[3] = join_as_strings(&[JsValue::erase("="), value]);
-                    4
-                } else {
-                    3
-                };
-                push(extension_parameters, join_as_strings(&parts[..part_count]));
-            }
-            source_checkpoint();
+            append_parameters(
+                &mut extension_parameters,
+                gl,
+                extension,
+                VALID_EXTENSION_PARAMETERS,
+            );
         }
     }
 
     for shader_type in SHADER_TYPES {
         for precision_type in PRECISION_TYPES {
             let precision = shader_precision(gl, shader_type, precision_type);
-            push(
-                shader_precisions,
-                join_as_strings(&[
-                    JsValue::erase(shader_type),
-                    JsValue::erase("."),
-                    JsValue::erase(precision_type),
-                    JsValue::erase("="),
-                    precision,
-                ]),
-            );
+            shader_precisions.push(join_as_strings(&[
+                JsValue::erase(shader_type),
+                JsValue::erase("."),
+                JsValue::erase(precision_type),
+                JsValue::erase("="),
+                precision,
+            ]));
         }
-        source_checkpoint();
     }
 
     sort(extension_parameters);
     sort(parameters);
 
     let result = object();
-    set(result, "contextAttributes", attributes);
-    set(result, "parameters", parameters);
-    set(result, "shaderPrecisions", shader_precisions);
+    set(result, "contextAttributes", attributes.as_value());
+    set(result, "parameters", parameters.as_value());
+    set(result, "shaderPrecisions", shader_precisions.as_value());
     set(result, "extensions", extensions);
-    set(result, "extensionParameters", extension_parameters);
-    set(result, "unsupportedExtensions", unsupported_extensions);
+    set(
+        result,
+        "extensionParameters",
+        extension_parameters.as_value(),
+    );
+    set(
+        result,
+        "unsupportedExtensions",
+        unsupported_extensions.as_value(),
+    );
     result
 }
 
 fn shader_precision(gl: JsValue, shader_type: &str, precision_type: &str) -> JsValue {
-    let format = call(
-        gl,
-        "getShaderPrecisionFormat",
-        &[get(gl, shader_type), get(gl, precision_type)],
-    );
-    let values = array();
+    let format = precision_format(gl, get(gl, shader_type), get(gl, precision_type));
+    let mut values = JsArray::new();
     if format.is_truthy() {
-        push(values, get(format, "rangeMin"));
-        push(values, get(format, "rangeMax"));
-        push(values, get(format, "precision"));
+        values.push(get(format, "rangeMin"));
+        values.push(get(format, "rangeMax"));
+        values.push(get(format, "precision"));
     }
-    call(values, "join", &[JsValue::erase(",")])
+    crate::join(values, ",").as_value()
 }
 
 fn valid_parameter(code: JsValue, valid: &[u32]) -> bool {
@@ -530,9 +425,20 @@ pub fn should_avoid_polygon_mode_extensions() -> bool {
     is_chromium() || is_webkit()
 }
 
-// The fiber artifact can replace this no-op at the measured, side-effect-neutral boundaries above.
-#[inline(always)]
-fn source_checkpoint() {}
+fn append_parameters(output: &mut JsArray<JsValue>, gl: JsValue, owner: JsValue, valid: &[u32]) {
+    let constants = constants_from_prototype(owner);
+    for i in 0..constants.len() {
+        let name = constants.get(i);
+        let code = computed(owner, name);
+        let separator = JsValue::erase("=");
+        let text = if valid_parameter(code, valid) {
+            join_as_strings(&[name, separator, code, separator, parameter(gl, code)])
+        } else {
+            join_as_strings(&[name, separator, code])
+        };
+        output.push(text);
+    }
+}
 
 #[cfg(test)]
 mod tests {

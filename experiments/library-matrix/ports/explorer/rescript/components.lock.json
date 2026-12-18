@@ -10,7 +10,7 @@
     "minisearch": "ac944258fd6853ac3c866e5d2232596cb974ef53c709ddc890c1cac17b68d688",
     "marked": "637ea724cfa283fadb54cf6f5ae8e94702006ac7adbba0087fea919693f68bc1",
     "fflate": "89856a6c58a2c0542f3ec0152a7a49b712a9fe8b7ed6e04efa5e0982b3998c9e",
-    "uplot": "0f20926289607eb11ae2059c17e0b11cfa2d9a7585b7770c170be21b7eec0d3d"
+    "uplot": "cadd883e6047dd52e91c1ad2095d81318d0aa2c6583d622488e109ecd1a766cb"
   },
   "toolchain": {
     "compiler": "rescript 12.3.0",

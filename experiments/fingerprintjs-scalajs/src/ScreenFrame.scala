@@ -86,7 +86,6 @@ object ScreenFrame {
     true
   }
 
-  val source: js.Function1[js.Any, js.Function0[js.Promise[js.Any]]] = getScreenFrame
   val getUnstableScreenFrameFn: js.Function0[js.Function0[js.Promise[js.Array[js.Any]]]] =
     () => getUnstableScreenFrame()
 }

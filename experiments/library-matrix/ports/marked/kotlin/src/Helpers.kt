@@ -28,7 +28,7 @@ private val decodeNcrReplacer: (String, String?, String?) -> String = { _, dec, 
     if (dec == null && hex == null) {
         "&amp;"
     } else {
-        val code = if (dec == null) parseInt(hex.unsafeCast<String>(), 16) else parseInt(dec, 10)
+        val code = if (dec == null) parseInt(checkNotNull(hex), 16) else parseInt(dec, 10)
         if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
             "\uFFFD"
         } else if (code == 38) {

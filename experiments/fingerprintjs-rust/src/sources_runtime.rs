@@ -1,14 +1,14 @@
 //! Direct host implementations of the inexpensive synchronous entropy sources.
 
 use alloc::string::String;
-use mires::{construct, try_host, JsValue};
+use mires::{construct, try_host, JsArray, JsValue};
 
 use crate::{
-    array, call, clear_timeout, date_now, document, get, has, index, is_android, is_chromium,
+    call, clear_timeout, date_now, document, get, has, index, is_android, is_chromium,
     is_chromium_86_or_newer, is_desktop_webkit, is_edge_html, is_finite, is_gecko,
     is_gecko_143_or_newer, is_ipad, is_safari_webkit, is_trident, is_webkit,
-    is_webkit_616_or_newer, length, match_media, navigator, object, parse_float, parse_int, push,
-    screen, set, sort, string_value, try_call, window,
+    is_webkit_616_or_newer, length, match_media, navigator, object, parse_float, parse_int, screen,
+    set, sort, string_value, try_call, window,
 };
 
 fn undefined(value: JsValue) -> Option<JsValue> {
@@ -39,7 +39,7 @@ pub fn source_os_cpu(_: JsValue) -> JsValue {
 #[must_use]
 pub fn source_languages(_: JsValue) -> JsValue {
     let n = navigator();
-    let output = array();
+    let mut output = JsArray::new();
     let mut language = get(n, "language");
     if language.is_undefined() {
         language = get(n, "userLanguage");
@@ -51,19 +51,19 @@ pub fn source_languages(_: JsValue) -> JsValue {
         language = get(n, "systemLanguage");
     }
     if !language.is_undefined() {
-        let singleton = array();
-        push(singleton, language);
-        push(output, singleton);
+        let mut singleton = JsArray::new();
+        singleton.push(language);
+        output.push(singleton.as_value());
     }
     let languages = get(n, "languages");
     if crate::is_array(languages) {
         if !(is_chromium() && is_chromium_86_or_newer()) {
-            push(output, languages);
+            output.push(languages);
         }
     } else if languages.is_string() && languages.is_truthy() {
-        push(output, call(languages, "split", &[JsValue::erase(",")]));
+        output.push(call(languages, "split", &[JsValue::erase(",")]));
     }
-    output
+    output.as_value()
 }
 
 /// `screen.colorDepth`.
@@ -96,21 +96,18 @@ pub fn source_screen_resolution(_: JsValue) -> JsValue {
 #[must_use]
 pub fn get_unstable_screen_resolution() -> JsValue {
     let s = screen();
-    let dimensions = array();
+    let mut dimensions = JsArray::new();
     for name in ["width", "height"] {
         let value = parse_int(get(s, name));
-        push(
-            dimensions,
-            if value.is_nan() {
-                JsValue::null()
-            } else {
-                JsValue::erase(value)
-            },
-        );
+        dimensions.push(if value.is_nan() {
+            JsValue::null()
+        } else {
+            JsValue::erase(value)
+        });
     }
     sort(dimensions);
-    let _ = call(dimensions, "reverse", &[]);
-    dimensions
+    let _ = call(dimensions.as_value(), "reverse", &[]);
+    dimensions.as_value()
 }
 
 /// Stabilized processor-count signal.
@@ -229,27 +226,27 @@ pub fn source_plugins(_: JsValue) -> JsValue {
     if raw.is_undefined() || raw.is_null() {
         return JsValue::undefined();
     }
-    let output = array();
+    let mut output = JsArray::new();
     for plugin_index in 0..length(raw) {
         let plugin = index(raw, plugin_index);
         if plugin.is_undefined() || plugin.is_null() {
             continue;
         }
-        let mime_types = array();
+        let mut mime_types = JsArray::new();
         for mime_index in 0..length(plugin) {
             let mime = index(plugin, mime_index);
             let value = object();
             set(value, "type", get(mime, "type"));
             set(value, "suffixes", get(mime, "suffixes"));
-            push(mime_types, value);
+            mime_types.push(value);
         }
         let value = object();
         set(value, "name", get(plugin, "name"));
         set(value, "description", get(plugin, "description"));
-        set(value, "mimeTypes", mime_types);
-        push(output, value);
+        set(value, "mimeTypes", mime_types.as_value());
+        output.push(value);
     }
-    output
+    output.as_value()
 }
 
 /// Crude touch support signal.
@@ -288,7 +285,7 @@ pub fn source_vendor(_: JsValue) -> JsValue {
 /// Browser-specific object globals, sorted by JavaScript string order.
 #[must_use]
 pub fn source_vendor_flavors(_: JsValue) -> JsValue {
-    let output = array();
+    let mut output = JsArray::new();
     for key in [
         "chrome",
         "safari",
@@ -308,11 +305,11 @@ pub fn source_vendor_flavors(_: JsValue) -> JsValue {
     ] {
         let value = get(window(), key);
         if value.is_truthy() && value.is_object() {
-            push(output, JsValue::erase(key));
+            output.push(JsValue::erase(key));
         }
     }
     sort(output);
-    output
+    output.as_value()
 }
 
 /// Cookie availability, including throwing document accessors.

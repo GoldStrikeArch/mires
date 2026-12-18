@@ -14,7 +14,6 @@ const (
 type span struct{ kind, count, previous int }
 type path struct{ old, last int }
 
-
 func myers(old, new []string, separate bool) []span {
 	limit := len(old) + len(new)
 	base := limit + 1

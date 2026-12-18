@@ -52,9 +52,9 @@ for (const port of rows) {
     const strictApiExact = contractApiExact && exportMetadataDifferences.length === 0
     const iifeNamespaceExact = same(inspected.iife, oracle.iife)
     const packageFormatsExact = same(inspected.artifacts, oracle.artifacts)
-    const packageSurfaceComplete = Object.entries(oracle.artifacts).every(
-      ([file, required]) => !required || inspected.artifacts[file] === true,
-    )
+    const formatDifferences = Object.keys(oracle.formats).filter(file =>
+      !same(inspected.formats[file], oracle.formats[file]))
+    const packageSurfaceComplete = declarationsExact && formatDifferences.length === 0
 
     results.push({
       id: port.id,
@@ -71,10 +71,12 @@ for (const port of rows) {
       exportMetadataDifferences,
       declarationsExact,
       esmHash: inspected.esmHash,
+      artifactHashes: inspected.artifactHashes,
       declarationsHash: inspected.declarationsHash,
       contractApiExact,
       strictApiExact,
       packageFormatsExact,
+      formatDifferences,
       packageSurfaceComplete,
       iifeNamespaceExact,
       iife: inspected.iife,
@@ -129,7 +131,7 @@ if (options.output) {
 printTable(results)
 
 if (results.some(row => !row.contractApiExact)) process.exitCode = 1
-if (options.strict && results.some((row) => !row.strictApiExact || !row.packageSurfaceComplete)) {
+if (options.strict && results.some((row) => !row.strictApiExact || !row.iifeNamespaceExact || !row.packageSurfaceComplete)) {
   process.exitCode = 2
 }
 
@@ -175,6 +177,20 @@ async function inspectPort(port) {
     ].map((file) => [file, existsSync(resolve(dist, file))]),
   )
 
+  const formats = {}
+  const artifactHashes = {}
+  for (const [file, present] of Object.entries(artifacts)) {
+    if (!present) continue
+    const path = resolve(dist, file)
+    artifactHashes[file] = sha256(await readFile(path))
+    if (file === 'fp.d.ts') continue
+    const api = file === 'fp.esm.js' ? module
+      : file === 'fp.esm.min.js' ? await import(pathToFileURL(path))
+      : await loadScript(path, file === 'fp.cjs.js')
+    if (!api) throw Error('No namespace from ' + file)
+    formats[file] = inspectApi(api)
+  }
+
   return {
     exportKeys: Object.keys(module),
     defaultKeys: Object.keys(module.default ?? {}),
@@ -185,7 +201,9 @@ async function inspectPort(port) {
     esmHash: sha256(esmText),
     declarationsHash: existsSync(dtsPath) ? sha256(await readFile(dtsPath)) : null,
     artifacts,
-    iife: await inspectIife(dist),
+    artifactHashes,
+    iife: formats['fp.min.js'],
+    formats,
     imports: [
       ...esmText.matchAll(/(?:from\s*|import\s*)["']([^"']+)["']/g),
     ].map((match) => match[1]),
@@ -193,9 +211,7 @@ async function inspectPort(port) {
 }
 
 
-async function inspectIife(dist) {
-  const path = resolve(dist, 'fp.min.js')
-  if (!existsSync(path)) return { present: false }
+async function loadScript(path, commonjs) {
   // Only host APIs a bare V8 context lacks are injected. The context keeps its own
   // intrinsics (Object, Array, Promise, ...): injecting the host's would give the
   // program a split-realm global no browser has, where `[]` and `Array` come from
@@ -214,11 +230,21 @@ async function inspectIife(dist) {
   sandbox.globalThis = sandbox
   sandbox.self = sandbox
   sandbox.window = sandbox
+  if (commonjs) {
+    sandbox.exports = {}
+    sandbox.module = { exports: sandbox.exports }
+  }
   vm.runInNewContext(await readFile(path, 'utf8'), sandbox, { filename: path })
-  const namespace = sandbox.FingerprintJS
-  if (!namespace) return { present: true, missingNamespace: true }
+  return commonjs ? sandbox.module.exports : sandbox.FingerprintJS
+}
+
+function inspectApi(namespace) {
   return {
     present: true,
+    exportTypes: Object.values(namespace).map(value => typeof value),
+    sourceTypes: Object.values(namespace.sources).map(value => typeof value),
+    hash: namespace.murmurX64Hash128('FingerprintJS 🎵', 17),
+    componentHash: namespace.hashComponents({ b: { value: 42 }, a: { value: 'one' } }),
     exportKeys: Object.keys(namespace),
     defaultKeys: Object.keys(namespace.default ?? {}),
     sourceKeys: Object.keys(namespace.sources ?? {}),

@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { args, fileRecord, stableJson } from '../tools/common.mjs'
+import { args, fileRecord, sha256, stableJson } from '../tools/common.mjs'
 import { startServer } from '../tools/static-server.mjs'
 import { compareContracts } from './compare.mjs'
 import { browserIdentity, createDriver } from './webdriver.mjs'
@@ -88,6 +88,7 @@ try {
         browser: await browserIdentity(driver),
         candidate,
         artifacts,
+        contractHash: sha256(contract),
         repetitions,
         comparison,
         monitoring: { default: monitoringDefault, explicit: monitoringExplicit },

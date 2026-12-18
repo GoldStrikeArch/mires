@@ -98,7 +98,7 @@ JSAny? getWebGlExtensions(JSAny? options) {
       final name = jsString(jsIndex(keys, i));
       jsPush(
         attributes,
-        '${name}=${jsString(getp(contextAttributes, name))}'.toJS,
+        '$name=${jsString(getp(contextAttributes, name))}'.toJS,
       );
     }
   }
@@ -108,7 +108,7 @@ JSAny? getWebGlExtensions(JSAny? options) {
     final constant = jsString(jsIndex(constants, i));
     final code = getp(gl, constant);
     final codeNum = jsNumber(code);
-    final extra = typof(code) == 'number' &&
+    final extra = code.typeofEquals('number') &&
             validContextParameters.contains(codeNum.toInt())
         ? '=${jsString(method(gl, 'getParameter', [code]))}'
         : '';
@@ -131,7 +131,7 @@ JSAny? getWebGlExtensions(JSAny? options) {
       for (var j = 0; j < extConstants.length; j++) {
         final constant = jsString(jsIndex(extConstants, j));
         final code = getp(extension, constant);
-        final extra = typof(code) == 'number' &&
+        final extra = code.typeofEquals('number') &&
                 validExtensionParams.contains(jsNumber(code).toInt())
             ? '=${jsString(method(gl, 'getParameter', [code]))}'
             : '';
@@ -203,7 +203,7 @@ JSArray<JSAny?> _getConstantsFromPrototype(JSAny? obj) {
   final result = jsArray();
   for (var i = 0; i < keys.length; i++) {
     final key = jsIndex(keys, i);
-    if (typof(key) == 'string' &&
+    if (key.typeofEquals('string') &&
         !jsTest(jsRegex(r'[^A-Z0-9_x]'), jsString(key))) {
       jsPush(result, key);
     }
@@ -225,4 +225,4 @@ bool shouldAvoidDebugRendererInfo() => isGecko();
 bool shouldAvoidPolygonModeExtensions() => isChromium() || isWebKit();
 
 bool _isValidParameterGetter(JSAny? gl) =>
-    typof(getp(gl, 'getParameter')) == 'function';
+    getp(gl, 'getParameter').typeofEquals('function');

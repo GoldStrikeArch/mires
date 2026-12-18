@@ -30,13 +30,14 @@ object Marked:
 
 object Main:
   private def readOptions(optJson: js.UndefOr[OptionsJson]): MarkedOptions =
-    if js.isUndefined(optJson) || (optJson.asInstanceOf[AnyRef] eq null) then MarkedOptions.defaults
-    else
-      val j = optJson.asInstanceOf[OptionsJson]
-      val gfm = if js.isUndefined(j.gfm) then true else j.gfm.asInstanceOf[Boolean]
-      val breaks = if js.isUndefined(j.breaks) then false else j.breaks.asInstanceOf[Boolean]
-      val pedantic = if js.isUndefined(j.pedantic) then false else j.pedantic.asInstanceOf[Boolean]
-      new MarkedOptions(gfm, breaks, pedantic)
+    optJson.toOption.flatMap(Option(_)) match
+      case Some(options) =>
+        new MarkedOptions(
+          options.gfm.getOrElse(true),
+          options.breaks.getOrElse(false),
+          options.pedantic.getOrElse(false)
+        )
+      case None => MarkedOptions.defaults
 
   @JSExportTopLevel("run")
   def run(input: Input): String =

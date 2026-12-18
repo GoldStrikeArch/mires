@@ -104,11 +104,9 @@ impl Keccak {
         let mut offset = 0;
         while offset < input.len() {
             if self.pos == 0 && input.len() - offset >= RATE {
-                for i in 0..RATE / 4 {
-                    let p = offset + 4 * i;
-                    let word =
-                        u32::from_le_bytes([input[p], input[p + 1], input[p + 2], input[p + 3]]);
-                    self.state[i] ^= word;
+                let block = &input[offset..offset + RATE];
+                for (lane, bytes) in self.state.iter_mut().zip(block.as_chunks::<4>().0) {
+                    *lane ^= u32::from_le_bytes(*bytes);
                 }
                 offset += RATE;
                 permute(&mut self.state);
@@ -137,10 +135,4 @@ impl Keccak {
         }
         out
     }
-}
-
-pub fn hash(input: &[u8], legacy: bool) -> Vec<u8> {
-    let mut state = Keccak::new(legacy);
-    state.update(input);
-    state.digest()
 }

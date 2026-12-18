@@ -2,6 +2,8 @@ library;
 
 import 'dart:js_interop';
 
+import 'package:web/web.dart' as web;
+
 import 'confidence.dart';
 import 'entropy.dart';
 import 'fp_async.dart';
@@ -46,12 +48,28 @@ JSAny? componentsToDebugString(JSAny? components) {
 }
 
 JSAny? prepareForSources([JSAny? delayFallback]) {
-  final delay = delayFallback.isUndefinedOrNull ? 50.0 : jsNumber(delayFallback);
+  final delay = delayFallback.isUndefinedOrNull
+      ? 50.0
+      : jsNumber(delayFallback);
   return requestIdleCallbackIfAvailable(delay, delay * 2);
 }
 
+@JS('Math.random')
+external double _random();
+
 void monitor() {
-  runMonitor();
+  if (jsTruthy(getp(jsWindow, '__fpjs_d_m')) || _random() >= 0.001) return;
+  try {
+    web.XMLHttpRequest()
+      ..open(
+        'get',
+        'https://m1.openfpcdn.io/fingerprintjs/v$algorithmVersion/npm-monitoring',
+        true,
+      )
+      ..send();
+  } catch (error) {
+    web.console.error(asJsError(error));
+  }
 }
 
 JSAny? load(JSAny? options) {
@@ -92,7 +110,7 @@ JSAny? makeAgent(JSAny? getComponents, JSAny? debug) {
           return result;
         }).toJS,
       );
-    }, arity: 0),
+    }),
   );
   return agent;
 }

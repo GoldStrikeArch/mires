@@ -18,7 +18,7 @@ def source_inventory(port, language, suite):
         if language == 'rescript' and suite == 'pro' and parts == ('src','index.js'): continue
         if file.suffix not in extensions and file.name not in {'dune','dune-project','pubspec.lock','go.mod','go.sum'}: continue
         files[str(file.relative_to(ROOT))] = hashlib.sha256(file.read_bytes()).hexdigest()
-    for name in ['package.json','package-lock.json',*(['experiments-pro/shared/package-port.mjs'] if suite == 'pro' else []),'experiments/tools/kotlin']:
+    for name in ['package.json','package-lock.json',*(['experiments-pro/shared/package-port.mjs'] if suite == 'pro' else ['experiments/tools/package-fingerprint.mjs']),'experiments/tools/kotlin']:
         file=ROOT/name
         if file.is_file():files[name]=hashlib.sha256(file.read_bytes()).hexdigest()
     return files

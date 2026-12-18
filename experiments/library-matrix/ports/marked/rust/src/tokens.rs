@@ -130,7 +130,6 @@ pub enum BlockToken {
         raw: String,
         ordered: bool,
         start: u64,
-        loose: bool,
         items: Vec<ListItem>,
     },
     Checkbox {

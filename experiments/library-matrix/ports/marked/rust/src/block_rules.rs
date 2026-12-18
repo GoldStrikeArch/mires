@@ -228,7 +228,7 @@ fn is_html_block_tag(bytes: &[u8], case_insensitive: bool) -> bool {
 
 fn is_html_type1_tag(bytes: &[u8], case_insensitive: bool) -> bool {
     let len = bytes.len();
-    if len < 3 || len > 8 {
+    if !(3..=8).contains(&len) {
         return false;
     }
     let mut lower = [0u8; 8];
@@ -260,7 +260,7 @@ fn starts_with_ascii_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
     }
     let mut i = 0;
     while i < needle.len() {
-        if bytes[pos + i].to_ascii_lowercase() != needle[i].to_ascii_lowercase() {
+        if !bytes[pos + i].eq_ignore_ascii_case(&needle[i]) {
             return false;
         }
         i += 1;
@@ -829,10 +829,11 @@ pub fn is_html_interrupt(
         return false;
     }
     let name = &bytes[name_start..name_end];
-    if !is_close && is_html_type1_tag(name, case_insensitive) {
-        if name_end == n || bytes[name_end] == b'>' || js_space_len_at(bytes, name_end) > 0 {
-            return true;
-        }
+    if !is_close
+        && is_html_type1_tag(name, case_insensitive)
+        && (name_end == n || bytes[name_end] == b'>' || js_space_len_at(bytes, name_end) > 0)
+    {
+        return true;
     }
     if is_html_block_tag(name, case_insensitive) {
         if name_end == n {
@@ -967,26 +968,27 @@ pub fn match_html_normal(bytes: &[u8], pos: usize) -> Option<usize> {
             ne += 1;
         }
         let tag = &bytes[i + 1..ne];
-        if is_html_type1_tag(tag, true) && ne < n {
-            if bytes[ne] == b'>' || js_space_len_at(bytes, ne) > 0 {
-                let mut scan = ne + 1;
-                while scan < n {
-                    if bytes[scan] == b'<'
-                        && scan + 2 + tag.len() < n
-                        && bytes[scan + 1] == b'/'
-                        && starts_with_ascii_ci(bytes, scan + 2, tag)
-                        && bytes[scan + 2 + tag.len()] == b'>'
-                    {
-                        let mut end = line_end(bytes, scan + 3 + tag.len());
-                        while end < n && bytes[end] == b'\n' {
-                            end += 1;
-                        }
-                        return Some(end);
+        if is_html_type1_tag(tag, true)
+            && ne < n
+            && (bytes[ne] == b'>' || js_space_len_at(bytes, ne) > 0)
+        {
+            let mut scan = ne + 1;
+            while scan < n {
+                if bytes[scan] == b'<'
+                    && scan + 2 + tag.len() < n
+                    && bytes[scan + 1] == b'/'
+                    && starts_with_ascii_ci(bytes, scan + 2, tag)
+                    && bytes[scan + 2 + tag.len()] == b'>'
+                {
+                    let mut end = line_end(bytes, scan + 3 + tag.len());
+                    while end < n && bytes[end] == b'\n' {
+                        end += 1;
                     }
-                    scan += 1;
+                    return Some(end);
                 }
-                return Some(n);
+                scan += 1;
             }
+            return Some(n);
         }
     }
 

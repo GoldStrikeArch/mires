@@ -297,7 +297,7 @@ class Runtime {
       if (jsLess(exprA, exprB)) return (-1).toJS;
       return (indexA - indexB).toJS;
     }).toJS);
-    return [for (final index in decorated.toDart) sortedArray[(index as JSNumber).toDartInt]].toJS;
+    return [for (final index in decorated.toDart) sortedArray[index.toDartInt]].toJS;
   }
 
   JSAny? Function(JSAny?) createKeyFunction(Node exprefNode, List<JmesType> allowedTypes) => (x) {

@@ -68,21 +68,13 @@ object Host {
   }
 
   def source0(name: String, impl: js.Function1[js.Any, js.Any]): js.Function = {
-    val factory = js.Dynamic.newInstance(g.Function)(
-      "impl",
-      "name",
-      """return Object.defineProperty(function(){ return impl.apply(null, arguments); }, "name", { value: name, configurable: true });""",
-    )
-    factory(impl, name).asInstanceOf[js.Function]
+    g.Object.defineProperty(impl, "length", js.Dynamic.literal(value = 0, configurable = true))
+    source1(name, impl)
   }
 
   def source1(name: String, impl: js.Function1[js.Any, js.Any]): js.Function = {
-    val factory = js.Dynamic.newInstance(g.Function)(
-      "impl",
-      "name",
-      """return Object.defineProperty(function(options){ return impl(options); }, "name", { value: name, configurable: true });""",
-    )
-    factory(impl, name).asInstanceOf[js.Function]
+    nameFunction(impl, name)
+    impl
   }
 
   def orEmpty(value: js.Any): String =

@@ -19,7 +19,7 @@ use crate::retry_timing::{calculate_retry_timing_delay, get_retry_timing_header}
 /// transport or one of Ky's option checks threw (a TypeError, RangeError, SyntaxError or abort
 /// reason), as the value it is. Ky's errors carry the request that failed, and a NetworkError its
 /// cause, as Ky's do; the adapter reads only the name, the status and the data.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "Ky errors retain the request and cause for consumers")]
 pub enum Failure {
     Http {
         response: Response,
@@ -442,7 +442,7 @@ fn timeout<C: Callbacks>(
                 let expire = callback(move || {
                     timed_out.set(true);
                     controller.abort();
-                    let _ = invoke(reject, JsValue::undefined(), &[JsValue::undefined()]);
+                    let _returned = invoke(reject, JsValue::undefined(), &[JsValue::undefined()]);
                     JsValue::undefined()
                 });
                 timer.set(host::set_timeout(expire, milliseconds));
@@ -453,7 +453,7 @@ fn timeout<C: Callbacks>(
     let (resolve, reject) = settle.get();
     let fulfilled = callback(move |response: mires::JsValue| {
         if !timed_out.get() {
-            let _ = invoke(resolve, JsValue::undefined(), &[response]);
+            let _returned = invoke(resolve, JsValue::undefined(), &[response]);
         }
         JsValue::undefined()
     });
@@ -692,7 +692,7 @@ impl<C: Callbacks> Ky<C> {
     /// `#calculateDelay()`: the `retry.delay` backoff, capped by `retry.backoffLimit`.
     fn calculate_delay(&self) -> Result<f64, Failure> {
         let retry_delay = self.callbacks.delay(self.retry_count + 1);
-        if !(retry_delay >= 0.0) {
+        if retry_delay.is_nan() || retry_delay < 0.0 {
             return Err(Failure::Thrown(new_type_error(
                 "`retry.delay` must return a non-negative number or `Infinity`",
             )));

@@ -26,7 +26,7 @@ JSAny? getLanguages([JSAny? _]) {
     if (!(isChromium() && isChromium86OrNewer())) {
       jsPush(result, languages);
     }
-  } else if (typof(languages) == 'string') {
+  } else if (languages.typeofEquals('string')) {
     if (jsTruthy(languages)) {
       jsPush(result, jsSplit(languages, ','));
     }
@@ -160,7 +160,7 @@ JSAny? getVendorFlavors([JSAny? _]) {
   ];
   for (final key in keys) {
     final value = getp(jsWindow, key);
-    if (jsTruthy(value) && typof(value) == 'object') {
+    if (jsTruthy(value) && value.typeofEquals('object')) {
       jsPush(flavors, key.toJS);
     }
   }
@@ -311,7 +311,7 @@ JSAny? getArchitecture([JSAny? _]) {
 
 JSAny? getApplePayState([JSAny? _]) {
   final session = getp(jsWindow, 'ApplePaySession');
-  if (typof(getp(session, 'canMakePayments')) != 'function') {
+  if ( !isFunction(getp(session, 'canMakePayments'))) {
     return (-1).toJS;
   }
   if (isAnyParentCrossOriginSafe()) return (-3).toJS;

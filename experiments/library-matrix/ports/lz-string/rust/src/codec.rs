@@ -189,7 +189,7 @@ pub fn decompress(input: &[u16], format: Format) -> Option<Vec<u16>> {
         if input.len() % 2 != 0 {
             panic!("odd compressed byte count");
         }
-        for pair in input.chunks_exact(2) {
+        for pair in input.as_chunks::<2>().0 {
             words.push(pair[0] << 8 | pair[1]);
         }
     } else {

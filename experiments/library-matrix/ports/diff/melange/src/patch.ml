@@ -380,9 +380,12 @@ let extended_header meta line =
 let parse_file_header lines i meta =
   if !i < Array.length lines && is_file_header lines.(!i) then begin
     let line = lines.(!i) in
-    let data = String.split_on_char '\t' (trim (drop line 3)) in
-    let file_name = List.hd data in
-    let header = match data with _ :: h :: _ -> trim h | _ -> "" in
+    let file_name, header =
+      match String.split_on_char '\t' (trim (drop line 3)) with
+      | name :: header :: _ -> name, trim header
+      | [name] -> name, ""
+      | [] -> assert false
+    in
     let file_name = if starts file_name "\"" then unquote file_name else replace_all file_name "\\\\" "\\" in
     let side = if line.[0] = '-' then "old" else "new" in
     set meta (side ^ "FileName") (str file_name);

@@ -8,16 +8,16 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use mires::{
-    await_promise, callback, construct, future_to_promise, invoke, throw_value,
-    try_host, JsValue,
+    await_promise, callback, callback_once, construct, invoke, throw_value, try_host, JsArray,
+    JsFn, JsValue, Promise,
 };
 
 use crate::host_async::{instance_of, promise, settle};
 use crate::{
-    array, call, date_now, document, get, global_this, index, is_chromium,
-    is_chromium_122_or_newer, is_desktop_webkit, is_promise, is_safari_webkit, is_samsung_internet,
-    is_webkit, is_webkit_606_or_newer, is_webkit_616_or_newer, length, navigator, new_error,
-    object, push, set, set_timeout, suppress_unhandled_rejection, window,
+    call, date_now, document, get, index, is_chromium, is_chromium_122_or_newer, is_desktop_webkit,
+    is_promise, is_safari_webkit, is_samsung_internet, is_webkit, is_webkit_606_or_newer,
+    is_webkit_616_or_newer, length, navigator, new_error, object, set, set_timeout,
+    suppress_unhandled_rejection, window,
 };
 
 const AUDIO_KNOWN_FOR_SUSPENDING: i32 = -1;
@@ -28,7 +28,7 @@ const AUDIO_KNOWN_FOR_ANTIFINGERPRINTING: i32 = -4;
 const HASH_FROM_INDEX: usize = 4_500;
 const HASH_TO_INDEX: usize = 5_000;
 const RENDER_TRY_MAX_COUNT: u8 = 3;
-const RENDER_RETRY_DELAY: f64 = 500.0;
+const RENDER_RETRY_DELAY: u32 = 500;
 const RUNNING_MAX_AWAIT_TIME: f64 = 500.0;
 const RUNNING_SUFFICIENT_TIME: f64 = 5_000.0;
 
@@ -36,34 +36,32 @@ const RUNNING_SUFFICIENT_TIME: f64 = 5_000.0;
 #[must_use]
 pub fn source_user_agent_data(options: JsValue) -> JsValue {
     let _ = options;
-    future_to_promise(collect_user_agent_data())
+    Promise::from_future(collect_user_agent_data()).as_value()
 }
 
 async fn collect_user_agent_data() -> Result<JsValue, JsValue> {
+    const HINTS: [&str; 4] = ["architecture", "bitness", "model", "platformVersion"];
     let ua_data = get(navigator(), "userAgentData");
     if !ua_data.is_truthy() {
         return Ok(JsValue::undefined());
     }
 
     let raw_brands = get(ua_data, "brands");
-    let not_pattern = construct(
-        get(global_this(), "RegExp"),
-        &[JsValue::erase("not"), JsValue::erase("i")],
-    );
-    let filtered_brands = array();
+    let not_pattern = crate::regexp("not", "i");
+    let mut filtered_brands = JsArray::new();
     for brand_index in 0..length(raw_brands) {
         let brand = get(index(raw_brands, brand_index), "brand");
-        if !call(not_pattern, "test", &[brand]).read::<bool>() {
-            push(filtered_brands, brand);
+        if !not_pattern.test(brand) {
+            filtered_brands.push(brand);
         }
     }
 
-    let brands = if length(filtered_brands) > 1 {
-        let without_chromium = array();
-        for brand_index in 0..length(filtered_brands) {
-            let brand = index(filtered_brands, brand_index);
+    let brands = if filtered_brands.len() > 1 {
+        let mut without_chromium = JsArray::new();
+        for brand_index in 0..filtered_brands.len() {
+            let brand = filtered_brands.get(brand_index);
             if !brand.strictly_equals(JsValue::erase("Chromium")) {
-                push(without_chromium, brand);
+                without_chromium.push(brand);
             }
         }
         without_chromium
@@ -72,7 +70,7 @@ async fn collect_user_agent_data() -> Result<JsValue, JsValue> {
     };
 
     let result = object();
-    set(result, "brands", brands);
+    set(result, "brands", brands.as_value());
     set(result, "mobile", get(ua_data, "mobile"));
     set(result, "platform", get(ua_data, "platform"));
 
@@ -81,11 +79,11 @@ async fn collect_user_agent_data() -> Result<JsValue, JsValue> {
         return Ok(result);
     }
 
-    let hints = array();
-    for hint in ["architecture", "bitness", "model", "platformVersion"] {
-        push(hints, JsValue::erase(hint));
+    let mut hints = JsArray::new();
+    for hint in HINTS {
+        hints.push(JsValue::erase(hint));
     }
-    let called = try_host(move || invoke(high_entropy_function, ua_data, &[hints]));
+    let called = try_host(move || invoke(high_entropy_function, ua_data, &[hints.as_value()]));
     let high_entropy = match called {
         Ok(value) => await_promise(value).await,
         Err(error) => Err(error),
@@ -94,7 +92,7 @@ async fn collect_user_agent_data() -> Result<JsValue, JsValue> {
     match high_entropy {
         Ok(high_entropy) => {
             let applied = try_host(move || {
-                for name in ["architecture", "bitness", "model", "platformVersion"] {
+                for name in HINTS {
                     set(result, name, get(high_entropy, name));
                 }
                 JsValue::undefined()
@@ -174,13 +172,12 @@ pub fn get_unstable_audio_fingerprint() -> JsValue {
             JsValue::erase(44_100.0_f64),
         ],
     );
+    let context = context.read::<OfflineAudioContext>();
     configure_audio_graph(context);
 
     let (render_promise, finish_rendering) = start_rendering_audio(context);
-    let on_rendered = callback(move |buffer: mires::JsValue| {
-        let channel = call(buffer, "getChannelData", &[JsValue::erase(0.0_f64)]);
-        let signal = call(channel, "subarray", &[JsValue::erase(HASH_FROM_INDEX)]);
-        JsValue::erase(hash_host_signal(signal))
+    let on_rendered = callback(|buffer: AudioBuffer| {
+        hash_host_signal(buffer.channel_data(0).subarray(HASH_FROM_INDEX))
     });
     let on_render_error = callback(move |error: mires::JsValue| {
         let name = get(error, "name");
@@ -190,25 +187,69 @@ pub fn get_unstable_audio_fingerprint() -> JsValue {
             throw_value(error)
         }
     });
-    let fingerprint_promise = call(render_promise, "then", &[on_rendered, on_render_error]);
+    let fingerprint_promise = call(
+        render_promise.as_value(),
+        "then",
+        &[on_rendered, on_render_error],
+    );
     let fingerprint_promise = suppress_unhandled_rejection(fingerprint_promise);
 
-    callback(move || {
-        let _ = invoke(finish_rendering, JsValue::undefined(), &[]);
+    let finish = callback(move || {
+        finish_rendering.call(());
         fingerprint_promise
-    })
+    });
+    crate::api::set_function_name(finish, "");
+    finish
 }
 
-fn configure_audio_graph(context: JsValue) {
-    let oscillator = call(context, "createOscillator", &[]);
-    set(oscillator, "type", JsValue::erase("triangle"));
-    set(
-        get(oscillator, "frequency"),
-        "value",
-        JsValue::erase(10_000.0_f64),
-    );
+mires::js_bindings! {
+    type OfflineAudioContext;
+    impl OfflineAudioContext {
+        #[js(method = "createOscillator")]
+        fn oscillator(self) -> AudioNode;
+        #[js(method = "createDynamicsCompressor")]
+        fn compressor(self) -> AudioNode;
+        #[js(getter)]
+        fn destination(self) -> AudioNode;
+        #[js(method = "startRendering")]
+        fn start_rendering(self) -> JsValue;
+        #[js(getter)]
+        fn state(self) -> JsValue;
+    }
 
-    let compressor = call(context, "createDynamicsCompressor", &[]);
+    type AudioNode;
+    impl AudioNode {
+        fn connect(self, target: AudioNode);
+    }
+    #[js(method = "start")]
+    fn start_oscillator(oscillator: AudioNode, when: f64);
+
+    type AudioBuffer;
+    impl AudioBuffer {
+        #[js(method = "getChannelData")]
+        fn channel_data(self, channel: u32) -> Samples;
+    }
+
+    type Samples;
+    impl Samples {
+        fn subarray(self, start: usize) -> Samples;
+        #[js(getter = "length")]
+        fn len(self) -> usize;
+    }
+
+    #[js(index)]
+    fn audio_sample(signal: Samples, index: usize) -> f64;
+}
+
+fn configure_audio_graph(context: OfflineAudioContext) {
+    let oscillator = context.oscillator();
+    set(oscillator.as_value(), "type", "triangle".into());
+    set(
+        get(oscillator.as_value(), "frequency"),
+        "value",
+        10_000.0.into(),
+    );
+    let compressor = context.compressor();
     for (name, value) in [
         ("threshold", -50.0),
         ("knee", 40.0),
@@ -216,27 +257,29 @@ fn configure_audio_graph(context: JsValue) {
         ("attack", 0.0),
         ("release", 0.25),
     ] {
-        set(get(compressor, name), "value", JsValue::erase(value));
+        set(
+            get(compressor.as_value(), name),
+            "value",
+            JsValue::erase(value),
+        );
     }
 
-    let _ = call(oscillator, "connect", &[compressor]);
-    let _ = call(compressor, "connect", &[get(context, "destination")]);
-    let _ = call(oscillator, "start", &[JsValue::erase(0.0_f64)]);
+    oscillator.connect(compressor);
+    compressor.connect(context.destination());
+    start_oscillator(oscillator, 0.0);
 }
 
 struct AudioRenderState {
-    context: JsValue,
-    resolve: JsValue,
+    context: OfflineAudioContext,
     reject: JsValue,
     finalized: bool,
     render_try_count: u8,
     started_running_at: f64,
 }
 
-fn start_rendering_audio(context: JsValue) -> (JsValue, JsValue) {
+fn start_rendering_audio(context: OfflineAudioContext) -> (Promise, JsFn<()>) {
     let state = Rc::new(RefCell::new(AudioRenderState {
         context,
-        resolve: JsValue::undefined(),
         reject: JsValue::undefined(),
         finalized: false,
         render_try_count: 0,
@@ -245,27 +288,16 @@ fn start_rendering_audio(context: JsValue) -> (JsValue, JsValue) {
 
     let executor_state = Rc::clone(&state);
     let result = promise(move |resolve, reject| {
-        {
-            let mut state = executor_state.borrow_mut();
-            state.resolve = resolve;
-            state.reject = reject;
-        }
-
-        let completion_state = Rc::clone(&executor_state);
-        let complete = callback(move |event: mires::JsValue| {
-            let resolve = completion_state.borrow().resolve;
-            settle(resolve, get(event, "renderedBuffer"));
-            JsValue::undefined()
-        });
-        set(context, "oncomplete", complete);
+        executor_state.borrow_mut().reject = reject;
+        let complete =
+            callback(move |event: JsValue| settle(resolve, get(event, "renderedBuffer")));
+        set(context.as_value(), "oncomplete", complete);
         try_render(&executor_state);
-        JsValue::undefined()
     });
 
-    let finalize_state = Rc::clone(&state);
-    let finalize = callback(move || {
+    let finalize = JsFn::new(move || {
         let should_start_timeout = {
-            let mut state = finalize_state.borrow_mut();
+            let mut state = state.borrow_mut();
             if state.finalized {
                 false
             } else {
@@ -274,9 +306,8 @@ fn start_rendering_audio(context: JsValue) -> (JsValue, JsValue) {
             }
         };
         if should_start_timeout {
-            start_running_timeout(&finalize_state);
+            start_running_timeout(&state);
         }
-        JsValue::undefined()
     });
 
     (result, finalize)
@@ -286,12 +317,12 @@ fn try_render(state: &Rc<RefCell<AudioRenderState>>) {
     let attempt_state = Rc::clone(state);
     let attempt = try_host(move || {
         let context = attempt_state.borrow().context;
-        let rendering = call(context, "startRendering", &[]);
+        let rendering = context.start_rendering();
         if is_promise(rendering) {
             let _ = suppress_unhandled_rejection(rendering);
         }
 
-        let state_name = get(context, "state");
+        let state_name = context.state();
         if !state_name.is_string() {
             return JsValue::undefined();
         }
@@ -319,11 +350,9 @@ fn try_render(state: &Rc<RefCell<AudioRenderState>>) {
                     reject_inner(&attempt_state, "suspended");
                 } else {
                     let retry_state = Rc::clone(&attempt_state);
-                    let retry = callback(move || {
+                    let _retry = mires_web::timers::set_timeout(RENDER_RETRY_DELAY, move || {
                         try_render(&retry_state);
-                        JsValue::undefined()
                     });
-                    let _ = set_timeout(retry, RENDER_RETRY_DELAY);
                 }
             }
             _ => {}
@@ -342,11 +371,8 @@ fn start_running_timeout(state: &Rc<RefCell<AudioRenderState>>) {
         RUNNING_MAX_AWAIT_TIME.min(state.started_running_at + RUNNING_SUFFICIENT_TIME - date_now())
     };
     let timeout_state = Rc::clone(state);
-    let timeout = callback(move || {
-        reject_inner(&timeout_state, "timeout");
-        JsValue::undefined()
-    });
-    let _ = set_timeout(timeout, delay);
+    let timeout = callback_once(move || reject_inner(&timeout_state, "timeout"));
+    let _timer = set_timeout(timeout, delay);
 }
 
 fn reject_inner(state: &Rc<RefCell<AudioRenderState>>, name: &str) {
@@ -354,10 +380,10 @@ fn reject_inner(state: &Rc<RefCell<AudioRenderState>>, name: &str) {
     settle(reject, new_error(name, name));
 }
 
-fn hash_host_signal(signal: JsValue) -> f64 {
+fn hash_host_signal(signal: Samples) -> f64 {
     let mut hash = 0.0;
-    for sample_index in 0..length(signal) {
-        hash += index(signal, sample_index).read::<f64>().abs();
+    for sample_index in 0..signal.len() {
+        hash += audio_sample(signal, sample_index).abs();
     }
     hash
 }

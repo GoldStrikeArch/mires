@@ -1406,7 +1406,7 @@ tokTable src pos lexer =
                     headerCount =
                         List.length headers
                 in
-                if headerCount - List.length alignParts /= 0 then
+                if headerCount /= List.length alignParts then
                     Nothing
 
                 else

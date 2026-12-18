@@ -103,7 +103,7 @@ impl<T> SearchableMap<T> {
     /// Removes `key` (`delete`), cleaning up and merging nodes on the way back up.
     pub fn delete(&mut self, key: &[u16]) {
         // The root has no parent: what it would ask of one is nothing (`cleanup([])`, `merge([])`).
-        let _ = remove(&mut self.root, key);
+        remove(&mut self.root, key);
     }
 
     /// The number of keys (`size`).
@@ -160,8 +160,8 @@ impl<T> SearchableMap<T> {
         let columns = query.len() + 1;
         let rows = columns + max_distance;
         let mut matrix = vec![(max_distance + 1) as u8; rows * columns];
-        for column in 0..columns {
-            matrix[column] = column as u8;
+        for (column, cell) in matrix[..columns].iter_mut().enumerate() {
+            *cell = column as u8;
         }
         for row in 1..rows {
             matrix[row * columns] = row as u8;

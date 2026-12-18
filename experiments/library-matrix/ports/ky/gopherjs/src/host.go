@@ -120,8 +120,8 @@ func anySignal(signals ...AbortSignal) AbortSignal {
 	return AbortSignal{js.Global.Get("AbortSignal").Call("any", sources)}
 }
 
-func (s AbortSignal) Aborted() bool       { return s.object.Get("aborted").Bool() }
-func (s AbortSignal) Reason() *js.Object  { return s.object.Get("reason") }
+func (s AbortSignal) Aborted() bool         { return s.object.Get("aborted").Bool() }
+func (s AbortSignal) Reason() *js.Object    { return s.object.Get("reason") }
 func (s AbortSignal) ThrowIfAborted() error { return catch(func() { s.object.Call("throwIfAborted") }) }
 
 // OnAbort calls listener once, when the signal aborts. The listener runs as a JS callback, so it
@@ -222,10 +222,10 @@ func newResponse(body, status, headers *js.Object) (Response, error) {
 	return response, err
 }
 
-func (r Response) Status() int       { return r.object.Get("status").Int() }
-func (r Response) OK() bool          { return r.object.Get("ok").Bool() }
-func (r Response) Headers() Headers  { return Headers{r.object.Get("headers")} }
-func (r Response) HasBody() bool     { return r.object.Get("body") != nil }
+func (r Response) Status() int      { return r.object.Get("status").Int() }
+func (r Response) OK() bool         { return r.object.Get("ok").Bool() }
+func (r Response) Headers() Headers { return Headers{r.object.Get("headers")} }
+func (r Response) HasBody() bool    { return r.object.Get("body") != nil }
 
 func (r Response) Text() (*js.Object, error) {
 	return await(r.object.Call("text"))

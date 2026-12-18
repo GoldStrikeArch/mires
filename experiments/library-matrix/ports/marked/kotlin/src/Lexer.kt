@@ -2,9 +2,9 @@ package marked
 
 private val maskAnyPunctReplacer: (String, String?, String?) -> String = { match0, code, punct ->
     when {
-        !punct.isNullOrBlankStr() -> "+".asJs().repeat(match0.length)
-        !code.isNullOrBlankStr() -> {
-            val c = code.unsafeCast<String>()
+        !punct.isNullOrEmpty() -> "+".asJs().repeat(match0.length)
+        !code.isNullOrEmpty() -> {
+            val c = code
             c + match0.asJs().slice(c.length, -c.length).asJs().replaceRe(OTHER_RULES.backtickGlobal, "+") + c
         }
         else -> match0

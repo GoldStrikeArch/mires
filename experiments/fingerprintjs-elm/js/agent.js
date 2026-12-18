@@ -42,7 +42,8 @@ export function hashComponents(components) {
   return elmHash(canonical, 0)
 }
 
-export function murmurX64Hash128(input, seed) {
+export { x64hash128 as murmurX64Hash128 }
+function x64hash128(input, seed) {
   return elmHash(input, seed)
 }
 

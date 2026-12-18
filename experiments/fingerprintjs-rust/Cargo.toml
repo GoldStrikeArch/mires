@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 mires = { path = "../../mires" }
+mires-web = { path = "../../ecosystem/mires-web" }
 
 [workspace]
 

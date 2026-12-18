@@ -161,7 +161,7 @@ fn number(out: &mut String, mut n: usize) {
     }
 }
 fn filename(s: &str) -> String {
-    if !s.bytes().any(|b| b < 32 || b > 126 || b == 34 || b == 92) {
+    if !s.bytes().any(|b| !(32..=126).contains(&b) || b == 34 || b == 92) {
         return s.to_string();
     }
     let mut out = String::from("\"");
@@ -181,7 +181,7 @@ fn filename(s: &str) -> String {
         };
         if !escaped.is_empty() {
             out.push_str(escaped)
-        } else if b < 32 || b > 126 {
+        } else if !(32..=126).contains(&b) {
             out.push('\\');
             out.push((48 + (b >> 6)) as char);
             out.push((48 + ((b >> 3) & 7)) as char);
@@ -301,7 +301,7 @@ fn is_diff_header(line: &str) -> bool {
 }
 /// The capture of `(.*)`: `.` stops at the line terminators \r, U+2028 and U+2029.
 fn rest_of_line(s: &str) -> &str {
-    match s.find(|c| matches!(c, '\r' | '\u{2028}' | '\u{2029}')) {
+    match s.find(['\r', '\u{2028}', '\u{2029}']) {
         Some(end) => &s[..end],
         None => s,
     }

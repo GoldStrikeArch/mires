@@ -15,12 +15,9 @@ const oracleRoot = resolve(repoRoot, 'experiments/fingerprintjs')
 const registry = JSON.parse(await readFile(resolve(compareRoot, 'ports.json'), 'utf8'))
 const options = parseArgs(process.argv.slice(2))
 const portsById = new Map([registry.oracle, ...registry.ports].map((port) => [port.id, port]))
-const canonicalIds = registry.ports.filter(port => port.runtimeDefault || port.family === 'rust').map(port => port.id)
-const selectedIds = options.allVariants
-  ? registry.ports.map((port) => port.id)
-  : options.ports.length
-    ? options.ports
-    : canonicalIds
+const selectedIds = options.allVariants || !options.ports.length
+  ? registry.ports.map(port => port.id)
+  : options.ports
 const selectedPorts = selectedIds.map((id) => {
   const port = portsById.get(id)
   if (!port) throw new Error(`unknown port: ${id}`)
@@ -68,6 +65,7 @@ for (const port of selectedPorts) {
           },
           browser: await browserIdentity(driver),
           artifacts,
+          contractHash: createHash('sha256').update(contract).digest('hex'),
           comparison,
           upstream: upstreamCapture,
           candidate: candidateCapture,

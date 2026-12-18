@@ -7,16 +7,16 @@
 // 25 names, then runs the oracle Terser options. The facades are build output, not
 // product code.
 
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const oracleRoot = resolve(root, '../fingerprintjs')
-const rootModules = resolve(root, '../../node_modules')
 const dist = resolve(root, 'dist')
 const rawDir = resolve(dist, 'raw')
 const work = resolve(root, 'build/gopherjs')
@@ -108,28 +108,6 @@ export default __fp.default;
 `
 }
 
-function wrapIife(program) {
-  const members = ['componentsToDebugString', 'default', ...NAMED.slice(1)]
-  return `var FingerprintJS = (function () {
-var __fpModule = { exports: {} };
-${evaluateProgram(program, '__fpModule')}
-var __fp = __fpModule.exports;
-var namespace = {
-${members.map((name) => `  ${name}: __fp.${name},`).join('\n')}
-};
-Object.defineProperty(namespace, '__esModule', { value: true });
-return namespace;
-})();
-`
-}
-
-async function minify(code, module) {
-  const { minify: terser } = await import(pathToFileURL(resolve(rootModules, 'terser/main.js')))
-  const result = await terser(code, { format: { comments: false }, safari10: true, module })
-  if (!result.code) throw new Error('Terser produced empty output')
-  return result.code
-}
-
 function sizes(text) {
   const bytes = Buffer.from(text)
   return {
@@ -177,14 +155,15 @@ const compact = await gopherjsBuild('./src', resolve(work, 'fp.min.js'), true)
 const floor = await gopherjsBuild('./tools/runtime-floor', resolve(work, 'runtime-floor.min.js'), true)
 
 const banner = makeBanner(await readFile(resolve(root, 'LICENSE'), 'utf8'))
-const esm = `${banner}\n${wrapEsm(readable)}`
-const esmMin = `${banner}\n${await minify(wrapEsm(compact), true)}\n`
-const iifeMin = `${banner}\n${await minify(wrapIife(compact), false)}\n`
-const floorEsmMin = await minify(wrapEsm(floor), true)
-const floorIifeMin = await minify(wrapIife(floor), false)
+const floorDir = resolve(work, 'floor')
+await mkdir(floorDir)
+const { esmMin: floorEsmMin, iifeMin: floorIifeMin } = await packageFingerprint(floorDir, banner, wrapEsm(floor))
 
 await rm(dist, { recursive: true, force: true })
 await mkdir(rawDir, { recursive: true })
+const { esm, esmMin, iifeMin } = await packageFingerprint(dist, banner, wrapEsm(readable), {
+  production: wrapEsm(compact),
+})
 
 const attribution = {
   schema: 1,
@@ -207,9 +186,6 @@ const attribution = {
 }
 
 await Promise.all([
-  writeFile(resolve(dist, 'fp.esm.js'), esm),
-  writeFile(resolve(dist, 'fp.esm.min.js'), esmMin),
-  writeFile(resolve(dist, 'fp.min.js'), iifeMin),
   copyFile(resolve(oracleRoot, 'dist/fp.d.ts'), resolve(dist, 'fp.d.ts')),
   writeFile(resolve(rawDir, 'program.js'), compact),
   writeFile(resolve(rawDir, 'runtime-floor.min.js'), floorIifeMin),

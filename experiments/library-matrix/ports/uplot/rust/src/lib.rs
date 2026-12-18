@@ -212,7 +212,7 @@ impl ScaleState {
     fn apply(&mut self, xs: V, x_req: (f64, f64), y_req: (f64, f64)) -> ((f64, f64), (f64, f64), isize, isize) {
         let n = len(xs);
         let (mut lo, mut hi) = if n > 0 { (0, n as isize - 1) } else { (0, 0) };
-        let mut pend_x = if n <= 1 || !(x_req.1 - x_req.0 < 1e-16) {
+        let mut pend_x = if n <= 1 || (x_req.1 - x_req.0).partial_cmp(&1e-16) != Some(core::cmp::Ordering::Less) {
             true
         } else {
             let mut a_min = num(xs, 0);
@@ -225,7 +225,7 @@ impl ScaleState {
             if a_min > a_max {
                 core::mem::swap(&mut a_min, &mut a_max);
             }
-            !(a_max - a_min < 1e-16)
+            (a_max - a_min).partial_cmp(&1e-16) != Some(core::cmp::Ordering::Less)
         };
         let mut pend_y = !(n > 1 && y_req.1 - y_req.0 < 1e-16);
         if pend_x || pend_y {
@@ -342,7 +342,7 @@ fn render(ctx: V, x: &Scale, y: &Scale, xs: V, ys: V, span: bool) -> V {
         let mut bucket: Option<Bucket> = None;
         for i in first..=last {
             let xv = num(xs, i);
-            if dense && !(xv < limit) {
+            if dense && xv.partial_cmp(&limit) != Some(core::cmp::Ordering::Less) {
                 let next = round(x.pixel(xv));
                 if next != col {
                     if let Some(b) = bucket.take() {

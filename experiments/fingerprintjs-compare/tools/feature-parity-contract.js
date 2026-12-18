@@ -67,7 +67,15 @@
       error = encode(caught)
     }
     const afterError = document.querySelectorAll('iframe').length
-    return { before, value, afterSuccess, error, afterError }
+    const failure = new Error('async iframe action')
+    let rejection
+    try {
+      rejection = await bounded(module.withIframe(async () => { throw failure }, undefined, 1), 'iframe-reject')
+    } catch (caught) {
+      rejection = { sameError: caught === failure, error: encode(caught) }
+    }
+    const afterRejection = document.querySelectorAll('iframe').length
+    return { before, value, afterSuccess, error, afterError, rejection, afterRejection }
   }
 
   async function webglAudit(module) {
@@ -155,15 +163,15 @@
     }
   }
 
-  async function captureMonitoring(module, options, label) {
+  async function captureMonitoring(module, options, label, sample = 0, disabled = false) {
     const requests = []
     const originalRandom = Math.random
     const originalXhr = globalThis.XMLHttpRequest
     const hadDisableMarker = Object.prototype.hasOwnProperty.call(window, '__fpjs_d_m')
     const originalDisableMarker = window.__fpjs_d_m
-    Math.random = () => 0
+    Math.random = () => sample
     try {
-      window.__fpjs_d_m = false
+      window.__fpjs_d_m = disabled
     } catch (_) {
       // Best effort; the local oracle build does not freeze this marker.
     }
@@ -193,9 +201,31 @@
   async function monitoringAudit(module) {
     return {
       default: await captureMonitoring(module, { delayFallback: 0 }, 'default'),
+      disabledGlobally: await captureMonitoring(module, { delayFallback: 0 }, 'disabled', 0, true),
+      outsideSample: await captureMonitoring(module, { delayFallback: 0 }, 'outside', 0.5),
       explicitTrue: await captureMonitoring(module, { delayFallback: 0, monitoring: true }, 'true'),
       explicitFalse: await captureMonitoring(module, { delayFallback: 0, monitoring: false }, 'false'),
     }
+  }
+
+  async function transformAudit(module) {
+    const results = []
+    for (const source of [
+      options => options.value,
+      async options => options.value,
+      options => () => options.value,
+      async options => async () => options.value,
+    ]) {
+      const transformed = module.transformSource(source, value => value + 1)
+      const loaded = transformed({ value: 41 })
+      const stage = await bounded(loaded, 'transform-load')
+      results.push({
+        asynchronous: typeof loaded?.then === 'function',
+        staged: typeof stage === 'function',
+        value: await bounded(settleMaybeTwoStage(stage), 'transform-get'),
+      })
+    }
+    return results
   }
 
   async function agentAudit(module) {
@@ -224,10 +254,12 @@
     const prepareShape = { then: typeof prepare?.then, constructor: prepare?.constructor?.name }
     const prepareResult = await bounded(prepare, 'prepare')
 
+    const audio = module.getUnstableAudioFingerprint()
     const screenFrameGetter = module.getUnstableScreenFrame()
     return {
       exportFunctions,
       agent: await agentAudit(module),
+      transformed: await transformAudit(module),
       browserFlags: {
         isAndroid: module.isAndroid(),
         isChromium: module.isChromium(),
@@ -240,7 +272,8 @@
       },
       fullscreen: encode(module.getFullscreenElement()),
       unstable: {
-        audio: encode(module.getUnstableAudioFingerprint()),
+        audio: encode(audio),
+        audioResult: await bounded(settleMaybeTwoStage(audio), 'audio'),
         canvasFalse: encode(module.getUnstableCanvasFingerprint(false)),
         canvasTrue: encode(module.getUnstableCanvasFingerprint(true)),
         hardwareConcurrency: encode(module.getUnstableHardwareConcurrency()),

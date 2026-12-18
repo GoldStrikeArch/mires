@@ -6,8 +6,7 @@ import 'host.dart';
 
 const loopReleaseInterval = 16.0;
 
-JSAny? wait(num durationMs, [JSAny? resolveWith]) =>
-    jsWait(durationMs, resolveWith);
+JSAny? wait(num durationMs) => jsWait(durationMs);
 
 JSAny? releaseEventLoop() => jsRelease();
 

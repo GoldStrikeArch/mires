@@ -3,7 +3,6 @@ library;
 import 'dart:js_interop';
 
 import 'browser.dart';
-import 'data.dart';
 import 'dom.dart';
 import 'fp_async.dart';
 import 'host.dart';
@@ -357,5 +356,5 @@ void _printDebug(Map<String, List<String>> filters, Map<String, bool> blocked) {
       message.write('\n  ${blocked[selector] == true ? '🚫' : '➡️'} $selector');
     }
   }
-  logDebug('${message}\n```');
+  logDebug('$message\n```');
 }

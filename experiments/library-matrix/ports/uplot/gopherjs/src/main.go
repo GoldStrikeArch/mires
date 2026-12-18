@@ -6,9 +6,9 @@ package main
 import "github.com/gopherjs/gopherjs/js"
 
 // jsString, jsNumber and jsLog10 call the host's String(n), Number(s) and Math.log10(n).
-func jsString(n float64) string   { return js.Global.Call("String", n).String() }
-func jsNumber(s string) float64   { return js.Global.Call("Number", s).Float() }
-func jsLog10(n float64) float64   { return js.Global.Get("Math").Call("log10", n).Float() }
+func jsString(n float64) string { return js.Global.Call("String", n).String() }
+func jsNumber(s string) float64 { return js.Global.Call("Number", s).Float() }
+func jsLog10(n float64) float64 { return js.Global.Get("Math").Call("log10", n).Float() }
 
 // frame is one input frame in Go values.
 type frame struct {

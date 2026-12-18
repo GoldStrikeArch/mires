@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -9,7 +10,6 @@ import { spawnSync } from 'node:child_process'
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const oracleRoot = resolve(root, '../fingerprintjs')
-const oracleModules = resolve(root, '../../node_modules')
 const dist = resolve(root, 'dist')
 const rawDir = resolve(dist, 'raw')
 
@@ -74,32 +74,6 @@ export default { load, hashComponents, componentsToDebugString };
 `
 }
 
-function wrapIife(program) {
-  return `(function (globalThis) {
-${program}
-const __exp = globalThis.__fp_jsoo_exports;
-delete globalThis.__fp_jsoo_exports;
-const FingerprintJS = {
-${NAMED.map((name) => `  ${name}: __exp.${name},`).join('\n')}
-};
-FingerprintJS.default = { load: FingerprintJS.load, hashComponents: FingerprintJS.hashComponents, componentsToDebugString: FingerprintJS.componentsToDebugString };
-globalThis.FingerprintJS = FingerprintJS;
-})(typeof globalThis !== "undefined" ? globalThis : this);
-`
-}
-
-async function minify(code, format) {
-  const terserPath = resolve(oracleModules, 'terser/main.js')
-  const { minify } = await import(terserPath)
-  const result = await minify(code, {
-    format: { comments: false },
-    safari10: true,
-    module: format === 'esm',
-  })
-  if (result.error) throw result.error
-  return result.code
-}
-
 const license = await readFile(resolve(root, 'LICENSE'), 'utf8')
 const banner = makeBanner(license)
 
@@ -139,15 +113,7 @@ try {
   console.warn('could not emit full JSOO runtime for size notes:', error.message)
 }
 
-const esm = `${banner}\n${wrapEsm(pretty)}\n`
-await mkdir(dist, { recursive: true })
-await writeFile(resolve(dist, 'fp.esm.js'), esm)
-
-const esmMin = await minify(wrapEsm(program), 'esm')
-await writeFile(resolve(dist, 'fp.esm.min.js'), `${banner}\n${esmMin}\n`)
-
-const iifeMin = await minify(wrapIife(program), 'iife')
-await writeFile(resolve(dist, 'fp.min.js'), `${banner}\n${iifeMin}\n`)
+await packageFingerprint(dist, banner, wrapEsm(pretty), { production: wrapEsm(program) })
 
 const dtsCandidates = [
   resolve(oracleRoot, 'dist/fp.d.ts'),

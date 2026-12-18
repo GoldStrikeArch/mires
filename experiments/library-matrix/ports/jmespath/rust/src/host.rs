@@ -49,9 +49,6 @@ pub fn children(t: &str, a: &[V]) -> V {
     set(n, "children", list(a));
     n
 }
-pub fn child(n: V, i: usize) -> V {
-    at(field(n, "children"), i)
-}
 /// The SyntaxError of `JSON.parse`.
 pub fn is_syntax_error(error: V) -> bool {
     error.is_error() && field(error, "name").strictly_equals(s("SyntaxError"))

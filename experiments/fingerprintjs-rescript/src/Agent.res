@@ -116,6 +116,7 @@ let makeAgent = (getComponents: unit => promise<any>, debug: any) => {
       result
     })
   })
+  defineProperty(get(agent, "get"), "name", {"value": "get", "configurable": true})->ignore
   agent
 }
 

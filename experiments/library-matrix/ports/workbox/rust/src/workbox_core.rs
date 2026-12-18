@@ -128,7 +128,8 @@ impl<T: Clone + 'static> Task<T> {
     }
 
     pub async fn get(&self) -> Result<T, Error> {
-        let _ = await_promise(self.promise).await;
+        let settled = await_promise(self.promise).await;
+        debug_assert_eq!(settled.is_ok(), self.result.borrow().as_ref().is_some_and(Result::is_ok));
         self.result.borrow().clone().expect("a settled task holds its result")
     }
 }

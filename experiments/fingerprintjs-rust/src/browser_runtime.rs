@@ -290,13 +290,11 @@ pub fn is_android() -> bool {
     let n = navigator();
     let connection = get(n, "connection");
     let audio_constructor = get(w, "Audio");
-    let has_sink = if present(audio_constructor) {
-        has(construct(audio_constructor, &[]), "sinkId")
-    } else {
-        false
-    };
+    let has_sink =
+        chromium && present(audio_constructor) && has(construct(audio_constructor, &[]), "sinkId");
     let app_version = get(n, "appVersion");
-    let mentions_android = present(app_version)
+    let mentions_android = gecko
+        && present(app_version)
         && app_version
             .read::<&str>()
             .to_ascii_lowercase()

@@ -139,6 +139,7 @@ fn make_agent(get_components: JsValue, debug: JsValue) -> JsValue {
             &[finish],
         )
     });
+    set_function_name(get_callback, "get");
     set(agent, "get", get_callback);
     agent
 }
@@ -173,7 +174,7 @@ fn make_lazy_get_result(components: JsValue) -> JsValue {
     result
 }
 
-fn set_function_name(function: JsValue, name: &str) {
+pub(crate) fn set_function_name(function: JsValue, name: &str) {
     let descriptor = object();
     set(descriptor, "value", JsValue::erase(name));
     set(descriptor, "configurable", JsValue::erase(true));

@@ -192,7 +192,5 @@ object Webgl {
   private def isValidParameterGetter(gl: js.Any): Boolean =
     Host.isJsFunction(Host.get(gl, "getParameter"))
 
-  val basicsSource: js.Function1[js.Any, js.Any] = getWebGlBasics
-  val extensionsSource: js.Function1[js.Any, js.Any] = getWebGlExtensions
-  val getWebGLContextFn: js.Function1[js.Any, js.Any] = getWebGLContext
+  val getWebGLContextFn: js.Function1[js.Any, js.Any] = arg => getWebGLContext(arg)
 }

@@ -9,7 +9,7 @@ import { artifactPaths, compareRoot, loadRegistry, parseArgs, resolvePort, rustR
 const options = parseArgs()
 if (options.all && (options.output || options.port || options.dir)) throw Error('Choose either --all or a single candidate')
 const ports = options.all
-  ? (await loadRegistry()).ports.filter(p => p.runtimeDefault || p.family === 'rust')
+  ? (await loadRegistry()).ports
   : [options]
 for (const item of ports) {
   const port = await resolvePort(options.all ? { port: item.id } : item)

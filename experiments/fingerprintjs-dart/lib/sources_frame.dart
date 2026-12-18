@@ -173,7 +173,7 @@ JSAny? getUserAgentData([JSAny? _]) {
       try {
         highEntropy = await (value as JSPromise<JSAny?>).toDart;
       } catch (error) {
-        final jsError = error is JSAny ? error : makeError('Error', error.toString());
+        final jsError = asJsError(error);
         if (_isNotAllowed(jsError)) {
           setp(result, 'highEntropyStatus', 'not_allowed'.toJS);
           return result;

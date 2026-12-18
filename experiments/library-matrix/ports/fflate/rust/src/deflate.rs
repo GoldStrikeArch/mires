@@ -38,7 +38,10 @@ pub fn wfblk(out: &mut [u8], pos: usize, dat: &[u8]) -> usize {
 
 /// Emit one DEFLATE block, choosing between stored, fixed Huffman, and dynamic Huffman using
 /// fflate's exact cost formulas and tie-breaks (fflate `wblk`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block encoder takes disjoint input and scratch slices"
+)]
 fn wblk(
     dat: &[u8],
     out: &mut [u8],
@@ -143,7 +146,10 @@ fn wblk(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "block encoder takes disjoint input and scratch slices"
+)]
 fn emit_symbols(
     out: &mut [u8],
     mut p: usize,
@@ -269,7 +275,7 @@ pub fn dflt(
     st: &mut DeflateState,
 ) -> Vec<u8> {
     let s = if st.z != 0 { st.z } else { dat.len() };
-    let extra_blocks = 1 + if s == 0 { 0 } else { (s + 6999) / 7000 };
+    let extra_blocks = 1 + if s == 0 { 0 } else { s.div_ceil(7000) };
     // +2 slack bytes inside `w` so `wbits16` never writes out of bounds on final EOB.
     let w_len = s + 5 * extra_blocks + 2;
     let mut o = vec![0u8; pre + w_len + post];
@@ -285,7 +291,7 @@ pub fn dflt(
         let n = (opt >> 13) as usize;
         let c = (opt & 8191) as usize;
         let msk = (1usize << plvl) - 1;
-        let bs1 = (plvl + 2) / 3;
+        let bs1 = plvl.div_ceil(3);
         let bs2 = 2 * bs1;
 
         let mut prev_vec = match st.p.take() {

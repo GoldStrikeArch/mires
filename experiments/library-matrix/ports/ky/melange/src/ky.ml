@@ -98,9 +98,10 @@ let normalize_retry_options (retry : retry_options) =
   let*! limit =
     match retry.limit with
     | None -> Ok 2.
-    | Some value when Host.is_integer value && Option.get (Host.to_number value) >= 0. ->
-        Ok (Option.get (Host.to_number value))
-    | Some _ -> type_error "`retry.limit` must be a finite, non-negative integer"
+    | Some value -> (
+        match non_negative value with
+        | Some limit when Host.is_integer value -> Ok limit
+        | _ -> type_error "`retry.limit` must be a finite, non-negative integer")
   in
   let array message = function
     | None -> Ok None

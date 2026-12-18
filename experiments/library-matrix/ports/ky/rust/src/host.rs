@@ -151,7 +151,9 @@ pub async fn sleep(milliseconds: f64) {
         },
     ));
     // A timer never rejects.
-    let _ = await_promise(wait).await;
+    if await_promise(wait).await.is_err() {
+        unreachable!("timer promise cannot reject");
+    }
 }
 
 #[derive(Clone, Copy)]

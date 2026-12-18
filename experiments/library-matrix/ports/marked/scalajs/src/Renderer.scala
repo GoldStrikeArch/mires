@@ -10,7 +10,7 @@ final class Renderer(val options: MarkedOptions, val parser: Parser):
   def space(): String = ""
 
   def code(token: CodeToken): String =
-    val langRaw = if token.lang != null then token.lang.asInstanceOf[String] else ""
+    val langRaw = Option(token.lang).getOrElse("")
     val m = Rules.notSpaceStart.exec(langRaw)
     val langString = if m != null then undefStr(m(0)) else ""
     val codeStr =
@@ -87,7 +87,7 @@ final class Renderer(val options: MarkedOptions, val parser: Parser):
     val content = parser.parseInline(cell.tokens)
     val tag = if cell.header then "th" else "td"
     val open =
-      if cell.align != null then "<" + tag + " align=\"" + cell.align.asInstanceOf[String] + "\">"
+      if cell.align != null then "<" + tag + " align=\"" + cell.align + "\">"
       else "<" + tag + ">"
     open + content + "</" + tag + ">\n"
 
@@ -111,27 +111,29 @@ final class Renderer(val options: MarkedOptions, val parser: Parser):
       else parser.parseInline(token.tokens)
     val cleanHref = Helpers.cleanUrl(token.href)
     if cleanHref == null then return parsedText
-    val href = Helpers.escapeHtmlEntities(cleanHref.asInstanceOf[String], token.autolink)
+    val href = Helpers.escapeHtmlEntities(cleanHref, token.autolink)
     var out = "<a href=\"" + href + "\""
-    if token.title != null && token.title.asInstanceOf[String].length > 0 then
-      out += " title=\"" + Helpers.escapeHtmlEntities(token.title.asInstanceOf[String], false) + "\""
+    val title = token.title
+    if title != null && title.nonEmpty then
+      out += " title=\"" + Helpers.escapeHtmlEntities(title, false) + "\""
     out + ">" + parsedText + "</a>"
 
   def image(token: ImageToken): String =
     val alt =
-      if token.tokens != null then parser.parseInlineText(token.tokens.asInstanceOf[js.Array[Token]])
+      if token.tokens != null then parser.parseInlineText(token.tokens)
       else token.text
     val cleanHref = Helpers.cleanUrl(token.href)
     if cleanHref == null then return Helpers.escapeHtmlEntities(alt, false)
     var out =
-      "<img src=\"" + Helpers.escapeHtmlEntities(cleanHref.asInstanceOf[String], false) +
+      "<img src=\"" + Helpers.escapeHtmlEntities(cleanHref, false) +
         "\" alt=\"" + Helpers.escapeHtmlEntities(alt, false) + "\""
-    if token.title != null && token.title.asInstanceOf[String].length > 0 then
-      out += " title=\"" + Helpers.escapeHtmlEntities(token.title.asInstanceOf[String], false) + "\""
+    val title = token.title
+    if title != null && title.nonEmpty then
+      out += " title=\"" + Helpers.escapeHtmlEntities(title, false) + "\""
     out + ">"
 
   def text(token: TextToken): String =
-    if token.tokens != null then parser.parseInline(token.tokens.asInstanceOf[js.Array[Token]])
+    if token.tokens != null then parser.parseInline(token.tokens)
     else if token.escaped then token.text
     else Helpers.escapeHtmlEntities(token.text, false)
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
 import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -129,33 +130,6 @@ export default { load, hashComponents, componentsToDebugString };
 `
 }
 
-function wrapIife(program) {
-  return `(function (globalThis) {
-${wrapProgram(program)}
-const __exp = globalThis.__fp_kotlin_exports;
-delete globalThis.__fp_kotlin_exports;
-const FingerprintJS = {
-${NAMED.map((name) => `  ${name}: __exp.${name},`).join('\n')}
-};
-FingerprintJS.default = { load: FingerprintJS.load, hashComponents: FingerprintJS.hashComponents, componentsToDebugString: FingerprintJS.componentsToDebugString };
-globalThis.FingerprintJS = FingerprintJS;
-})(typeof globalThis !== "undefined" ? globalThis : this);
-`
-}
-
-async function minify(code, format, passes) {
-  const { minify } = await import(pathToFileURL(resolve(oracleModules, 'terser/main.js')))
-  const result = await minify(code, {
-    format: { comments: false },
-    safari10: true,
-    module: format === 'esm',
-    compress: passes > 1 ? { passes } : {},
-  })
-  if (result.error) throw result.error
-  if (!result.code) throw new Error(`Terser produced no ${format} output`)
-  return result.code
-}
-
 async function bundleProgram(entry, treeshake) {
   const { rollup } = await import(pathToFileURL(resolve(oracleModules, 'rollup/dist/es/rollup.js')))
   const bundle = await rollup({
@@ -179,15 +153,10 @@ async function packageVariant({ id, profile, program, passes, metadata, attribut
   await rm(out, { recursive: true, force: true })
   await mkdir(raw, { recursive: true })
 
-  const esmBody = wrapEsm(program)
-  const esm = `${banner}\n${esmBody}\n`
-  const esmMin = await minify(esmBody, 'esm', passes)
-  const iifeMin = await minify(wrapIife(program), 'iife', passes)
-
+  const { facadeBytes } = await packageFingerprint(out, banner, wrapEsm(program), {
+    defaultsTo: makeDefault ? dist : undefined, passes, facade: true,
+  })
   await Promise.all([
-    writeFile(resolve(out, 'fp.esm.js'), esm),
-    writeFile(resolve(out, 'fp.esm.min.js'), `${banner}\n${esmMin}\n`),
-    writeFile(resolve(out, 'fp.min.js'), `${banner}\n${iifeMin}\n`),
     writeFile(resolve(raw, 'program.js'), program),
     writeFile(resolve(out, 'variant.json'), `${JSON.stringify({
       schema: 1,
@@ -196,15 +165,12 @@ async function packageVariant({ id, profile, program, passes, metadata, attribut
       profile,
       ...metadata,
     }, null, 2)}\n`),
-    writeFile(resolve(out, 'attribution.json'), `${JSON.stringify(attribution, null, 2)}\n`),
+    writeFile(resolve(out, 'attribution.json'), `${JSON.stringify({ ...attribution, facade: facadeBytes }, null, 2)}\n`),
   ])
   await copyFile(dts, resolve(out, 'fp.d.ts'))
 
   if (makeDefault) {
     await Promise.all([
-      copyFile(resolve(out, 'fp.esm.js'), resolve(dist, 'fp.esm.js')),
-      copyFile(resolve(out, 'fp.esm.min.js'), resolve(dist, 'fp.esm.min.js')),
-      copyFile(resolve(out, 'fp.min.js'), resolve(dist, 'fp.min.js')),
       copyFile(resolve(out, 'fp.d.ts'), resolve(dist, 'fp.d.ts')),
       copyFile(resolve(out, 'variant.json'), resolve(dist, 'variant.json')),
       copyFile(resolve(out, 'attribution.json'), resolve(dist, 'attribution.json')),

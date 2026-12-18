@@ -1,35 +1,19 @@
 //! Native canvas and WebGL operations shared by the graphics entropy sources.
 
 use alloc::rc::Rc;
-use core::cell::RefCell;
+use core::cell::Cell;
 
-use mires::{callback, construct, js_bindings, try_host, JsValue};
+use mires::{callback, try_host, JsArray, JsObject, JsString, JsValue};
 
-use crate::{
-    array, call, document, get, get_key, global_this, index, length, object, object_keys, push,
-    set, string_value,
-};
+use crate::{call, get, get_key, object_keys, set, string_value};
 
-js_bindings! {
-    #[js(call = "String.fromCharCode")]
-    fn string_from_char_code(high: f64, low: f64) -> JsValue;
-}
-
-/// Creates the exact text used by the v5.2.0 canvas recipe.
-pub fn canvas_test_text() -> JsValue {
-    join_as_strings(&[
-        JsValue::erase("Cwm fjordbank gly "),
-        string_from_char_code(55_357.0, 56_835.0),
-    ])
-}
-
-/// Concatenates host values after JavaScript `String` conversion.
 pub fn join_as_strings(parts: &[JsValue]) -> JsValue {
-    let strings = array();
-    for part in parts {
-        push(strings, string_value(*part));
-    }
-    call(strings, "join", &[JsValue::erase("")])
+    parts
+        .iter()
+        .fold(JsString::new(""), |text, &part| {
+            text.concat(JsString::from_js_value(part))
+        })
+        .as_value()
 }
 
 /// Converts an optional host value like `value?.toString() || ''` for WebGL primitives.
@@ -47,17 +31,13 @@ pub fn webgl_string(value: JsValue) -> JsValue {
 }
 
 /// Returns the uppercase constant-like own keys on an object's immediate prototype.
-pub fn constants_from_prototype(value: JsValue) -> JsValue {
+pub fn constants_from_prototype(value: JsValue) -> JsArray<JsValue> {
     let keys = object_keys(get(value, "__proto__"));
-    let constants = array();
-    let invalid_character = construct(
-        get(global_this(), "RegExp"),
-        &[JsValue::erase("[^A-Z0-9_x]")],
-    );
-    for key_index in 0..length(keys) {
-        let key = index(keys, key_index);
-        if key.is_string() && !call(invalid_character, "test", &[key]).is_truthy() {
-            push(constants, key);
+    let mut constants = JsArray::new();
+    for i in 0..keys.len() {
+        let key = keys.get(i);
+        if is_constant_like(key.read()) {
+            constants.push(key);
         }
     }
     constants
@@ -77,11 +57,11 @@ pub fn cached_webgl_context(cache: JsValue) -> JsValue {
         return get(cached, "context");
     }
 
-    let canvas = call(document(), "createElement", &[JsValue::erase("canvas")]);
-    let context = Rc::new(RefCell::new(JsValue::undefined()));
+    let canvas = mires_web::create_element("canvas").as_value();
+    let context = Rc::new(Cell::new(JsValue::undefined()));
     let error_context = Rc::clone(&context);
     let on_error = callback(move || {
-        *error_context.borrow_mut() = JsValue::undefined();
+        error_context.set(JsValue::undefined());
         JsValue::undefined()
     });
     let _ = call(
@@ -94,17 +74,16 @@ pub fn cached_webgl_context(cache: JsValue) -> JsValue {
         if let Ok(value) =
             try_host(move || call(canvas, "getContext", &[JsValue::erase(context_type)]))
         {
-            *context.borrow_mut() = value;
+            context.set(value);
         }
-        if context.borrow().is_truthy() {
+        if context.get().is_truthy() {
             break;
         }
     }
 
-    let context = *context.borrow();
-    let entry = object();
-    set(entry, "context", context);
-    set(cache, "webgl", entry);
+    let context = context.get();
+    let entry = JsObject::new().with_prop("context", context);
+    set(cache, "webgl", entry.as_value());
     context
 }
 

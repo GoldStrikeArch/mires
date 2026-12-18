@@ -107,7 +107,6 @@ object Canvas {
     isSafari17OrAbove || isFirefox120OrAbove
   }
 
-  val source: js.Function1[js.Any, js.Dynamic] = getCanvasFingerprint
   val getUnstableCanvasFingerprintFn: js.Function1[js.UndefOr[Boolean], js.Dynamic] =
     skip => getUnstableCanvasFingerprint(skip)
 }

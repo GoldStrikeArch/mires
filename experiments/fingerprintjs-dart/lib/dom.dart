@@ -131,7 +131,7 @@ void addStyleString(JSAny? style, String source) {
 }
 
 bool isAnyParentCrossOrigin() {
-  var currentWindow = jsWindow;
+  JSAny? currentWindow = jsWindow;
   for (;;) {
     final parentWindow = getp(currentWindow, 'parent');
     if (parentWindow.isUndefinedOrNull || parentWindow == currentWindow) {

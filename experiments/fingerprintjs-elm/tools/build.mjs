@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
 import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -69,16 +70,6 @@ async function minifyElmCompilerOutput(source) {
   return mangled.code
 }
 
-async function commonMinify(code, module) {
-  const result = await minify(code, {
-    format: { comments: false },
-    safari10: true,
-    module,
-  })
-  if (!result.code) throw new Error('Terser produced empty output')
-  return result.code
-}
-
 async function bundleVariant({ id, profile, elmModule, compilerAware, makeDefault = false }) {
   const out = resolve(dist, id)
   const raw = resolve(out, 'raw')
@@ -97,19 +88,10 @@ async function bundleVariant({ id, profile, elmModule, compilerAware, makeDefaul
   await esmBundle.close()
   const esmCode = esm.output.find((output) => output.type === 'chunk')?.code
   if (!esmCode) throw new Error(`Rollup produced no ESM chunk for Elm ${id}`)
-  const esmMin = await commonMinify(esmCode, true)
-
-  const iifeBundle = await rollup({ input: entry, plugins, onwarn })
-  const iife = await iifeBundle.generate({ format: 'iife', name: 'FingerprintJS', exports: 'named', sourcemap: false })
-  await iifeBundle.close()
-  const iifeCode = iife.output.find((output) => output.type === 'chunk')?.code
-  if (!iifeCode) throw new Error(`Rollup produced no IIFE chunk for Elm ${id}`)
-  const iifeMin = await commonMinify(iifeCode, false)
-
+  const { iifeMin } = await packageFingerprint(out, banner, esmCode, {
+    defaultsTo: makeDefault ? dist : undefined,
+  })
   await Promise.all([
-    writeFile(resolve(out, 'fp.esm.js'), `${banner}\n${esmCode}`),
-    writeFile(resolve(out, 'fp.esm.min.js'), `${banner}\n${esmMin}\n`),
-    writeFile(resolve(out, 'fp.min.js'), `${banner}\n${iifeMin}\n`),
     writeFile(resolve(raw, 'program.js'), await readFile(elmModule, 'utf8')),
     writeFile(resolve(out, 'variant.json'), `${JSON.stringify({
       schema: 1,
@@ -124,7 +106,7 @@ async function bundleVariant({ id, profile, elmModule, compilerAware, makeDefaul
   ])
   await copyFile(dts, resolve(out, 'fp.d.ts'))
 
-  const iifeBytes = Buffer.byteLength(`${banner}\n${iifeMin}\n`)
+  const iifeBytes = Buffer.byteLength(iifeMin)
   const attribution = {
     elmProgram: elmProgramBytes,
     elmRuntime: elmRuntimeBytes,
@@ -138,9 +120,6 @@ async function bundleVariant({ id, profile, elmModule, compilerAware, makeDefaul
 
   if (makeDefault) {
     await Promise.all([
-      copyFile(resolve(out, 'fp.esm.js'), resolve(dist, 'fp.esm.js')),
-      copyFile(resolve(out, 'fp.esm.min.js'), resolve(dist, 'fp.esm.min.js')),
-      copyFile(resolve(out, 'fp.min.js'), resolve(dist, 'fp.min.js')),
       copyFile(resolve(out, 'fp.d.ts'), resolve(dist, 'fp.d.ts')),
       copyFile(resolve(out, 'variant.json'), resolve(dist, 'variant.json')),
       copyFile(resolve(out, 'attribution.json'), resolve(dist, 'attribution.json')),

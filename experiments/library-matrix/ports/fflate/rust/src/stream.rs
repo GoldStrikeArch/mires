@@ -339,15 +339,9 @@ impl GunzipStream {
             } else {
                 &[]
             };
-            let s = if p_slice.len() > 3 {
-                gzs(p_slice)?
-            } else {
-                4
-            };
-            if s > p_slice.len() {
-                if !is_final {
-                    return Ok(());
-                }
+            let s = if p_slice.len() > 3 { gzs(p_slice)? } else { 4 };
+            if s > p_slice.len() && !is_final {
+                return Ok(());
             }
             let next_p = if s < p_slice.len() {
                 p_slice[s..].to_vec()

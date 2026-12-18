@@ -1,10 +1,8 @@
 library;
 
 import 'dart:js_interop';
-import 'dart:js_interop_unsafe';
 
 import 'browser.dart';
-import 'fp_async.dart';
 import 'host.dart';
 
 const knownForSuspending = -1;
@@ -42,44 +40,37 @@ JSAny? getUnstableAudioFingerprint([JSAny? _]) {
   setp(getp(compressor, 'attack'), 'value', 0.toJS);
   setp(getp(compressor, 'release'), 'value', 0.25.toJS);
 
-  hostHelpers.callMethod('call1'.toJS, getp(oscillator, 'connect'), oscillator, compressor);
-  hostHelpers.callMethod(
-    'call1'.toJS,
-    getp(compressor, 'connect'),
-    compressor,
-    getp(context, 'destination'),
-  );
-  hostHelpers.callMethod('call1'.toJS, getp(oscillator, 'start'), oscillator, 0.toJS);
+  method(oscillator, 'connect', [compressor]);
+  method(compressor, 'connect', [getp(context, 'destination')]);
+  method(oscillator, 'start', [0.toJS]);
 
   final rendering = _startRenderingAudio(context);
-  final guarded = suppress(newPromise(((JSAny? resolve, JSAny? reject) {
-    then2(
-      rendering.promise,
-      ((JSAny? buffer) {
-        final data = hostHelpers.callMethod(
-          'call1'.toJS,
-          getp(buffer, 'getChannelData'),
-          buffer,
-          0.toJS,
+  final guarded = suppress(
+    newPromise(
+      ((JSAny? resolve, JSAny? reject) {
+        then2(
+          rendering.promise,
+          ((JSAny? buffer) {
+            final data = method(buffer, 'getChannelData', [0.toJS]);
+            final signal = method(data, 'subarray', [hashFromIndex.toJS]);
+            var hash = 0.0;
+            for (final sample in (signal as JSFloat32Array).toDart) {
+              hash += sample.abs();
+            }
+            resolve1(resolve, hash.toJS);
+          }).toJS,
+          ((JSAny? error) {
+            final name = jsString(getp(error, 'name'));
+            if (name == 'timeout' || name == 'suspended') {
+              jsCall(resolve, jsUndefined, [timeoutStatus.toJS]);
+            } else {
+              jsCall(reject, jsUndefined, [error]);
+            }
+          }).toJS,
         );
-        final signal = hostHelpers.callMethod(
-          'call1'.toJS,
-          getp(data, 'subarray'),
-          data,
-          hashFromIndex.toJS,
-        );
-        resolve1(resolve, hostHelpers.callMethod('hashSignal'.toJS, signal));
       }).toJS,
-      ((JSAny? error) {
-        final name = jsString(getp(error, 'name'));
-        if (name == 'timeout' || name == 'suspended') {
-          jsCall(resolve, jsUndefined, [timeoutStatus.toJS]);
-        } else {
-          jsCall(reject, jsUndefined, [error]);
-        }
-      }).toJS,
-    );
-  }).toJS));
+    ),
+  );
 
   return dartFun0('', () {
     rendering.finish();
@@ -100,58 +91,75 @@ _RenderHandle _startRenderingAudio(JSAny? context) {
   const runningSufficientTime = 5000;
   var finalize = () {};
 
-  final resultPromise = newPromise(((JSAny? resolve, JSAny? reject) {
-    var isFinalized = false;
-    var renderTryCount = 0;
-    var startedRunningAt = 0.0;
+  final resultPromise = newPromise(
+    ((JSAny? resolve, JSAny? reject) {
+      var isFinalized = false;
+      var renderTryCount = 0;
+      var startedRunningAt = 0.0;
 
-    setp(context, 'oncomplete', ((JSAny? event) {
-      resolve1(resolve, getp(event, 'renderedBuffer'));
-    }).toJS);
+      setp(
+        context,
+        'oncomplete',
+        ((JSAny? event) {
+          resolve1(resolve, getp(event, 'renderedBuffer'));
+        }).toJS,
+      );
 
-    void startRunningTimeout() {
-      jsSetTimeout((() {
-        jsCall(reject, jsUndefined, [makeError('timeout', 'timeout')]);
-      }).toJS, mathMin(runningMaxAwaitTime, startedRunningAt + runningSufficientTime - dateNow()));
-    }
-
-    void tryRender() {
-      final (ok, error) = tryHost(() {
-        final renderingPromise = method(context, 'startRendering');
-        if (isPromise(renderingPromise)) {
-          suppress(renderingPromise);
-        }
-        final state = jsString(getp(context, 'state'));
-        if (state == 'running') {
-          startedRunningAt = dateNow();
-          if (isFinalized) startRunningTimeout();
-        } else if (state == 'suspended') {
-          if (!jsTruthy(getp(jsDocument, 'hidden'))) {
-            renderTryCount++;
-          }
-          if (isFinalized && renderTryCount >= renderTryMaxCount) {
-            jsCall(reject, jsUndefined, [makeError('suspended', 'suspended')]);
-          } else {
-            jsSetTimeout((() {
-              tryRender();
-            }).toJS, renderRetryDelay);
-          }
-        }
-        return jsUndefined;
-      });
-      if (!ok) {
-        jsCall(reject, jsUndefined, [error]);
+      void startRunningTimeout() {
+        jsSetTimeout(
+          (() {
+            jsCall(reject, jsUndefined, [makeError('timeout', 'timeout')]);
+          }).toJS,
+          mathMin(
+            runningMaxAwaitTime,
+            startedRunningAt + runningSufficientTime - dateNow(),
+          ),
+        );
       }
-    }
 
-    tryRender();
-    finalize = () {
-      if (!isFinalized) {
-        isFinalized = true;
-        if (startedRunningAt > 0) startRunningTimeout();
+      void tryRender() {
+        final (ok, error) = tryHost(() {
+          final renderingPromise = method(context, 'startRendering');
+          if (isPromise(renderingPromise)) {
+            suppress(renderingPromise);
+          }
+          final state = jsString(getp(context, 'state'));
+          if (state == 'running') {
+            startedRunningAt = dateNow();
+            if (isFinalized) startRunningTimeout();
+          } else if (state == 'suspended') {
+            if (!jsTruthy(getp(jsDocument, 'hidden'))) {
+              renderTryCount++;
+            }
+            if (isFinalized && renderTryCount >= renderTryMaxCount) {
+              jsCall(reject, jsUndefined, [
+                makeError('suspended', 'suspended'),
+              ]);
+            } else {
+              jsSetTimeout(
+                (() {
+                  tryRender();
+                }).toJS,
+                renderRetryDelay,
+              );
+            }
+          }
+          return jsUndefined;
+        });
+        if (!ok) {
+          jsCall(reject, jsUndefined, [error]);
+        }
       }
-    };
-  }).toJS);
+
+      tryRender();
+      finalize = () {
+        if (!isFinalized) {
+          isFinalized = true;
+          if (startedRunningAt > 0) startRunningTimeout();
+        }
+      };
+    }).toJS,
+  );
 
   return _RenderHandle(resultPromise, () => finalize());
 }

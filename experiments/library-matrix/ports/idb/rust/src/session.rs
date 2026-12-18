@@ -150,7 +150,7 @@ pub async fn run(input: JsValue) -> Result<JsValue, JsValue> {
         live: Vec::new(),
     };
     // A failure ends the script where it happened; that step logged it.
-    let _ = session.steps(&script, None).await;
+    let _logged = session.steps(&script, None).await;
     let output = session.output().await;
     // As the reference's `finally`: a cleanup failure replaces the result.
     session.cleanup().await.map_err(|error| error.0)?;
@@ -329,7 +329,7 @@ fn upgrade(log: Log, op: &Upgrade, db: Database, tx: Transaction) {
             return;
         }
     };
-    let _ = log.outcome(label, outcome);
+    let _logged = log.outcome(label, outcome);
 }
 
 /// Issues every request before awaiting any, then logs each outcome in issue order. Never fails.
@@ -343,7 +343,7 @@ async fn batch(log: Log, tx: Transaction, requests: &[script::Request], abort: b
         issued.push((step.method.name(), outcome));
     }
     if abort {
-        let _ = log.outcome("abort", tx.abort().map(|()| None));
+        let _logged = log.outcome("abort", tx.abort().map(|()| None));
     }
     if done {
         promises.push(tx.done().promise());
@@ -366,7 +366,7 @@ async fn batch(log: Log, tx: Transaction, requests: &[script::Request], abort: b
             }
             Err(error) => Err(error),
         };
-        let _ = log.outcome(label, settled);
+        let _logged = log.outcome(label, settled);
     }
 }
 

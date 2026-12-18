@@ -25,6 +25,7 @@ const CHECKED = [
     file: path.join(distDir, "mires-" + profile, "react_compiler_bench_rust.mjs"),
   })),
 ];
+const checkOnly = process.argv.includes("--check");
 const VARIANTS = CHECKED.filter(v => v.id !== "mires-size");
 const seed = 17;
 const order = balancedOrders(VARIANTS.length, 8, mulberry32(seed));
@@ -174,7 +175,7 @@ for (const [index, { name, comp }] of INTERACTION_SCRIPTS.entries()) {
   console.log(`  [PASS] ${name} both SSR paths`);
 }
 
-const serverResults = [
+const serverResults = checkOnly ? [] : [
   ...ssrBenchmarks(1, 5, 10),
   ...ssrBenchmarks(2, 6, 15),
   ...ssrBenchmarks(3, 6, 15),
@@ -218,6 +219,8 @@ for (const { name, comp, steps } of INTERACTION_SCRIPTS) {
   }
   console.log(`  [PASS] ${name} mount and each of ${steps.length} clicks`);
 }
+
+if (checkOnly) process.exit(0);
 
 // ============================================================================
 // 3. Component Render-Count Telemetry (Cache-Hit vs Cache-Miss!)

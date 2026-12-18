@@ -66,7 +66,7 @@ object Agent {
 
   def makeAgent(getComponents: js.Function0[js.Promise[js.Dynamic]], debug: js.UndefOr[Boolean]): js.Dynamic = {
     val creationTime = Host.dateNow()
-    js.Dynamic.literal(
+    val agent = js.Dynamic.literal(
       get = (options: js.UndefOr[js.Dynamic]) => {
         val startTime = Host.dateNow()
         getComponents().`then` { (components: js.Dynamic) =>
@@ -91,6 +91,8 @@ object Agent {
         }
       },
     )
+    Host.nameFunction(agent.selectDynamic("get"), "get")
+    agent
   }
 
   def monitor(): Unit = {

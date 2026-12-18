@@ -803,9 +803,9 @@ func winToUnix(p patch) patch {
 // forward and backward by increasing distance, within [min, max]. Positions
 // are JavaScript numbers, so a NaN start yields nothing, as in npm.
 type distance struct {
-	start, min, max                                 float64
+	start, min, max                                  float64
 	wantForward, backwardExhausted, forwardExhausted bool
-	offset                                          float64
+	offset                                           float64
 }
 
 func (d *distance) next() (float64, bool) {

@@ -10,7 +10,7 @@
     "minisearch": "9805df4457252fdc2a8bcf37e33d07175b30b5313acffcb520e11fc8c78a1495",
     "marked": "97e4451d20d710ac59181df485712b17646d5f0144f49af7a92b296cb2dfc151",
     "fflate": "bbf7ffc7cd3a80fa9ed01847ac756e0069b7a55496d09026fec9e3f7ccad4270",
-    "uplot": "5a7c0d8a81fa77c9f462ea67fbffa482150671d97f8b10f10181e2799b1d59c3"
+    "uplot": "4c43ecf4445772a4f3eb0bfffaf42f7f5d2a3172f2dfc8796da7bf5c5c1bdd40"
   },
   "toolchain": {
     "gopherjs": "GopherJS 1.21.0+go1.21.13",

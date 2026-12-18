@@ -1,26 +1,44 @@
 library;
 
 import 'dart:js_interop';
-import 'dart:js_interop_unsafe';
 
 import 'data.dart';
 import 'fp_async.dart';
 import 'host.dart';
 
 JSAny? loadSource(JSAny? source, JSAny? sourceOptions) {
-  final makeValue = ((JSAny? value, JSAny? duration) {
-    return component(true, value, jsNumber(duration));
-  }).toJS;
-  final makeError = ((JSAny? value, JSAny? duration) {
-    return component(false, value, jsNumber(duration));
-  }).toJS;
-  return hostHelpers.callMethod(
-    'loadSource'.toJS,
-    source,
-    sourceOptions,
-    makeValue,
-    makeError,
+  final start = dateNow();
+  final loaded = newPromise(
+    ((JSFunction resolve, JSFunction reject) {
+      awaitIfAsyncCall(source, jsNull, [sourceOptions], (ok, value) {
+        final elapsed = dateNow() - start;
+        resolve1(
+          resolve,
+          (() {
+            if (!ok || !isFunction(value)) {
+              return promiseResolve(component(ok, value, elapsed));
+            }
+            return newPromise(
+              ((JSFunction finish, JSFunction reject) {
+                final getStart = dateNow();
+                awaitIfAsyncCall(value, jsUndefined, [], (success, result) {
+                  resolve1(
+                    finish,
+                    component(success, result, elapsed + dateNow() - getStart),
+                  );
+                });
+              }).toJS,
+            );
+          }).toJS,
+        );
+      });
+    }).toJS,
   );
+  suppress(loaded);
+  return (() => then1(
+    loaded,
+    ((JSFunction get) => get.callAsFunction()).toJS,
+  )).toJS;
 }
 
 JSAny? component(bool ok, JSAny? value, double duration) {
@@ -48,11 +66,13 @@ JSAny? loadSources(
     }
   }
 
-  final sourceGettersPromise = suppress(futureToPromise(() async {
-    return await mapWithBreaks(included, (sourceKey, _) {
-      return loadSource(getp(sources, jsString(sourceKey)), sourceOptions);
-    }, interval);
-  }()));
+  final sourceGettersPromise = suppress(
+    futureToPromise(() async {
+      return await mapWithBreaks(included, (sourceKey, _) {
+        return loadSource(getp(sources, jsString(sourceKey)), sourceOptions);
+      }, interval);
+    }()),
+  );
 
   return dartFun0('', () {
     return futureToPromise(() async {
@@ -64,22 +84,36 @@ JSAny? loadSources(
         },
         interval,
       );
-      return await _awaitJs(then1(
-        promiseAll(componentPromises),
-        ((JSAny? values) {
-          final result = jsObject();
-          for (var i = 0; i < jsLength(included); i++) {
-            setp(result, jsString(jsIndex(included, i)), jsIndex(values, i));
-          }
-          return result;
-        }).toJS,
-      ));
+      return await _awaitJs(
+        then1(
+          promiseAll(componentPromises),
+          ((JSAny? values) {
+            final result = jsObject();
+            for (var i = 0; i < jsLength(included); i++) {
+              setp(result, jsString(jsIndex(included, i)), jsIndex(values, i));
+            }
+            return result;
+          }).toJS,
+        ),
+      );
     }());
   });
 }
 
 JSAny? transformSource(JSAny? source, JSAny? transformValue) {
-  return hostHelpers.callMethod('transformSource'.toJS, source, transformValue);
+  JSAny? map(JSAny? value, JSFunction transform) => isPromise(value)
+      ? then1(value, transform)
+      : transform.callAsFunction(jsUndefined, value);
+
+  final transform = transformValue as JSFunction;
+  final onLoad = ((JSAny? value) {
+    if (!isFunction(value)) return transform.callAsFunction(jsUndefined, value);
+    return (() => map(jsCall(value, jsUndefined), transform)).toJS;
+  }).toJS;
+  return ((JSAny? options) => map(
+    jsCall(source, jsUndefined, [options]),
+    onLoad,
+  )).toJS;
 }
 
 JSAny? loadSourcesExport(

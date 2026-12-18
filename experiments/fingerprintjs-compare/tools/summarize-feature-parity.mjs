@@ -13,34 +13,46 @@ const options = parseArgs(process.argv.slice(2))
 const staticReport = JSON.parse(await readFile(resolve(compareRoot, options.staticInput), 'utf8'))
 const staticById = new Map(staticReport.results.map((row) => [row.id, row]))
 const registry = await loadRegistry()
-const canonicalIds = registry.ports.filter(port => port.runtimeDefault || port.family === 'rust').map(port => port.id)
+const candidateIds = registry.ports.map(port => port.id)
+const filename = options.minified ? 'fp.esm.min.js' : 'fp.esm.js'
 const hashes = new Map()
-for (const port of [registry.oracle, ...registry.ports.filter(p => canonicalIds.includes(p.id))]) {
-  const bytes = await readFile(resolve(compareRoot, port.dist, 'fp.esm.js'))
-  const hash = createHash('sha256').update(bytes).digest('hex')
-  if (staticById.get(port.id)?.esmHash !== hash) throw Error('Missing or stale static audit for ' + port.id)
-  hashes.set(port.id, hash)
+for (const port of [registry.oracle, ...registry.ports]) {
+  const artifacts = staticById.get(port.id)?.artifactHashes
+  for (const file of Object.keys(staticReport.expected.oracleArtifacts)) {
+    const bytes = await readFile(resolve(compareRoot, port.dist, file))
+    if (artifacts?.[file] !== createHash('sha256').update(bytes).digest('hex')) {
+      throw Error(`Missing or stale static audit for ${port.id}/${file}`)
+    }
+  }
+  hashes.set(port.id, artifacts[filename])
 }
+const contractHash = async path => createHash('sha256').update(await readFile(path)).digest('hex')
+const contracts = new Map([
+  [options.baselinePhase, await contractHash(resolve(compareRoot, '../fingerprintjs-rust/tests/browser/contract.js'))],
+  [options.extendedPhase, await contractHash(resolve(here, 'feature-parity-contract.js'))],
+])
 const browsers = ['chrome', 'firefox', 'safari']
 const rows = []
 
-for (const id of canonicalIds) {
+for (const id of candidateIds) {
   const staticRow = staticById.get(id)
   if (!staticRow) throw new Error(`static audit is missing ${id}`)
   const baseline = await readPhase(id, options.baselinePhase)
   const extended = await readPhase(id, options.extendedPhase)
   const baselineDifferences = annotateDifferences(baseline)
   const extendedDifferences = annotateDifferences(extended)
-  const metadataDifferences = extendedDifferences.filter((difference) => isMetadataPath(difference.path))
+  const metadataDifferences = [...baselineDifferences, ...extendedDifferences].filter(difference =>
+    isMetadataPath(difference.path))
+  const coreDifferences = baselineDifferences.filter(difference => !isMetadataPath(difference.path))
   const behavioralDifferences = extendedDifferences.filter((difference) => !isMetadataPath(difference.path))
-  const behavioralIssues = summarizeBehavioralIssues(id, behavioralDifferences)
+  const behavioralIssues = summarizeBehavioralIssues(behavioralDifferences)
   const metadataSummary = summarizeMetadataIssues(staticRow, metadataDifferences)
 
   const coreFingerprintParity =
     staticRow.sourceRegistryExact === true &&
     staticRow.sourceMetadataDifferences.length === 0 &&
     baseline.length === browsers.length &&
-    baselineDifferences.length === 0
+    coreDifferences.length === 0
   const upstreamSideEffectParity = extended.length === browsers.length && behavioralIssues.length === 0
   const observableFunctionMetadata = metadataSummary.differences.length === 0
   const apiKeysAndTypes = staticRow.contractApiExact === true
@@ -66,6 +78,7 @@ for (const id of canonicalIds) {
     baselineBrowsers: browserNames(baseline),
     extendedBrowsers: browserNames(extended),
     baselineDifferenceCount: baselineDifferences.length,
+    coreDifferences,
     behavioralIssues,
     metadataIssues: metadataSummary.differences,
     metadataSummary: {
@@ -74,6 +87,7 @@ for (const id of canonicalIds) {
     },
     behavioralDifferences: uniqueDifferences(behavioralDifferences),
     metadataDifferences: uniqueDifferences(metadataDifferences),
+    formatDifferences: staticRow.formatDifferences,
     missingRequiredArtifacts: Object.entries(staticReport.expected.oracleArtifacts)
       .filter(([file, required]) => required && staticRow.artifacts?.[file] !== true)
       .map(([file]) => file),
@@ -82,6 +96,7 @@ for (const id of canonicalIds) {
 
 const report = {
   schema: 2,
+  filename,
   generatedAt: new Date().toISOString(),
   oracleCommit: staticReport.oracleCommit,
   expected: {
@@ -94,13 +109,13 @@ const report = {
   },
   definitions: {
     coreFingerprintParity:
-      'Exact 42-source registry and source function metadata, plus zero normalized differences in the agent, component, custom-source, hash, confidence, and lazy visitor-id differential across Chrome, Firefox, and Safari.',
+      'Exact readable 42-source registry and source metadata, plus zero normalized behavioral differences in the agent, component, custom-source, hash, confidence, and lazy visitor-id differential across Chrome, Firefox, and Safari.',
     upstreamSideEffectParity:
       'Direct utilities, monitoring, debug logging, iframe rejection/cleanup, preparation, and unstable helper behavior match the unmodified FingerprintJS oracle.',
     observableFunctionMetadata:
       'Public Function.name and Function.length, plus audited returned-function metadata, match the oracle.',
     oracleFormatCoverage:
-      'Every JavaScript/declaration artifact present in the oracle dist directory is present; extra formats are allowed.',
+      'All JavaScript formats load and match the oracle namespace, types, default identities, and sample hashes. The TypeScript declaration matches byte for byte.',
   },
   rows,
 }
@@ -109,6 +124,7 @@ await writeFile(resolve(compareRoot, options.jsonOutput), `${JSON.stringify(repo
 const markdown = renderMarkdown(report)
 await writeFile(resolve(compareRoot, options.markdownOutput), markdown)
 console.log(markdown)
+if (rows.some(row => !row.artifactPackageParity)) process.exitCode = 1
 
 async function readPhase(id, phase) {
   const results = []
@@ -116,7 +132,8 @@ async function readPhase(id, phase) {
     const path = resolve(compareRoot, 'results', id, phase, `${browser}.json`)
     if (!existsSync(path)) continue
     const cell = JSON.parse(await readFile(path, 'utf8'))
-    if (cell.artifacts?.candidate?.sha256 !== hashes.get(id) ||
+    if (cell.contractHash !== contracts.get(phase) ||
+        cell.artifacts?.candidate?.sha256 !== hashes.get(id) ||
         cell.artifacts?.upstream?.sha256 !== hashes.get(registry.oracle.id) ||
         (cell.browser?.browser ?? cell.browser?.name) !== browser ||
         !Array.isArray(cell.comparison?.differences)) {
@@ -140,65 +157,20 @@ function browserNames(results) {
 
 function isMetadataPath(path) {
   return (
+    /\.sourceFunctions\.[^.]+\.(?:name|length)$/.test(path) ||
     /\.exportFunctions\.[^.]+\.(?:name|length)$/.test(path) ||
     /\.agent\.get\.(?:name|length)$/.test(path) ||
     /\.unstable\.audio\.(?:name|length)$/.test(path)
   )
 }
 
-function summarizeBehavioralIssues(id, differences) {
-  const issues = []
-  const covered = new Set()
-  const monitoring = differences.filter((difference) => difference.path.includes('.monitoring.'))
-  if (monitoring.length) {
-    monitoring.forEach((difference) => covered.add(difference))
-    issues.push({
-      code: 'monitoring-no-op',
-      severity: 'feature',
-      browsers: distinct(monitoring.map((difference) => difference.browser)),
-      summary:
-        'The oracle sends the sampled npm-monitoring XHR when monitoring is omitted or true; the candidate sends no request. monitoring:false matches.',
-    })
-  }
-
-  const iframe = differences.filter((difference) => difference.path.includes('.iframe.error'))
-  if (iframe.length) {
-    iframe.forEach((difference) => covered.add(difference))
-    issues.push({
-      code: 'with-iframe-sync-throw-does-not-reject',
-      severity: 'behavior',
-      browsers: distinct(iframe.map((difference) => difference.browser)),
-      summary:
-        'A synchronously throwing withIframe action rejects with the original TypeError upstream, but the candidate promise did not settle within five seconds.',
-    })
-  }
-
-  const debug = differences.filter((difference) => difference.path.includes('.debug.'))
-  if (debug.length) {
-    debug.forEach((difference) => covered.add(difference))
-    const isRust = id === 'rust-idiomatic' || id === 'rust-compact' || id === 'rust-hybrid'
-    issues.push({
-      code: isRust ? 'dom-blockers-debug-log-missing' : id === 'melange' ? 'dom-blockers-debug-mojibake' : 'debug-log-difference',
-      severity: 'debug',
-      browsers: distinct(debug.map((difference) => difference.browser)),
-      summary: isRust
-        ? 'With load({debug:true}) on Safari, the oracle logs the DOM-blocker selector report before the agent report; the candidate emits only the agent report.'
-        : id === 'melange'
-          ? 'The Safari DOM-blocker debug report is emitted, but the arrow/blocked marker glyphs are UTF-8 mojibake rather than the oracle Unicode glyphs.'
-          : 'Debug console output differs from the oracle.',
-    })
-  }
-
-  const remaining = differences.filter((difference) => !covered.has(difference))
-  for (const difference of uniqueDifferences(remaining)) {
-    issues.push({
-      code: 'other-behavioral-difference',
-      severity: 'behavior',
-      browsers: [difference.browser],
-      summary: `${difference.path}: oracle ${shortValue(difference.upstream)}, candidate ${shortValue(difference.candidate)}.`,
-    })
-  }
-  return issues
+function summarizeBehavioralIssues(differences) {
+  return uniqueDifferences(differences).map(difference => ({
+    code: 'behavioral-difference',
+    severity: 'behavior',
+    browsers: [difference.browser],
+    summary: `${difference.path} returned ${shortValue(difference.candidate)}. The oracle returned ${shortValue(difference.upstream)}.`,
+  }))
 }
 
 function summarizeMetadataIssues(staticRow, runtimeDifferences) {
@@ -224,6 +196,8 @@ function summarizeMetadataIssues(staticRow, runtimeDifferences) {
     return runtime ? [runtime[1]] : []
   }))
   const returnedFunctions = distinct(unique.flatMap((difference) => {
+    const source = /\.sourceFunctions\.([^.]+)\./.exec(difference.path)
+    if (source) return ['sources.' + source[1]]
     if (difference.path.includes('.agent.get.')) return ['agent.get']
     if (difference.path.includes('.unstable.audio.')) return ['audio cleanup function']
     return []
@@ -254,13 +228,13 @@ function uniqueDifferences(differences) {
 
 function renderMarkdown(report) {
   const lines = [
-    '# FingerprintJS feature-parity audit',
+    `# FingerprintJS feature parity for \`${report.filename}\``,
     '',
     `Generated ${report.generatedAt}. Oracle commit \`${report.oracleCommit}\`.`,
     '',
     'Incomplete means browser coverage is missing. A failure indicates an observed mismatch.',
     '',
-    '“Core fingerprinting” is the exact 42-source agent/custom-source/hash contract in all three local browsers. “Upstream effects” additionally includes installation monitoring, debug logs, direct utility calls, iframe error propagation, and cleanup. The latter is intentionally stricter than the historical comparison contract.',
+    'Core fingerprinting covers all 42 sources, custom sources, components and hashes across three browsers. Function metadata includes source names and arities. Strict ESM requires both behavior and metadata to match.',
     '',
     '| Implementation | Core fingerprinting | Upstream effects | Function metadata | API keys + `.d.ts` | IIFE shape | Oracle formats | Strict ESM | Artifact package |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
@@ -280,7 +254,10 @@ function renderMarkdown(report) {
     lines.push(`| ${cells.join(' | ')} |`)
   }
 
-  lines.push('', '## Upstream behavioral and side-effect gaps', '')
+  if (report.rows.every(row => row.artifactPackageParity)) return lines.join('\n') + '\n'
+  if (report.rows.some(row => row.behavioralIssues.length)) {
+    lines.push('', '## Upstream behavioral and side-effect gaps', '')
+  }
   for (const row of report.rows.filter((entry) => entry.behavioralIssues.length)) {
     lines.push(`### ${row.label}`, '')
     for (const issue of row.behavioralIssues) {
@@ -289,24 +266,30 @@ function renderMarkdown(report) {
     lines.push('')
   }
 
-  lines.push('## Observable function-metadata gaps', '')
+  if (report.rows.some(row => row.metadataIssues.length)) {
+    lines.push('', '## Function metadata differences', '')
+  }
   for (const row of report.rows.filter((entry) => entry.metadataIssues.length)) {
     const parts = []
     if (row.metadataSummary.exportedFunctions.length) {
       parts.push(`${row.metadataSummary.exportedFunctions.length} exported function(s)`)
     }
     if (row.metadataSummary.returnedFunctions.length) {
-      parts.push(row.metadataSummary.returnedFunctions.join(' and '))
+      parts.push(`${row.metadataSummary.returnedFunctions.length} source or returned function(s)`)
     }
-    lines.push(`- **${row.label}:** ${parts.join('; ')} differ in observable name and/or arity. Exact values are in \`feature-parity.json\`.`)
+    const namesOnly = row.metadataIssues.every(issue => issue.path.endsWith('.name'))
+    lines.push(`- **${row.label}** has differences in ${namesOnly ? 'names' : 'names or arities'} for ${parts.join(' and ')}.`)
   }
 
-  lines.push('', '## IIFE namespace-shape gaps', '')
+  if (report.rows.some(row => !row.iifeApiShape)) lines.push('', '## IIFE differences', '')
   for (const row of report.rows.filter((entry) => !entry.iifeApiShape)) {
-    lines.push(`- **${row.label}:** minified IIFE export/default/source property order or default identities differ from the oracle.`)
+    lines.push(`- **${row.label}** differs in the minified IIFE check.`)
   }
 
-  lines.push('', '## Missing oracle distribution formats', '')
+  if (report.rows.some(row => !row.oracleFormatCoverage)) lines.push('', '## Distribution differences', '')
+  for (const row of report.rows.filter(entry => entry.formatDifferences?.length)) {
+    lines.push(`- **${row.label}** failed the distribution check for ${row.formatDifferences.join(', ')}.`)
+  }
   for (const row of report.rows.filter((entry) => entry.missingRequiredArtifacts.length)) {
     lines.push(`- **${row.label}:** ${row.missingRequiredArtifacts.map((file) => `\`${file}\``).join(', ')}.`)
   }
@@ -329,15 +312,19 @@ function shortValue(value) {
 }
 
 function parseArgs(args) {
+  const minified = args.includes('--minified')
+  const suffix = minified ? '-minified' : ''
   const result = {
+    minified,
     staticInput: 'results/static.json',
-    baselinePhase: 'differential',
-    extendedPhase: 'feature-parity-extended',
-    jsonOutput: 'results/feature-parity.json',
-    markdownOutput: 'results/feature-parity.md',
+    baselinePhase: 'differential' + suffix,
+    extendedPhase: 'feature-parity-extended' + suffix,
+    jsonOutput: `results/feature-parity${suffix}.json`,
+    markdownOutput: `results/feature-parity${suffix}.md`,
   }
   for (let index = 0; index < args.length; index += 1) {
     const value = args[index]
+    if (value === '--minified') continue
     if (value === '--static') result.staticInput = args[++index]
     else if (value === '--baseline-phase') result.baselinePhase = args[++index]
     else if (value === '--extended-phase') result.extendedPhase = args[++index]

@@ -37,6 +37,8 @@ pub struct MatchContext<'a> {
 }
 
 /// A match callback: `None` for no match, else the parameters (empty for a plain `true`).
+type RouteMatch = (Rc<Route>, Option<Params>);
+
 pub type Matcher = Box<dyn Fn(&MatchContext<'_>) -> Result<Option<Params>, Error>>;
 
 /// `Route`.
@@ -114,7 +116,7 @@ impl Router {
 
     /// `findMatchingRoute`: the first route for the request's method that matches, with `{}`
     /// parameters (a plain `true`) normalised to none.
-    fn find_matching_route(&self, context: &MatchContext<'_>) -> Result<Option<(Rc<Route>, Option<Params>)>, Error> {
+    fn find_matching_route(&self, context: &MatchContext<'_>) -> Result<Option<RouteMatch>, Error> {
         let routes = self.routes.borrow().get(context.request.method().as_str()).cloned().unwrap_or_default();
         for route in routes {
             if let Some(params) = (route.matcher)(context)? {

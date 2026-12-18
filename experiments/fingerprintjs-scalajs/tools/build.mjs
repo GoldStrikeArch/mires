@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
 import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { gzipSync, brotliCompressSync, constants as zlibConstants } from 'node:zlib'
@@ -45,17 +46,6 @@ function makeBanner(licenseText) {
   ].join('\n')
 }
 
-async function minify(code, module) {
-  const { minify } = await import(pathToFileURL(resolve(oracleModules, 'terser/main.js')))
-  const result = await minify(code, {
-    format: { comments: false },
-    safari10: true,
-    module,
-  })
-  if (!result.code) throw new Error('Terser produced empty output')
-  return result.code
-}
-
 function compressed(bytes) {
   return {
     bytes: bytes.length,
@@ -72,30 +62,10 @@ async function packageVariant({ id, profile, input, code, compilerMode, makeDefa
   await rm(out, { recursive: true, force: true })
   await mkdir(raw, { recursive: true })
 
-  const esm = `${banner}\n${code}`
-  const esmMin = await minify(code, true)
-
-  const { rollup } = await import(pathToFileURL(resolve(oracleModules, 'rollup/dist/es/rollup.js')))
-  const iifeBundle = await rollup({
-    input,
-    onwarn(warning, warn) {
-      if (warning.code === 'THIS_IS_UNDEFINED') return
-      warn(warning)
-    },
+  const { esm, esmMin, iifeMin, facadeBytes } = await packageFingerprint(out, banner, code, {
+    defaultsTo: makeDefault ? dist : undefined, facade: true,
   })
-  const iife = await iifeBundle.generate({
-    format: 'iife',
-    name: 'FingerprintJS',
-    exports: 'named',
-    sourcemap: false,
-  })
-  await iifeBundle.close()
-  const iifeMin = await minify(iife.output[0].code, false)
-
   await Promise.all([
-    writeFile(resolve(out, 'fp.esm.js'), esm),
-    writeFile(resolve(out, 'fp.esm.min.js'), `${banner}\n${esmMin}\n`),
-    writeFile(resolve(out, 'fp.min.js'), `${banner}\n${iifeMin}\n`),
     writeFile(resolve(raw, 'program.js'), code),
     writeFile(resolve(out, 'variant.json'), `${JSON.stringify({
       schema: 1,
@@ -111,7 +81,7 @@ async function packageVariant({ id, profile, input, code, compilerMode, makeDefa
       program: Buffer.byteLength(code),
       runtime: null,
       runtimeSeparable: false,
-      facade: 0,
+      facade: facadeBytes,
       source: 'Scala.js linked whole-program output',
     }, null, 2)}\n`),
   ])
@@ -119,9 +89,6 @@ async function packageVariant({ id, profile, input, code, compilerMode, makeDefa
 
   if (makeDefault) {
     await Promise.all([
-      copyFile(resolve(out, 'fp.esm.js'), resolve(dist, 'fp.esm.js')),
-      copyFile(resolve(out, 'fp.esm.min.js'), resolve(dist, 'fp.esm.min.js')),
-      copyFile(resolve(out, 'fp.min.js'), resolve(dist, 'fp.min.js')),
       copyFile(resolve(out, 'fp.d.ts'), resolve(dist, 'fp.d.ts')),
       copyFile(resolve(out, 'variant.json'), resolve(dist, 'variant.json')),
       copyFile(resolve(out, 'attribution.json'), resolve(dist, 'attribution.json')),
@@ -131,8 +98,8 @@ async function packageVariant({ id, profile, input, code, compilerMode, makeDefa
   return {
     program: compressed(Buffer.from(code)),
     esm: compressed(Buffer.from(esm)),
-    esmMin: compressed(Buffer.from(`${banner}\n${esmMin}\n`)),
-    iifeMin: compressed(Buffer.from(`${banner}\n${iifeMin}\n`)),
+    esmMin: compressed(Buffer.from(esmMin)),
+    iifeMin: compressed(Buffer.from(iifeMin)),
   }
 }
 

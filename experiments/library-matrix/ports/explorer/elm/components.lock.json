@@ -8,7 +8,7 @@
   "sources": {
     "idb": "1e6eb01ee6b772ca52209c6c77a4ac21d8a0c6db9087558989e6b7b134e5d795",
     "minisearch": "fc5a00326b67e7de046eb5cdf92a908ec8a9906312c4cb60d9af5a9474f36020",
-    "marked": "10efaafb89fbd3f67ae850085dceb851d34b17adbc5bed61392208385bedb7d1",
+    "marked": "bd744626882f843159fa35d525f67ac96963d5fe7527a6ae67334b0c8fdbdc52",
     "fflate": "3755a6533b54445fb2aeec047c5d2d146d7daa0cfebdd61956a5f1e7ce4a2293",
     "uplot": "f7749835138af8884fda76e250b8ded5ebfc9479a8be09eef286867c726ff9ab"
   },
@@ -27,8 +27,8 @@
       "production": "21b7ae5f8e79d476138d89f530ebb99fe78c2b98352c3e389b12a55851f44431"
     },
     "marked": {
-      "readable": "fc1a4b495aa2de607c8f77a1b756105a43538058db011192b2d5e3083e94bf85",
-      "production": "94e741ac78fbaa85e16e5596e6765055c12fd0ed2b000c206588ff9821e0de1e"
+      "readable": "7ce67050c898c2b6ad1a2c0dd7a2afb91a4b5177396a63faf638a50632003aac",
+      "production": "c0dc22457ebaefd14422502fb85c5b4686d242c40709d63a2038ec258fb1f5bb"
     },
     "fflate": {
       "readable": "66dc6d3e47e52babddd0ead0b531b28468d7f2654d6b6402da401514052b07e0",

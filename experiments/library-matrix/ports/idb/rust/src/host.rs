@@ -152,12 +152,12 @@ pub fn call_method(target: JsValue, method: &str, args: &[JsValue]) -> Result<Js
 
 /// Calls a Promise executor's `resolve` or `reject`.
 pub fn settle(function: JsValue, value: JsValue) {
-    let _ = invoke(function, JsValue::undefined(), &[value]);
+    let _returned = invoke(function, JsValue::undefined(), &[value]);
 }
 
 /// Marks a promise's rejection as handled.
 pub fn ignore_rejection(promise: JsValue) {
-    let _ = catch(promise, callback(|_: mires::JsValue| JsValue::undefined()));
+    catch(promise, callback(|_: mires::JsValue| JsValue::undefined()));
 }
 
 /// Listeners that are removed together, as idb's `unlisten` removes both of a request's listeners.

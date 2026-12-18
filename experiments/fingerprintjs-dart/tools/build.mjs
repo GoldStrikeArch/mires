@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { packageFingerprint } from '../../tools/package-fingerprint.mjs'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -11,7 +12,6 @@ import { gzipSync, brotliCompressSync, constants as zlibConstants } from 'node:z
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const oracleRoot = resolve(root, '../fingerprintjs')
-const oracleModules = resolve(root, '../../node_modules')
 const dist = resolve(root, 'dist')
 const rawDir = resolve(dist, 'raw')
 const dart = process.env.DART || 'dart'
@@ -58,7 +58,25 @@ function wrapProgram(program) {
 
 function wrapEsm(program) {
   const named = NAMED.map((name) => `export const ${name} = __exp.${name};`).join('\n')
-  return `${wrapProgram(program)}
+  return `globalThis.__fp_dart_exports = {
+  adapt: fn => function(a, b, c, d) { return fn(a, b, c, d) },
+  tryApply(fn, receiver, args) {
+    try { return [true, Reflect.apply(fn, receiver, args)] }
+    catch (error) { return [false, error] }
+  },
+  lazyResult(components, hash, confidence, version) {
+    let id
+    return {
+      get visitorId() {
+        if (id === undefined) id = hash(this.components)
+        return id
+      },
+      set visitorId(value) { id = value },
+      confidence, components, version
+    }
+  }
+};
+${wrapProgram(program)}
 const __exp = globalThis.__fp_dart_exports;
 delete globalThis.__fp_dart_exports;
 ${named}
@@ -66,35 +84,8 @@ export default { load, hashComponents, componentsToDebugString };
 `
 }
 
-function wrapIife(program) {
-  return `(function (globalThis) {
-${wrapProgram(program)}
-const __exp = globalThis.__fp_dart_exports;
-delete globalThis.__fp_dart_exports;
-const FingerprintJS = {
-${NAMED.map((name) => `  ${name}: __exp.${name},`).join('\n')}
-};
-FingerprintJS.default = { load: FingerprintJS.load, hashComponents: FingerprintJS.hashComponents, componentsToDebugString: FingerprintJS.componentsToDebugString };
-globalThis.FingerprintJS = FingerprintJS;
-})(typeof globalThis !== "undefined" ? globalThis : this);
-`
-}
-
 function stripMap(source) {
   return source.replace(/\n\/\/# sourceMappingURL=[\s\S]*$/, '\n')
-}
-
-async function minify(code, format) {
-  const terserPath = resolve(oracleModules, 'terser/main.js')
-  const { minify } = await import(terserPath)
-  const result = await minify(code, {
-    format: { comments: false },
-    safari10: true,
-    module: format === 'esm',
-  })
-  if (result.error) throw result.error
-  if (!result.code) throw new Error(`Terser produced no ${format} output`)
-  return result.code
 }
 
 function measure(bytes) {
@@ -114,15 +105,10 @@ async function packageVariant({ id, profile, program, compilerFlags, makeDefault
   await rm(out, { recursive: true, force: true })
   await mkdir(raw, { recursive: true })
 
-  const esmBody = wrapEsm(program)
-  const esm = `${banner}\n${esmBody}\n`
-  const esmMin = await minify(esmBody, 'esm')
-  const iifeMin = await minify(wrapIife(program), 'iife')
-
+  const { esm, esmMin, iifeMin } = await packageFingerprint(out, banner, wrapEsm(program), {
+    defaultsTo: makeDefault ? dist : undefined,
+  })
   await Promise.all([
-    writeFile(resolve(out, 'fp.esm.js'), esm),
-    writeFile(resolve(out, 'fp.esm.min.js'), `${banner}\n${esmMin}\n`),
-    writeFile(resolve(out, 'fp.min.js'), `${banner}\n${iifeMin}\n`),
     writeFile(resolve(raw, 'program.js'), program),
     writeFile(resolve(out, 'variant.json'), `${JSON.stringify({
       schema: 1,
@@ -139,7 +125,7 @@ async function packageVariant({ id, profile, program, compilerFlags, makeDefault
       program: Buffer.byteLength(program),
       runtime: null,
       runtimeSeparable: false,
-      facade: null,
+      facade: Buffer.byteLength(wrapEsm('')),
       source: 'dart2js whole-program output',
     }, null, 2)}\n`),
   ])
@@ -147,9 +133,6 @@ async function packageVariant({ id, profile, program, compilerFlags, makeDefault
 
   if (makeDefault) {
     await Promise.all([
-      copyFile(resolve(out, 'fp.esm.js'), resolve(dist, 'fp.esm.js')),
-      copyFile(resolve(out, 'fp.esm.min.js'), resolve(dist, 'fp.esm.min.js')),
-      copyFile(resolve(out, 'fp.min.js'), resolve(dist, 'fp.min.js')),
       copyFile(resolve(out, 'fp.d.ts'), resolve(dist, 'fp.d.ts')),
       copyFile(resolve(out, 'variant.json'), resolve(dist, 'variant.json')),
       copyFile(resolve(out, 'attribution.json'), resolve(dist, 'attribution.json')),
@@ -159,8 +142,8 @@ async function packageVariant({ id, profile, program, compilerFlags, makeDefault
   return {
     program: measure(Buffer.from(program)),
     esm: measure(Buffer.from(esm)),
-    esmMin: measure(Buffer.from(`${banner}\n${esmMin}\n`)),
-    iifeMin: measure(Buffer.from(`${banner}\n${iifeMin}\n`)),
+    esmMin: measure(Buffer.from(esmMin)),
+    iifeMin: measure(Buffer.from(iifeMin)),
   }
 }
 

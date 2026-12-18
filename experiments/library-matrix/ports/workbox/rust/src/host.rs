@@ -24,6 +24,7 @@ js_bindings! {
     #[js(call = "fetch")] fn host_fetch(request: JsValue) -> JsValue;
     #[js(new = "Object")] pub fn object() -> JsValue;
     #[js(new = "Array")] pub fn array() -> JsValue;
+    #[js(call = "Promise.allSettled")] pub fn all_settled(promises: JsValue) -> JsValue;
     #[js(new = "Promise")] fn new_promise(executor: JsValue) -> JsValue;
     #[js(new = "Error")] fn new_error(message: JsValue) -> JsValue;
     #[js(new = "TypeError")] fn new_type_error(message: JsValue) -> JsValue;
@@ -123,7 +124,9 @@ pub async fn timeout(ms: f64) {
         set_timeout(resolve, ms);
         JsValue::undefined()
     });
-    let _ = await_promise(new_promise(executor)).await;
+    if await_promise(new_promise(executor)).await.is_err() {
+        unreachable!("timer promise cannot reject");
+    }
 }
 
 /// A promise and the function that resolves it (workbox-core's `Deferred`).
@@ -148,7 +151,7 @@ impl Deferred {
     }
 
     pub fn resolve(&self) {
-        let _ = invoke(self.resolve, JsValue::undefined(), &[JsValue::null()]);
+        let _returned = invoke(self.resolve, JsValue::undefined(), &[JsValue::null()]);
     }
 }
 

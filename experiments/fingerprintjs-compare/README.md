@@ -12,9 +12,7 @@ npm run build
 npm run check
 npm run measure
 npm run summarize
-npm run differential -- --all --browsers chrome --repetitions 2
-npm run parity:feature:browser -- --browsers chrome
-npm run parity:feature:summary
+npm run parity:feature
 npm run kernel:production
 npm run bench:production:smoke
 ```
@@ -37,8 +35,23 @@ normalized contract before timing, tolerates minified source function names in t
 and checks visitor ID and ordered component keys on every pair. Handwritten JS hosts,
 especially Elm's, contribute to both size and time.
 
-Add `--fail-on-difference` to the extended browser check to exit nonzero on metadata
-or behavioral differences. For all nine default ports on Chrome, run
+For a local macOS run without Safari Remote Automation, use the following
+after `npm run check`. The loopback runner opens a Safari tab and uses
+WebDriver for Chrome and Firefox. Each capture starts on a fresh page.
+
+```sh
+for browser in chrome firefox safari; do
+  node tools/browser-parity.mjs --browser "$browser"
+done
+npm run parity:feature:summary
+```
+
+Add `--minified` to the runner and use `npm run parity:feature:summary -- --minified`
+for the separate production ESM report. Both commands exit nonzero for any
+observed difference, including a changed function name. The summary checks
+the hashes of all distribution files and fails on missing browser coverage.
+
+For all nine default ports on Chrome, run
 `npm run bench:production -- --browsers chrome --scenarios idle` and then `npm run runtime:summary`.
 
 Smoke runs exercise four pairs in idle Chrome and write to `results/smoke/`.

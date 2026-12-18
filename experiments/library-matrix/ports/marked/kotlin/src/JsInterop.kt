@@ -46,8 +46,6 @@ internal inline fun RegExpMatch.req(index: Int): String = asDynamic()[index].uns
 
 internal inline fun RegExpMatch.opt(index: Int): String? = asDynamic()[index].unsafeCast<String?>()
 
-internal inline fun String?.isNullOrBlankStr(): Boolean = this == null || this.length == 0
-
 @JsName("String")
 external object JsStringStatic {
     fun fromCodePoint(codePoint: Int): String

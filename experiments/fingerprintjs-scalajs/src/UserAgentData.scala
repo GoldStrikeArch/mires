@@ -49,5 +49,4 @@ object UserAgentData {
       }
   }
 
-  val source: js.Function1[js.Any, js.Promise[js.Any]] = getUserAgentData
 }

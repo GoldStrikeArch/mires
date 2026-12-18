@@ -321,7 +321,7 @@ impl Transaction {
         if host::length(names) > 1 {
             return Ok(None);
         }
-        self.object_store(&host::item(names, 0).as_value().read::<&str>()).map(Some)
+        self.object_store(host::item(names, 0).as_value().read::<&str>()).map(Some)
     }
 
     pub fn object_store(&self, name: &str) -> Result<ObjectStore, DomError> {

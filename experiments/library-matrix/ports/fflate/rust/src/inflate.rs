@@ -132,10 +132,7 @@ pub fn inflt(
         None => 0,
     };
     if sl == 0 || (st.f != 0 && st.l.is_none()) {
-        return Ok(match buf_opt {
-            Some(b) => b,
-            None => Vec::new(),
-        });
+        return Ok(buf_opt.unwrap_or_default());
     }
 
     let no_buf = buf_opt.is_none();
@@ -266,7 +263,7 @@ pub fn inflt(
         }
         let lms = (1u32 << lbt) - 1;
         let dms = (1u32 << dbt) - 1;
-        let mut lpos = pos;
+        let mut lpos;
         let mut block_done = false;
 
         macro_rules! read_bits16 {

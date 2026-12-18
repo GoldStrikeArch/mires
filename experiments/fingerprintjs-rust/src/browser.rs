@@ -90,10 +90,8 @@ pub fn detect_android(
 ) -> bool {
     if chromium {
         count_truthy(&chromium_features) >= 2
-    } else if gecko {
-        count_truthy(&gecko_features) >= 2
     } else {
-        false
+        gecko && count_truthy(&gecko_features) >= 2
     }
 }
 

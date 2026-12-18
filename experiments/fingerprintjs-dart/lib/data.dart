@@ -7,32 +7,12 @@ import 'host.dart';
 bool includes(JSAny? haystack, JSAny? needle) {
   final length = jsLength(haystack);
   for (var i = 0; i < length; i++) {
-    final item = jsIndex(haystack, i);
-    if (identical(item, needle) || item == needle) {
-      if (typof(item) == typof(needle) && jsString(item) == jsString(needle)) {
-        // Strict-ish equality: prefer JS ===
-      }
-    }
-  }
-  return _jsIncludes(haystack, needle);
-}
-
-bool _jsIncludes(JSAny? haystack, JSAny? needle) {
-  final length = jsLength(haystack);
-  for (var i = 0; i < length; i++) {
     if (_strictEquals(jsIndex(haystack, i), needle)) return true;
   }
   return false;
 }
 
-bool _strictEquals(JSAny? a, JSAny? b) {
-  if (a.isUndefined && b.isUndefined) return true;
-  if (a.isNull && b.isNull) return true;
-  if (a.isUndefinedOrNull || b.isUndefinedOrNull) return false;
-  if (a is JSString && b is JSString) return a.toDart == b.toDart;
-  if (a is JSNumber && b is JSNumber) return a.toDartDouble == b.toDartDouble;
-  return a == b;
-}
+bool _strictEquals(JSAny? a, JSAny? b) => a.strictEquals(b).toDart;
 
 bool excludes(JSAny? haystack, JSAny? needle) => !includes(haystack, needle);
 
@@ -72,8 +52,10 @@ double roundTo(double value, [double base = 1]) {
 
 (String?, Map<String, List<String>>) parseSimpleCssSelector(String selector) {
   const errorMessage = "Unexpected syntax";
-  final tagMatch = RegExp(r'^\s*([a-z-]*)(.*)$', caseSensitive: false)
-      .firstMatch(selector);
+  final tagMatch = RegExp(
+    r'^\s*([a-z-]*)(.*)$',
+    caseSensitive: false,
+  ).firstMatch(selector);
   if (tagMatch == null) {
     throw StateError("$errorMessage '$selector'");
   }

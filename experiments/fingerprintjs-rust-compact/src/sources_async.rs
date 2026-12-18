@@ -198,10 +198,12 @@ pub fn get_unstable_audio_fingerprint() -> JsValue {
     let fingerprint_promise = call(render_promise, "then", &[on_rendered, on_render_error]);
     let fingerprint_promise = suppress_unhandled_rejection(fingerprint_promise);
 
-    callback(move || {
-        let _ = invoke(finish_rendering, JsValue::undefined(), &[]);
+    let finish = callback(move || {
+        let _returned = invoke(finish_rendering, JsValue::undefined(), &[]);
         fingerprint_promise
-    })
+    });
+    crate::api::set_function_name(finish, "");
+    finish
 }
 
 fn configure_audio_graph(context: JsValue) {

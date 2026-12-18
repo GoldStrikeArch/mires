@@ -62,6 +62,7 @@ func writeChange(kind, count int, v interface{}) *js.Object {
 	x.Set("value", v)
 	return x
 }
+
 // arrayKeys are the elements' JSON texts, which compare as === does for JSON scalars. With
 // ignoreCase, elements are strings (CONTRACT.md) and compare by JS toLowerCase().
 func arrayKeys(v *js.Object, ignoreCase bool) []string {

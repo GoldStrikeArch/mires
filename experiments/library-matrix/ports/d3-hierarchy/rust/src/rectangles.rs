@@ -169,8 +169,7 @@ pub(super) fn layout(
     root: usize,
     op: &str,
     tile: &str,
-    w: f64,
-    h: f64,
+    (w, h): (f64, f64),
     p: f64,
     rounded: bool,
 ) {

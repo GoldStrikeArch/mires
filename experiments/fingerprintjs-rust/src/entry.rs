@@ -221,6 +221,7 @@ pub fn fp_load_sources(
         exclude_sources,
         loop_release_interval,
     )
+    .as_value()
 }
 
 #[js_export]
@@ -247,7 +248,7 @@ pub fn fp_prepare_for_sources(delay_fallback: JsValue) -> JsValue {
     } else {
         Some(delay_fallback.read::<f64>())
     };
-    fingerprintjs::prepare_for_sources(delay_fallback)
+    fingerprintjs::prepare_for_sources(delay_fallback).as_value()
 }
 
 #[js_export]

@@ -13,7 +13,7 @@ private fun outputLink(
     lexer: Lexer,
     rules: Rules,
 ): Token? {
-    val title = if (linkTitle.isNullOrBlankStr()) null else linkTitle
+    val title = if (linkTitle.isNullOrEmpty()) null else linkTitle
     val text = cap1.asJs().replaceRe(rules.other.outputLinkReplace, "$1")
     val isImage = cap0.length > 0 && cap0[0] == '!'
 
@@ -137,8 +137,8 @@ class Tokenizer(
         val raw = cap.req(0)
         val text = indentCodeCompensation(raw, cap.opt(3) ?: "", rules)
         val cap2 = cap.opt(2)
-        val lang = if (!cap2.isNullOrBlankStr()) {
-            cap2.unsafeCast<String>().asJs().trim().asJs().replaceRe(rules.inline.anyPunctuation, "$1")
+        val lang = if (!cap2.isNullOrEmpty()) {
+            cap2.asJs().trim().asJs().replaceRe(rules.inline.anyPunctuation, "$1")
         } else {
             cap2
         }
@@ -509,8 +509,8 @@ class Tokenizer(
             ""
         }
         val cap3 = cap.opt(3)
-        val title = if (!cap3.isNullOrBlankStr()) {
-            val s = cap3.unsafeCast<String>()
+        val title = if (!cap3.isNullOrEmpty()) {
+            val s = cap3
             s.asJs().substring(1, s.length - 1).asJs().replaceRe(rules.inline.anyPunctuation, "$1")
         } else {
             cap3
@@ -707,7 +707,7 @@ class Tokenizer(
                 title = pedanticMatch.req(3)
             }
         } else {
-            title = if (!cap3.isNullOrBlankStr()) cap3.unsafeCast<String>().asJs().slice(1, -1) else ""
+            title = if (!cap3.isNullOrEmpty()) cap3.asJs().slice(1, -1) else ""
         }
 
         href = href.asJs().trim()
@@ -735,7 +735,7 @@ class Tokenizer(
             return null
         }
 
-        val rawRef = if (!cap2.isNullOrBlankStr()) cap2.unsafeCast<String>() else cap1
+        val rawRef = if (!cap2.isNullOrEmpty()) cap2 else cap1
         val linkString = rawRef.asJs().replaceRe(rules.other.multipleSpaceGlobal, " ")
         val linkDef = links.get(normalizeLabel(linkString))
         if (linkDef == null) {
@@ -751,15 +751,15 @@ class Tokenizer(
         val m2 = match.opt(2)
         val m3 = match.opt(3)
         val m4 = match.opt(4)
-        if (m1.isNullOrBlankStr() && m2.isNullOrBlankStr() && m3.isNullOrBlankStr() && m4.isNullOrBlankStr()) {
+        if (m1.isNullOrEmpty() && m2.isNullOrEmpty() && m3.isNullOrEmpty() && m4.isNullOrEmpty()) {
             return null
         }
 
-        if (!m4.isNullOrBlankStr() && rules.other.unicodeAlphaNumeric.test(prevChar)) {
+        if (!m4.isNullOrEmpty() && rules.other.unicodeAlphaNumeric.test(prevChar)) {
             return null
         }
 
-        val nextChar = if (!m1.isNullOrBlankStr()) m1.unsafeCast<String>() else if (!m3.isNullOrBlankStr()) m3.unsafeCast<String>() else ""
+        val nextChar = if (!m1.isNullOrEmpty()) m1 else if (!m3.isNullOrEmpty()) m3 else ""
         if (nextChar.length == 0 || prevChar.length == 0 || rules.inline.punctuation.exec(prevChar) != null) {
             val match0 = match.req(0)
             val lLength = codePointCount(match0) - 1
@@ -786,21 +786,21 @@ class Tokenizer(
                 val g5 = match.opt(5)
                 val g6 = match.opt(6)
                 val rDelim = when {
-                    !g1.isNullOrBlankStr() -> g1.unsafeCast<String>()
-                    !g2.isNullOrBlankStr() -> g2.unsafeCast<String>()
-                    !g3.isNullOrBlankStr() -> g3.unsafeCast<String>()
-                    !g4.isNullOrBlankStr() -> g4.unsafeCast<String>()
-                    !g5.isNullOrBlankStr() -> g5.unsafeCast<String>()
-                    !g6.isNullOrBlankStr() -> g6.unsafeCast<String>()
+                    !g1.isNullOrEmpty() -> g1
+                    !g2.isNullOrEmpty() -> g2
+                    !g3.isNullOrEmpty() -> g3
+                    !g4.isNullOrEmpty() -> g4
+                    !g5.isNullOrEmpty() -> g5
+                    !g6.isNullOrEmpty() -> g6
                     else -> continue
                 }
 
                 var rLength = codePointCount(rDelim)
 
-                if (!g3.isNullOrBlankStr() || !g4.isNullOrBlankStr()) {
+                if (!g3.isNullOrEmpty() || !g4.isNullOrEmpty()) {
                     delimTotal += rLength
                     continue
-                } else if (!g5.isNullOrBlankStr() || !g6.isNullOrBlankStr()) {
+                } else if (!g5.isNullOrEmpty() || !g6.isNullOrEmpty()) {
                     if (lLength % 3 != 0 && (lLength + rLength) % 3 == 0) {
                         midDelimTotal += rLength
                         continue
@@ -882,19 +882,19 @@ class Tokenizer(
                 val g5 = match.opt(5)
                 val g6 = match.opt(6)
                 val rDelim = when {
-                    !g1.isNullOrBlankStr() -> g1.unsafeCast<String>()
-                    !g2.isNullOrBlankStr() -> g2.unsafeCast<String>()
-                    !g3.isNullOrBlankStr() -> g3.unsafeCast<String>()
-                    !g4.isNullOrBlankStr() -> g4.unsafeCast<String>()
-                    !g5.isNullOrBlankStr() -> g5.unsafeCast<String>()
-                    !g6.isNullOrBlankStr() -> g6.unsafeCast<String>()
+                    !g1.isNullOrEmpty() -> g1
+                    !g2.isNullOrEmpty() -> g2
+                    !g3.isNullOrEmpty() -> g3
+                    !g4.isNullOrEmpty() -> g4
+                    !g5.isNullOrEmpty() -> g5
+                    !g6.isNullOrEmpty() -> g6
                     else -> continue
                 }
 
                 var rLength = codePointCount(rDelim)
                 if (rLength != lLength) continue
 
-                if (!g3.isNullOrBlankStr() || !g4.isNullOrBlankStr()) {
+                if (!g3.isNullOrEmpty() || !g4.isNullOrEmpty()) {
                     delimTotal += rLength
                     continue
                 }

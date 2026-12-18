@@ -5,10 +5,10 @@ import scala.scalajs.js
 object Sources {
   val sources: js.Dictionary[js.Function] = {
     val o = js.Dictionary.empty[js.Function]
-    def put0(key: String, name: String, fn: js.Function1[js.Any, js.Any]): Unit =
-      o(key) = Host.source0(name, fn)
-    def put1(key: String, name: String, fn: js.Function1[js.Any, js.Any]): Unit =
-      o(key) = Host.source1(name, fn)
+    def put0(key: String, name: String, fn: js.Any => js.Any): Unit =
+      o(key) = Host.source0(name, arg => fn(arg))
+    def put1(key: String, name: String, fn: js.Any => js.Any): Unit =
+      o(key) = Host.source1(name, arg => fn(arg))
     put0("userAgentData", "getUserAgentData", UserAgentData.getUserAgentData)
     put0("fonts", "getFonts", Fonts.getFonts)
     put0("domBlockers", "getDomBlockers", DomBlockers.getDomBlockers)

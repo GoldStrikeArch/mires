@@ -13,7 +13,7 @@
     "uplot": "fa5b77cc7b6cd33c05b972a66498ad7dc390a24a5351fa6e80d0c7cf6d9c063e"
   },
   "toolchain": {
-    "dart": "Dart SDK version: 3.14.3 (stable) (Tue Dec 8 00:01:08 2026 -0800) on \"macos_arm64\"",
+    "dart": "Dart SDK version: 3.14.4 (stable) (Tue Dec 15 00:00:34 2026 -0800) on \"macos_arm64\"",
     "terser": "5.31.6"
   },
   "artifacts": {

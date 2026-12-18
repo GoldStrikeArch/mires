@@ -63,7 +63,7 @@ object Audio {
       finishRendering()
       fingerprintPromise.asInstanceOf[js.Promise[js.Any]]
     }
-    getter
+    Host.nameFunction(getter, "")
   }
 
   private def doesBrowserSuspendAudioContext(): Boolean =
@@ -147,6 +147,5 @@ object Audio {
     error
   }
 
-  val source: js.Function1[js.Any, js.Any] = getAudioFingerprint
   val getUnstableAudioFingerprintFn: js.Function0[js.Any] = () => getUnstableAudioFingerprint()
 }

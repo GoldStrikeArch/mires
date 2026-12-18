@@ -101,7 +101,7 @@ fn load(buf: &[u8], i: usize, wide: bool) -> Word {
     }
 }
 
-fn mix(v: &mut [Word], a: usize, b: usize, c: usize, d: usize, x: Word, y: Word, wide: bool) {
+fn mix(v: &mut [Word], [a, b, c, d]: [usize; 4], x: Word, y: Word, wide: bool) {
     let (r1, r2, r3, r4) = if wide {
         (32, 24, 16, 63)
     } else {
@@ -124,8 +124,8 @@ fn compress(h: &mut [Word], block: &[u8], count: Word, last: bool, wide: bool) {
         v[i] = h[i];
         v[i + 8] = iv(i, wide);
     }
-    for i in 0..16 {
-        msg[i] = load(block, i, wide);
+    for (i, word) in msg.iter_mut().enumerate() {
+        *word = load(block, i, wide);
     }
     v[12].lo ^= count.lo;
     if wide {
@@ -143,10 +143,7 @@ fn compress(h: &mut [Word], block: &[u8], count: Word, last: bool, wide: bool) {
         for i in 0..4 {
             mix(
                 &mut v,
-                i,
-                i + 4,
-                i + 8,
-                i + 12,
+                [i, i + 4, i + 8, i + 12],
                 msg[sigma[2 * i]],
                 msg[sigma[2 * i + 1]],
                 wide,
@@ -155,10 +152,7 @@ fn compress(h: &mut [Word], block: &[u8], count: Word, last: bool, wide: bool) {
         for i in 0..4 {
             mix(
                 &mut v,
-                i,
-                (i + 1) % 4 + 4,
-                (i + 2) % 4 + 8,
-                (i + 3) % 4 + 12,
+                [i, (i + 1) % 4 + 4, (i + 2) % 4 + 8, (i + 3) % 4 + 12],
                 msg[sigma[8 + 2 * i]],
                 msg[sigma[9 + 2 * i]],
                 wide,
@@ -189,8 +183,8 @@ impl Blake2 {
             wide,
             out_len: dk_len,
         };
-        for i in 0..8 {
-            state.h[i] = iv(i, wide);
+        for (i, word) in state.h.iter_mut().enumerate() {
+            *word = iv(i, wide);
         }
         state.h[0].lo ^= 0x01010000 ^ ((key.len() as u32) << 8) ^ dk_len as u32;
         for i in 0..2 {

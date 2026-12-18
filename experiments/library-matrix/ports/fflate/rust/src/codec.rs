@@ -38,7 +38,7 @@ pub fn str_from_u8_utf16le(data: &[u8], latin1: bool) -> Vec<u8> {
         if b0 < 0x80 {
             push_u16_le(&mut out, b0 as u16);
             i += 1;
-        } else if b0 >= 0xC2 && b0 <= 0xDF {
+        } else if (0xC2..=0xDF).contains(&b0) {
             if i + 1 < len && (data[i + 1] & 0xC0) == 0x80 {
                 let cp = (((b0 & 0x1F) as u32) << 6) | ((data[i + 1] & 0x3F) as u32);
                 push_u16_le(&mut out, cp as u16);
@@ -47,7 +47,7 @@ pub fn str_from_u8_utf16le(data: &[u8], latin1: bool) -> Vec<u8> {
                 push_u16_le(&mut out, 0xFFFD);
                 i += 1;
             }
-        } else if b0 >= 0xE0 && b0 <= 0xEF {
+        } else if (0xE0..=0xEF).contains(&b0) {
             let lo = if b0 == 0xE0 { 0xA0 } else { 0x80 };
             let hi = if b0 == 0xED { 0x9F } else { 0xBF };
             if i + 1 < len && data[i + 1] >= lo && data[i + 1] <= hi {
@@ -66,7 +66,7 @@ pub fn str_from_u8_utf16le(data: &[u8], latin1: bool) -> Vec<u8> {
                 push_u16_le(&mut out, 0xFFFD);
                 i += 1;
             }
-        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        } else if (0xF0..=0xF4).contains(&b0) {
             let lo = if b0 == 0xF0 { 0x90 } else { 0x80 };
             let hi = if b0 == 0xF4 { 0x8F } else { 0xBF };
             if i + 1 < len && data[i + 1] >= lo && data[i + 1] <= hi {

@@ -49,12 +49,12 @@ struct Token {
 
 #[inline]
 fn is_alpha(c: u32) -> bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    (65..=90).contains(&c) || (97..=122).contains(&c) || c == 95
 }
 
 #[inline]
 fn digit(c: u32) -> bool {
-    c >= 48 && c <= 57
+    (48..=57).contains(&c)
 }
 
 fn json(v: V) -> Answer {
@@ -117,12 +117,13 @@ fn lex(source: V) -> Result<Vec<Token>, &'static str> {
                     || raw.strictly_equals(s("true"))
                     || raw.strictly_equals(s("false"))
                     || raw.strictly_equals(s("null"));
+                let quoted = || json(s("\"") + raw + s("\""));
                 value = if literal {
                     json(raw)?
-                } else if (digit(first) || first == 45) && json(raw).is_ok() {
-                    json(raw)?
+                } else if digit(first) || first == 45 {
+                    json(raw).or_else(|_| quoted())?
                 } else {
-                    json(s("\"") + raw + s("\""))?
+                    quoted()?
                 };
                 Tok::Literal
             }

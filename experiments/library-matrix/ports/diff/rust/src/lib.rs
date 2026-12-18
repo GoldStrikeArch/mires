@@ -208,7 +208,7 @@ fn hunks(p: &Patch) -> JsValue {
         prop(x, "newLines", JsValue::erase(h.new_lines));
         let lines = array(h.lines.len());
         for (j, l) in h.lines.iter().enumerate() {
-            set(lines, j, utf16::write(&l))
+            set(lines, j, utf16::write(l))
         }
         prop(x, "lines", lines);
         set(hunks, i, x)
@@ -217,7 +217,7 @@ fn hunks(p: &Patch) -> JsValue {
 }
 fn named(v: &Option<String>) -> JsValue {
     match v {
-        Some(s) => utf16::write(&s),
+        Some(s) => utf16::write(s),
         None => JsValue::undefined(),
     }
 }

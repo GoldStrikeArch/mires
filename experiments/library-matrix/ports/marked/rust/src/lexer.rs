@@ -149,27 +149,25 @@ impl Lexer {
             if let Some(tok) = self.tok_code(src, bytes, pos) {
                 let consume = tok.raw_len().min(n - pos);
                 pos += consume;
-                let merged = if let Some(last) = tokens.last_mut() {
-                    match last {
-                        BlockToken::Paragraph { raw_len, text, .. }
-                        | BlockToken::Text { raw_len, text, .. } => {
-                            if let BlockToken::Code {
-                                raw_len: c_len,
-                                text: c_text,
-                                ..
-                            } = &tok
-                            {
-                                *raw_len += 1 + c_len;
-                                text.push('\n');
-                                text.push_str(c_text);
-                                if let Some(slot) = self.inline_slots.last_mut() {
-                                    slot.src = text.clone();
-                                }
-                            }
-                            true
+                let merged = if let Some(
+                    BlockToken::Paragraph { raw_len, text, .. }
+                    | BlockToken::Text { raw_len, text, .. },
+                ) = tokens.last_mut()
+                {
+                    if let BlockToken::Code {
+                        raw_len: c_len,
+                        text: c_text,
+                        ..
+                    } = &tok
+                    {
+                        *raw_len += 1 + c_len;
+                        text.push('\n');
+                        text.push_str(c_text);
+                        if let Some(slot) = self.inline_slots.last_mut() {
+                            slot.src = text.clone();
                         }
-                        _ => false,
                     }
+                    true
                 } else {
                     false
                 };
@@ -233,20 +231,18 @@ impl Lexer {
             if let Some((def_raw, tag, def)) = self.tok_def(src, bytes, pos) {
                 let consume = def_raw.len().min(n - pos);
                 pos += consume;
-                let merged = if let Some(last) = tokens.last_mut() {
-                    match last {
-                        BlockToken::Paragraph { raw_len, text, .. }
-                        | BlockToken::Text { raw_len, text, .. } => {
-                            *raw_len += 1 + def_raw.len();
-                            text.push('\n');
-                            text.push_str(def_raw);
-                            if let Some(slot) = self.inline_slots.last_mut() {
-                                slot.src = text.clone();
-                            }
-                            true
-                        }
-                        _ => false,
+                let merged = if let Some(
+                    BlockToken::Paragraph { raw_len, text, .. }
+                    | BlockToken::Text { raw_len, text, .. },
+                ) = tokens.last_mut()
+                {
+                    *raw_len += 1 + def_raw.len();
+                    text.push('\n');
+                    text.push_str(def_raw);
+                    if let Some(slot) = self.inline_slots.last_mut() {
+                        slot.src = text.clone();
                     }
+                    true
                 } else {
                     false
                 };
@@ -486,7 +482,7 @@ impl Lexer {
         &mut self,
         lines: &[String],
         raw: &mut String,
-        tokens: &mut Vec<BlockToken>,
+        tokens: &mut [BlockToken],
     ) {
         let old_raw = match tokens.last() {
             Some(BlockToken::Blockquote { raw: r, .. }) => r.clone(),
@@ -526,7 +522,7 @@ impl Lexer {
         &mut self,
         lines: &[String],
         raw: &mut String,
-        tokens: &mut Vec<BlockToken>,
+        tokens: &mut [BlockToken],
     ) -> Option<Vec<String>> {
         let old_raw = match tokens.last() {
             Some(BlockToken::List { raw: r, .. }) => r.clone(),
@@ -713,13 +709,12 @@ impl Lexer {
             });
         }
 
-        if let Some(last_item) = items.last_mut() {
+        {
+            let last_item = items.last_mut()?;
             let r_trim = trim_end_raw(&last_item.raw).len();
             last_item.raw.truncate(r_trim);
             let t_trim = trim_end_raw(&last_item.text).len();
             last_item.text.truncate(t_trim);
-        } else {
-            return None;
         }
 
         let list_raw = String::from(trim_end_raw(&full_src[start_pos..pos]));
@@ -843,7 +838,6 @@ impl Lexer {
             raw: list_raw,
             ordered: is_ordered,
             start,
-            loose,
             items,
         })
     }
@@ -1328,10 +1322,10 @@ impl Lexer {
         }
 
         href_s = trim_js(href_s);
-        let sliced_href: Option<&str> = if href_s.starts_with('<') {
+        let sliced_href: Option<&str> = if let Some(rest) = href_s.strip_prefix('<') {
             if self.options.pedantic && !trimmed_url.ends_with('>') {
-                Some(&href_s[1..])
-            } else if href_s.len() <= 1 {
+                Some(rest)
+            } else if rest.is_empty() {
                 Some("")
             } else {
                 // Match `Tokenizer.ts:809` `href.slice(1, -1)` in UTF-16 code units:
@@ -1344,7 +1338,7 @@ impl Lexer {
                 if last_len == 4 {
                     None
                 } else {
-                    Some(&href_s[1..href_s.len() - last_len])
+                    Some(&rest[..rest.len() - last_len])
                 }
             }
         } else {
