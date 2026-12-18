@@ -818,6 +818,7 @@ define_runtime_registry! {
         // Compiler-referenced internal (`_*`) non-callable tables/scratch buffers in `runtime/shim.js`
         // -----------------------------------------------------------------------------------------
         Addrs => ("_addrs", READ, false, arity!(none)),
+        AddrNext => ("_addrNext", READ, false, arity!(none)),
         BcF32 => ("_bc_f32", READ_WRITE, false, arity!(none)),
         BcF64 => ("_bc_f64", READ_WRITE, false, arity!(none)),
         BcI32 => ("_bc_i32", READ_WRITE, false, arity!(none)),

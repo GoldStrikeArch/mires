@@ -19,7 +19,8 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 
 use super::summary::{
-    classify_exposed_addr_uses, ActiveFunc, AddrUseOutcome, FuncFacts, SummaryTable,
+    classify_exposed_addr_uses, is_o1_non_materializing_byte_slice, ActiveFunc, AddrUseOutcome,
+    FuncFacts, SummaryTable,
 };
 use super::taint::{
     dispatch_op_sinks, propagate_taint, DemandTaintPolicy, OpSite, ProvenanceOpSink,
@@ -407,13 +408,19 @@ fn is_str_to_u8_slice_cast(op: &Op, ty_table: &TypeTable) -> Option<ValueId> {
 fn for_each_str_to_u8_sink<'a>(
     op: &Op,
     func: &Func,
+    facts: &FuncFacts,
     interns: &'a Interns,
     ty_table: &TypeTable,
     summaries: &SummaryTable<'_>,
     mut f: impl FnMut(ValueId, Option<&'a str>),
 ) {
     if let Some(v) = is_str_to_u8_slice_cast(op, ty_table) {
-        f(v, None);
+        if !op
+            .result
+            .is_some_and(|res| is_o1_non_materializing_byte_slice(func, facts, res))
+        {
+            f(v, None);
+        }
         return;
     }
     if let OpKind::Call {
@@ -424,7 +431,13 @@ fn for_each_str_to_u8_sink<'a>(
     {
         if let Some(callee_name) = interns.str(*link_name) {
             if let Some(csum) = summaries.get(callee_name) {
-                let ret_mask = csum.param_ret_str_bytes;
+                let ret_o1 = csum.param_ret_str_bytes != 0
+                    && op.result.is_some_and(|res| {
+                        func.ty(res)
+                            .is_some_and(|ty| is_u8_slice_ref_or_ptr(ty_table, ty))
+                            && is_o1_non_materializing_byte_slice(func, facts, res)
+                    });
+                let ret_mask = if ret_o1 { 0 } else { csum.param_ret_str_bytes };
                 let use_mask = csum.param_uses_str_bytes;
                 if (ret_mask | use_mask) != 0 {
                     for (i, &a) in args.iter().enumerate().take(64) {
@@ -588,6 +601,7 @@ fn ty_carries_str_subslice(
 struct ByteLoopAnalyzer<'a> {
     func: &'a Func,
     interns: &'a Interns,
+    facts: &'a FuncFacts,
     flow: &'a SsaFlowGraph,
     scc_id: Vec<Option<u32>>,
     rpo_pos: Vec<u32>,
@@ -595,6 +609,7 @@ struct ByteLoopAnalyzer<'a> {
     def_cell_load: Vec<Option<CellId>>,
     whole_root_ptr: Vec<Option<Root>>,
     param_owner: Vec<Option<(RBlockId, usize)>>,
+    ptr_is_offset: Vec<bool>,
     ty_str_cache: BTreeMap<TypeId, bool>,
     reach_cache: BTreeMap<(RBlockId, usize, u8, u32), bool>,
 }
@@ -602,12 +617,14 @@ struct ByteLoopAnalyzer<'a> {
 impl<'a> ByteLoopAnalyzer<'a> {
     fn new(af: &'a ActiveFunc<'a>, scc_id: Vec<Option<u32>>, rpo_pos: Vec<u32>) -> Self {
         let func = af.func;
-        let flow = &af.facts.flow;
+        let facts = &af.facts;
+        let flow = &facts.flow;
         let n_vals = func.values.len();
         let mut direct_copy: Vec<Option<ValueId>> = vec![None; n_vals];
         let mut raw_cell_load: Vec<Option<CellId>> = vec![None; n_vals];
         let mut raw_whole_ptr: Vec<Option<Root>> = vec![None; n_vals];
         let mut param_owner: Vec<Option<(RBlockId, usize)>> = vec![None; n_vals];
+        let mut ptr_is_offset: Vec<bool> = vec![false; n_vals];
 
         for &b_idx in flow.reached_blocks() {
             let block = &func.blocks[b_idx];
@@ -632,8 +649,47 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     {
                         raw_whole_ptr[r_i] = Some(*root);
                     }
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        r,
+                        ..
+                    } if facts.int_consts.get(r.0 as usize).copied().flatten() != Some(0) => {
+                        ptr_is_offset[r_i] = true;
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if matches!(af.interns.str(*name), Some("offset" | "arith_offset"))
+                            && args.get(1).and_then(|o| {
+                                facts.int_consts.get(o.0 as usize).copied().flatten()
+                            }) != Some(0) =>
+                    {
+                        ptr_is_offset[r_i] = true;
+                    }
                     _ => {}
                 }
+            }
+        }
+
+        loop {
+            let mut changed = false;
+            for &b_idx in flow.reached_blocks() {
+                for op in func.blocks[b_idx].all_ops() {
+                    let Some(res) = op.result else { continue };
+                    let r_i = res.0 as usize;
+                    if r_i >= n_vals || ptr_is_offset[r_i] {
+                        continue;
+                    }
+                    let src = match &op.kind {
+                        OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => *v,
+                        _ => continue,
+                    };
+                    if ptr_is_offset.get(src.0 as usize).copied().unwrap_or(false) {
+                        ptr_is_offset[r_i] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -665,6 +721,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
         Self {
             func,
             interns: af.interns,
+            facts,
             flow,
             scc_id,
             rpo_pos,
@@ -672,6 +729,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
             def_cell_load,
             whole_root_ptr,
             param_owner,
+            ptr_is_offset,
             ty_str_cache: BTreeMap::new(),
             reach_cache: BTreeMap::new(),
         }
@@ -941,6 +999,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     for_each_str_to_u8_sink(
                         op,
                         self.func,
+                        self.facts,
                         self.interns,
                         &self.interns.types,
                         summaries,
@@ -1016,7 +1075,9 @@ impl<'a> ByteLoopAnalyzer<'a> {
             };
             match &op.kind {
                 OpKind::SliceView { ptr, .. } => {
-                    produced = produced.max(val_state[ptr.0 as usize]);
+                    if self.ptr_is_offset[ptr.0 as usize] {
+                        produced = produced.max(val_state[ptr.0 as usize]);
+                    }
                 }
                 OpKind::Call { args, .. } => {
                     for &a in args {
@@ -1102,8 +1163,23 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     LoopStrSubslice::None
                 }
             }
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            } => {
+                if self.val_ty_carries_str(res) {
+                    val_state[l.0 as usize]
+                } else {
+                    LoopStrSubslice::None
+                }
+            }
             OpKind::Intrinsic { name, args, .. } => {
-                if self.interns.str(*name) == Some("transmute") && self.val_ty_carries_str(res) {
+                if matches!(
+                    self.interns.str(*name),
+                    Some("transmute" | "offset" | "arith_offset")
+                ) && self.val_ty_carries_str(res)
+                {
                     args.first()
                         .copied()
                         .map_or(LoopStrSubslice::None, |a| val_state[a.0 as usize])
@@ -1171,9 +1247,17 @@ fn detect_byte_loop_str_demand(
                     }
                 }
             }
-            for_each_str_to_u8_sink(op, func, af.interns, ty_table, summaries, |_, _| {
-                scc_has_as_bytes[si] = true;
-            });
+            for_each_str_to_u8_sink(
+                op,
+                func,
+                &af.facts,
+                af.interns,
+                ty_table,
+                summaries,
+                |_, _| {
+                    scc_has_as_bytes[si] = true;
+                },
+            );
             if is_dynamic_str_subslice_op(op, func, af.interns, ty_table) {
                 scc_has_subslice[si] = true;
             }

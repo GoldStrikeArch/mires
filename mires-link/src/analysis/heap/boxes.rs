@@ -21,12 +21,17 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::pod_flat::PodFlatPlan;
 
-use super::{debug_enabled, non_adt_box_key, NonAdtBoxKey, RawAllocReach, ZstKey};
+use super::{
+    debug_enabled, non_adt_box_key, non_adt_elem_key, NonAdtBoxKey, NonAdtElemKey, RawAllocReach,
+    ZstKey,
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct BoxedSet {
     pub(super) boxed_defs: BTreeSet<DefinitionId>,
     pub(super) boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    pub(super) boxed_array_elems: BTreeSet<NonAdtElemKey>,
+    pub(super) all_arrays_boxed: bool,
     pub(super) all_non_adt_boxed: bool,
     pub(super) all_adts_boxed: bool,
 }
@@ -40,12 +45,14 @@ impl BoxedSet {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.any_boxed()
+        !self.any_boxed() && !self.all_arrays_boxed && self.boxed_array_elems.is_empty()
     }
 
     pub(super) fn merge(&mut self, other: BoxedSet) {
         self.boxed_defs.extend(other.boxed_defs);
         self.boxed_non_adt_keys.extend(other.boxed_non_adt_keys);
+        self.boxed_array_elems.extend(other.boxed_array_elems);
+        self.all_arrays_boxed |= other.all_arrays_boxed;
         self.all_non_adt_boxed |= other.all_non_adt_boxed;
         self.all_adts_boxed |= other.all_adts_boxed;
     }
@@ -54,20 +61,26 @@ impl BoxedSet {
         self.boxed_defs.extend(other.boxed_defs.iter().copied());
         self.boxed_non_adt_keys
             .extend(other.boxed_non_adt_keys.iter().cloned());
+        self.boxed_array_elems
+            .extend(other.boxed_array_elems.iter().copied());
+        self.all_arrays_boxed |= other.all_arrays_boxed;
         self.all_non_adt_boxed |= other.all_non_adt_boxed;
         self.all_adts_boxed |= other.all_adts_boxed;
     }
 
     fn record(&mut self, table: &TypeTable, pod_flat: Option<&PodFlatPlan>, ty: TypeId) {
         let peeled = table.peeled(ty);
-        if !table.is_indirect(peeled)
-            || !value::is_slot_pointee(table, peeled)
-            || matches!(
-                table.get(peeled).map(|d| &d.kind),
-                Some(TypeKind::Array { .. })
-            )
-            || pod_flat.is_some_and(|pf| pf.contains(table, peeled))
-        {
+        if !table.is_indirect(peeled) || !value::is_slot_pointee(table, peeled) {
+            return;
+        }
+        if let Some(TypeKind::Array { element, .. }) = table.get(peeled).map(|d| &d.kind) {
+            self.boxed_array_elems
+                .insert(non_adt_elem_key(table, *element));
+            return;
+        }
+        if pod_flat.is_some_and(|pf| pf.contains(table, peeled)) {
+            self.boxed_array_elems
+                .insert(non_adt_elem_key(table, peeled));
             return;
         }
         match table.get(peeled).map(|d| &d.kind) {
@@ -89,13 +102,21 @@ impl BoxedSet {
             None => {
                 self.all_adts_boxed = true;
                 self.all_non_adt_boxed = true;
+                self.all_arrays_boxed = true;
             }
         }
     }
-    fn into_tracked(self) -> (TrackedSet<DefinitionId>, TrackedSet<NonAdtBoxKey>) {
+    fn into_tracked(
+        self,
+    ) -> (
+        TrackedSet<DefinitionId>,
+        TrackedSet<NonAdtBoxKey>,
+        TrackedSet<NonAdtElemKey>,
+    ) {
         (
             TrackedSet::from_parts(self.all_adts_boxed, self.boxed_defs),
             TrackedSet::from_parts(self.all_non_adt_boxed, self.boxed_non_adt_keys),
+            TrackedSet::from_parts(self.all_arrays_boxed, self.boxed_array_elems),
         )
     }
 }
@@ -1510,10 +1531,7 @@ pub(super) fn extract_func_field_ref_param_summaries(
     if item.kind != ItemKind::Fn {
         return Vec::new();
     }
-    if matches!(
-        item.jir.body().and_then(|b| b.semantic()),
-        Some(BodySemantic::Standard(_))
-    ) {
+    if matches!(item.jir.semantic(), Some(BodySemantic::Standard(_))) {
         return Vec::new();
     }
     let table = &interns.types;
@@ -1818,6 +1836,7 @@ impl BoxScanAcc {
     pub(super) fn mark_all_boxed(&mut self) {
         self.boxed.all_adts_boxed = true;
         self.boxed.all_non_adt_boxed = true;
+        self.boxed.all_arrays_boxed = true;
     }
 
     pub(super) fn merge_ref(&mut self, other: &BoxScanAcc) {
@@ -2045,11 +2064,12 @@ impl BoxScanAcc {
                 self.needs_weakmap_box.len(),
             );
         }
-        let (boxed_defs, boxed_non_adt_keys) = self.boxed.into_tracked();
+        let (boxed_defs, boxed_non_adt_keys, boxed_array_elems) = self.boxed.into_tracked();
         FinalizedBoxes {
             any_boxed,
             boxed_defs,
             boxed_non_adt_keys,
+            boxed_array_elems,
             raw_field_projected_defs: self.raw_field_projected.boxed_defs,
             raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
             observed_zst_fields,
@@ -2062,6 +2082,7 @@ pub(super) struct FinalizedBoxes {
     pub(super) any_boxed: bool,
     pub(super) boxed_defs: TrackedSet<DefinitionId>,
     pub(super) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
+    pub(super) boxed_array_elems: TrackedSet<NonAdtElemKey>,
     pub(super) raw_field_projected_defs: BTreeSet<DefinitionId>,
     pub(super) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     pub(super) observed_zst_fields: TrackedSet<ZstKey>,

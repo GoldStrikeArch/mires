@@ -728,7 +728,10 @@ pub(crate) fn classify_entry_meta(
     opts: MapRewriteOpts,
     cfg: MapLowerConfig,
 ) -> Option<MapEntryMeta> {
-    if kind != NativeCollectionKind::StdHashMap {
+    if !matches!(
+        kind,
+        NativeCollectionKind::StdHashMap | NativeCollectionKind::BTreeMap
+    ) {
         return None;
     }
     let validated = validate_collection_desc(cx, kind, map_ty).ok()?;

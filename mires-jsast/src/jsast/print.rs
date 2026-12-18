@@ -1,7 +1,7 @@
 //! JavaScript pretty-printer, compact emitter, and source-map offset resolver.
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use mires_object::ident::write_js_string;
@@ -200,6 +200,17 @@ fn render_mapped<S: Borrow<Stmt>>(
 }
 
 fn print_program<S: Borrow<Stmt>, W: PrintSink>(printer: &mut Printer<W>, items: &[S]) {
+    let prev_noinline = if printer.compact() {
+        let (module_decls, noinline_callees) =
+            collect_module_noinline_callees(items, printer.target);
+        Some((
+            std::mem::replace(&mut printer.noinline_mode, true),
+            std::mem::replace(&mut printer.module_decls, module_decls),
+            std::mem::replace(&mut printer.noinline_callees, noinline_callees),
+        ))
+    } else {
+        None
+    };
     for (i, item) in items.iter().enumerate() {
         let item = item.borrow();
         // Compact output has no blank lines to give, but it does keep one newline per top level
@@ -220,6 +231,11 @@ fn print_program<S: Borrow<Stmt>, W: PrintSink>(printer: &mut Printer<W>, items:
             printer.out.push_char('\n');
         }
         printer.stmt(item);
+    }
+    if let Some((mode, decls, callees)) = prev_noinline {
+        printer.noinline_mode = mode;
+        printer.module_decls = decls;
+        printer.noinline_callees = callees;
     }
 }
 
@@ -665,6 +681,16 @@ impl PrintSink for CountingSink {
     }
 }
 
+/// Standard Rollup/Terser/esbuild call-site annotation preventing downstream minifiers from
+/// inlining an intentionally out-of-line single-use function into a per-call anonymous IIFE.
+/// Stripped to 0 bytes by Terser and valid in ES5/ES2018+.
+const NOINLINE_COMMENT: &str = "/*#__NOINLINE__*/";
+
+/// Minimum statement count or compact byte size for a single-use top-level function to be
+/// protected with [`NOINLINE_COMMENT`] even when it contains no loop.
+const NOINLINE_MIN_STMTS: usize = 15;
+const NOINLINE_MIN_BYTES: usize = 400;
+
 /// The rendering state: an output sink and the current indentation depth.
 struct Printer<W: PrintSink = String> {
     out: W,
@@ -672,6 +698,12 @@ struct Printer<W: PrintSink = String> {
     maps: Option<MapState>,
     style: Style,
     target: EcmaTarget,
+    noinline_mode: bool,
+    module_decls: BTreeSet<String>,
+    noinline_callees: BTreeSet<String>,
+    local_scopes: Vec<BTreeSet<String>>,
+    arrow_depth: usize,
+    in_top_level_fn: bool,
 }
 
 impl Printer<String> {
@@ -682,6 +714,12 @@ impl Printer<String> {
             maps: None,
             style: options.style,
             target: options.target,
+            noinline_mode: false,
+            module_decls: BTreeSet::new(),
+            noinline_callees: BTreeSet::new(),
+            local_scopes: Vec::new(),
+            arrow_depth: 0,
+            in_top_level_fn: false,
         }
     }
 }
@@ -694,6 +732,12 @@ impl Printer<CountingSink> {
             maps: None,
             style: options.style,
             target: options.target,
+            noinline_mode: false,
+            module_decls: BTreeSet::new(),
+            noinline_callees: BTreeSet::new(),
+            local_scopes: Vec::new(),
+            arrow_depth: 0,
+            in_top_level_fn: false,
         }
     }
 }
@@ -867,6 +911,9 @@ impl<W: PrintSink> Printer<W> {
                 self.out.push_char(']');
             }
             Expr::Call(callee, args) => {
+                if self.should_emit_noinline_call(callee) {
+                    self.out.push_str(NOINLINE_COMMENT);
+                }
                 self.object_of_access(callee);
                 self.args(args);
             }
@@ -1061,6 +1108,24 @@ impl<W: PrintSink> Printer<W> {
             (true, [only]) => self.out.push_str(only),
             _ => self.params(params),
         }
+        let pushed_scope = if self.noinline_mode {
+            let mut scope = BTreeSet::new();
+            for p in params {
+                scope.insert(p.clone());
+            }
+            if let ArrowBody::Block(stmts) = body {
+                collect_block_local_decls(stmts, &mut scope);
+            }
+            self.arrow_depth += 1;
+            if !scope.is_empty() {
+                self.local_scopes.push(scope);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         match body {
             // An object literal body would read as a block, so it needs parens.
             ArrowBody::Expr(value) if matches!(**value, Expr::Object(_)) => {
@@ -1077,6 +1142,12 @@ impl<W: PrintSink> Printer<W> {
             ArrowBody::Block(stmts) => {
                 self.out.push_str(if self.compact() { "=>" } else { " =>" });
                 self.body(stmts);
+            }
+        }
+        if self.noinline_mode {
+            self.arrow_depth -= 1;
+            if pushed_scope {
+                self.local_scopes.pop();
             }
         }
     }
@@ -1362,8 +1433,47 @@ impl<W: PrintSink> Printer<W> {
         // stack name from the one at its opening parenthesis, so the named range covers
         // both and stops before the parameters, which have names of their own.
         self.name_mapping(name, start, paren + 1);
+        let track_scope =
+            self.noinline_mode && (!self.noinline_callees.is_empty() || stmts_have_arrow(body));
+        let prev_top = self.in_top_level_fn;
+        if track_scope {
+            let mut scope = BTreeSet::new();
+            for p in params {
+                scope.insert(p.clone());
+            }
+            collect_block_local_decls(body, &mut scope);
+            self.local_scopes.push(scope);
+            self.in_top_level_fn = true;
+        }
         self.body(body);
+        if track_scope {
+            self.local_scopes.pop();
+            self.in_top_level_fn = prev_top;
+        }
         self.newline();
+    }
+
+    fn is_local_ident(&self, name: &str) -> bool {
+        self.local_scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    fn should_emit_noinline_call(&self, callee: &Expr) -> bool {
+        if !self.noinline_mode {
+            return false;
+        }
+        let Expr::Ident(name) = callee else {
+            return false;
+        };
+        if self.is_local_ident(name) {
+            return false;
+        }
+        if self.noinline_callees.contains(name.as_str()) {
+            return true;
+        }
+        self.in_top_level_fn
+            && self.arrow_depth > 0
+            && !self.module_decls.contains(name.as_str())
+            && !is_js_builtin_or_rt(name)
     }
 
     fn import_stmt(&mut self, specifiers: &ImportSpecifiers, source: &str) {
@@ -1756,6 +1866,670 @@ fn write_number<W: PrintSink>(out: &mut W, n: f64) {
     }
 }
 
+fn is_js_builtin_or_rt(name: &str) -> bool {
+    name == "__rt"
+        || name.starts_with("_$")
+        || matches!(
+            name,
+            "Array"
+                | "ArrayBuffer"
+                | "BigInt"
+                | "BigInt64Array"
+                | "BigUint64Array"
+                | "Boolean"
+                | "Buffer"
+                | "CompressionStream"
+                | "DataView"
+                | "Date"
+                | "DecompressionStream"
+                | "Error"
+                | "EvalError"
+                | "Float32Array"
+                | "Float64Array"
+                | "Function"
+                | "Infinity"
+                | "Int16Array"
+                | "Int32Array"
+                | "Int8Array"
+                | "JSON"
+                | "Map"
+                | "Math"
+                | "NaN"
+                | "Number"
+                | "Object"
+                | "Promise"
+                | "Proxy"
+                | "RangeError"
+                | "ReferenceError"
+                | "Reflect"
+                | "RegExp"
+                | "Set"
+                | "String"
+                | "Symbol"
+                | "SyntaxError"
+                | "TextDecoder"
+                | "TextEncoder"
+                | "TypeError"
+                | "URIError"
+                | "Uint16Array"
+                | "Uint32Array"
+                | "Uint8Array"
+                | "Uint8ClampedArray"
+                | "WeakMap"
+                | "WeakSet"
+                | "arguments"
+                | "atob"
+                | "btoa"
+                | "clearInterval"
+                | "clearTimeout"
+                | "console"
+                | "decodeURI"
+                | "decodeURIComponent"
+                | "encodeURI"
+                | "encodeURIComponent"
+                | "eval"
+                | "fetch"
+                | "globalThis"
+                | "isFinite"
+                | "isNaN"
+                | "parseFloat"
+                | "parseInt"
+                | "performance"
+                | "queueMicrotask"
+                | "setInterval"
+                | "setTimeout"
+                | "structuredClone"
+                | "undefined"
+        )
+}
+
+fn collect_block_local_decls(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    let mut stack: Vec<&Stmt> = stmts.iter().collect();
+    while let Some(stmt) = stack.pop() {
+        match stmt {
+            Stmt::Let(name, _) | Stmt::Const(name, _) | Stmt::FunctionDecl { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (name, _) in decls {
+                    out.insert(name.clone());
+                }
+            }
+            Stmt::If(_, then, els) => {
+                stack.extend(then.iter());
+                if let Some(els) = els {
+                    stack.extend(els.iter());
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    match case {
+                        SwitchCase::Default { body } | SwitchCase::Cases { body, .. } => {
+                            stack.extend(body.iter());
+                        }
+                    }
+                }
+            }
+            Stmt::Labeled(_, inner) => stack.push(inner),
+            Stmt::LoopForever(body) | Stmt::While(_, body) | Stmt::Block(body) => {
+                stack.extend(body.iter());
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                out.insert(binding.clone());
+                stack.extend(body.iter());
+                stack.extend(handler.iter());
+            }
+            Stmt::ExprStmt(_)
+            | Stmt::Return(_)
+            | Stmt::Continue(_)
+            | Stmt::Break(_)
+            | Stmt::Throw(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+        }
+    }
+}
+
+fn stmts_have_arrow(stmts: &[Stmt]) -> bool {
+    let mut stmt_stack: Vec<&Stmt> = stmts.iter().collect();
+    let mut expr_stack: Vec<&Expr> = Vec::new();
+    while !stmt_stack.is_empty() || !expr_stack.is_empty() {
+        if let Some(expr) = expr_stack.pop() {
+            match expr {
+                Expr::Arrow(..) => return true,
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Undefined
+                | Expr::Null
+                | Expr::Ident(_)
+                | Expr::Raw(_) => {}
+                Expr::Member(obj, _) | Expr::Unary(_, obj) => expr_stack.push(obj),
+                Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                    expr_stack.push(a);
+                    expr_stack.push(b);
+                }
+                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                    expr_stack.push(callee);
+                    for a in args {
+                        match a {
+                            ArgOrElem::Value(e) | ArgOrElem::Spread(e) => expr_stack.push(e),
+                        }
+                    }
+                }
+                Expr::Assign(t, v) | Expr::CompoundAssign(_, t, v) => {
+                    match t {
+                        AssignTarget::Ident(_) => {}
+                        AssignTarget::Member(obj, _) => expr_stack.push(obj),
+                        AssignTarget::Index(obj, idx) => {
+                            expr_stack.push(obj);
+                            expr_stack.push(idx);
+                        }
+                    }
+                    expr_stack.push(v);
+                }
+                Expr::Cond(t, c, a) => {
+                    expr_stack.push(t);
+                    expr_stack.push(c);
+                    expr_stack.push(a);
+                }
+                Expr::Object(entries) => {
+                    for (_, v) in entries {
+                        expr_stack.push(v);
+                    }
+                }
+                Expr::Array(items) => {
+                    for it in items {
+                        match it {
+                            ArgOrElem::Value(e) | ArgOrElem::Spread(e) => expr_stack.push(e),
+                        }
+                    }
+                }
+                Expr::Seq(items) => expr_stack.extend(items.iter()),
+            }
+            continue;
+        }
+        if let Some(stmt) = stmt_stack.pop() {
+            match stmt {
+                Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Throw(e) => expr_stack.push(e),
+                Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => expr_stack.push(e),
+                Stmt::Lets(decls) => {
+                    for (_, init) in decls {
+                        if let Some(e) = init {
+                            expr_stack.push(e);
+                        }
+                    }
+                }
+                Stmt::If(test, then, els) => {
+                    expr_stack.push(test);
+                    stmt_stack.extend(then.iter());
+                    if let Some(els) = els {
+                        stmt_stack.extend(els.iter());
+                    }
+                }
+                Stmt::Switch(disc, cases) => {
+                    expr_stack.push(disc);
+                    for case in cases {
+                        match case {
+                            SwitchCase::Default { body } => stmt_stack.extend(body.iter()),
+                            SwitchCase::Cases { first, rest, body } => {
+                                expr_stack.push(first);
+                                expr_stack.extend(rest.iter());
+                                stmt_stack.extend(body.iter());
+                            }
+                        }
+                    }
+                }
+                Stmt::Labeled(_, inner) => stmt_stack.push(inner),
+                Stmt::LoopForever(body) | Stmt::Block(body) => stmt_stack.extend(body.iter()),
+                Stmt::While(test, body) => {
+                    expr_stack.push(test);
+                    stmt_stack.extend(body.iter());
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    stmt_stack.extend(body.iter());
+                    stmt_stack.extend(handler.iter());
+                }
+                Stmt::FunctionDecl { body, .. } => stmt_stack.extend(body.iter()),
+                Stmt::Let(_, None)
+                | Stmt::Return(None)
+                | Stmt::Continue(_)
+                | Stmt::Break(_)
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+            }
+        }
+    }
+    false
+}
+
+fn stmts_have_loop(stmts: &[Stmt]) -> bool {
+    let mut stack: Vec<&Stmt> = stmts.iter().collect();
+    while let Some(stmt) = stack.pop() {
+        match stmt {
+            Stmt::While(..) | Stmt::LoopForever(..) => return true,
+            Stmt::If(_, then, els) => {
+                stack.extend(then.iter());
+                if let Some(els) = els {
+                    stack.extend(els.iter());
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    match case {
+                        SwitchCase::Default { body } | SwitchCase::Cases { body, .. } => {
+                            stack.extend(body.iter());
+                        }
+                    }
+                }
+            }
+            Stmt::Labeled(_, inner) => stack.push(inner),
+            Stmt::Block(body) => stack.extend(body.iter()),
+            Stmt::TryCatch { body, handler, .. } => {
+                stack.extend(body.iter());
+                stack.extend(handler.iter());
+            }
+            Stmt::FunctionDecl { .. }
+            | Stmt::ExprStmt(_)
+            | Stmt::Let(..)
+            | Stmt::Lets(_)
+            | Stmt::Const(..)
+            | Stmt::Return(_)
+            | Stmt::Continue(_)
+            | Stmt::Break(_)
+            | Stmt::Throw(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+        }
+    }
+    false
+}
+
+fn count_stmts_capped(stmts: &[Stmt], cap: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&Stmt> = stmts.iter().collect();
+    while let Some(stmt) = stack.pop() {
+        if matches!(stmt, Stmt::Comment(_) | Stmt::Loc(_)) {
+            continue;
+        }
+        count += 1;
+        if count >= cap {
+            return count;
+        }
+        match stmt {
+            Stmt::If(_, then, els) => {
+                stack.extend(then.iter());
+                if let Some(els) = els {
+                    stack.extend(els.iter());
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    match case {
+                        SwitchCase::Default { body } | SwitchCase::Cases { body, .. } => {
+                            stack.extend(body.iter());
+                        }
+                    }
+                }
+            }
+            Stmt::Labeled(_, inner) => stack.push(inner),
+            Stmt::LoopForever(body) | Stmt::While(_, body) | Stmt::Block(body) => {
+                stack.extend(body.iter());
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                stack.extend(body.iter());
+                stack.extend(handler.iter());
+            }
+            Stmt::FunctionDecl { body, .. } => stack.extend(body.iter()),
+            Stmt::ExprStmt(_)
+            | Stmt::Let(..)
+            | Stmt::Lets(_)
+            | Stmt::Const(..)
+            | Stmt::Return(_)
+            | Stmt::Continue(_)
+            | Stmt::Break(_)
+            | Stmt::Throw(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+        }
+    }
+    count
+}
+
+fn raw_stmt_compact_len(stmt: &Stmt, target: EcmaTarget) -> usize {
+    let mut printer = Printer::new_counting(PrintOptions {
+        style: Style::Compact,
+        target,
+    });
+    printer.stmt(stmt);
+    printer.out.len()
+}
+
+#[derive(Default)]
+struct TopFnUseStats {
+    direct_calls: usize,
+    non_call_refs: usize,
+    called_in_arrow: bool,
+    self_called: bool,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single iterative work-stack AST pass tracking scopes, arrows, and call counts"
+)]
+fn collect_module_noinline_callees<S: Borrow<Stmt>>(
+    items: &[S],
+    target: EcmaTarget,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut module_decls: BTreeSet<String> = BTreeSet::new();
+    let mut top_fns: BTreeMap<&str, (&Stmt, &[Stmt])> = BTreeMap::new();
+    for item in items {
+        let stmt = item.borrow();
+        match stmt {
+            Stmt::FunctionDecl { name, body, .. } => {
+                module_decls.insert(name.clone());
+                top_fns.insert(name.as_str(), (stmt, body.as_slice()));
+            }
+            Stmt::Let(name, _) | Stmt::Const(name, _) => {
+                module_decls.insert(name.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (name, _) in decls {
+                    module_decls.insert(name.clone());
+                }
+            }
+            Stmt::Import { specifiers, .. } => match specifiers {
+                ImportSpecifiers::Namespace(name) => {
+                    module_decls.insert(name.clone());
+                }
+                ImportSpecifiers::Named(names) => {
+                    for (_, local) in names {
+                        module_decls.insert(local.clone());
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    if top_fns.is_empty() || items.len() <= 1 {
+        return (module_decls, BTreeSet::new());
+    }
+
+    enum Work<'a> {
+        Stmt(&'a Stmt),
+        Expr(&'a Expr),
+        PopScope,
+        PopArrow,
+        PopOwnerFn(Option<&'a str>),
+    }
+
+    let mut stats: BTreeMap<&str, TopFnUseStats> = BTreeMap::new();
+    let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+    let mut arrow_depth = 0usize;
+    let mut owner_fn: Option<&str> = None;
+    let mut work: Vec<Work<'_>> = Vec::new();
+
+    for item in items.iter().rev() {
+        work.push(Work::Stmt(item.borrow()));
+    }
+
+    let is_shadowed =
+        |scopes: &[BTreeSet<String>], ident: &str| scopes.iter().any(|scope| scope.contains(ident));
+
+    while let Some(task) = work.pop() {
+        match task {
+            Work::PopScope => {
+                scopes.pop();
+            }
+            Work::PopArrow => {
+                arrow_depth -= 1;
+            }
+            Work::PopOwnerFn(prev) => {
+                owner_fn = prev;
+            }
+            Work::Stmt(stmt) => match stmt {
+                Stmt::FunctionDecl { name, params, body } => {
+                    let prev_owner = owner_fn;
+                    if scopes.is_empty() {
+                        owner_fn = Some(name.as_str());
+                        work.push(Work::PopOwnerFn(prev_owner));
+                    }
+                    let mut scope = BTreeSet::new();
+                    for p in params {
+                        scope.insert(p.clone());
+                    }
+                    collect_block_local_decls(body, &mut scope);
+                    scopes.push(scope);
+                    work.push(Work::PopScope);
+                    for s in body.iter().rev() {
+                        work.push(Work::Stmt(s));
+                    }
+                }
+                Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Throw(e) => {
+                    work.push(Work::Expr(e));
+                }
+                Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => {
+                    work.push(Work::Expr(e));
+                }
+                Stmt::Lets(decls) => {
+                    for (_, init) in decls.iter().rev() {
+                        if let Some(e) = init {
+                            work.push(Work::Expr(e));
+                        }
+                    }
+                }
+                Stmt::If(test, then, els) => {
+                    if let Some(els) = els {
+                        for s in els.iter().rev() {
+                            work.push(Work::Stmt(s));
+                        }
+                    }
+                    for s in then.iter().rev() {
+                        work.push(Work::Stmt(s));
+                    }
+                    work.push(Work::Expr(test));
+                }
+                Stmt::Switch(disc, cases) => {
+                    for case in cases.iter().rev() {
+                        match case {
+                            SwitchCase::Default { body } => {
+                                for s in body.iter().rev() {
+                                    work.push(Work::Stmt(s));
+                                }
+                            }
+                            SwitchCase::Cases { first, rest, body } => {
+                                for s in body.iter().rev() {
+                                    work.push(Work::Stmt(s));
+                                }
+                                for e in rest.iter().rev() {
+                                    work.push(Work::Expr(e));
+                                }
+                                work.push(Work::Expr(first));
+                            }
+                        }
+                    }
+                    work.push(Work::Expr(disc));
+                }
+                Stmt::Labeled(_, inner) => work.push(Work::Stmt(inner)),
+                Stmt::LoopForever(body) | Stmt::Block(body) => {
+                    for s in body.iter().rev() {
+                        work.push(Work::Stmt(s));
+                    }
+                }
+                Stmt::While(test, body) => {
+                    for s in body.iter().rev() {
+                        work.push(Work::Stmt(s));
+                    }
+                    work.push(Work::Expr(test));
+                }
+                Stmt::TryCatch { body, handler, .. } => {
+                    for s in handler.iter().rev() {
+                        work.push(Work::Stmt(s));
+                    }
+                    for s in body.iter().rev() {
+                        work.push(Work::Stmt(s));
+                    }
+                }
+                Stmt::Let(_, None)
+                | Stmt::Return(None)
+                | Stmt::Continue(_)
+                | Stmt::Break(_)
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+            },
+            Work::Expr(expr) => match expr {
+                Expr::Ident(ident) => {
+                    let s = ident.as_str();
+                    if top_fns.contains_key(s) && !is_shadowed(&scopes, s) {
+                        let entry = stats.entry(s).or_default();
+                        entry.non_call_refs += 1;
+                        if owner_fn == Some(s) {
+                            entry.self_called = true;
+                        }
+                    }
+                }
+                Expr::Call(callee, args) => {
+                    for arg in args.iter().rev() {
+                        match arg {
+                            ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                                work.push(Work::Expr(e));
+                            }
+                        }
+                    }
+                    if let Expr::Ident(ident) = callee.as_ref() {
+                        let s = ident.as_str();
+                        if top_fns.contains_key(s) && !is_shadowed(&scopes, s) {
+                            let entry = stats.entry(s).or_default();
+                            entry.direct_calls += 1;
+                            if arrow_depth > 0 {
+                                entry.called_in_arrow = true;
+                            }
+                            if owner_fn == Some(s) {
+                                entry.self_called = true;
+                            }
+                        }
+                    } else {
+                        work.push(Work::Expr(callee));
+                    }
+                }
+                Expr::New(callee, args) => {
+                    for arg in args.iter().rev() {
+                        match arg {
+                            ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                                work.push(Work::Expr(e));
+                            }
+                        }
+                    }
+                    work.push(Work::Expr(callee));
+                }
+                Expr::Arrow(params, body) => {
+                    let mut scope = BTreeSet::new();
+                    for p in params {
+                        scope.insert(p.clone());
+                    }
+                    if let ArrowBody::Block(stmts) = body {
+                        collect_block_local_decls(stmts, &mut scope);
+                    }
+                    arrow_depth += 1;
+                    work.push(Work::PopArrow);
+                    if !scope.is_empty() {
+                        scopes.push(scope);
+                        work.push(Work::PopScope);
+                    }
+                    match body {
+                        ArrowBody::Expr(e) => work.push(Work::Expr(e)),
+                        ArrowBody::Block(stmts) => {
+                            for s in stmts.iter().rev() {
+                                work.push(Work::Stmt(s));
+                            }
+                        }
+                    }
+                }
+                Expr::Assign(target, value) | Expr::CompoundAssign(_, target, value) => {
+                    work.push(Work::Expr(value));
+                    match target {
+                        AssignTarget::Ident(ident) => {
+                            let s = ident.as_str();
+                            if top_fns.contains_key(s) && !is_shadowed(&scopes, s) {
+                                stats.entry(s).or_default().non_call_refs += 1;
+                            }
+                        }
+                        AssignTarget::Member(obj, _) => work.push(Work::Expr(obj)),
+                        AssignTarget::Index(obj, idx) => {
+                            work.push(Work::Expr(idx));
+                            work.push(Work::Expr(obj));
+                        }
+                    }
+                }
+                Expr::Member(obj, _) | Expr::Unary(_, obj) => work.push(Work::Expr(obj)),
+                Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                    work.push(Work::Expr(b));
+                    work.push(Work::Expr(a));
+                }
+                Expr::Cond(t, c, a) => {
+                    work.push(Work::Expr(a));
+                    work.push(Work::Expr(c));
+                    work.push(Work::Expr(t));
+                }
+                Expr::Object(entries) => {
+                    for (_, v) in entries.iter().rev() {
+                        work.push(Work::Expr(v));
+                    }
+                }
+                Expr::Array(items) => {
+                    for it in items.iter().rev() {
+                        match it {
+                            ArgOrElem::Value(e) | ArgOrElem::Spread(e) => {
+                                work.push(Work::Expr(e));
+                            }
+                        }
+                    }
+                }
+                Expr::Seq(items) => {
+                    for e in items.iter().rev() {
+                        work.push(Work::Expr(e));
+                    }
+                }
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Undefined
+                | Expr::Null
+                | Expr::Raw(_) => {}
+            },
+        }
+    }
+
+    let mut noinline = BTreeSet::new();
+    for (name, (decl, body)) in top_fns {
+        let Some(st) = stats.get(name) else {
+            continue;
+        };
+        if st.direct_calls != 1 || st.non_call_refs != 0 || st.self_called {
+            continue;
+        }
+        let worth_protecting = st.called_in_arrow
+            || stmts_have_loop(body)
+            || count_stmts_capped(body, NOINLINE_MIN_STMTS) >= NOINLINE_MIN_STMTS
+            || raw_stmt_compact_len(decl, target) >= NOINLINE_MIN_BYTES;
+        if worth_protecting {
+            noinline.insert(name.to_owned());
+        }
+    }
+    (module_decls, noinline)
+}
+
 #[cfg(test)]
 mod print_tests {
     use super::*;
@@ -2103,5 +2877,229 @@ mod print_tests {
             import_ns,
             import_named,
         ]);
+    }
+
+    #[test]
+    fn compact_program_annotates_single_use_noinline_calls_and_preserves_lengths() {
+        // 1. Single-use loop-bearing top-level helper -> protected with `/*#__NOINLINE__*/`.
+        let loop_helper = jsast::function(
+            "loop_helper",
+            vec!["n".into()],
+            vec![
+                jsast::let_("s", jsast::num(0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(0)),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("s"),
+                            jsast::binary(BinOp::Add, jsast::id("s"), jsast::id("n")),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("n"),
+                            jsast::binary(BinOp::Sub, jsast::id("n"), jsast::num(1)),
+                        ),
+                    ],
+                ),
+                jsast::ret(jsast::id("s")),
+            ],
+        );
+        // 2. Tiny single-use helper called outside an arrow -> untouched.
+        let tiny_plain = jsast::function(
+            "tiny_plain",
+            vec!["x".into()],
+            vec![jsast::ret(jsast::binary(
+                BinOp::Add,
+                jsast::id("x"),
+                jsast::num(1),
+            ))],
+        );
+        // 3. Single-use callback target called inside an arrow thunk -> protected.
+        let cmp_target = jsast::function(
+            "cmp_target",
+            vec!["env".into(), "a".into(), "b".into()],
+            vec![jsast::ret(jsast::binary(
+                BinOp::Sub,
+                jsast::id("a"),
+                jsast::id("b"),
+            ))],
+        );
+        // 4. Multi-use loop helper (2 call sites) -> untouched.
+        let multi_loop = jsast::function(
+            "multi_loop",
+            vec!["x".into()],
+            vec![
+                jsast::while_(
+                    jsast::binary(BinOp::Gt, jsast::id("x"), jsast::num(0)),
+                    vec![],
+                ),
+                jsast::ret(jsast::id("x")),
+            ],
+        );
+        // 5. Bare-value referenced loop helper -> untouched.
+        let ref_loop = jsast::function(
+            "ref_loop",
+            vec!["x".into()],
+            vec![
+                jsast::while_(
+                    jsast::binary(BinOp::Gt, jsast::id("x"), jsast::num(0)),
+                    vec![],
+                ),
+                jsast::ret(jsast::id("x")),
+            ],
+        );
+        // 6. Single-use non-looping function with >= 15 statements -> protected.
+        let big_stmts: Vec<Stmt> = (0..15)
+            .map(|i| {
+                jsast::assign_stmt(
+                    AssignTarget::ident("x"),
+                    jsast::binary(BinOp::Add, jsast::id("x"), jsast::num(i as f64)),
+                )
+            })
+            .chain(std::iter::once(jsast::ret(jsast::id("x"))))
+            .collect();
+        let big_helper = jsast::function("big_helper", vec!["x".into()], big_stmts);
+
+        let main_fn = jsast::function(
+            "main",
+            vec!["arr".into(), "env".into(), "k".into()],
+            vec![
+                jsast::let_(
+                    "a",
+                    jsast::call(jsast::id("loop_helper"), vec![jsast::id("k")]),
+                ),
+                jsast::let_(
+                    "b",
+                    jsast::call(jsast::id("tiny_plain"), vec![jsast::id("a")]),
+                ),
+                jsast::let_(
+                    "c",
+                    jsast::call(jsast::id("big_helper"), vec![jsast::id("b")]),
+                ),
+                jsast::let_(
+                    "d",
+                    jsast::call(jsast::id("multi_loop"), vec![jsast::id("c")]),
+                ),
+                jsast::let_(
+                    "e",
+                    jsast::call(jsast::id("multi_loop"), vec![jsast::id("d")]),
+                ),
+                jsast::let_("f", jsast::id("ref_loop")),
+                jsast::expr_stmt(jsast::call(jsast::id("ref_loop"), vec![jsast::id("e")])),
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::id("arr"),
+                    "sort",
+                    vec![jsast::arrow(
+                        vec!["x".into(), "y".into()],
+                        jsast::call(
+                            jsast::id("cmp_target"),
+                            vec![jsast::id("env"), jsast::id("x"), jsast::id("y")],
+                        ),
+                    )],
+                )),
+                jsast::ret(jsast::id("f")),
+            ],
+        );
+
+        let module = [
+            loop_helper,
+            tiny_plain,
+            cmp_target,
+            multi_loop,
+            ref_loop,
+            big_helper,
+            main_fn,
+        ];
+        let compact =
+            program_to_string_styled_for_target(&module, Style::Compact, EcmaTarget::Es2018);
+        assert!(
+            compact.contains("/*#__NOINLINE__*/loop_helper("),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("/*#__NOINLINE__*/big_helper("),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("/*#__NOINLINE__*/cmp_target("),
+            "{compact}"
+        );
+        assert!(
+            !compact.contains("/*#__NOINLINE__*/tiny_plain("),
+            "{compact}"
+        );
+        assert!(
+            !compact.contains("/*#__NOINLINE__*/multi_loop("),
+            "{compact}"
+        );
+        assert!(!compact.contains("/*#__NOINLINE__*/ref_loop("), "{compact}");
+
+        // Readable mode remains untouched.
+        let readable = program_to_string(&module);
+        assert!(!readable.contains("/*#__NOINLINE__*/"), "{readable}");
+
+        // Single-item printing (`driver.rs` path): arrow callback thunk targeting external item
+        // gets `/*#__NOINLINE__*/`, while local/builtin calls inside arrows do not.
+        let single_decl = jsast::function(
+            "caller",
+            vec!["arr".into(), "env".into(), "local_cb".into()],
+            vec![
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::id("arr"),
+                    "sort",
+                    vec![jsast::arrow(
+                        vec!["p0".into(), "p1".into()],
+                        jsast::call(
+                            jsast::id("$ext_cmp"),
+                            vec![jsast::id("env"), jsast::id("p0"), jsast::id("p1")],
+                        ),
+                    )],
+                )),
+                jsast::ret(jsast::arrow(
+                    vec!["v".into()],
+                    jsast::call(
+                        jsast::id("local_cb"),
+                        vec![jsast::call(jsast::id("Number"), vec![jsast::id("v")])],
+                    ),
+                )),
+            ],
+        );
+        let single_compact = program_to_string_styled_for_target(
+            std::slice::from_ref(&single_decl),
+            Style::Compact,
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            single_compact.contains("(p0,p1)=>/*#__NOINLINE__*/$ext_cmp(env,p0,p1)"),
+            "{single_compact}"
+        );
+        assert!(
+            !single_compact.contains("/*#__NOINLINE__*/local_cb(")
+                && !single_compact.contains("/*#__NOINLINE__*/Number("),
+            "{single_compact}"
+        );
+        assert_eq!(
+            decl_compact_len(&single_decl, EcmaTarget::Es2018),
+            single_compact.len()
+        );
+        // Local-shortening delta stays bit-exact with `/*#__NOINLINE__*/` annotations.
+        let delta = crate::minify::shorten_locals_len_delta(&single_decl, EcmaTarget::Es2018)
+            .expect("delta");
+        let mut shortened = single_decl;
+        crate::minify::shorten_locals_for_measurement(&mut shortened);
+        let shortened_str = program_to_string_styled_for_target(
+            std::slice::from_ref(&shortened),
+            Style::Compact,
+            EcmaTarget::Es2018,
+        );
+        assert_eq!(
+            (single_compact.len() as isize + delta) as usize,
+            shortened_str.len()
+        );
+        // Item renaming renames the callee right after `/*#__NOINLINE__*/`.
+        let renamed = crate::minify::apply_renames(
+            &shortened_str,
+            &BTreeMap::from([("$ext_cmp".to_owned(), "$9".to_owned())]),
+        );
+        assert!(renamed.contains("/*#__NOINLINE__*/$9("), "{renamed}");
     }
 }

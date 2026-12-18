@@ -675,27 +675,28 @@ impl EffectiveHeapState {
             self.heap.native_string_enabled &= self.locked_native_modes.0;
             self.heap.native_vec_enabled &= self.locked_native_modes.1;
         }
-        self.heap.smi_u32_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
-            || plan.enum_repr.smi_u32_fields.is_empty()
-        {
+        let raw_bv = self.byte_views.mode() == ByteViewMode::RawByteDerefs;
+        self.heap.smi_u32_fields = if plan.enum_repr.smi_u32_fields.is_empty() {
             BTreeSet::new()
         } else {
-            crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
                 table,
-                funcs,
+                self.heap.ptr_world(),
+                raw_bv,
                 &plan.enum_repr.smi_u32_fields,
-            )
+            );
+            crate::analysis::heap::filter_smi_u32_fields_post_ssa(table, funcs, &filtered)
         };
-        self.heap.split_i64_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
-            || plan.enum_repr.split_i64_fields.is_empty()
-        {
+        self.heap.split_i64_fields = if plan.enum_repr.split_i64_fields.is_empty() {
             BTreeSet::new()
         } else {
-            crate::analysis::heap::filter_split_i64_fields_post_ssa(
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
                 table,
-                funcs,
+                self.heap.ptr_world(),
+                raw_bv,
                 &plan.enum_repr.split_i64_fields,
-            )
+            );
+            crate::analysis::heap::filter_split_i64_fields_post_ssa(table, funcs, &filtered)
         };
         self.plain_box_only = solved.analysis.plain_box_only;
         self.has_int_to_ptr = solved.analysis.has_int_to_ptr;
@@ -741,33 +742,35 @@ impl EffectiveHeapState {
         self.heap = analysis.plan;
         // Stage 1's pre-O `AddrFreeRefParams` is a sound whole-program greatest fixpoint over all
         // reachable JIR items (including `repr.bodies` callees excluded from `compute_from_funcs`)
-        // and matches Section 9 of each partition's Stage 1 cache key.
-        self.heap.addr_free_ref_params = plan.heap.addr_free_ref_params.clone();
+        // and matches Section 9 of each partition's Stage 1 cache key. Copy ONLY the addr-free maps
+        // so `self.heap`'s fresh `HeapPlanExt` (`ptr_world`, per-type `Vec`/`Rc` sets) stays intact.
+        self.heap.copy_addr_free_maps_from(&plan.heap);
         if !repr_bodies.is_empty() {
             self.heap.native_string_enabled &= self.locked_native_modes.0;
             self.heap.native_vec_enabled &= self.locked_native_modes.1;
         }
-        self.heap.smi_u32_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
-            || plan.enum_repr.smi_u32_fields.is_empty()
-        {
+        let raw_bv = self.byte_views.mode() == ByteViewMode::RawByteDerefs;
+        self.heap.smi_u32_fields = if plan.enum_repr.smi_u32_fields.is_empty() {
             BTreeSet::new()
         } else {
-            crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
                 table,
-                funcs,
+                self.heap.ptr_world(),
+                raw_bv,
                 &plan.enum_repr.smi_u32_fields,
-            )
+            );
+            crate::analysis::heap::filter_smi_u32_fields_post_ssa(table, funcs, &filtered)
         };
-        self.heap.split_i64_fields = if self.byte_views.mode() == ByteViewMode::RawByteDerefs
-            || plan.enum_repr.split_i64_fields.is_empty()
-        {
+        self.heap.split_i64_fields = if plan.enum_repr.split_i64_fields.is_empty() {
             BTreeSet::new()
         } else {
-            crate::analysis::heap::filter_split_i64_fields_post_ssa(
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
                 table,
-                funcs,
+                self.heap.ptr_world(),
+                raw_bv,
                 &plan.enum_repr.split_i64_fields,
-            )
+            );
+            crate::analysis::heap::filter_split_i64_fields_post_ssa(table, funcs, &filtered)
         };
         self.plain_box_only = analysis.plain_box_only;
         self.has_int_to_ptr = analysis.has_int_to_ptr;
@@ -961,25 +964,26 @@ fn run_thin_lto_misses(
     }
 
     let mut eff_heap = EffectiveHeapState::from_plan(plan);
-    if eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
-        && !plan.enum_repr.smi_u32_fields.is_empty()
-        && !built_funcs.is_empty()
-    {
-        eff_heap.heap.smi_u32_fields = crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+    let init_raw_bv = eff_heap.byte_views.mode() == ByteViewMode::RawByteDerefs;
+    if !plan.enum_repr.smi_u32_fields.is_empty() && !built_funcs.is_empty() {
+        let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
             table,
-            &built_funcs,
+            eff_heap.heap.ptr_world(),
+            init_raw_bv,
             &plan.enum_repr.smi_u32_fields,
         );
+        eff_heap.heap.smi_u32_fields =
+            crate::analysis::heap::filter_smi_u32_fields_post_ssa(table, &built_funcs, &filtered);
     }
-    if eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
-        && !plan.enum_repr.split_i64_fields.is_empty()
-        && !built_funcs.is_empty()
-    {
-        eff_heap.heap.split_i64_fields = crate::analysis::heap::filter_split_i64_fields_post_ssa(
+    if !plan.enum_repr.split_i64_fields.is_empty() && !built_funcs.is_empty() {
+        let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
             table,
-            &built_funcs,
+            eff_heap.heap.ptr_world(),
+            init_raw_bv,
             &plan.enum_repr.split_i64_fields,
         );
+        eff_heap.heap.split_i64_fields =
+            crate::analysis::heap::filter_split_i64_fields_post_ssa(table, &built_funcs, &filtered);
     }
 
     // Whole-program B1 #1: `plan::native_types` (`Box`/`BTreeMap`/`HashMap`) before Phase O so
@@ -1325,20 +1329,29 @@ fn run_thin_lto_misses(
                 );
             eff_heap.heap.identity_free_array_params = id_free;
             global_windowed = windowed;
+            let raw_bv = eff_heap.byte_views.mode() == ByteViewMode::RawByteDerefs;
             if fat_region.has_added_items() && !plan.enum_repr.smi_u32_fields.is_empty() {
+                let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
+                    table,
+                    eff_heap.heap.ptr_world(),
+                    raw_bv,
+                    &plan.enum_repr.smi_u32_fields,
+                );
                 eff_heap.heap.smi_u32_fields =
                     crate::analysis::heap::filter_smi_u32_fields_post_ssa(
-                        table,
-                        &all_refs,
-                        &plan.enum_repr.smi_u32_fields,
+                        table, &all_refs, &filtered,
                     );
             }
             if fat_region.has_added_items() && !plan.enum_repr.split_i64_fields.is_empty() {
+                let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
+                    table,
+                    eff_heap.heap.ptr_world(),
+                    raw_bv,
+                    &plan.enum_repr.split_i64_fields,
+                );
                 eff_heap.heap.split_i64_fields =
                     crate::analysis::heap::filter_split_i64_fields_post_ssa(
-                        table,
-                        &all_refs,
-                        &plan.enum_repr.split_i64_fields,
+                        table, &all_refs, &filtered,
                     );
             }
         } else if !part_pre_abi.is_empty() {
@@ -1359,25 +1372,32 @@ fn run_thin_lto_misses(
         }
     }
     if !run_whole_program_b1
-        && eff_heap.byte_views.mode() != ByteViewMode::RawByteDerefs
         && (!plan.enum_repr.smi_u32_fields.is_empty()
             || !plan.enum_repr.split_i64_fields.is_empty())
         && (!part_pre_abi.is_empty() || !extra_pre_abi.is_empty())
     {
+        let raw_bv = eff_heap.byte_views.mode() == ByteViewMode::RawByteDerefs;
         let all_refs = collect_all_pre_abi_refs(&part_pre_abi, &extra_pre_abi);
         if !plan.enum_repr.smi_u32_fields.is_empty() {
-            eff_heap.heap.smi_u32_fields = crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
                 table,
-                &all_refs,
+                eff_heap.heap.ptr_world(),
+                raw_bv,
                 &plan.enum_repr.smi_u32_fields,
             );
+            eff_heap.heap.smi_u32_fields =
+                crate::analysis::heap::filter_smi_u32_fields_post_ssa(table, &all_refs, &filtered);
         }
         if !plan.enum_repr.split_i64_fields.is_empty() {
+            let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
+                table,
+                eff_heap.heap.ptr_world(),
+                raw_bv,
+                &plan.enum_repr.split_i64_fields,
+            );
             eff_heap.heap.split_i64_fields =
                 crate::analysis::heap::filter_split_i64_fields_post_ssa(
-                    table,
-                    &all_refs,
-                    &plan.enum_repr.split_i64_fields,
+                    table, &all_refs, &filtered,
                 );
         }
     }
@@ -1910,10 +1930,11 @@ fn run_whole_program_post_o_refresh(
     }
 
     let post_pruned_drops = crate::profile::time("thin_lto.b1_post_prune_drops", || {
+        let prune_heap = eff_heap.heap.for_prune_drops();
         crate::opt::prune_drops::run_with_extra_noops_and_rcfree(
             table,
             &mut all_funcs,
-            &eff_heap.heap,
+            prune_heap.as_ref(),
             &repr.noop_drop_glues,
             &repr.committed_rcfree_types,
         )
@@ -3069,7 +3090,9 @@ fn run_one_partition_phase_o(
     // 2. Partition-local no-op drop-glue pruning under active `native_string` / `native_vec` /
     //    `typed_heap` flags (depends strictly on `part_funcs` and `env.heap`).
     if run_dce {
-        let pruned_drops = crate::opt::prune_drops::run(table, &mut part_funcs, env.heap);
+        let prune_heap = env.heap.for_prune_drops();
+        let pruned_drops =
+            crate::opt::prune_drops::run(table, &mut part_funcs, prune_heap.as_ref());
         for name in pruned_drops {
             if own_fn_set.contains(&name) {
                 dce_items.insert(name);

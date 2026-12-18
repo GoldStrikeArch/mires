@@ -891,6 +891,9 @@ globalThis.__rt._register = (buf, bytes, zeroed, es, sk, ind1, cl, align) => {
     hdr: undefined,
     sv: undefined,
     svk: undefined,
+    sv2: undefined,
+    svk2: undefined,
+    svp: undefined,
     zfill: false,
     align: align > 16 ? align : 16,
   };
@@ -969,11 +972,27 @@ globalThis.__rt.dealloc = (p, size, align) => {
   block.svk = undefined;
   block.sv2 = undefined;
   block.svk2 = undefined;
+  block.svp = undefined;
   if (block.typed !== undefined) block.typed[_blk] = undefined;
   if (_has_minted_addrs) globalThis.__rt._addr_release(active);
+  if (globalThis.__rt._flatten_view_of !== null && Array.isArray(active) && active.length === 1) {
+    globalThis.__rt._flatten_dealloc(active);
+  }
   if (Array.isArray(active)) active.length = 0;
   else _has_freed_ta = true;
   active[globalThis.__rt._freed] = true;
+};
+globalThis.__rt._flatten_dealloc = (active) => {
+  const inner = active[0];
+  if (inner !== null && typeof inner === "object") {
+    const fv = globalThis.__rt._flatten_view_of.get(inner);
+    if (fv !== undefined && fv.buf === active) {
+      if (Array.isArray(inner)) inner.length = 0;
+      else _has_freed_ta = true;
+      inner[globalThis.__rt._freed] = true;
+      if (_has_minted_addrs) globalThis.__rt._addr_release(inner);
+    }
+  }
 };
 function _dealloc_unwrap(p) {
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
@@ -1116,6 +1135,7 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     block.svk = undefined;
     block.sv2 = undefined;
     block.svk2 = undefined;
+    block.svp = undefined;
     if (_has_minted_addrs) globalThis.__rt._addr_release(active);
     active[globalThis.__rt._freed] = true;
     _has_freed_ta = true;

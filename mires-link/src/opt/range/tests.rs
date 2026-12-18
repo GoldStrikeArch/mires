@@ -5858,3 +5858,572 @@ fn native_map_with_capacity_range_check_elision_and_witness() {
     )
     .is_err());
 }
+
+#[test]
+fn bitmask_and_const_add_bounds_fixed_arrays_with_witness() {
+    let mut tbl = table();
+    const I32: TypeId = TypeId(150);
+    const BOOL: TypeId = TypeId(151);
+    const TUP_U32_BOOL: TypeId = TypeId(152);
+    let sized = LayoutFacts::unknown(true);
+    let mk_js = |int: Option<IntFacts>, peeled: TypeId| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: sized,
+        js: mk_js(
+            Some(IntFacts {
+                signed: true,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            I32,
+        ),
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: mk_js(None, BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: TUP_U32_BOOL,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, BOOL]),
+        layout: sized,
+        js: mk_js(None, TUP_U32_BOOL),
+    });
+
+    // 1. `(o & 32767) < 32768`, `((s >>> 18) & 31) + 257 < 289`, and signed `(i32_x & 31) as u32 < 32`
+    //    must all eliminate their bounds checks AND verify with witnesses.
+    let mut b = builder();
+    let e = FuncBuilder::ENTRY;
+    let o = b.param(U32, NO_ORIGIN);
+    let s = b.param(U32, NO_ORIGIN);
+    let signed_x = b.param(I32, NO_ORIGIN);
+
+    let m32767 = constant(&mut b, e, 32767);
+    let len32768 = constant(&mut b, e, 32768);
+    let masked_hash = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: o,
+            r: m32767,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    bounds_assert(&mut b, e, masked_hash, len32768);
+
+    let c18 = constant(&mut b, e, 18);
+    let shifted = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Shr,
+            l: s,
+            r: c18,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let m31 = constant(&mut b, e, 31);
+    let masked5 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: shifted,
+            r: m31,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let c257 = constant(&mut b, e, 257);
+    let add_pair = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::AddWithOverflow,
+            l: masked5,
+            r: c257,
+            ty: U32,
+        },
+        TUP_U32_BOOL,
+        NO_ORIGIN,
+    );
+    let huff_idx = b.op(
+        e,
+        OpKind::Field {
+            base: add_pair,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let len289 = constant(&mut b, e, 289);
+    bounds_assert(&mut b, e, huff_idx, len289);
+
+    let signed_m31 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 31, bytes: 4 }),
+        I32,
+        NO_ORIGIN,
+    );
+    let signed_and = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: signed_x,
+            r: signed_m31,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let cast_u32 = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: signed_and,
+            from: I32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let len32 = constant(&mut b, e, 32);
+    bounds_assert(&mut b, e, cast_u32, len32);
+
+    // Negative: signed `(signed_x & -1) as u32 < 32` can be negative -> must NOT elide!
+    let signed_neg1 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: u32::MAX as u128,
+            bytes: 4,
+        }),
+        I32,
+        NO_ORIGIN,
+    );
+    let bad_and = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: signed_x,
+            r: signed_neg1,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let bad_u32 = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: bad_and,
+            from: I32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    bounds_assert(&mut b, e, bad_u32, len32);
+
+    b.terminate(e, RTerm::Return(Some(huff_idx)));
+    let mut func = finished(b);
+    let mut witnesses = Vec::new();
+    let stats = run(&mut func, &tbl, &mut witnesses);
+    assert_eq!(
+        stats.asserts_removed, 3,
+        "all 3 non-negative bitmask bounds checks must elide while negative mask stays: {stats:?}"
+    );
+    assert_eq!(asserts(&func), 1);
+    super::super::witness::check_all(&witnesses, &func, &tbl)
+        .expect("bitmask bounds witnesses must verify");
+}
+
+#[test]
+fn integer_min_sum_cancel_and_sub_base_elide_with_witness() {
+    let mut tbl = table();
+    const BOOL: TypeId = TypeId(160);
+    const TUP_U32_BOOL: TypeId = TypeId(161);
+    let sized = LayoutFacts::unknown(true);
+    let mk_js = |peeled: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: mk_js(BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: TUP_U32_BOOL,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, BOOL]),
+        layout: sized,
+        js: mk_js(TUP_U32_BOOL),
+    });
+
+    let mut interns = Interns::new();
+    let int_min_sym = interns.intern_str("integer_min");
+
+    // 1. `g = integer_min(258, r - i)` with `r <= len`, `i <= r`, `dist <= i`, `prev <= i`, `h < g`:
+    //    eliminates ALL THREE bounds checks:
+    //    - `buf[i + h]` (`SumBaseRel::Same`, `AddWithOverflow` + `SubWithOverflow`)
+    //    - `buf[(i - dist) + h]` (`SumBaseRel::SubMonotone`)
+    //    - `buf[prev + h]` (`SumBaseRel::LeGuard`)
+    {
+        let mut b = builder();
+        let e = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let r = b.param(U32, NO_ORIGIN);
+        let i = b.param(U32, NO_ORIGIN);
+        let dist = b.param(U32, NO_ORIGIN);
+        let prev = b.param(U32, NO_ORIGIN);
+        let h = b.param(U32, NO_ORIGIN);
+        let len = metadata(&mut b, e, slice);
+
+        let b_r_ok = b.block();
+        let b_i_ok = b.block();
+        let b_dist_ok = b.block();
+        let b_prev_ok = b.block();
+        let b_body = b.block();
+        let b_exit = b.block();
+
+        let c_r = compare(&mut b, e, BinaryOp::Le, r, len);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: c_r,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_r_ok),
+            },
+        );
+        let c_i = compare(&mut b, b_r_ok, BinaryOp::Le, i, r);
+        b.terminate(
+            b_r_ok,
+            RTerm::Switch {
+                scrut: c_i,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_i_ok),
+            },
+        );
+        let c_dist = compare(&mut b, b_i_ok, BinaryOp::Le, dist, i);
+        b.terminate(
+            b_i_ok,
+            RTerm::Switch {
+                scrut: c_dist,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_dist_ok),
+            },
+        );
+        let c_prev = compare(&mut b, b_dist_ok, BinaryOp::Le, prev, i);
+        b.terminate(
+            b_dist_ok,
+            RTerm::Switch {
+                scrut: c_prev,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_prev_ok),
+            },
+        );
+
+        let diff_pair = b.op(
+            b_prev_ok,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: r,
+                r: i,
+                ty: U32,
+            },
+            TUP_U32_BOOL,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            b_prev_ok,
+            OpKind::Field {
+                base: diff_pair,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c258 = constant(&mut b, b_prev_ok, 258);
+        let g = b.op(
+            b_prev_ok,
+            OpKind::Intrinsic {
+                name: int_min_sym,
+                types: vec![U32],
+                fallback: None,
+                args: vec![c258, diff],
+                track_caller: CallerLocation::NotTracked,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c_h = compare(&mut b, b_prev_ok, BinaryOp::Lt, h, g);
+        b.terminate(
+            b_prev_ok,
+            RTerm::Switch {
+                scrut: c_h,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_body),
+            },
+        );
+
+        // 1) `i + h < len`
+        let sum1_p = b.op(
+            b_body,
+            OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l: i,
+                r: h,
+                ty: U32,
+            },
+            TUP_U32_BOOL,
+            NO_ORIGIN,
+        );
+        let sum1 = b.op(
+            b_body,
+            OpKind::Field {
+                base: sum1_p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        bounds_assert(&mut b, b_body, sum1, len);
+
+        // 2) `(i - dist) + h < len`
+        let sub_base_p = b.op(
+            b_body,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: i,
+                r: dist,
+                ty: U32,
+            },
+            TUP_U32_BOOL,
+            NO_ORIGIN,
+        );
+        let sub_base = b.op(
+            b_body,
+            OpKind::Field {
+                base: sub_base_p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let sum2_p = b.op(
+            b_body,
+            OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l: sub_base,
+                r: h,
+                ty: U32,
+            },
+            TUP_U32_BOOL,
+            NO_ORIGIN,
+        );
+        let sum2 = b.op(
+            b_body,
+            OpKind::Field {
+                base: sum2_p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        bounds_assert(&mut b, b_body, sum2, len);
+
+        // 3) `prev + h < len`
+        let sum3 = b.op(
+            b_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: prev,
+                r: h,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        bounds_assert(&mut b, b_body, sum3, len);
+
+        b.terminate(b_body, RTerm::Return(Some(sum1)));
+        b.terminate(b_exit, RTerm::Return(Some(len)));
+
+        let mut func = finished(b);
+        let mut witnesses = Vec::new();
+        let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
+        assert_eq!(
+            stats.asserts_removed, 3,
+            "all 3 integer_min SumCancel bounds checks (Same, SubMonotone, LeGuard) must elide: {stats:?}"
+        );
+        assert_eq!(asserts(&func), 0);
+        super::super::witness::check_all_with_interns(
+            &witnesses,
+            &func,
+            &tbl,
+            Some(&interns),
+            None,
+        )
+        .expect("all integer_min SumCancel witnesses must verify");
+
+        // Corrupted witness: dropping `interns` must fail closed on `MinIntrinsic`!
+        assert!(
+            super::super::witness::check_all(&witnesses, &func, &tbl).is_err(),
+            "MinIntrinsic witness without interns must fail closed"
+        );
+    }
+}
+
+#[test]
+fn one_sided_if_clamp_sum_cancel_elides_with_witness() {
+    let tbl = table();
+    // One-sided `if` clamp (`let mut g = 258; if r - i < g { g = r - i; }`) + `h < g` ->
+    // eliminates `buf[i + h]` with valid witness!
+    {
+        let mut b = builder();
+        let e = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let r = b.param(U32, NO_ORIGIN);
+        let i = b.param(U32, NO_ORIGIN);
+        let h = b.param(U32, NO_ORIGIN);
+        let len = metadata(&mut b, e, slice);
+
+        let b_r_ok = b.block();
+        let b_i_ok = b.block();
+        let b_clamp_then = b.block();
+        let b_merge = b.block();
+        let g = b.block_param(b_merge, U32, NO_ORIGIN);
+        let b_body = b.block();
+        let b_exit = b.block();
+
+        let c_r = compare(&mut b, e, BinaryOp::Le, r, len);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: c_r,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_r_ok),
+            },
+        );
+        let c_i = compare(&mut b, b_r_ok, BinaryOp::Le, i, r);
+        b.terminate(
+            b_r_ok,
+            RTerm::Switch {
+                scrut: c_i,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_i_ok),
+            },
+        );
+        let diff = b.op(
+            b_i_ok,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: r,
+                r: i,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c258 = constant(&mut b, b_i_ok, 258);
+        let lt_clamp = compare(&mut b, b_i_ok, BinaryOp::Lt, diff, c258);
+        // One-sided clamp: false edge jumps directly from Switch `b_i_ok` to `b_merge(258)`,
+        // true edge goes via `b_clamp_then` -> `b_merge(diff)`.
+        b.terminate(
+            b_i_ok,
+            RTerm::Switch {
+                scrut: lt_clamp,
+                scrut_ty: U32,
+                cases: vec![SwitchCase {
+                    value: 0,
+                    target: BlockTarget::new(b_merge, vec![c258]),
+                }],
+                default: BlockTarget::bare(b_clamp_then),
+            },
+        );
+        b.terminate(
+            b_clamp_then,
+            RTerm::Goto(BlockTarget::new(b_merge, vec![diff])),
+        );
+        let c_h = compare(&mut b, b_merge, BinaryOp::Lt, h, g);
+        b.terminate(
+            b_merge,
+            RTerm::Switch {
+                scrut: c_h,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_body),
+            },
+        );
+        let sum = b.op(
+            b_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: h,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        bounds_assert(&mut b, b_body, sum, len);
+        b.terminate(b_body, RTerm::Return(Some(sum)));
+        b.terminate(b_exit, RTerm::Return(Some(len)));
+
+        let mut func = finished(b);
+        let mut witnesses = Vec::new();
+        let stats = run(&mut func, &tbl, &mut witnesses);
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "one-sided if-clamp min(258, r - i) must elide buf[i + h]: {stats:?}"
+        );
+        assert_eq!(asserts(&func), 0);
+        super::super::witness::check_all(&witnesses, &func, &tbl)
+            .expect("one-sided if-clamp witness must verify");
+    }
+}

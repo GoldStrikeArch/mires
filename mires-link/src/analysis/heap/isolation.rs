@@ -268,6 +268,9 @@ impl Lattice for PtrProv {
 pub(super) struct TierAIsolation {
     pub(super) non_rc_raw_alloc_reachable: bool,
     pub(super) byte_buf_retyped_on_tier_a: bool,
+    pub(super) isolated_raw_alloc_needs_byte_slice_ref: bool,
+    pub(super) vec_from_raw_disqualified_types: BTreeSet<TypeId>,
+    pub(super) all_vecs_from_raw_disqualified: bool,
     pub(super) debug_reason: Option<String>,
 }
 
@@ -278,9 +281,10 @@ pub(super) struct ConversionHookFlags {
     pub(super) native_str_from_vec: bool,
     pub(super) native_str_capacity: bool,
     pub(super) rc_retype: bool,
+    pub(super) rc_retyped_types: BTreeSet<TypeId>,
 }
 
-fn leaf_unsized_tail_ty(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+pub(crate) fn leaf_unsized_tail_ty(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
     let mut last = None;
     for _ in 0..8 {
         let Some(tail) = table.unsized_tail(ty) else {
@@ -292,12 +296,16 @@ fn leaf_unsized_tail_ty(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
     last
 }
 
-/// True when `func` contains a pointer cast or fat-pointer construction that lowers to
-/// `__rt.retype_rc` (such as `Rc::from_raw` / `Arc::from_raw` / `Rc::<CStr>::from` /
-/// `Rc::allocate_for_ptr_in`). When any such op is reachable outside `RcAllocSlice`/`ArcAllocSlice`,
-/// `Rc`/`Arc` slice allocations must use contiguous `[hdr, ...]` `retype_rc` blocks rather than
-/// unregistered `{ strong, weak, value: TypedArray }` records.
-pub(super) fn func_has_rc_retype(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
+/// Collects peeled pointee and unsized-tail `TypeId`s (`RcInner<[T]>`, `[T]`, `str`) targeted by
+/// pointer casts or fat-pointer constructions that lower to `__rt.retype_rc` (such as
+/// `Rc::from_raw` / `Arc::from_raw` / `Rc::<CStr>::from` / `Rc::allocate_for_ptr_in`).
+pub(super) fn collect_func_rc_retyped_types(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    out_types: &mut BTreeSet<TypeId>,
+) -> bool {
+    let mut found = false;
     for b_id in reachable_blocks(func, table) {
         let Some(block) = func.blocks.get(b_id) else {
             continue;
@@ -326,7 +334,9 @@ pub(super) fn func_has_rc_retype(func: &Func, table: &TypeTable, interns: &Inter
                         .and_then(|fp| leaf_unsized_tail_ty(table, fp))
                         .is_some();
                     if !from_has_tail {
-                        return true;
+                        out_types.insert(table.peeled(to_pt));
+                        out_types.insert(table.peeled(to_leaf));
+                        found = true;
                     }
                 }
                 OpKind::Aggregate { ty, .. } => {
@@ -336,7 +346,9 @@ pub(super) fn func_has_rc_retype(func: &Func, table: &TypeTable, interns: &Inter
                                 value::kind(table, tail.ty),
                                 Some(TypeKind::Slice(_) | TypeKind::Str)
                             ) {
-                                return true;
+                                out_types.insert(table.peeled(pt));
+                                out_types.insert(table.peeled(tail.ty));
+                                found = true;
                             }
                         }
                     }
@@ -351,7 +363,9 @@ pub(super) fn func_has_rc_retype(func: &Func, table: &TypeTable, interns: &Inter
                                     value::kind(table, tail.ty),
                                     Some(TypeKind::Slice(_) | TypeKind::Str)
                                 ) {
-                                    return true;
+                                    out_types.insert(table.peeled(pt));
+                                    out_types.insert(table.peeled(tail.ty));
+                                    found = true;
                                 }
                             }
                         }
@@ -361,7 +375,7 @@ pub(super) fn func_has_rc_retype(func: &Func, table: &TypeTable, interns: &Inter
             }
         }
     }
-    false
+    found
 }
 
 pub(super) fn scan_func_for_conversion_hooks_and_addr_taken(
@@ -416,7 +430,7 @@ pub(super) fn scan_func_for_conversion_hooks_and_addr_taken(
             }
         }
     }
-    if !hooks.rc_retype && func_has_rc_retype(func, &interns.types, interns) {
+    if collect_func_rc_retyped_types(func, &interns.types, interns, &mut hooks.rc_retyped_types) {
         hooks.rc_retype = true;
     }
 }
@@ -3395,16 +3409,14 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     let mut debug_reason: Option<String> = None;
 
     // Hard fail-closed preconditions for isolating non-RC raw allocations.
-    if reach.raw_alloc_reach.non_rc() {
-        if !byte_views.raw_byte_derefs() {
-            // Keep `needs_byte_slice_ref` / `try_inline_read_array` conservatively guarded when
-            // any non-RC raw allocation exists without `raw_byte_derefs = true`.
-            eff_non_rc_raw_alloc = true;
-            debug_reason = Some("non_rc_raw_alloc_without_raw_byte_derefs".to_owned());
-        } else if reach.has_fallback_fn || reach.has_non_rc_fallback_raw_alloc {
-            eff_non_rc_raw_alloc = true;
-            debug_reason = Some("fallback_fn_with_non_rc_raw_alloc".to_owned());
-        }
+    // Note: `!byte_views.raw_byte_derefs()` no longer blocks Tier-A isolation globally; instead
+    // `isolated_raw_alloc_needs_byte_slice_ref` keeps `needs_byte_slice_ref` / `try_inline_read_array`
+    // guarded on raw-allocating components when raw allocations are isolated without global `bv_raw`.
+    if reach.raw_alloc_reach.non_rc()
+        && (reach.has_fallback_fn || reach.has_non_rc_fallback_raw_alloc)
+    {
+        eff_non_rc_raw_alloc = true;
+        debug_reason = Some("fallback_fn_with_non_rc_raw_alloc".to_owned());
     }
 
     // Pre-scan reachable non-RC JIR items for any Tier-A-incompatible byte retype casts.
@@ -3429,6 +3441,9 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         return TierAIsolation {
             non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
             byte_buf_retyped_on_tier_a: byte_buf_retyped,
+            isolated_raw_alloc_needs_byte_slice_ref: false,
+            vec_from_raw_disqualified_types: BTreeSet::new(),
+            all_vecs_from_raw_disqualified: false,
             debug_reason: debug_reason
                 .or_else(|| byte_buf_retyped.then(|| "fallback_fn_byte_retype".to_owned())),
         };
@@ -3740,11 +3755,13 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         }
     }
 
+    let mut vec_from_raw_disqualified_types = BTreeSet::new();
+    let mut all_vecs_from_raw_disqualified = false;
     if reach.raw_alloc_reach.non_rc()
         && !eff_non_rc_raw_alloc
         && reach.native_vec_from_raw_parts_reachable
     {
-        if let Err(err) = verify_vec_from_raw_parts_tier_a_only(
+        match verify_vec_from_raw_parts_tier_a_only(
             table,
             funcs,
             policy,
@@ -3752,14 +3769,32 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             &prov_info_map,
             &is_external,
         ) {
-            eff_non_rc_raw_alloc = true;
-            debug_reason = Some(format!("vec_from_raw_parts tier-a audit failed: {err}"));
+            VecFromRawAudit::AllClean => {}
+            VecFromRawAudit::DisqualifiedTypes { types, reason } => {
+                vec_from_raw_disqualified_types = types;
+                if debug_reason.is_none() {
+                    debug_reason = Some(format!(
+                        "vec_from_raw_parts per-type disqualification: {reason}"
+                    ));
+                }
+            }
+            VecFromRawAudit::DisqualifyAll(err) => {
+                all_vecs_from_raw_disqualified = true;
+                eff_non_rc_raw_alloc = true;
+                debug_reason = Some(format!("vec_from_raw_parts tier-a audit failed: {err}"));
+            }
         }
     }
+
+    let isolated_raw_alloc_needs_byte_slice_ref =
+        reach.raw_alloc_reach.non_rc() && !eff_non_rc_raw_alloc && !byte_views.raw_byte_derefs();
 
     TierAIsolation {
         non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
         byte_buf_retyped_on_tier_a: byte_buf_retyped,
+        isolated_raw_alloc_needs_byte_slice_ref,
+        vec_from_raw_disqualified_types,
+        all_vecs_from_raw_disqualified,
         debug_reason,
     }
 }
@@ -3859,14 +3894,20 @@ impl FnBackwardIndex {
     }
 }
 
-/// Fail-closed backward origin verifier proving that every reachable `Vec::from_raw_parts`
-/// (`StandardOperation::NativeVecFromRawParts`) receives a pointer originating strictly from
-/// Tier-A heap allocations (`BoxNew` / `TypedAlloc` / `TypedRealloc` / `NativeVec*` / `NativeStr*`)
-/// or compile-time `Const`/dangling pointers — never from raw `__rust_alloc` / World-2 blocks.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fail-closed inter-procedural backward worklist verifier over all pointer-producing ops"
-)]
+enum VecFromRawAudit {
+    AllClean,
+    DisqualifiedTypes {
+        types: BTreeSet<TypeId>,
+        reason: String,
+    },
+    DisqualifyAll(String),
+}
+
+/// Fail-closed backward origin verifier proving per `Vec<T, Global>` type whether every reachable
+/// `Vec::from_raw_parts` (`StandardOperation::NativeVecFromRawParts`) receives a pointer
+/// originating strictly from Tier-A heap allocations (`BoxNew` / `TypedAlloc` / `TypedRealloc` /
+/// `NativeVec*` / `NativeStr*`) or compile-time `Const`/dangling pointers — never from raw
+/// `__rust_alloc` / World-2 blocks.
 fn verify_vec_from_raw_parts_tier_a_only<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -3874,12 +3915,9 @@ fn verify_vec_from_raw_parts_tier_a_only<F: std::borrow::Borrow<Func>>(
     reach: &ReachOutcome,
     prov_info_map: &BTreeMap<JsName, FnProvInfo>,
     is_external: &impl Fn(&JsName) -> bool,
-) -> Result<(), String> {
-    const MAX_FIELD_DEPTH: usize = 4;
-    const MAX_WORKLIST_STATES: usize = 4096;
-
+) -> VecFromRawAudit {
     // 1. Collect all reachable `NativeVecFromRawParts` pointer arguments AND build direct-caller map.
-    let mut seeds: Vec<(JsName, ValueId)> = Vec::new();
+    let mut seeds: Vec<(JsName, ValueId, Option<TypeId>)> = Vec::new();
     let mut direct_callers: BTreeMap<JsName, Vec<(JsName, Vec<ValueId>)>> = BTreeMap::new();
 
     for name in &reach.reachable_non_rc_jir {
@@ -3891,6 +3929,7 @@ fn verify_vec_from_raw_parts_tier_a_only<F: std::borrow::Borrow<Func>>(
             continue;
         };
         let func: &Func = func.borrow();
+        let types = &interns.types;
         for &b_id in &info.rpo_blocks {
             let Some(block) = func.blocks.get(b_id) else {
                 continue;
@@ -3916,9 +3955,16 @@ fn verify_vec_from_raw_parts_tier_a_only<F: std::borrow::Borrow<Func>>(
                 };
                 if std_op == Some(StandardOperation::NativeVecFromRawParts) {
                     let Some(&ptr_arg) = args.first() else {
-                        return Err(format!("{name}: NativeVecFromRawParts missing ptr arg"));
+                        return VecFromRawAudit::DisqualifyAll(format!(
+                            "{name}: NativeVecFromRawParts missing ptr arg"
+                        ));
                     };
-                    seeds.push((name.clone(), ptr_arg));
+                    let ret_vec_ty = op
+                        .result
+                        .and_then(|r| func.ty(r))
+                        .filter(|&ty| super::containers::is_global_vec_ty(types, ty))
+                        .map(|ty| types.peeled(ty));
+                    seeds.push((name.clone(), ptr_arg, ret_vec_ty));
                     continue;
                 }
                 if is_intercepted_tier_a_call(semantic, callee, interns, table, policy) {
@@ -3937,18 +3983,75 @@ fn verify_vec_from_raw_parts_tier_a_only<F: std::borrow::Borrow<Func>>(
     }
 
     if seeds.is_empty() {
-        return Err("native_vec_from_raw_parts_reachable set without JIR call site".to_owned());
+        return VecFromRawAudit::DisqualifyAll(
+            "native_vec_from_raw_parts_reachable set without JIR call site".to_owned(),
+        );
     }
 
     let mut fn_indices: BTreeMap<JsName, FnBackwardIndex> = BTreeMap::new();
-    let mut visited: BTreeSet<(JsName, ValueId, Vec<u32>)> = BTreeSet::new();
-    let mut queue: VecDeque<(JsName, ValueId, Vec<u32>)> = VecDeque::new();
-    for (fname, ptr_v) in seeds {
-        let key = (fname, ptr_v, Vec::new());
-        if visited.insert(key.clone()) {
-            queue.push_back(key);
+    let mut disqualified_types: BTreeSet<TypeId> = BTreeSet::new();
+    let mut first_reason: Option<String> = None;
+
+    for (seed_fn, seed_ptr, ret_vec_ty) in seeds {
+        if let Err(err) = audit_single_vec_from_raw_seed(
+            seed_fn,
+            seed_ptr,
+            table,
+            funcs,
+            policy,
+            prov_info_map,
+            &direct_callers,
+            &mut fn_indices,
+            is_external,
+        ) {
+            if let Some(vty) = ret_vec_ty {
+                disqualified_types.insert(vty);
+                if first_reason.is_none() {
+                    first_reason = Some(err);
+                }
+            } else {
+                return VecFromRawAudit::DisqualifyAll(err);
+            }
         }
     }
+
+    if disqualified_types.is_empty() {
+        VecFromRawAudit::AllClean
+    } else {
+        VecFromRawAudit::DisqualifiedTypes {
+            types: disqualified_types,
+            reason: first_reason.unwrap_or_default(),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-seed backward audit helper sharing precomputed caller and backward indices"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fail-closed backward worklist over every pointer-producing JIR op"
+)]
+fn audit_single_vec_from_raw_seed<F: std::borrow::Borrow<Func>>(
+    seed_fn: JsName,
+    seed_ptr: ValueId,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    policy: InterceptedOpPolicy,
+    prov_info_map: &BTreeMap<JsName, FnProvInfo>,
+    direct_callers: &BTreeMap<JsName, Vec<(JsName, Vec<ValueId>)>>,
+    fn_indices: &mut BTreeMap<JsName, FnBackwardIndex>,
+    is_external: &impl Fn(&JsName) -> bool,
+) -> Result<(), String> {
+    const MAX_FIELD_DEPTH: usize = 4;
+    const MAX_WORKLIST_STATES: usize = 4096;
+
+    let mut visited: BTreeSet<(JsName, ValueId, Vec<u32>)> = BTreeSet::new();
+    let mut queue: VecDeque<(JsName, ValueId, Vec<u32>)> = VecDeque::new();
+    let init_key = (seed_fn, seed_ptr, Vec::new());
+    visited.insert(init_key.clone());
+    queue.push_back(init_key);
 
     let mut steps = 0usize;
     while let Some((fname, val, mut fpath)) = queue.pop_front() {

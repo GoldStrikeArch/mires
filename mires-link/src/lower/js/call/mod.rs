@@ -212,10 +212,15 @@ impl JsCx<'_> {
             RCallee::Direct { item, link_name } => {
                 self.emit_direct_call(op, *item, *link_name, arguments, physical)
             }
-            RCallee::Foreign { symbol, .. } => Ok(Lowered::value(jsast::call(
-                jsast::id(self.link_name(*symbol)?),
-                arguments,
-            ))),
+            RCallee::Foreign { symbol, .. } => {
+                let sym = self.link_name(*symbol)?;
+                if let Some(w2_helper) =
+                    self.try_w2_linear_raw_alloc_helper(&sym, op, effective_args)
+                {
+                    return Ok(Lowered::value(shim_call(w2_helper, arguments)));
+                }
+                Ok(Lowered::value(jsast::call(jsast::id(sym), arguments)))
+            }
             RCallee::Runtime { member, .. } => {
                 self.emit_runtime_call(op, *member, effective_args, arguments)
             }
@@ -1243,6 +1248,9 @@ impl JsCx<'_> {
         mut arguments: Vec<Expr>,
     ) -> Res<Lowered> {
         let name = self.link_name(member)?;
+        if let Some(w2_helper) = self.try_w2_linear_raw_alloc_helper(&name, op, args) {
+            return Ok(Lowered::value(shim_call(w2_helper, arguments)));
+        }
         if let Some(expr) = super::intrinsics::try_lower_math_runtime_call(&name, &arguments) {
             return Ok(Lowered::value(expr));
         }
@@ -1522,6 +1530,33 @@ impl JsCx<'_> {
         Ok(entry.caller_location)
     }
 
+    /// Maps raw allocator calls (`__rust_alloc*`/`__rg_alloc*`/`alloc*`) whose pointer SSA value
+    /// belongs to a proven `PtrWorldKind::World2Linear` component directly to `ShimHelper::W2*`.
+    fn try_w2_linear_raw_alloc_helper(
+        &self,
+        name: &str,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Option<ShimHelper> {
+        let (helper, ptr_val) = match name {
+            "__rust_alloc" | "__rg_alloc" | "alloc" => (ShimHelper::W2Alloc, op.result),
+            "__rust_alloc_zeroed" | "__rg_alloc_zeroed" | "alloc_zeroed" => {
+                (ShimHelper::W2AllocZeroed, op.result)
+            }
+            "__rust_realloc" | "__rg_realloc" | "realloc" => {
+                (ShimHelper::W2Realloc, args.first().copied().or(op.result))
+            }
+            "__rust_dealloc" | "__rg_dealloc" | "dealloc" => {
+                (ShimHelper::W2Dealloc, args.first().copied())
+            }
+            _ => return None,
+        };
+        let ptr_v = ptr_val?;
+        self.ptr_world_of_val(Some(ptr_v))
+            .is_world2_linear()
+            .then_some(helper)
+    }
+
     /// An interned link name, as a `String`.
     fn link_name(&self, id: StrId) -> Res<String> {
         self.interns.str(id).map(str::to_owned).ok_or_else(|| {
@@ -1536,17 +1571,14 @@ impl JsCx<'_> {
     fn lower_drop(&mut self, root: &Root, path: &[Proj], glue: DropGlue) -> Res<Lowered> {
         let drop_noop_nstr = self.heap().native_string_enabled
             && crate::analysis::heap::drop_targets_native_string(self.func, self.table, root, path);
-        let drop_noop_nvec = self.heap().native_vec_enabled
-            && !self.heap().non_rc_raw_alloc_reachable
-            && crate::analysis::heap::drop_targets_noop_native_vec(
-                self.func,
-                self.table,
-                self.interns,
-                root,
-                path,
-                self.heap().native_string_enabled,
-                true,
-            );
+        let drop_noop_nvec = crate::analysis::heap::drop_targets_noop_native_vec_for_heap(
+            self.func,
+            self.table,
+            self.interns,
+            root,
+            path,
+            self.heap(),
+        );
         if drop_noop_nstr || drop_noop_nvec {
             let mut stmts = Vec::new();
             if path.is_empty() {

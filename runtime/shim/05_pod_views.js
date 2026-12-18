@@ -207,7 +207,7 @@ globalThis.__rt._arr_scalar_proxy = (src, size, parts, phase) => {
     get(t, prop, receiver) {
       if (prop === vs) return 1;
       if (prop === "length") return Math.floor((src.length - phase) / size);
-      if (typeof prop === "string") {
+      if (typeof prop === "string" && prop.length > 0 && prop.charCodeAt(0) <= 57) {
         const idx = parseIdx(prop);
         if (idx >= 0) {
           const at = idx * size + phase;
@@ -228,7 +228,7 @@ globalThis.__rt._arr_scalar_proxy = (src, size, parts, phase) => {
       return Reflect.get(t, prop, receiver);
     },
     set(t, prop, value, receiver) {
-      if (typeof prop === "string") {
+      if (typeof prop === "string" && prop.length > 0 && prop.charCodeAt(0) <= 57) {
         const idx = parseIdx(prop);
         if (idx >= 0) {
           const at = idx * size + phase;
@@ -294,37 +294,68 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
     throw __rt.abort_error(new Error("mires: a scalar byte view requires contiguous byte storage"));
   }
   const phase = p.$o % size;
-  const blk = phase === 0 ? globalThis.__rt._blk_get(p.$b) : undefined;
+  const blk = globalThis.__rt._blk_get(p.$b);
   if (blk !== undefined) {
-    if (blk.svk === kind) {
-      return { $b: blk.sv, $o: p.$o / size };
-    }
-    if (blk.svk2 === kind) {
-      return { $b: blk.sv2, $o: p.$o / size };
-    }
-    if (blk.svk === undefined || blk.svk2 === undefined) {
+    if (phase === 0) {
+      if (blk.svk === kind && blk.sv !== undefined) {
+        return { $b: blk.sv, $o: p.$o / size };
+      }
+      if (blk.svk2 === kind && blk.sv2 !== undefined) {
+        return { $b: blk.sv2, $o: p.$o / size };
+      }
+      if (blk.svk === undefined || (blk.svk === kind && blk.sv === undefined) || blk.svk2 === undefined) {
+        let view;
+        if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
+          const absOff = p.$b.byteOffset;
+          const Ctor = globalThis.__rt._is_le && absOff % size === 0
+            ? globalThis.__rt._pod_ta_ctor(kind)
+            : null;
+          view = Ctor !== null
+            ? _tag_view(new Ctor(p.$b.buffer, absOff, Math.floor(p.$b.byteLength / size)))
+            : globalThis.__rt._dv_view(p.$b, size, kind, parts, 0);
+        } else {
+          view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, 0);
+        }
+        if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
+        globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase: 0 });
+        if (blk.svk === undefined || blk.svk === kind) {
+          blk.svk = kind;
+          blk.sv = view;
+        } else {
+          blk.svk2 = kind;
+          blk.sv2 = view;
+        }
+        return { $b: view, $o: p.$o / size };
+      }
+    } else if (blk.svk === kind || blk.svk === undefined) {
+      let svp = blk.svp;
+      if (blk.svk === kind && svp !== undefined) {
+        const cached = svp[phase];
+        if (cached !== undefined) {
+          return { $b: cached, $o: (p.$o - phase) / size };
+        }
+      }
       let view;
       if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
-        const absOff = p.$b.byteOffset;
+        const absOff = p.$b.byteOffset + phase;
         const Ctor = globalThis.__rt._is_le && absOff % size === 0
           ? globalThis.__rt._pod_ta_ctor(kind)
           : null;
         view = Ctor !== null
-          ? _tag_view(new Ctor(p.$b.buffer, absOff, Math.floor(p.$b.byteLength / size)))
-          : globalThis.__rt._dv_view(p.$b, size, kind, parts, 0);
+          ? _tag_view(new Ctor(p.$b.buffer, absOff, Math.floor((p.$b.byteLength - phase) / size)))
+          : globalThis.__rt._dv_view(p.$b, size, kind, parts, phase);
       } else {
-        view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, 0);
+        view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, phase);
       }
       if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
-      globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase: 0 });
-      if (blk.svk === undefined) {
-        blk.svk = kind;
-        blk.sv = view;
-      } else {
-        blk.svk2 = kind;
-        blk.sv2 = view;
+      globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase });
+      if (blk.svk === undefined) blk.svk = kind;
+      if (svp === undefined) {
+        svp = new Array(size);
+        blk.svp = svp;
       }
-      return { $b: view, $o: p.$o / size };
+      svp[phase] = view;
+      return { $b: view, $o: (p.$o - phase) / size };
     }
   }
   if (globalThis.__rt._scalar_views === null) globalThis.__rt._scalar_views = new WeakMap();
@@ -334,8 +365,12 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
     views = new Map();
     globalThis.__rt._scalar_views.set(p.$b, views);
   }
-  const key = phase === 0 ? kind : kind + "@" + phase;
-  let view = views.get(key);
+  let byPhase = views.get(kind);
+  if (byPhase === undefined) {
+    byPhase = new Array(size);
+    views.set(kind, byPhase);
+  }
+  let view = byPhase[phase];
   if (view === undefined) {
     if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
       const absOff = p.$b.byteOffset + phase;
@@ -348,7 +383,7 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
     } else {
       view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, phase);
     }
-    views.set(key, view);
+    byPhase[phase] = view;
     globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase });
   }
   return { $b: view, $o: (p.$o - phase) / size };
@@ -2959,9 +2994,15 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
       if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
         return _unscale_scalar_slow(p, size, mk, kind, tfp);
       }
-      if (block.es === 1 && !block.fresh && p.$o % size === 0) {
-        if (block.svk === kind) return { $b: block.sv, $o: p.$o / size };
-        if (block.svk2 === kind) return { $b: block.sv2, $o: p.$o / size };
+      if (block.es === 1 && !block.fresh) {
+        const phase = p.$o % size;
+        if (phase === 0) {
+          if (block.svk === kind && block.sv !== undefined) return { $b: block.sv, $o: p.$o / size };
+          if (block.svk2 === kind && block.sv2 !== undefined) return { $b: block.sv2, $o: p.$o / size };
+        } else if (block.svk === kind && block.svp !== undefined) {
+          const pv = block.svp[phase];
+          if (pv !== undefined) return { $b: pv, $o: (p.$o - phase) / size };
+        }
       }
       if (block.es === size && !block.fresh && p.$o === 0 && (globalThis.__rt._bv === null || block.sk === kind)) {
         return p;
@@ -3010,9 +3051,15 @@ function _unscale_scalar_slow(p, size, mk, kind, tfp) {
         if (regSlot !== undefined) return regSlot;
       }
       if (block !== undefined && block.es === 1 && !block.fresh) {
-        if (typeof p.$o === "number" && p.$o >= 0 && p.$o % size === 0) {
-          if (block.svk === kind) return { $b: block.sv, $o: p.$o / size };
-          if (block.svk2 === kind) return { $b: block.sv2, $o: p.$o / size };
+        if (typeof p.$o === "number" && p.$o >= 0) {
+          const phase = p.$o % size;
+          if (phase === 0) {
+            if (block.svk === kind && block.sv !== undefined) return { $b: block.sv, $o: p.$o / size };
+            if (block.svk2 === kind && block.sv2 !== undefined) return { $b: block.sv2, $o: p.$o / size };
+          } else if (block.svk === kind && block.svp !== undefined) {
+            const pv = block.svp[phase];
+            if (pv !== undefined) return { $b: pv, $o: (p.$o - phase) / size };
+          }
         }
         return globalThis.__rt._scalar_view(p, size, kind);
       }
@@ -3409,12 +3456,44 @@ globalThis.__rt.unwindow = (p, width) => {
       if (ev !== undefined) return { $b: ev.buf, $o: ev.off };
     }
     if (off === 0 && buf.length === 1 && held !== undefined) {
+      const blk = globalThis.__rt._blk_get(buf);
       if (
         (ArrayBuffer.isView(held) || width === undefined ||
           (Array.isArray(held) && held.length === width && (!_has_views || buf[globalThis.__rt._view_sym] === undefined))) &&
-        globalThis.__rt._blk_get(buf) === undefined
+        blk === undefined
       ) {
         return { $b: held, $o: 0 };
+      }
+      if (
+        blk !== undefined &&
+        !blk.fresh &&
+        blk.hdr === undefined &&
+        blk.split === undefined &&
+        blk.regions === undefined &&
+        (!_has_views || buf[globalThis.__rt._view_sym] === undefined) &&
+        held !== null &&
+        typeof held === "object" &&
+        (ArrayBuffer.isView(held) || Array.isArray(held)) &&
+        (width === undefined || held.length === width) &&
+        globalThis.__rt._blk_get(held) === undefined &&
+        Object.isExtensible(held)
+      ) {
+        const n = width !== undefined ? width : held.length;
+        if (n > 0) {
+          if (globalThis.__rt._flatten_view_of === null) {
+            globalThis.__rt._flatten_view_of = new WeakMap();
+          }
+          const existing = globalThis.__rt._flatten_view_of.get(held);
+          if (existing !== undefined) {
+            if (existing.buf === buf && existing.n === n) {
+              return { $b: held, $o: 0 };
+            }
+          } else if (!_has_views || held[globalThis.__rt._view_sym] === undefined) {
+            globalThis.__rt._flatten_view_of.set(held, { buf, n });
+            _tag_view(held);
+            return { $b: held, $o: 0 };
+          }
+        }
       }
     }
     const sample = held !== undefined ? held : buf[0];

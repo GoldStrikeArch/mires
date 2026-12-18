@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use mires_jir_ssa::repr::{Func, OpKind, RBlockId, RCallee, RTerm, ValueId};
+use mires_jir_ssa::repr::{Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, UnaryOp};
+use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, UnaryOp};
 use mires_object::jir::types::TypeKind;
 
 use crate::analysis::dataflow::SsaFlowGraph;
@@ -383,6 +383,8 @@ pub(super) struct FuncSummary {
     /// Non-stdlib function (or a transitive non-stdlib callee) slices `&str` with an unbounded
     /// one-sided range (`&s[ix..]` / `&s[..ix]`) and converts that subslice to `&[u8]`.
     pub(super) has_unbounded_subslice_as_bytes: bool,
+    /// Bit `i`: parameter `i` flows without subslicing (length-preserving) to the return value.
+    pub(super) param_ret_whole_str: u64,
     /// Bit `i`: parameter `i`'s existing provenance taint passes through to the return value.
     pub(super) param_ret_passthrough: u64,
     /// Bit `i`: function returns the exposed integer address (`PointerExposeProvenance`) of
@@ -399,6 +401,7 @@ impl FuncSummary {
         self.returns_str_raw
             || self.param_ret_str_raw != 0
             || self.param_ret_str_bytes != 0
+            || self.param_ret_whole_str != 0
             || self.param_ret_passthrough != 0
             || self.param_ret_addr != 0
     }
@@ -413,6 +416,11 @@ impl FuncSummary {
         let bytes = self.param_ret_str_bytes | other.param_ret_str_bytes;
         if bytes != self.param_ret_str_bytes {
             self.param_ret_str_bytes = bytes;
+            changed = true;
+        }
+        let whole = self.param_ret_whole_str | other.param_ret_whole_str;
+        if whole != self.param_ret_whole_str {
+            self.param_ret_whole_str = whole;
             changed = true;
         }
         let pass = self.param_ret_passthrough | other.param_ret_passthrough;
@@ -755,4 +763,127 @@ pub(super) fn classify_exposed_addr_uses(
         purely_returned: false,
         pair_partners,
     }
+}
+
+fn is_o1_byte_elem_ref(func: &Func, facts: &FuncFacts, elem_ref: ValueId) -> bool {
+    const MAX_VISITED: usize = 256;
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(elem_ref);
+    queue.push_back(elem_ref);
+
+    while let Some(cur) = queue.pop_front() {
+        let ci = cur.0 as usize;
+        if ci >= facts.op_uses.len() || facts.term_uses[ci] {
+            return false;
+        }
+        for &(b_idx, o_idx) in &facts.op_uses[ci] {
+            let Some(op) = func.blocks[b_idx].op(o_idx) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert(res) {
+                        if visited.len() > MAX_VISITED {
+                            return false;
+                        }
+                        queue.push_back(res);
+                    }
+                }
+                OpKind::Deref(v) if *v == cur => {}
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if *v == cur
+                    && !path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Index(idx) if *idx == cur)) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `slice_val` (a `&[u8]` produced from `&str`) has at least one reachable use
+/// and every transitive use through `Copy`/`Move` is strictly O(1) non-materializing on primitive
+/// JS strings: `PtrMetadata` (`s.len()` -> `s.length`), immutable single-byte indexing read via
+/// `Deref` (`s.as_bytes()[i]` -> `s.charCodeAt(i)`), or a no-op `Drop`.
+pub(super) fn is_o1_non_materializing_byte_slice(
+    func: &Func,
+    facts: &FuncFacts,
+    slice_val: ValueId,
+) -> bool {
+    const MAX_VISITED: usize = 256;
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let mut has_use = false;
+    visited.insert(slice_val);
+    queue.push_back(slice_val);
+
+    while let Some(cur) = queue.pop_front() {
+        let ci = cur.0 as usize;
+        if ci >= facts.op_uses.len() || facts.term_uses[ci] {
+            return false;
+        }
+        for &(b_idx, o_idx) in &facts.op_uses[ci] {
+            let Some(op) = func.blocks[b_idx].op(o_idx) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert(res) {
+                        if visited.len() > MAX_VISITED {
+                            return false;
+                        }
+                        queue.push_back(res);
+                    }
+                }
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } if *v == cur => {
+                    has_use = true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    mutable: false,
+                } if *v == cur => {
+                    let is_elem_index = match path.as_slice() {
+                        [Proj::Deref, Proj::Index(idx)] => *idx != cur,
+                        [Proj::Deref, Proj::ConstantIndex { .. }] => true,
+                        _ => false,
+                    };
+                    if !is_elem_index {
+                        return false;
+                    }
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if !is_o1_byte_elem_ref(func, facts, res) {
+                        return false;
+                    }
+                    has_use = true;
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if *v == cur && path.is_empty() => {
+                    has_use = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    has_use
 }

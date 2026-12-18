@@ -350,6 +350,36 @@ fn is_immutable_byte_ptr(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
+pub(super) fn is_immutable_byte_slice_ref_ref(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if is_immutable_byte_slice(table, *pointee)
+    )
+}
+
+pub(super) fn is_byte_slice_array_eq_args(
+    func: &Func,
+    table: &TypeTable,
+    args: &[ValueId],
+) -> bool {
+    let [a, b] = args else {
+        return false;
+    };
+    let is_slice_side = |v: ValueId| {
+        func.ty(v).is_some_and(|ty| {
+            is_immutable_byte_slice(table, ty) || is_immutable_byte_slice_ref_ref(table, ty)
+        })
+    };
+    let is_arr_side = |v: ValueId| {
+        func.ty(v)
+            .is_some_and(|ty| is_immutable_byte_array_ptr(table, ty).is_some())
+    };
+    (is_slice_side(*a) && is_arr_side(*b)) || (is_arr_side(*a) && is_slice_side(*b))
+}
+
 pub(super) fn is_immutable_byte_array_ptr(table: &TypeTable, ty: TypeId) -> Option<u64> {
     let pointee = match table.get(table.peeled(ty)).map(|d| &d.kind) {
         Some(
@@ -886,6 +916,27 @@ impl<'a> ByteViewAnalyzer<'a> {
                         }
                     }
                     OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(src),
+                        path,
+                        mutable: false,
+                    } if path.is_empty()
+                        && op.result.is_some_and(|res| {
+                            self.func
+                                .ty(*src)
+                                .is_some_and(|ty| is_immutable_byte_slice(self.table, ty))
+                                && self.func.ty(res).is_some_and(|ty| {
+                                    is_immutable_byte_slice_ref_ref(self.table, ty)
+                                })
+                        }) =>
+                    {
+                        self.ref_to_val[op.result.unwrap().0 as usize] = Some(*src);
+                    }
+                    OpKind::BorrowView {
                         root: Root::Cell(c),
                         ..
                     }
@@ -943,6 +994,12 @@ impl<'a> ByteViewAnalyzer<'a> {
                         if let Some(ci) = self.ref_to_cell[src.0 as usize] {
                             if self.ref_to_cell[res.0 as usize].is_none() {
                                 self.ref_to_cell[res.0 as usize] = Some(ci);
+                                changed = true;
+                            }
+                        }
+                        if let Some(target_v) = self.ref_to_val[src.0 as usize] {
+                            if self.ref_to_val[res.0 as usize].is_none() {
+                                self.ref_to_val[res.0 as usize] = Some(target_v);
                                 changed = true;
                             }
                         }
@@ -1359,20 +1416,30 @@ impl<'a> ByteViewAnalyzer<'a> {
                 }
             });
         }
-        if !matches!(
+        let is_safe_slice_array_eq = matches!(
             &op.kind,
-            OpKind::Deref(_)
-                | OpKind::Copy(_)
-                | OpKind::Move(_)
-                | OpKind::Cast {
-                    kind: CastKind::Subtype,
-                    ..
-                }
-                | OpKind::Drop {
-                    glue: DropGlue::None,
-                    ..
-                }
-        ) {
+            OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::SliceStartsWithU8),
+                args,
+                ..
+            } if is_byte_slice_array_eq_args(self.func, self.table, args)
+        );
+        if !is_safe_slice_array_eq
+            && !matches!(
+                &op.kind,
+                OpKind::Deref(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+        {
             op.kind.for_each_use(|u| {
                 if self.ref_to_val[u.0 as usize].is_some() {
                     self.ref_to_val_escaped[u.0 as usize] = true;
@@ -1507,6 +1574,11 @@ impl<'a> ByteViewAnalyzer<'a> {
                     {
                         true
                     }
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::SliceStartsWithU8),
+                        args,
+                        ..
+                    } if is_byte_slice_array_eq_args(self.func, self.table, args) => true,
                     _ => false,
                 };
                 if !safe_ref_use {
@@ -1678,7 +1750,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             let name_s = self.interns.str(*name).unwrap_or("");
             if matches!(name_s, "copy_nonoverlapping" | "copy")
                 && args.len() == 3
-                && types.first().is_some_and(|t| value::is_u8(self.table, *t))
+                && types.first().is_none_or(|t| value::is_u8(self.table, *t))
                 && self
                     .func
                     .ty(args[0])
@@ -2010,16 +2082,19 @@ impl<'a> ByteViewAnalyzer<'a> {
                 }
                 _ => {}
             }
-        } else if matches!(&op.kind, OpKind::BorrowView { mutable: false, .. })
-            && path.as_slice() == [Proj::Deref]
-            && self
-                .func
-                .ty(*src)
-                .is_some_and(|ty| is_slice_ty(self.table, ty))
-            && self
-                .func
-                .ty(res)
-                .is_some_and(|ty| is_immutable_str_ref(self.table, ty))
+        } else if (path.is_empty()
+            && self.ref_to_val[r] == Some(*src)
+            && !self.ref_to_val_escaped[r])
+            || (matches!(&op.kind, OpKind::BorrowView { mutable: false, .. })
+                && path.as_slice() == [Proj::Deref]
+                && self
+                    .func
+                    .ty(*src)
+                    .is_some_and(|ty| is_slice_ty(self.table, ty))
+                && self
+                    .func
+                    .ty(res)
+                    .is_some_and(|ty| is_immutable_str_ref(self.table, ty)))
         {
             return true;
         }
@@ -2347,7 +2422,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
             "copy_nonoverlapping" | "copy"
                 if args.len() == 3
-                    && types.first().is_some_and(|t| value::is_u8(self.table, *t))
+                    && types.first().is_none_or(|t| value::is_u8(self.table, *t))
                     && self
                         .func
                         .ty(args[0])
@@ -2379,16 +2454,40 @@ impl<'a> ByteViewAnalyzer<'a> {
                 {
                     return true;
                 }
-                StandardOperation::SliceContainsU8
-                    if args.len() == 2
-                        && self
-                            .func
-                            .ty(args[0])
-                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
-                {
-                    if is_byte_view_candidate(self.func, self.table, args[1]) {
-                        self.poisoned[args[1].0 as usize] = true;
+                StandardOperation::SliceContainsU8 if args.len() == 2 => {
+                    let a0_slice = self
+                        .func
+                        .ty(args[0])
+                        .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
+                    let a1_slice = self
+                        .func
+                        .ty(args[1])
+                        .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
+                    let a0_byte_ref = self
+                        .func
+                        .ty(args[0])
+                        .is_some_and(|ty| is_immutable_byte_ptr(self.table, ty));
+                    let a1_byte_ref = self
+                        .func
+                        .ty(args[1])
+                        .is_some_and(|ty| is_immutable_byte_ptr(self.table, ty));
+                    let a0_u8 = self
+                        .func
+                        .ty(args[0])
+                        .is_some_and(|ty| value::is_u8(self.table, ty));
+                    if a0_slice {
+                        if !a1_byte_ref && is_byte_view_candidate(self.func, self.table, args[1]) {
+                            self.poisoned[args[1].0 as usize] = true;
+                        }
+                        return true;
                     }
+                    if a1_slice && (a0_byte_ref || a0_u8) {
+                        return true;
+                    }
+                }
+                StandardOperation::SliceStartsWithU8
+                    if is_byte_slice_array_eq_args(self.func, self.table, args) =>
+                {
                     return true;
                 }
                 StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8
@@ -4744,6 +4843,326 @@ mod tests {
                 run_analyze(&interns, &func).is_empty(),
                 "escaping outer Zip must fail closed and poison both child ByteIter aggregates"
             );
+        }
+    }
+
+    #[test]
+    fn copy_nonoverlapping_empty_types_and_slice_contains_stay_in_byte_view() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::StandardOperation;
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, VariantDescriptor,
+            WireEnumRepr,
+        };
+
+        const PTR_MUT_U8: TypeId = TypeId(40);
+        const OPT_USIZE: TypeId = TypeId(44);
+
+        let mut interns = test_interns();
+        let mut ptr_mut_u8 = desc(
+            PTR_MUT_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: true,
+            },
+            4,
+        );
+        ptr_mut_u8.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(ptr_mut_u8);
+        let none_sym = interns.intern_str("None");
+        let some_sym = interns.intern_str("Some");
+        let f0_sym = interns.intern_str("_0");
+        let mut opt_usize = desc(
+            OPT_USIZE,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 44,
+                },
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_sym,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_sym,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_sym),
+                                ty: USIZE,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+            },
+            8,
+        );
+        opt_usize.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(opt_usize);
+
+        let copy_sym = interns.intern_str("copy_nonoverlapping");
+        let call_name = interns.intern_str("core$slice_helper");
+
+        // 1. `copy_nonoverlapping` with empty `types: []` (the MIR NonDivergingIntrinsic shape
+        //    used by `alloc::slice::to_vec_in::ConvertVec::to_vec`) must keep `ByteView` intact.
+        {
+            let mut b =
+                FuncBuilder::new(dummy_item(301), sig(vec![STR_REF, PTR_MUT_U8, USIZE], UNIT));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let dst = b.param(PTR_MUT_U8, NO_ORIGIN);
+            let len = b.param(USIZE, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let src = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: bytes,
+                    from: REF_SLICE_U8,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: copy_sym,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: vec![src, dst, len],
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(None));
+            let func = b.finish();
+            let map = run_analyze(&interns, &func);
+            assert!(
+                map.contains_key(&bytes) && map.contains_key(&src),
+                "empty-types copy_nonoverlapping must not poison ByteView: {map:?}"
+            );
+        }
+
+        // 2. `<u8 as SliceContains>::slice_contains(&u8, &[u8])` with a ByteView::ThinPtr needle
+        //    AND `core::slice::memchr::memchr(u8, &[u8]) -> Option<usize>` both stay in ByteView.
+        {
+            let mut b = FuncBuilder::new(dummy_item(302), sig(vec![STR_REF, U8], OPT_USIZE));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let target = b.param(U8, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let first_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bytes),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::ConstantIndex {
+                            offset: 0,
+                            min_length: 1,
+                            from_end: false,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_U8,
+                NO_ORIGIN,
+            );
+            let _has = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(303),
+                        link_name: call_name,
+                    },
+                    args: vec![first_ref, bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            let pos = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(304),
+                        link_name: call_name,
+                    },
+                    args: vec![target, bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+                },
+                OPT_USIZE,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(pos)));
+            let func = b.finish();
+            let plan =
+                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let map = analyze(&func, &plan, &interns.types, &interns);
+            assert!(
+                map.contains_key(&bytes) && map.contains_key(&first_ref),
+                "SliceContains & memchr must stay in ByteView: {map:?}"
+            );
+            let js = lower_test_func(&interns, "bv_contains_memchr", &func, &plan);
+            assert!(
+                js.contains(".indexOf(") && !js.contains("bstr_bytes"),
+                "expected indexOf without bstr_bytes:\n{js}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_array_partial_eq_ref_ref_stays_in_byte_view_and_escape_poisons() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::StandardOperation;
+
+        const REF_REF_SLICE_U8: TypeId = TypeId(41);
+        const ARR4_U8: TypeId = TypeId(42);
+        const REF_ARR4_U8: TypeId = TypeId(43);
+
+        let mut interns = test_interns();
+        interns.intern_type(ptr_desc(
+            REF_REF_SLICE_U8,
+            REF_SLICE_U8,
+            PointerForm::Slot,
+            false,
+        ));
+        interns.intern_type(desc(
+            ARR4_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 4,
+            },
+            4,
+        ));
+        interns.intern_type(ptr_desc(REF_ARR4_U8, ARR4_U8, PointerForm::Slot, false));
+        let call_name = interns.intern_str("core$slice_helper");
+
+        // `PartialEq<[u8; 4]> for &[u8]` (`&&[u8]` vs `&[u8; 4]`) keeps ByteView unpoisoned,
+        // whereas escaping `&&[u8]` to an ordinary unknown call poisons it (fail-closed).
+        for escape in [false, true] {
+            let mut b = FuncBuilder::new(
+                dummy_item(305 + u64::from(escape)),
+                sig(vec![STR_REF], BOOL),
+            );
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let ref_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bytes),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let lit_arr = b.op(
+                e,
+                OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Aggregate(vec![
+                    ConstTree::Scalar {
+                        bits: u128::from(b'<'),
+                        bytes: 1,
+                    },
+                    ConstTree::Scalar {
+                        bits: u128::from(b'!'),
+                        bytes: 1,
+                    },
+                    ConstTree::Scalar {
+                        bits: u128::from(b'-'),
+                        bytes: 1,
+                    },
+                    ConstTree::Scalar {
+                        bits: u128::from(b'-'),
+                        bytes: 1,
+                    },
+                ])))),
+                REF_ARR4_U8,
+                NO_ORIGIN,
+            );
+            let eq = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(307),
+                        link_name: call_name,
+                    },
+                    args: vec![ref_ref, lit_arr],
+                    track_caller: CallerLocation::None,
+                    semantic: if escape {
+                        CallSemantic::Ordinary
+                    } else {
+                        CallSemantic::Standard(StandardOperation::SliceStartsWithU8)
+                    },
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(eq)));
+            let func = b.finish();
+            let plan =
+                crate::lower::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+            let map = analyze(&func, &plan, &interns.types, &interns);
+            if escape {
+                assert!(
+                    !map.contains_key(&bytes),
+                    "escaping &&[u8] to ordinary call must poison ByteView: {map:?}"
+                );
+            } else {
+                assert!(
+                    map.contains_key(&bytes),
+                    "fixed-array PartialEq on &&[u8] must stay in ByteView: {map:?}"
+                );
+                let js = lower_test_func(&interns, "bv_eq_arr4", &func, &plan);
+                assert!(
+                    js.contains("\"<!--\"") && !js.contains("bstr_bytes"),
+                    "FullSlice fixed-array eq should lower to === \"<!--\" without bstr_bytes:\n{js}"
+                );
+            }
         }
     }
 }

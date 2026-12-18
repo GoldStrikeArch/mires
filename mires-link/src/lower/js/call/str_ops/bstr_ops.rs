@@ -1,15 +1,21 @@
 //! Direct `js-str=bytes` `str` method lowerings (`len`, ASCII predicates, search, strip, slice).
 
-use mires_jir_ssa::repr::{Op, RCallee, ValueId};
+use mires_jir_ssa::repr::{CellId, Op, OpKind, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
-use mires_object::jir::semantic::{ItemId, StandardOperation};
+use mires_object::jir::semantic::{CastKind, ConstTree, ItemId, StandardOperation};
 use mires_object::jir::types::TypeKind;
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::lower::js::byte_view::{
+    is_byte_slice_array_eq_args, is_immutable_byte_array_ptr, is_immutable_byte_slice_pub,
+    is_immutable_byte_slice_ref_ref, ByteViewMode,
+};
 use crate::lower::js::call::Lowered;
 use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
+
+const INLINE_BYTE_CMP_MAX: usize = 12;
 
 use super::{guarded_str_affix, match_bstr_char_arg};
 
@@ -85,10 +91,8 @@ impl JsCx<'_> {
             }
             StandardOperation::SliceContainsU8
             | StandardOperation::SliceStartsWithU8
-            | StandardOperation::SliceEndsWithU8
-                if is_bstr =>
-            {
-                self.lower_byte_slice_query_call(operation, args, &mut prelude)
+            | StandardOperation::SliceEndsWithU8 => {
+                self.lower_byte_slice_query_call(operation, args, result, &mut prelude)
             }
             StandardOperation::StrIsCharBoundary
                 if is_bstr || args.get(1).is_some_and(|&idx| self.is_const_zero_val(idx)) =>
@@ -713,27 +717,227 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Value(std::mem::take(prelude), cond)))
     }
 
+    fn const_byte_slice_or_array(&self, mut v: ValueId) -> Option<Vec<u8>> {
+        fn decode(
+            interns: &mires_object::jir::interns::Interns,
+            tree: &ConstTree,
+        ) -> Option<Vec<u8>> {
+            match tree {
+                ConstTree::Reference(inner) => decode(interns, inner),
+                ConstTree::Slice(items) | ConstTree::Aggregate(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let ConstTree::Scalar { bits, bytes: 1 } = item else {
+                            return None;
+                        };
+                        out.push(u8::try_from(*bits).ok()?);
+                    }
+                    Some(out)
+                }
+                ConstTree::SliceAddress { length: 0, .. } => Some(Vec::new()),
+                ConstTree::Str(id) => Some(interns.str(*id)?.as_bytes().to_vec()),
+                _ => None,
+            }
+        }
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() => v = *src,
+                OpKind::Const(tree) => return decode(self.interns, tree),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn const_u8_byte_or_ref(&self, mut v: ValueId) -> Option<u8> {
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if path.is_empty() => v = *src,
+                OpKind::Const(ConstTree::Scalar { bits, bytes: 1 }) => {
+                    return u8::try_from(*bits).ok();
+                }
+                OpKind::Const(ConstTree::Reference(inner)) => {
+                    if let ConstTree::Scalar { bits, bytes: 1 } = inner.as_ref() {
+                        return u8::try_from(*bits).ok();
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn cell_byte_view_mode(&self, cell: CellId) -> Option<ByteViewMode> {
+        let mut mode: Option<ByteViewMode> = None;
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::CellStore { cell: c, v } = &op.kind {
+                    if *c == cell {
+                        let bv = self.byte_view(*v)?;
+                        let m = bv.mode();
+                        if !matches!(m, ByteViewMode::FullSlice | ByteViewMode::VarSlice) {
+                            return None;
+                        }
+                        if let Some(prev) = mode {
+                            if prev != m {
+                                return None;
+                            }
+                        } else {
+                            mode = Some(m);
+                        }
+                    }
+                }
+            }
+        }
+        mode
+    }
+
+    fn match_fat_slice_literal(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+        let Expr::Object(props) = expr else {
+            return None;
+        };
+        if props.len() != 3 {
+            return None;
+        }
+        let (mut buf, mut off, mut len) = (None, None, None);
+        for (k, v) in props {
+            match k.as_str() {
+                "$b" => buf = Some(v),
+                "$o" => off = Some(v),
+                "$l" => len = Some(v),
+                _ => return None,
+            }
+        }
+        Some((buf?, off?, len?))
+    }
+
+    fn extract_flat_slice_parts(
+        &mut self,
+        expr: Expr,
+        hold_parts: bool,
+        prelude: &mut Vec<Stmt>,
+    ) -> (Expr, Expr, Expr) {
+        let (buf, off, len) = if let Some((b, o, l)) = Self::match_fat_slice_literal(&expr) {
+            (b.clone(), o.clone(), l.clone())
+        } else {
+            let id = self.bind_atom(expr, prelude);
+            (
+                mires_jsast::ptr::slot_buf(id.clone()),
+                mires_jsast::ptr::slot_off(id.clone()),
+                mires_jsast::ptr::slot_len(id),
+            )
+        };
+        if hold_parts {
+            let buf = self.bind_atom(buf, prelude);
+            let off = self.bind_atom(off, prelude);
+            let len = self.bind_atom(len, prelude);
+            (buf, off, len)
+        } else {
+            (buf, off, len)
+        }
+    }
+
+    fn emit_inline_byte_cmp(
+        is_bstr_str: bool,
+        buf_or_s: &Expr,
+        base_off: &Expr,
+        bytes: &[u8],
+    ) -> Expr {
+        let mut cond: Option<Expr> = None;
+        let off_is_zero = matches!(base_off, Expr::Num(n) if *n == 0.0);
+        for (i, &b) in bytes.iter().enumerate() {
+            let pos = if i == 0 {
+                base_off.clone()
+            } else if off_is_zero {
+                jsast::num(i as u32)
+            } else {
+                jsast::binary(jsast::BinOp::Add, base_off.clone(), jsast::num(i as u32))
+            };
+            let elem = if is_bstr_str {
+                jsast::method_call(buf_or_s.clone(), "charCodeAt", vec![pos])
+            } else {
+                jsast::index(buf_or_s.clone(), pos)
+            };
+            let eq = jsast::binary(jsast::BinOp::StrictEq, elem, jsast::num(b));
+            cond = Some(match cond {
+                None => eq,
+                Some(prev) => jsast::binary(jsast::BinOp::And, prev, eq),
+            });
+        }
+        cond.unwrap_or(Expr::Bool(true))
+    }
+
+    fn emit_inline_byte_suffix_cmp(
+        is_bstr_str: bool,
+        buf_or_s: &Expr,
+        off: &Expr,
+        len: &Expr,
+        bytes: &[u8],
+    ) -> Expr {
+        let mut cond: Option<Expr> = None;
+        let off_is_zero = matches!(off, Expr::Num(n) if *n == 0.0);
+        let n = bytes.len();
+        for (i, &b) in bytes.iter().enumerate() {
+            let back = (n - i) as u32;
+            let end = if off_is_zero {
+                len.clone()
+            } else {
+                jsast::binary(jsast::BinOp::Add, off.clone(), len.clone())
+            };
+            let pos = jsast::binary(jsast::BinOp::Sub, end, jsast::num(back));
+            let elem = if is_bstr_str {
+                jsast::method_call(buf_or_s.clone(), "charCodeAt", vec![pos])
+            } else {
+                jsast::index(buf_or_s.clone(), pos)
+            };
+            let eq = jsast::binary(jsast::BinOp::StrictEq, elem, jsast::num(b));
+            cond = Some(match cond {
+                None => eq,
+                Some(prev) => jsast::binary(jsast::BinOp::And, prev, eq),
+            });
+        }
+        cond.unwrap_or(Expr::Bool(true))
+    }
+
     fn lower_byte_slice_query_call(
         &mut self,
         operation: StandardOperation,
         args: &[ValueId],
+        result: ValueId,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Option<Lowered>> {
-        let [haystack, needle] = args else {
+        let [arg0, arg1] = args else {
             return Ok(None);
         };
-        let h_bv = self.byte_view(*haystack);
-        let n_bv = if matches!(
-            operation,
-            StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8
-        ) {
-            self.byte_view(*needle)
-        } else {
-            None
-        };
-        if h_bv.is_none() && n_bv.is_none() {
-            return Ok(None);
-        }
         let extract_bv = |cx: &mut Self,
                           val: ValueId,
                           bv: ByteView,
@@ -751,120 +955,611 @@ impl JsCx<'_> {
                 ByteView::ThinPtr { .. } => Ok(None),
             }
         };
-        let value = match operation {
-            StandardOperation::SliceContainsU8 => {
-                let Some(hbv) = h_bv else {
-                    return Ok(None);
-                };
-                let Some((h_s, h_off, h_len)) = extract_bv(self, *haystack, hbv, prelude)? else {
-                    return Ok(None);
-                };
-                let n_expr = self.expr_of(*needle)?;
-                let n_id = self.bind_atom(n_expr, prelude);
-                let byte = jsast::index(
-                    mires_jsast::ptr::slot_buf(n_id.clone()),
-                    mires_jsast::ptr::slot_off(n_id),
-                );
-                shim_call(ShimHelper::BstrSliceContains, vec![h_s, h_off, h_len, byte])
+
+        if operation == StandardOperation::SliceContainsU8 {
+            return self.lower_slice_contains_u8_call(*arg0, *arg1, result, prelude);
+        }
+
+        if operation == StandardOperation::SliceStartsWithU8
+            && is_byte_slice_array_eq_args(self.func, self.table, args)
+        {
+            return self.lower_byte_slice_array_eq_call(*arg0, *arg1, prelude);
+        }
+
+        let (haystack, needle) = (*arg0, *arg1);
+        let is_bstr = self.bstr_enabled();
+        let h_bv = is_bstr.then(|| self.byte_view(haystack)).flatten();
+        let n_bv = is_bstr.then(|| self.byte_view(needle)).flatten();
+        let is_starts = operation == StandardOperation::SliceStartsWithU8;
+
+        // Short constant byte-slice prefix/suffix comparison: inline short-circuit checks
+        // instead of a 6-argument runtime helper call (works on both ByteView and flat &[u8]).
+        if let Some(bytes) = self.const_byte_slice_or_array(needle) {
+            if bytes.is_empty() {
+                let h_expr = self.expr_of(haystack)?;
+                if !jsast::is_droppable(&h_expr) {
+                    prelude.push(jsast::expr_stmt(h_expr));
+                }
+                return Ok(Some(Lowered::Value(
+                    std::mem::take(prelude),
+                    Expr::Bool(true),
+                )));
             }
-            StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8 => {
-                let is_starts = operation == StandardOperation::SliceStartsWithU8;
-                match (h_bv, n_bv) {
-                    (Some(hbv), Some(nbv)) => {
-                        let Some((h_s, h_off, h_len)) = extract_bv(self, *haystack, hbv, prelude)?
-                        else {
+            if bytes.len() <= INLINE_BYTE_CMP_MAX {
+                if let Some(hbv) = h_bv {
+                    let Some((h_s, h_off, h_len)) = extract_bv(self, haystack, hbv, prelude)?
+                    else {
+                        return Ok(None);
+                    };
+                    let hold = bytes.len() >= 2;
+                    let h_off = if hold {
+                        self.bind_atom(h_off, prelude)
+                    } else {
+                        h_off
+                    };
+                    let h_len = self.bind_atom(h_len, prelude);
+                    let cmp = if is_starts {
+                        Self::emit_inline_byte_cmp(true, &h_s, &h_off, &bytes)
+                    } else {
+                        Self::emit_inline_byte_suffix_cmp(true, &h_s, &h_off, &h_len, &bytes)
+                    };
+                    let check = jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Ge, h_len, jsast::num(bytes.len() as u32)),
+                        cmp,
+                    );
+                    return Ok(Some(Lowered::Value(std::mem::take(prelude), check)));
+                } else if self.byte_views.proxy_free() {
+                    let h_expr = self.expr_of(haystack)?;
+                    let (h_buf, h_off, h_len) =
+                        self.extract_flat_slice_parts(h_expr, bytes.len() >= 2, prelude);
+                    let h_len = self.bind_atom(h_len, prelude);
+                    let cmp = if is_starts {
+                        Self::emit_inline_byte_cmp(false, &h_buf, &h_off, &bytes)
+                    } else {
+                        Self::emit_inline_byte_suffix_cmp(false, &h_buf, &h_off, &h_len, &bytes)
+                    };
+                    let check = jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Ge, h_len, jsast::num(bytes.len() as u32)),
+                        cmp,
+                    );
+                    return Ok(Some(Lowered::Value(std::mem::take(prelude), check)));
+                }
+            } else if let Some(hbv) = h_bv {
+                let Some((h_s, h_off, h_len)) = extract_bv(self, haystack, hbv, prelude)? else {
+                    return Ok(None);
+                };
+                let lit: String = bytes.iter().map(|&b| char::from(b)).collect();
+                let n_len = jsast::num(bytes.len() as u32);
+                let h_len = self.bind_atom(h_len, prelude);
+                let check_pos = if is_starts {
+                    h_off
+                } else {
+                    jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
+                        n_len.clone(),
+                    )
+                };
+                let check = jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Ge, h_len, n_len),
+                    jsast::method_call(h_s, "startsWith", vec![Expr::Str(lit), check_pos]),
+                );
+                return Ok(Some(Lowered::Value(std::mem::take(prelude), check)));
+            }
+        }
+
+        if !is_bstr || (h_bv.is_none() && n_bv.is_none()) {
+            return Ok(None);
+        }
+
+        let value = match (h_bv, n_bv) {
+            (Some(hbv), Some(nbv)) => {
+                let Some((h_s, h_off, h_len)) = extract_bv(self, haystack, hbv, prelude)? else {
+                    return Ok(None);
+                };
+                let (n_sub, n_len) = match nbv {
+                    ByteView::FullSlice { .. } => {
+                        let ns = self.hold_str_val(needle, prelude)?;
+                        let nl = jsast::member(ns.clone(), "length");
+                        (ns, nl)
+                    }
+                    ByteView::VarSlice { .. } => {
+                        let (ns, no, nl) =
+                            self.extract_byte_view_var_slice(nbv, needle, prelude)?;
+                        let end = jsast::binary(jsast::BinOp::Add, no.clone(), nl.clone());
+                        let (bind_sub, sub_id) =
+                            self.temp(jsast::method_call(ns, "slice", vec![no, end]));
+                        prelude.push(bind_sub);
+                        (sub_id, nl)
+                    }
+                    ByteView::ThinPtr { .. } => return Ok(None),
+                };
+                let check_pos = if is_starts {
+                    h_off
+                } else {
+                    jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
+                        n_len.clone(),
+                    )
+                };
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Le, n_len, h_len),
+                    jsast::method_call(h_s, "startsWith", vec![n_sub, check_pos]),
+                )
+            }
+            (Some(hbv), None) => {
+                let Some((h_s, h_off, h_len)) = extract_bv(self, haystack, hbv, prelude)? else {
+                    return Ok(None);
+                };
+                let n_expr = self.expr_of(needle)?;
+                let n_id = self.bind_atom(n_expr, prelude);
+                let helper = if is_starts {
+                    ShimHelper::BstrSliceStartsWith
+                } else {
+                    ShimHelper::BstrSliceEndsWith
+                };
+                shim_call(
+                    helper,
+                    vec![
+                        h_s,
+                        h_off,
+                        h_len,
+                        mires_jsast::ptr::slot_buf(n_id.clone()),
+                        mires_jsast::ptr::slot_off(n_id.clone()),
+                        mires_jsast::ptr::slot_len(n_id),
+                    ],
+                )
+            }
+            (None, Some(nbv)) => {
+                let Some((n_s, n_off, n_len)) = extract_bv(self, needle, nbv, prelude)? else {
+                    return Ok(None);
+                };
+                let h_expr = self.expr_of(haystack)?;
+                let h_id = self.bind_atom(h_expr, prelude);
+                let h_buf = mires_jsast::ptr::slot_buf(h_id.clone());
+                let h_off = mires_jsast::ptr::slot_off(h_id.clone());
+                let h_len = mires_jsast::ptr::slot_len(h_id);
+                let (bind_nl, nl_id) = self.temp(n_len);
+                prelude.push(bind_nl);
+                let cmp_off = if is_starts {
+                    h_off
+                } else {
+                    jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
+                        nl_id.clone(),
+                    )
+                };
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Le, nl_id.clone(), h_len),
+                    shim_call(
+                        ShimHelper::BstrSliceStartsWith,
+                        vec![n_s, n_off, nl_id.clone(), h_buf, cmp_off, nl_id],
+                    ),
+                )
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(Lowered::Value(std::mem::take(prelude), value)))
+    }
+
+    fn lower_slice_contains_u8_call(
+        &mut self,
+        arg0: ValueId,
+        arg1: ValueId,
+        result: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Lowered>> {
+        let ty0 = self.ty_of(arg0)?;
+        let ty1 = self.ty_of(arg1)?;
+        let (haystack, needle, needle_is_scalar) = if is_immutable_byte_slice_pub(self.table, ty0) {
+            (arg0, arg1, value::is_u8(self.table, ty1))
+        } else if is_immutable_byte_slice_pub(self.table, ty1) {
+            (arg1, arg0, value::is_u8(self.table, ty0))
+        } else {
+            return Ok(None);
+        };
+
+        let res_ty = self.ty_of(result)?;
+        let option_ret = if matches!(
+            self.table.get(self.table.peeled(res_ty)).map(|d| &d.kind),
+            Some(TypeKind::Bool)
+        ) {
+            None
+        } else {
+            let Some((none, some)) = self.option_variants(result)? else {
+                return Ok(None);
+            };
+            let Some(none_val) =
+                value::enum_value(self.table, self.interns, res_ty, none, Vec::new())
+            else {
+                return Ok(None);
+            };
+            Some((res_ty, none_val, some))
+        };
+
+        let is_bstr = self.bstr_enabled();
+        let h_bv = is_bstr.then(|| self.byte_view(haystack)).flatten();
+        if h_bv.is_none() && !self.byte_views.proxy_free() {
+            return Ok(None);
+        }
+
+        let const_byte = self.const_u8_byte_or_ref(needle);
+        let needle_byte = if let Some(b) = const_byte {
+            jsast::num(b)
+        } else if needle_is_scalar {
+            self.expr_of(needle)?
+        } else if let Some(nbv) = is_bstr.then(|| self.byte_view(needle)).flatten() {
+            let base = self.byte_view_base_expr(nbv, needle)?;
+            let off = self.byte_view_off_expr(needle)?;
+            jsast::method_call(base, "charCodeAt", vec![off])
+        } else {
+            let n_expr = self.expr_of(needle)?;
+            let n_id = self.bind_atom(n_expr, prelude);
+            jsast::index(
+                mires_jsast::ptr::slot_buf(n_id.clone()),
+                mires_jsast::ptr::slot_off(n_id),
+            )
+        };
+
+        let wrap_option = |cx: &Self,
+                           miss_cond: Expr,
+                           found_idx: Expr,
+                           ret: (mires_object::jir::types::TypeId, Expr, (u32, String))|
+         -> Option<Expr> {
+            let (ty, none_val, (some_var, some_field)) = ret;
+            let some_val = value::enum_value(
+                cx.table,
+                cx.interns,
+                ty,
+                some_var,
+                vec![(some_field, found_idx)],
+            )?;
+            Some(jsast::cond(miss_cond, none_val, some_val))
+        };
+
+        let value = if let Some(hbv) = h_bv {
+            let pat_str = match const_byte {
+                Some(b) => Expr::Str(char::from(b).to_string()),
+                None => jsast::method_call(jsast::id("String"), "fromCharCode", vec![needle_byte]),
+            };
+            match hbv {
+                ByteView::FullSlice { .. } => {
+                    let h_s = self.hold_str_val(haystack, prelude)?;
+                    let search = jsast::method_call(h_s, "indexOf", vec![pat_str]);
+                    if let Some(opt) = option_ret {
+                        let (bind_idx, idx_id) = self.temp(search);
+                        prelude.push(bind_idx);
+                        let miss =
+                            jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1));
+                        let Some(res_expr) = wrap_option(self, miss, idx_id, opt) else {
                             return Ok(None);
                         };
-                        let (n_sub, n_len) = match nbv {
-                            ByteView::FullSlice { .. } => {
-                                let ns = self.hold_str_val(*needle, prelude)?;
-                                let nl = jsast::member(ns.clone(), "length");
-                                (ns, nl)
-                            }
-                            ByteView::VarSlice { .. } => {
-                                let (ns, no, nl) =
-                                    self.extract_byte_view_var_slice(nbv, *needle, prelude)?;
-                                let end = jsast::binary(jsast::BinOp::Add, no.clone(), nl.clone());
-                                let (bind_sub, sub_id) =
-                                    self.temp(jsast::method_call(ns, "slice", vec![no, end]));
-                                prelude.push(bind_sub);
-                                (sub_id, nl)
-                            }
-                            ByteView::ThinPtr { .. } => return Ok(None),
+                        res_expr
+                    } else {
+                        jsast::binary(jsast::BinOp::StrictNe, search, jsast::num(-1))
+                    }
+                }
+                ByteView::VarSlice { .. } => {
+                    let (h_s, h_off, h_len) =
+                        self.extract_byte_view_var_slice(hbv, haystack, prelude)?;
+                    let h_off = self.bind_atom(h_off, prelude);
+                    let h_len = self.bind_atom(h_len, prelude);
+                    let search = jsast::cond(
+                        jsast::binary(jsast::BinOp::Gt, h_len.clone(), jsast::num(0)),
+                        jsast::method_call(h_s, "indexOf", vec![pat_str, h_off.clone()]),
+                        jsast::num(-1),
+                    );
+                    let (bind_idx, idx_id) = self.temp(search);
+                    prelude.push(bind_idx);
+                    let end = jsast::binary(jsast::BinOp::Add, h_off.clone(), h_len);
+                    if let Some(opt) = option_ret {
+                        let miss = jsast::binary(
+                            jsast::BinOp::Or,
+                            jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1)),
+                            jsast::binary(jsast::BinOp::Ge, idx_id.clone(), end),
+                        );
+                        let rel = jsast::binary(jsast::BinOp::Sub, idx_id, h_off);
+                        let Some(res_expr) = wrap_option(self, miss, rel, opt) else {
+                            return Ok(None);
                         };
-                        let check_pos = if is_starts {
-                            h_off
-                        } else {
-                            jsast::binary(
-                                jsast::BinOp::Sub,
-                                jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
-                                n_len.clone(),
-                            )
-                        };
+                        res_expr
+                    } else {
                         jsast::binary(
                             jsast::BinOp::And,
-                            jsast::binary(jsast::BinOp::Le, n_len, h_len),
-                            jsast::method_call(h_s, "startsWith", vec![n_sub, check_pos]),
+                            jsast::binary(jsast::BinOp::StrictNe, idx_id.clone(), jsast::num(-1)),
+                            jsast::binary(jsast::BinOp::Lt, idx_id, end),
                         )
                     }
-                    (Some(hbv), None) => {
-                        let Some((h_s, h_off, h_len)) = extract_bv(self, *haystack, hbv, prelude)?
-                        else {
-                            return Ok(None);
-                        };
-                        let n_expr = self.expr_of(*needle)?;
-                        let n_id = self.bind_atom(n_expr, prelude);
-                        let helper = if is_starts {
-                            ShimHelper::BstrSliceStartsWith
-                        } else {
-                            ShimHelper::BstrSliceEndsWith
-                        };
-                        shim_call(
-                            helper,
-                            vec![
-                                h_s,
-                                h_off,
-                                h_len,
-                                mires_jsast::ptr::slot_buf(n_id.clone()),
-                                mires_jsast::ptr::slot_off(n_id.clone()),
-                                mires_jsast::ptr::slot_len(n_id),
-                            ],
-                        )
-                    }
-                    (None, Some(nbv)) => {
-                        let Some((n_s, n_off, n_len)) = extract_bv(self, *needle, nbv, prelude)?
-                        else {
-                            return Ok(None);
-                        };
-                        let h_expr = self.expr_of(*haystack)?;
-                        let h_id = self.bind_atom(h_expr, prelude);
-                        let h_buf = mires_jsast::ptr::slot_buf(h_id.clone());
-                        let h_off = mires_jsast::ptr::slot_off(h_id.clone());
-                        let h_len = mires_jsast::ptr::slot_len(h_id);
-                        let (bind_nl, nl_id) = self.temp(n_len);
-                        prelude.push(bind_nl);
-                        let cmp_off = if is_starts {
-                            h_off
-                        } else {
-                            jsast::binary(
-                                jsast::BinOp::Sub,
-                                jsast::binary(jsast::BinOp::Add, h_off, h_len.clone()),
-                                nl_id.clone(),
-                            )
-                        };
+                }
+                ByteView::ThinPtr { .. } => return Ok(None),
+            }
+        } else {
+            // Flat Uint8Array / array byte slice under `proxy_free()`. Guard `h_len > 0` before
+            // calling `h_buf.indexOf` because empty slices may carry a dangling numeric buffer.
+            let h_expr = self.expr_of(haystack)?;
+            let (h_buf, h_off, h_len) = self.extract_flat_slice_parts(h_expr, false, prelude);
+            let full_buf = matches!(&h_off, Expr::Num(n) if *n == 0.0)
+                && matches!(
+                    &h_len,
+                    Expr::Member(object, property)
+                        if property == "length" && object.as_ref() == &h_buf
+                );
+            if full_buf {
+                let h_buf = self.bind_atom(h_buf, prelude);
+                let len_pos = jsast::binary(
+                    jsast::BinOp::Gt,
+                    jsast::member(h_buf.clone(), "length"),
+                    jsast::num(0),
+                );
+                if let Some(opt) = option_ret {
+                    let search = jsast::cond(
+                        len_pos,
+                        jsast::method_call(h_buf, "indexOf", vec![needle_byte]),
+                        jsast::num(-1),
+                    );
+                    let (bind_idx, idx_id) = self.temp(search);
+                    prelude.push(bind_idx);
+                    let miss =
+                        jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1));
+                    let Some(res_expr) = wrap_option(self, miss, idx_id, opt) else {
+                        return Ok(None);
+                    };
+                    res_expr
+                } else {
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        len_pos,
                         jsast::binary(
-                            jsast::BinOp::And,
-                            jsast::binary(jsast::BinOp::Le, nl_id.clone(), h_len),
-                            shim_call(
-                                ShimHelper::BstrSliceStartsWith,
-                                vec![n_s, n_off, nl_id.clone(), h_buf, cmp_off, nl_id],
-                            ),
-                        )
-                    }
-                    (None, None) => return Ok(None),
+                            jsast::BinOp::StrictNe,
+                            jsast::method_call(h_buf, "indexOf", vec![needle_byte]),
+                            jsast::num(-1),
+                        ),
+                    )
+                }
+            } else {
+                let h_off = self.bind_atom(h_off, prelude);
+                let h_len = self.bind_atom(h_len, prelude);
+                let search = jsast::cond(
+                    jsast::binary(jsast::BinOp::Gt, h_len.clone(), jsast::num(0)),
+                    jsast::method_call(h_buf, "indexOf", vec![needle_byte, h_off.clone()]),
+                    jsast::num(-1),
+                );
+                let (bind_idx, idx_id) = self.temp(search);
+                prelude.push(bind_idx);
+                let end = jsast::binary(jsast::BinOp::Add, h_off.clone(), h_len);
+                if let Some(opt) = option_ret {
+                    let miss = jsast::binary(
+                        jsast::BinOp::Or,
+                        jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1)),
+                        jsast::binary(jsast::BinOp::Ge, idx_id.clone(), end),
+                    );
+                    let rel = jsast::binary(jsast::BinOp::Sub, idx_id, h_off);
+                    let Some(res_expr) = wrap_option(self, miss, rel, opt) else {
+                        return Ok(None);
+                    };
+                    res_expr
+                } else {
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::StrictNe, idx_id.clone(), jsast::num(-1)),
+                        jsast::binary(jsast::BinOp::Lt, idx_id, end),
+                    )
                 }
             }
-            _ => return Ok(None),
+        };
+        Ok(Some(Lowered::Value(std::mem::take(prelude), value)))
+    }
+
+    fn lower_byte_slice_array_eq_call(
+        &mut self,
+        arg0: ValueId,
+        arg1: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Option<Lowered>> {
+        let ty0 = self.ty_of(arg0)?;
+        let ty1 = self.ty_of(arg1)?;
+        let (slice_arg, slice_is_ref_ref, arr_arg, arr_len) =
+            if let Some(n) = is_immutable_byte_array_ptr(self.table, ty1) {
+                (
+                    arg0,
+                    is_immutable_byte_slice_ref_ref(self.table, ty0),
+                    arg1,
+                    n,
+                )
+            } else if let Some(n) = is_immutable_byte_array_ptr(self.table, ty0) {
+                (
+                    arg1,
+                    is_immutable_byte_slice_ref_ref(self.table, ty1),
+                    arg0,
+                    n,
+                )
+            } else {
+                return Ok(None);
+            };
+        let Ok(arr_len_u32) = u32::try_from(arr_len) else {
+            return Ok(None);
+        };
+
+        let is_bstr = self.bstr_enabled();
+        let const_arr = self
+            .const_byte_slice_or_array(arr_arg)
+            .filter(|b| b.len() as u64 == arr_len);
+
+        // Resolve the slice side into `(is_bv_str, is_full_str, buf_or_s, off, len)`.
+        let mut resolved_bv: Option<(bool, Expr, Expr, Expr)> = None;
+        if is_bstr {
+            if !slice_is_ref_ref {
+                if let Some(bv) = self.byte_view(slice_arg) {
+                    match bv {
+                        ByteView::FullSlice { .. } => {
+                            let s = self.hold_str_val(slice_arg, prelude)?;
+                            let len = jsast::member(s.clone(), "length");
+                            resolved_bv = Some((true, s, jsast::num(0), len));
+                        }
+                        ByteView::VarSlice { .. } => {
+                            let (s, off, len) =
+                                self.extract_byte_view_var_slice(bv, slice_arg, prelude)?;
+                            resolved_bv = Some((false, s, off, len));
+                        }
+                        ByteView::ThinPtr { .. } => return Ok(None),
+                    }
+                }
+            } else {
+                let mut cur = slice_arg;
+                for _ in 0..8 {
+                    let Some(def) = self.def_of(cur) else {
+                        break;
+                    };
+                    match &def.kind {
+                        OpKind::Copy(s)
+                        | OpKind::Move(s)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } => cur = *s,
+                        OpKind::BorrowView {
+                            root: Root::Value(inner),
+                            path,
+                            mutable: false,
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(inner),
+                            path,
+                            mutable: false,
+                        } if path.is_empty() => {
+                            if let Some(bv) = self.byte_view(*inner) {
+                                match bv {
+                                    ByteView::FullSlice { .. } => {
+                                        let s = self.hold_str_val(*inner, prelude)?;
+                                        let len = jsast::member(s.clone(), "length");
+                                        resolved_bv = Some((true, s, jsast::num(0), len));
+                                    }
+                                    ByteView::VarSlice { .. } => {
+                                        let (s, off, len) =
+                                            self.extract_byte_view_var_slice(bv, *inner, prelude)?;
+                                        resolved_bv = Some((false, s, off, len));
+                                    }
+                                    ByteView::ThinPtr { .. } => return Ok(None),
+                                }
+                            }
+                            break;
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            path,
+                            mutable: false,
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(cell),
+                            path,
+                            mutable: false,
+                        } if path.is_empty() => {
+                            if let Some(mode) = self.cell_byte_view_mode(*cell) {
+                                let walk = self.pointee_place(slice_arg)?;
+                                let val = self.read_place(&walk.place);
+                                match mode {
+                                    ByteViewMode::FullSlice => {
+                                        let s = self.bind_atom(val, prelude);
+                                        let len = jsast::member(s.clone(), "length");
+                                        resolved_bv = Some((true, s, jsast::num(0), len));
+                                    }
+                                    ByteViewMode::VarSlice => {
+                                        let (s, off, len) =
+                                            self.extract_flat_slice_parts(val, false, prelude);
+                                        resolved_bv = Some((false, s, off, len));
+                                    }
+                                    ByteViewMode::ThinPtr => return Ok(None),
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        let (is_bv_str, is_full_str, buf_or_s, off, len) =
+            if let Some((full, s, o, l)) = resolved_bv {
+                (true, full, s, o, l)
+            } else if self.byte_views.proxy_free()
+                && const_arr
+                    .as_ref()
+                    .is_some_and(|b| b.len() <= INLINE_BYTE_CMP_MAX)
+            {
+                let slice_expr = if slice_is_ref_ref {
+                    let walk = self.pointee_place(slice_arg)?;
+                    self.read_place(&walk.place)
+                } else {
+                    self.expr_of(slice_arg)?
+                };
+                let hold = arr_len >= 2;
+                let (b, o, l) = self.extract_flat_slice_parts(slice_expr, hold, prelude);
+                (false, false, b, o, l)
+            } else {
+                return Ok(None);
+            };
+
+        let value = if let Some(bytes) = const_arr {
+            if is_bv_str && is_full_str {
+                let lit: String = bytes.iter().map(|&b| char::from(b)).collect();
+                jsast::binary(jsast::BinOp::StrictEq, buf_or_s, Expr::Str(lit))
+            } else if bytes.is_empty() {
+                jsast::binary(jsast::BinOp::StrictEq, len, jsast::num(0))
+            } else if bytes.len() <= INLINE_BYTE_CMP_MAX {
+                let off = if bytes.len() >= 2 {
+                    self.bind_atom(off, prelude)
+                } else {
+                    off
+                };
+                let cmp = Self::emit_inline_byte_cmp(is_bv_str, &buf_or_s, &off, &bytes);
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::StrictEq, len, jsast::num(arr_len_u32)),
+                    cmp,
+                )
+            } else {
+                let lit: String = bytes.iter().map(|&b| char::from(b)).collect();
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::StrictEq, len, jsast::num(arr_len_u32)),
+                    jsast::method_call(buf_or_s, "startsWith", vec![Expr::Str(lit), off]),
+                )
+            }
+        } else if is_bv_str {
+            let cmp = if let Some(abv) = self.byte_view(arr_arg) {
+                let a_s = self.byte_view_base_expr(abv, arr_arg)?;
+                let a_off = self.byte_view_off_expr(arr_arg)?;
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    shim_call(
+                        ShimHelper::BstrCmpRange,
+                        vec![buf_or_s, off, a_s, a_off, jsast::num(arr_len_u32)],
+                    ),
+                    jsast::num(0),
+                )
+            } else {
+                let arr = self.expr_of(arr_arg)?;
+                shim_call(
+                    ShimHelper::BstrEqArr,
+                    vec![buf_or_s, off, arr, jsast::num(arr_len_u32)],
+                )
+            };
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(jsast::BinOp::StrictEq, len, jsast::num(arr_len_u32)),
+                cmp,
+            )
+        } else {
+            return Ok(None);
         };
         Ok(Some(Lowered::Value(std::mem::take(prelude), value)))
     }
@@ -1208,5 +1903,439 @@ impl JsCx<'_> {
             ascii_check,
             non_ascii,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::CallerLocation;
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, FnBody,
+        ItemId, Signature, StandardOperation,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+        LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
+        WireEnumRepr,
+    };
+    use mires_object::opts::Opts;
+
+    use crate::lower::plan::NO_ORIGIN;
+
+    const BOOL: TypeId = TypeId(1);
+    const U8: TypeId = TypeId(2);
+    const USIZE: TypeId = TypeId(3);
+    const STR: TypeId = TypeId(4);
+    const STR_REF: TypeId = TypeId(5);
+    const SLICE_U8: TypeId = TypeId(6);
+    const REF_SLICE_U8: TypeId = TypeId(7);
+    const ARR4_U8: TypeId = TypeId(8);
+    const REF_ARR4_U8: TypeId = TypeId(9);
+    const OPT_USIZE: TypeId = TypeId(10);
+
+    fn mk_desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
+        let sized = size > 0 || !matches!(kind, TypeKind::Str | TypeKind::Slice(_));
+        let align = std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap();
+        let layout = if sized {
+            LayoutFacts::sized(size, align)
+        } else {
+            LayoutFacts::unsized_layout(0, align)
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout,
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn mk_interns() -> Interns {
+        let mut interns = Interns::new();
+        interns.intern_type(mk_desc(BOOL, TypeKind::Bool, 1));
+        let mut u8_d = mk_desc(
+            U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        );
+        u8_d.js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W8,
+        });
+        u8_d.js.byte_element = true;
+        interns.intern_type(u8_d);
+        let mut usize_d = mk_desc(
+            USIZE,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        );
+        usize_d.js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(usize_d);
+        interns.intern_type(mk_desc(STR, TypeKind::Str, 0));
+        let mut str_ref = mk_desc(
+            STR_REF,
+            TypeKind::Reference {
+                pointee: STR,
+                mutable: false,
+            },
+            8,
+        );
+        str_ref.js.pointer_form = Some(PointerForm::Str);
+        interns.intern_type(str_ref);
+        interns.intern_type(mk_desc(SLICE_U8, TypeKind::Slice(U8), 0));
+        let mut ref_slice = mk_desc(
+            REF_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            8,
+        );
+        ref_slice.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.intern_type(ref_slice);
+        interns.intern_type(mk_desc(
+            ARR4_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 4,
+            },
+            4,
+        ));
+        let mut ref_arr4 = mk_desc(
+            REF_ARR4_U8,
+            TypeKind::Reference {
+                pointee: ARR4_U8,
+                mutable: false,
+            },
+            4,
+        );
+        ref_arr4.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(ref_arr4);
+        let none_sym = interns.intern_str("None");
+        let some_sym = interns.intern_str("Some");
+        let f0_sym = interns.intern_str("_0");
+        let mut opt_usize = mk_desc(
+            OPT_USIZE,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                meta: AdtMeta::default(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_sym,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_sym,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_sym),
+                                ty: USIZE,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+            },
+            8,
+        );
+        opt_usize.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(opt_usize);
+        interns
+    }
+
+    fn lower_fn(interns: &Interns, name: &str, func: &mires_jir_ssa::repr::Func) -> String {
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan(func, None, &interns.types, interns, &opts);
+        let structured = crate::lower::structure::structure(func, &plan, &interns.types)
+            .expect("structure test func");
+        let js_name = JsName::new(name.to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items: crate::lower::js::host::EMPTY_ITEMS,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            phase: crate::lower::LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            heap: None,
+            nested_clone: crate::lower::NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let lowered = crate::lower::js::function::lower(&input, func, &plan, structured.region)
+            .expect("lower test func");
+        mires_jsast::jsast::stmt_to_string(&lowered.decl)
+    }
+
+    fn const_bytes_tree(bytes: &[u8]) -> ConstTree {
+        ConstTree::Reference(Box::new(ConstTree::Aggregate(
+            bytes
+                .iter()
+                .map(|&b| ConstTree::Scalar {
+                    bits: u128::from(b),
+                    bytes: 1,
+                })
+                .collect(),
+        )))
+    }
+
+    fn dummy_item(n: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: n as u128,
+        }
+    }
+
+    #[test]
+    fn short_const_starts_ends_with_and_flat_slice_contains_execute_in_node() {
+        let mut interns = mk_interns();
+        let helper_sym = interns.intern_str("core$slice_query");
+
+        // 1. Short constant `starts_with(b"mailto:")` on BOTH ByteView (`&str -> &[u8]`) and flat `&[u8]`.
+        let build_affix = |from_str: bool, op: StandardOperation, lit: &[u8], id: u64| {
+            let arg_ty = if from_str { STR_REF } else { REF_SLICE_U8 };
+            let mut b = FuncBuilder::new(
+                dummy_item(id),
+                Signature {
+                    arguments: vec![arg_ty],
+                    result: BOOL,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(arg_ty, NO_ORIGIN);
+            let hay = if from_str {
+                b.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: p0,
+                        from: STR_REF,
+                        to: REF_SLICE_U8,
+                    },
+                    REF_SLICE_U8,
+                    NO_ORIGIN,
+                )
+            } else {
+                p0
+            };
+            let needle = b.op(
+                e,
+                OpKind::Const(const_bytes_tree(lit)),
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(id + 100),
+                        link_name: helper_sym,
+                    },
+                    args: vec![hay, needle],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(op),
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let bv_starts_js = lower_fn(
+            &interns,
+            "bv_starts",
+            &build_affix(true, StandardOperation::SliceStartsWithU8, b"mailto:", 1),
+        );
+        assert!(
+            bv_starts_js.contains(".charCodeAt(")
+                && !bv_starts_js.contains("bstr_slice_starts_with"),
+            "ByteView short starts_with must inline charCodeAt compares:\n{bv_starts_js}"
+        );
+
+        let flat_starts_js = lower_fn(
+            &interns,
+            "flat_starts",
+            &build_affix(false, StandardOperation::SliceStartsWithU8, b"www.", 2),
+        );
+        assert!(
+            flat_starts_js.contains("=== 119")
+                && !flat_starts_js.contains("bstr_slice_starts_with"),
+            "flat &[u8] short starts_with must inline byte compares:\n{flat_starts_js}"
+        );
+
+        let flat_ends_js = lower_fn(
+            &interns,
+            "flat_ends",
+            &build_affix(false, StandardOperation::SliceEndsWithU8, b".rs", 3),
+        );
+        assert!(
+            flat_ends_js.contains("=== 46") && !flat_ends_js.contains("bstr_slice_ends_with"),
+            "flat &[u8] short ends_with must inline byte compares:\n{flat_ends_js}"
+        );
+
+        // 2. Flat `&[u8]` `memchr(u8, &[u8]) -> Option<usize>` (returns tagged Option, guards `len > 0`).
+        let flat_memchr_js = {
+            let mut b = FuncBuilder::new(
+                dummy_item(4),
+                Signature {
+                    arguments: vec![U8, REF_SLICE_U8],
+                    result: OPT_USIZE,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let needle = b.param(U8, NO_ORIGIN);
+            let hay = b.param(REF_SLICE_U8, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(104),
+                        link_name: helper_sym,
+                    },
+                    args: vec![needle, hay],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+                },
+                OPT_USIZE,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            lower_fn(&interns, "flat_memchr", &b.finish())
+        };
+        assert!(
+            flat_memchr_js.contains(".indexOf(") && flat_memchr_js.contains("> 0"),
+            "flat &[u8] memchr must use indexOf guarded by len > 0:\n{flat_memchr_js}"
+        );
+
+        // 3. Flat `&[u8]` fixed-array equality `&bytes == b"<!--"`.
+        let flat_eq4_js = {
+            let mut b = FuncBuilder::new(
+                dummy_item(5),
+                Signature {
+                    arguments: vec![REF_SLICE_U8],
+                    result: BOOL,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let hay = b.param(REF_SLICE_U8, NO_ORIGIN);
+            let arr = b.op(
+                e,
+                OpKind::Const(const_bytes_tree(b"<!--")),
+                REF_ARR4_U8,
+                NO_ORIGIN,
+            );
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(105),
+                        link_name: helper_sym,
+                    },
+                    args: vec![hay, arr],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceStartsWithU8),
+                },
+                BOOL,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            lower_fn(&interns, "flat_eq4", &b.finish())
+        };
+        assert!(
+            flat_eq4_js.contains("=== 60") && !flat_eq4_js.contains("bstr_eq_arr"),
+            "flat &[u8] short fixed-array eq must inline byte compares:\n{flat_eq4_js}"
+        );
+
+        let script = format!(
+            "{bv_starts_js}\n{flat_starts_js}\n{flat_ends_js}\n{flat_memchr_js}\n{flat_eq4_js}\n\
+             const enc = (s) => new Uint8Array([...s].map(c => c.charCodeAt(0)));\n\
+             if (!bv_starts('mailto:a@b')) throw new Error('bv_starts hit');\n\
+             if (bv_starts('mailto') || bv_starts('http://')) throw new Error('bv_starts miss');\n\
+             if (!flat_starts({{ $b: enc('xxwww.rs'), $o: 2, $l: 6 }})) throw new Error('flat_starts hit');\n\
+             if (flat_starts({{ $b: enc('xxwww'), $o: 2, $l: 3 }})) throw new Error('flat_starts short');\n\
+             if (!flat_ends({{ $b: enc('foo.rs!!'), $o: 0, $l: 6 }})) throw new Error('flat_ends hit');\n\
+             if (flat_ends({{ $b: enc('foo.rs'), $o: 0, $l: 5 }})) throw new Error('flat_ends miss');\n\
+             const m1 = flat_memchr(120, {{ $b: enc('abxcd'), $o: 1, $l: 3 }});\n\
+             if (m1.TAG !== 'Some' || m1._0 !== 1) throw new Error('memchr hit: ' + JSON.stringify(m1));\n\
+             const m2 = flat_memchr(100, {{ $b: enc('abxcd'), $o: 1, $l: 3 }});\n\
+             if (m2.TAG !== 'None') throw new Error('memchr out of slice: ' + JSON.stringify(m2));\n\
+             const m3 = flat_memchr(120, {{ $b: 1, $o: 0, $l: 0 }});\n\
+             if (m3.TAG !== 'None') throw new Error('memchr dangling empty: ' + JSON.stringify(m3));\n\
+             if (!flat_eq4({{ $b: enc('x<!--y'), $o: 1, $l: 4 }})) throw new Error('flat_eq4 hit');\n\
+             if (flat_eq4({{ $b: enc('x<!--y'), $o: 1, $l: 5 }})) throw new Error('flat_eq4 len mismatch');\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 }

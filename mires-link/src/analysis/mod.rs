@@ -17,6 +17,7 @@ pub mod host_str_region;
 pub mod js_alloc;
 pub mod param_use;
 pub mod program_index;
+pub mod ptr_world;
 pub(crate) mod reach;
 pub mod refs;
 pub mod std_index;

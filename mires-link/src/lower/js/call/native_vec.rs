@@ -82,6 +82,9 @@ impl NativeVecInfo {
     fn from_vec_ty(cx: &JsCx<'_>, vec_ty: TypeId) -> Option<Self> {
         let table = cx.table;
         let heap = cx.heap();
+        if !heap.is_native_vec_ty(table, vec_ty) {
+            return None;
+        }
         let elem_ty = crate::analysis::heap::global_vec_elem_ty(table, vec_ty)?;
         let elem_desc = table.get(elem_ty)?;
         let is_zst = elem_desc.layout.is_zst();

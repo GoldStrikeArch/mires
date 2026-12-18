@@ -4559,6 +4559,14 @@ impl<'a> JsCx<'a> {
         if same_array_repr(table, self.pod_flat, from, to, 0) {
             return Ok(value);
         }
+        if self.ptr_world_of_expr(&value).is_world2_linear()
+            && !table.is_indirect(from)
+            && !table.is_indirect(to)
+            && (from_size == 1 || self.scalar_view_kind(from_pointee).is_some())
+            && (to_size == 1 || self.scalar_view_kind(to_pointee).is_some())
+        {
+            return Ok(value);
+        }
         if let Some(reshaped) =
             self.try_cast_nested_array_reshape(from, to, from_size, to_size, &value)
         {
@@ -4707,7 +4715,7 @@ impl<'a> JsCx<'a> {
                     self.classify_pod_byte_dag(from),
                     Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, _))
                 )
-                && !(!self.byte_views.elide_scale_scalar()
+                && !(!self.ptr_byte_view_of_expr(&value).elide_scale_scalar()
                     && matches!(
                         self.classify_pod_byte_dag(from),
                         Some((super::super::pod_codec::PodByteKind::PodScalars, _, _))
@@ -4840,7 +4848,21 @@ impl<'a> JsCx<'a> {
             }
             shim_call(ShimHelper::ArrayRef, args)
         };
-        if !self.opts.is_optimized() || length == 0 || self.byte_views.raw_byte_derefs() {
+        let raw_summary = {
+            let mut s = self.ptr_summary_of_expr(&raw);
+            if let Some(seeds) = seed_vals {
+                for &v in seeds {
+                    s = s.join(self.ptr_summary_of_val(Some(v)));
+                }
+            }
+            s
+        };
+        if !self.opts.is_optimized()
+            || length == 0
+            || raw_summary.byte_view.raw_byte_derefs()
+            || (self.heap().isolated_raw_alloc_needs_byte_slice_ref()
+                && raw_summary.may_be_raw_alloc)
+        {
             return fallback_args(raw);
         }
         let Some((ctor, _)) = super::super::rvalue::typed_array_ctor(self.table, element) else {
@@ -5084,7 +5106,7 @@ impl<'a> JsCx<'a> {
                 let clone_arg = self.non_scalar_clone_arg(to_element);
                 Some(scaled.unscale(target_size, mk, clone_arg, None))
             }
-        } else if !self.byte_views.elide_scale_scalar()
+        } else if !self.ptr_byte_view_of_expr(value).elide_scale_scalar()
             && element_size == Some(1)
             && !table.is_indirect(element)
             && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
@@ -5129,7 +5151,7 @@ impl<'a> JsCx<'a> {
         }
         if let Some((element, length)) = self.flat_array_shape(to_el) {
             let elem_ty = table.peeled(element);
-            if !self.byte_views.elide_scale_scalar() {
+            if !self.ptr_byte_view_of_expr(value).elide_scale_scalar() {
                 if let Some(TypeKind::Integer {
                     signed,
                     width: IntWidth::W8,
@@ -5288,7 +5310,10 @@ impl<'a> JsCx<'a> {
         skip_zero_factory: bool,
     ) -> SlotExpr {
         let table = self.table;
-        let fp = (!self.byte_views.elide_scale_scalar()).then(|| type_fp(table, to));
+        let elide_scale_scalar = self
+            .ptr_byte_view_of_expr(value.as_expr())
+            .elide_scale_scalar();
+        let fp = (!elide_scale_scalar).then(|| type_fp(table, to));
         if !table.crosses_transparent_union(from_pointee)
             && self.scalar_view_kind(to_pointee).is_none()
             && self.pod_flat_layout(to).is_none()
@@ -5297,7 +5322,7 @@ impl<'a> JsCx<'a> {
                 if kind == super::super::pod_codec::PodByteKind::HomogeneousBytes
                     || (kind == super::super::pod_codec::PodByteKind::PodScalars
                         && !skip_zero_factory
-                        && !self.byte_views.elide_scale_scalar())
+                        && !elide_scale_scalar)
                 {
                     return SlotExpr::from_expr(shim_call(
                         ShimHelper::PodUnbyteView,

@@ -6,12 +6,15 @@
 //! the walk produces a `JsPlace`, builds references and raw pointers by running backwards
 //! (`borrow_view`/`raw_view`), and applies the write-through rules.
 
+use std::collections::BTreeSet;
+
 use crate::jir::decline::OpClass;
 use crate::opt::dynamic_witness::{self, WitnessPass};
-use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
-use mires_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
+use mires_object::jir::semantic::{CastKind, DropGlue};
+use mires_object::jir::types::{AdtKind, FieldKey, TypeId, TypeKind, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::ptr::cast_aggregate::FieldRawViewMode;
@@ -855,8 +858,16 @@ impl<'a> JsCx<'a> {
                 _ => (None, None),
             };
             let base = self.read_place(&state.current);
-            let (place, tail_carry, tail_meta) =
-                self.tail_place(base, key, field_ty, field_offset, tail, raw_tail, has_more)?;
+            let (place, tail_carry, tail_meta) = self.tail_place(
+                state.ty,
+                base,
+                key,
+                field_ty,
+                field_offset,
+                tail,
+                raw_tail,
+                has_more,
+            )?;
             state.current = place;
             state.carry = tail_carry;
             state.meta = tail_meta;
@@ -1946,6 +1957,7 @@ impl<'a> JsCx<'a> {
     )]
     fn tail_place(
         &mut self,
+        owner_ty: TypeId,
         record: Expr,
         key: FieldKey,
         tail_ty: TypeId,
@@ -2185,7 +2197,12 @@ impl<'a> JsCx<'a> {
         };
         let key_name = value::key_name(self.interns, key).expect("tail field key");
         let heap = self.heap();
-        if heap.is_unregistered_typed_heap() && !heap.raw_alloc_reachable {
+        let owner_peeled = self.table.peeled(owner_ty);
+        if heap.is_unregistered_typed_heap()
+            && !heap.raw_alloc_reachable
+            && !heap.is_rc_retyped(owner_peeled)
+            && !heap.is_rc_retyped(tail_peeled)
+        {
             let r_id = jsast::id("$r");
             let read_tail_buf = jsast::cond(
                 is_js_obj(&r_id),
@@ -2954,7 +2971,7 @@ impl<'a> JsCx<'a> {
             }
             return Ok(value);
         }
-        let slot = self.slot_of(walk.place, walk.ty)?;
+        let slot = self.slot_of_view(walk.place, walk.ty, result, root, mutable, track_addr)?;
         if track_addr {
             if let PlaceMeta::Field(f) = &walk.meta {
                 if f.needs_addr_meta() {
@@ -3410,7 +3427,8 @@ impl<'a> JsCx<'a> {
                 let elide_field_ptr = self.opts.is_optimized()
                     && !self.table.is_indirect(walk.ty)
                     && (value::size_of(self.table, walk.ty) != Some(1)
-                        || !self.byte_views.raw_byte_derefs())
+                        || !self.byte_views.raw_byte_derefs()
+                        || result.is_some_and(|r| self.raw_view_only_atomic_uses(r)))
                     && result.is_some_and(|r| {
                         self.field_raw_view_mode(r)
                             == FieldRawViewMode::SingleElementOnly {
@@ -3461,7 +3479,8 @@ impl<'a> JsCx<'a> {
                 });
             }
             PlaceMeta::Field(f) => {
-                let slot = self.slot_of(walk.place, walk.ty)?;
+                let slot =
+                    self.slot_of_view(walk.place, walk.ty, result, root, mutable, track_addr)?;
                 return Ok(if track_addr && f.needs_addr_meta() {
                     attach_field_addr_meta(slot, &f)
                 } else {
@@ -3470,7 +3489,308 @@ impl<'a> JsCx<'a> {
             }
             _ => {}
         }
-        self.slot_of(walk.place, walk.ty)
+        self.slot_of_view(walk.place, walk.ty, result, root, mutable, track_addr)
+    }
+
+    /// Like [`Self::slot_of`], additionally boxing a direct SSA `Root::Value` (e.g. a 1-field
+    /// transparent closure or struct rebuilt by `abi_flat` after `box_cells`) into a 1-element
+    /// slot `{ $b: [value], $o: 0 }` when aliasing/writeback/address soundness is proven.
+    /// `Root::Cell` always fails closed via [`Self::slot_of`].
+    fn slot_of_view(
+        &self,
+        place: JsPlace,
+        ty: TypeId,
+        result: Option<ValueId>,
+        root: &Root,
+        mutable: bool,
+        track_addr: bool,
+    ) -> Res<Expr> {
+        if let JsPlace::Var(value) = place {
+            if !matches!(value, Expr::Index(..) | Expr::Member(..)) && !self.table.is_indirect(ty) {
+                if let Root::Value(root_v) = *root {
+                    if self.can_box_direct_value_view(root_v, result, ty, mutable, track_addr) {
+                        return Ok(ptr::slot(jsast::array(vec![value]), jsast::num(0)));
+                    }
+                }
+            }
+            return self.slot_of(JsPlace::Var(value), ty);
+        }
+        self.slot_of(place, ty)
+    }
+
+    fn can_box_direct_value_view(
+        &self,
+        root_v: ValueId,
+        result: Option<ValueId>,
+        walk_ty: TypeId,
+        mutable: bool,
+        track_addr: bool,
+    ) -> bool {
+        // Rule 1: `root_v` is defined in the same block as `res` and has no other uses anywhere
+        // (aside from no-op drops), so no alias can observe writes, identity, or interior mutability.
+        if let Some(res) = result {
+            let root_block = value_def_block(self.func, self.def_loc(root_v), root_v);
+            let res_block = self.def_loc(res).map(|(b, _)| RBlockId(b));
+            if root_block.is_some()
+                && root_block == res_block
+                && value_sole_view_use(self.func, root_v, res)
+            {
+                return true;
+            }
+        }
+        if mutable || track_addr {
+            return false;
+        }
+        // Rule 2: shared, address-unobserved borrow of a provably-`Freeze` direct value.
+        if self
+            .func
+            .ty(root_v)
+            .is_some_and(|rt| ty_is_provably_freeze(self.table, rt))
+            && ty_is_provably_freeze(self.table, walk_ty)
+        {
+            return true;
+        }
+        // Rule 3: shared, address-unobserved view whose transitive uses are strictly local reads.
+        result.is_some_and(|res| self.view_uses_are_local_readonly(res))
+    }
+
+    fn view_uses_are_local_readonly(&self, res: ValueId) -> bool {
+        let mut queue = vec![res];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for block in &self.func.blocks {
+                let mut used_in_term = false;
+                block.term.for_each_use(|u| {
+                    if u == cur {
+                        used_in_term = true;
+                    }
+                });
+                if used_in_term {
+                    return false;
+                }
+                for op in block.all_ops() {
+                    let mut used = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            used = true;
+                        }
+                    });
+                    if !used {
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Deref(p) if *p == cur => {}
+                        OpKind::Field { base, .. } | OpKind::Discriminant(base) if *base == cur => {
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        } if *r == cur
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                        {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue: DropGlue::None,
+                        } if *r == cur && path.is_empty() => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// True iff every transitive leaf use of `result` in the current function is an `atomic_*`
+    /// intrinsic on the pointed-to scalar (so a 1-byte `AtomicU8`/`AtomicI8` field slot
+    /// `{ $b: obj, $o: "field" }` works directly via `read_byte`/`write_byte` without `_field_view`).
+    fn raw_view_only_atomic_uses(&self, result: ValueId) -> bool {
+        let table = self.table;
+        let func = self.func;
+        let Some(res_ty) = func.ty(result) else {
+            return false;
+        };
+        let Some(seed_pt_raw) = value::pointee_of(table, table.peeled(res_ty)) else {
+            return false;
+        };
+        if table.crosses_transparent_union(seed_pt_raw) {
+            return false;
+        }
+        let seed_pt = table.peeled(seed_pt_raw);
+        let mut queue = vec![result];
+        let mut seen = BTreeSet::new();
+        let mut saw_atomic = false;
+
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for block in &func.blocks {
+                let mut used_in_term = false;
+                block.term.for_each_use(|u| {
+                    if u == cur {
+                        used_in_term = true;
+                    }
+                });
+                if used_in_term {
+                    return false;
+                }
+                for op in block.all_ops() {
+                    let mut used = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            used = true;
+                        }
+                    });
+                    if !used {
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v,
+                            ..
+                        } if *v == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                            v,
+                            to,
+                            ..
+                        } if *v == cur => {
+                            let peeled_to = table.peeled(*to);
+                            if !matches!(
+                                value::kind(table, peeled_to),
+                                Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
+                            ) {
+                                return false;
+                            }
+                            let Some(to_pt) = value::pointee_of(table, peeled_to) else {
+                                return false;
+                            };
+                            if table.crosses_transparent_union(to_pt)
+                                || table.peeled(to_pt) != seed_pt
+                            {
+                                return false;
+                            }
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Aggregate {
+                            ty,
+                            variant: 0,
+                            active_field: None,
+                            fields,
+                        } if matches!(
+                            table.get(*ty).map(|d| &d.kind),
+                            Some(
+                                TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. },
+                                    ..
+                                } | TypeKind::Tuple(_)
+                            )
+                        ) && fields
+                            .iter()
+                            .filter(|&&f| func.ty(f).is_some_and(|t| !table.is_zst(t)))
+                            .count()
+                            == 1 =>
+                        {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Field { base, .. } if *base == cur => {
+                            let Some(r) = op.result else { return false };
+                            if func.ty(r).is_some_and(|ty| !table.is_zst(ty)) {
+                                queue.push(r);
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            ..
+                        } if *r == cur && path.as_slice() == [Proj::Deref] => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path,
+                            ..
+                        } if *r == cur
+                            && matches!(path.first(), Some(Proj::Deref))
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                        {
+                            let Some(mut cur_ty) = func
+                                .ty(cur)
+                                .and_then(|ty| value::pointee_of(table, table.peeled(ty)))
+                            else {
+                                return false;
+                            };
+                            for step in &path[1..] {
+                                let Proj::Field { field, ty } = *step else {
+                                    return false;
+                                };
+                                let Some(desc) = table.field(cur_ty, None, field) else {
+                                    return false;
+                                };
+                                if !matches!(desc.key, FieldKey::Transparent) {
+                                    return false;
+                                }
+                                cur_ty = ty;
+                            }
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if args.first() == Some(&cur)
+                                && !args[1..].contains(&cur)
+                                && self
+                                    .interns
+                                    .str(*name)
+                                    .is_some_and(|n| n.starts_with("atomic_")) =>
+                        {
+                            saw_atomic = true;
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        saw_atomic
     }
 
     /// The slot naming a place: the place walk, run backwards (`place.rs::slot_of`).
@@ -3887,6 +4207,107 @@ impl<'a> JsCx<'a> {
         let coerced = jsast::new(jsast::id(elem.ta_ctor()), vec![r.clone()]);
         super::ptr::sequenced(setup, jsast::cond(is_view, r, coerced))
     }
+}
+
+fn value_def_block(func: &Func, def_loc: Option<(u32, u32)>, v: ValueId) -> Option<RBlockId> {
+    if let Some((b, _)) = def_loc {
+        return Some(RBlockId(b));
+    }
+    func.blocks
+        .iter_enumerated()
+        .find(|(_, block)| block.params.contains(&v))
+        .map(|(bi, _)| bi)
+}
+
+fn value_sole_view_use(func: &Func, root_v: ValueId, view_res: ValueId) -> bool {
+    let mut view_uses = 0usize;
+    for block in &func.blocks {
+        let mut used_in_term = false;
+        block.term.for_each_use(|u| {
+            if u == root_v {
+                used_in_term = true;
+            }
+        });
+        if used_in_term {
+            return false;
+        }
+        for op in block.all_ops() {
+            let mut used = false;
+            op.kind.for_each_use(|u| {
+                if u == root_v {
+                    used = true;
+                }
+            });
+            if !used {
+                continue;
+            }
+            if op.result == Some(view_res) {
+                let is_direct_view = match &op.kind {
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    } => {
+                        *r == root_v
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(iv) if *iv == root_v))
+                    }
+                    _ => false,
+                };
+                if !is_direct_view {
+                    return false;
+                }
+                view_uses += 1;
+            } else if matches!(
+                &op.kind,
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == root_v && path.is_empty()
+            ) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+    }
+    view_uses == 1
+}
+
+fn ty_is_provably_freeze(table: &TypeTable, ty: TypeId) -> bool {
+    let mut stack = vec![ty];
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        match value::kind(table, cur) {
+            Some(
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never
+                | TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::FnDef { .. },
+            ) => {}
+            Some(TypeKind::Tuple(elems)) => stack.extend(elems.iter().copied()),
+            Some(TypeKind::Array { element, .. }) => stack.push(*element),
+            Some(TypeKind::Closure { upvars, .. }) => stack.extend(upvars.iter().copied()),
+            Some(TypeKind::Pattern(base)) => stack.push(*base),
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn field_key_expr(interns: &mires_object::jir::interns::Interns, key: FieldKey) -> Expr {
@@ -4998,6 +5419,640 @@ mod tests {
         assert!(
             js_unknown.contains("__rt._track_field("),
             "unverified callee must fail closed and emit _track_field: {js_unknown}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic JIR fixture exercises sole-use, shared Freeze, and aliased mutable direct-value views"
+    )]
+    fn direct_root_value_view_boxes_sole_use_and_freeze_and_fails_closed_on_aliased_mut() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::CallSemantic;
+        use mires_object::jir::types::TransparentField;
+
+        const T_U32: TypeId = TypeId(0);
+        const T_REF_U32: TypeId = TypeId(1);
+        const T_CLOSURE: TypeId = TypeId(2);
+        const T_REF_CLOSURE: TypeId = TypeId(3);
+        const T_MUT_CLOSURE: TypeId = TypeId(4);
+        const T_UNIT: TypeId = TypeId(5);
+        const T_CELL_WRAPPER: TypeId = TypeId(6);
+        const T_MUT_CELL_WRAPPER: TypeId = TypeId(7);
+
+        let mut interns = Interns::default();
+        let s_cell = interns.intern_str("OpaqueCellWrapper");
+        let s_callee = interns.intern_str("consume_ref");
+        let direct = |h, link_name| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: h,
+                },
+                instantiation: 0,
+            },
+            link_name,
+        };
+        let mk =
+            |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool, pf: Option<PointerForm>| {
+                let int = match &kind {
+                    TypeKind::Integer { signed, width } => Some(IntFacts {
+                        signed: *signed,
+                        width: *width,
+                    }),
+                    _ => None,
+                };
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(
+                        size,
+                        std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                    ),
+                    js: JsFacts {
+                        int,
+                        is_indirect,
+                        needs_clone: is_indirect,
+                        crosses_transparent_union: false,
+                        transparent: None,
+                        peeled: id,
+                        unsized_tail: None,
+                        enum_repr: None,
+                        pointer_form: pf,
+                        byte_element: false,
+                        fields: Vec::new(),
+                    },
+                }
+            };
+
+        interns.intern_type(mk(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_REF_U32,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: T_U32,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        let mut closure_d = mk(
+            T_CLOSURE,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 2,
+                },
+                upvars: vec![T_REF_U32],
+                fn_pointer_shim: None,
+            },
+            4,
+            false,
+            None,
+        );
+        closure_d.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: T_REF_U32,
+        });
+        closure_d.js.peeled = T_REF_U32;
+        closure_d.js.fields = vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: T_REF_U32,
+            offset: 0,
+        }];
+        interns.intern_type(closure_d);
+        interns.intern_type(mk(
+            T_REF_CLOSURE,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: T_CLOSURE,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_MUT_CLOSURE,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: T_CLOSURE,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(T_UNIT, TypeKind::Tuple(vec![]), 0, false, None));
+        let mut cell_d = mk(
+            T_CELL_WRAPPER,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 6,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_cell,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: T_U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            false,
+            None,
+        );
+        cell_d.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: T_U32,
+        });
+        cell_d.js.peeled = T_U32;
+        cell_d.js.fields = vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: T_U32,
+            offset: 0,
+        }];
+        interns.intern_type(cell_d);
+        interns.intern_type(mk(
+            T_MUT_CELL_WRAPPER,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: T_CELL_WRAPPER,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        let vdef = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_REF_U32, T_U32],
+                result: T_UNIT,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                vdef(T_REF_U32),          // v0: param &u32
+                vdef(T_CLOSURE),          // v1: sole-use 1-upvar closure aggregate
+                vdef(T_MUT_CLOSURE),      // v2: &mut v1 (sole-use -> boxes cleanly!)
+                vdef(T_CLOSURE),          // v3: multi-use Freeze closure aggregate
+                vdef(T_REF_CLOSURE),      // v4: &v3 (Freeze shared -> boxes cleanly!)
+                vdef(T_REF_CLOSURE),      // v5: second &v3
+                vdef(T_U32),              // v6: param u32
+                vdef(T_CELL_WRAPPER),     // v7: multi-use ADT wrapper
+                vdef(T_MUT_CELL_WRAPPER), // v8: &mut v7 (aliased mut -> MUST decline!)
+                vdef(T_U32),              // v9: later read of v7.inner (aliased!)
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(6)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: T_CLOSURE,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(0)],
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(1)),
+                            path: vec![],
+                            mutable: true,
+                        },
+                    ),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(902, s_callee),
+                            args: vec![ValueId(2)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: T_CLOSURE,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(0)],
+                        },
+                    ),
+                    Op::value(
+                        ValueId(4),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(3)),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(3)),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(902, s_callee),
+                            args: vec![ValueId(4), ValueId(5)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(7),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: T_CELL_WRAPPER,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(6)],
+                        },
+                    ),
+                    Op::value(
+                        ValueId(8),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(7)),
+                            path: vec![],
+                            mutable: true,
+                        },
+                    ),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: direct(902, s_callee),
+                            args: vec![ValueId(8)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(9),
+                        OriginId(0),
+                        OpKind::Field {
+                            base: ValueId(7),
+                            variant: None,
+                            field: 0,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let opts = crate::opts::Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("direct_view_test"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::default(),
+        );
+
+        let sole_mut = jsast::expr_to_string(
+            &cx.borrow_view_for(Some(ValueId(2)), &Root::Value(ValueId(1)), &[], true)
+                .expect("sole-use &mut closure aggregate must box cleanly"),
+        );
+        assert!(
+            sole_mut.contains("$b: [") && sole_mut.contains("$o: 0"),
+            "expected boxed 1-element slot for sole-use closure: {sole_mut}"
+        );
+
+        let freeze_ref = jsast::expr_to_string(
+            &cx.borrow_view_for(Some(ValueId(4)), &Root::Value(ValueId(3)), &[], false)
+                .expect("multi-use shared Freeze closure must box cleanly"),
+        );
+        assert!(
+            freeze_ref.contains("$b: [") && freeze_ref.contains("$o: 0"),
+            "expected boxed 1-element slot for shared Freeze closure: {freeze_ref}"
+        );
+
+        let aliased_mut = cx.borrow_view_for(Some(ValueId(8)), &Root::Value(ValueId(7)), &[], true);
+        assert!(
+            aliased_mut.is_err(),
+            "aliased &mut on direct value with downstream read must fail closed, got: {:?}",
+            aliased_mut.map(|e| jsast::expr_to_string(&e))
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic JIR fixture sets up MutexLike struct, atomic_cxchgweak, and atomic_load under RawByteDerefs"
+    )]
+    fn atomic_u8_field_raw_view_elides_field_ptr_under_raw_byte_derefs() {
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::ConstTree;
+
+        const T_U32: TypeId = TypeId(0);
+        const T_U8: TypeId = TypeId(1);
+        const T_MUTEX: TypeId = TypeId(2);
+        const T_RAW_MUTEX: TypeId = TypeId(3);
+        const T_RAW_U8: TypeId = TypeId(4);
+        const T_BOOL: TypeId = TypeId(5);
+        const T_PAIR: TypeId = TypeId(6);
+
+        let mut interns = Interns::default();
+        let s_mutex = interns.intern_str("MutexLike");
+        let s_data = interns.intern_str("data");
+        let s_state = interns.intern_str("state");
+        let s_cxchg = interns.intern_str("atomic_cxchgweak_acquire_relaxed");
+        let s_load = interns.intern_str("atomic_load_relaxed");
+
+        let mk =
+            |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool, pf: Option<PointerForm>| {
+                let int = match &kind {
+                    TypeKind::Integer { signed, width } => Some(IntFacts {
+                        signed: *signed,
+                        width: *width,
+                    }),
+                    _ => None,
+                };
+                let byte_element = size == 1
+                    && matches!(
+                        kind,
+                        TypeKind::Integer {
+                            width: IntWidth::W8,
+                            ..
+                        }
+                    );
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(
+                        size,
+                        std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                    ),
+                    js: JsFacts {
+                        int,
+                        is_indirect,
+                        needs_clone: is_indirect,
+                        crosses_transparent_union: false,
+                        transparent: None,
+                        peeled: id,
+                        unsized_tail: None,
+                        enum_repr: None,
+                        pointer_form: pf,
+                        byte_element,
+                        fields: Vec::new(),
+                    },
+                }
+            };
+
+        interns.intern_type(mk(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        let mutex_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_data),
+                ty: T_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_state),
+                ty: T_U8,
+                offset: 4,
+            },
+        ];
+        let mut mutex_d = mk(
+            T_MUTEX,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 2,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_mutex,
+                    fields: mutex_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+            None,
+        );
+        mutex_d.js.fields = mutex_fields;
+        interns.intern_type(mutex_d);
+        interns.intern_type(mk(
+            T_RAW_MUTEX,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: T_MUTEX,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_RAW_U8,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: T_U8,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(T_BOOL, TypeKind::Bool, 1, false, None));
+        interns.intern_type(mk(
+            T_PAIR,
+            TypeKind::Tuple(vec![T_U8, T_BOOL]),
+            2,
+            true,
+            None,
+        ));
+
+        let vdef = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let path_state = vec![Proj::Deref, Proj::Field { field: 1, ty: T_U8 }];
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 910,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_RAW_MUTEX],
+                result: T_U8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                vdef(T_RAW_MUTEX), // v0: *mut MutexLike
+                vdef(T_RAW_U8),    // v1: &raw mut (*v0).state (atomic only!)
+                vdef(T_U8),        // v2: 0u8
+                vdef(T_U8),        // v3: 1u8
+                vdef(T_PAIR),      // v4: atomic_cxchgweak(v1, 0, 1)
+                vdef(T_RAW_U8),    // v5: &raw mut (*v0).state (atomic load only!)
+                vdef(T_U8),        // v6: atomic_load(v5)
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_state.clone(),
+                            mutable: true,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    ),
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                    ),
+                    Op::value(
+                        ValueId(4),
+                        OriginId(0),
+                        OpKind::Intrinsic {
+                            name: s_cxchg,
+                            types: vec![T_U8],
+                            args: vec![ValueId(1), ValueId(2), ValueId(3)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: path_state.clone(),
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(6),
+                        OriginId(0),
+                        OpKind::Intrinsic {
+                            name: s_load,
+                            types: vec![T_U8],
+                            args: vec![ValueId(5)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(6))),
+            }]),
+        };
+
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let summary = ItemSummary::synthetic_available(JsName::from("atomic_u8_field_test"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::RawByteDerefs,
+                ..ProgramPlans::default()
+            },
+        );
+
+        let js_cxchg = jsast::expr_to_string(
+            &cx.raw_view_for(
+                Some(ValueId(1)),
+                &Root::Value(ValueId(0)),
+                &path_state,
+                true,
+            )
+            .expect("raw_view_for atomic cxchg"),
+        );
+        assert!(
+            !js_cxchg.contains("__rt.field_ptr(") && js_cxchg.contains("$o: \"state\""),
+            "atomic-only u8 field raw view must elide field_ptr under RawByteDerefs: {js_cxchg}"
+        );
+
+        let js_load = jsast::expr_to_string(
+            &cx.raw_view_for(
+                Some(ValueId(5)),
+                &Root::Value(ValueId(0)),
+                &path_state,
+                false,
+            )
+            .expect("raw_view_for atomic load"),
+        );
+        assert!(
+            !js_load.contains("__rt.field_ptr(") && js_load.contains("$o: \"state\""),
+            "atomic-only u8 field load raw view must elide field_ptr: {js_load}"
         );
     }
 }

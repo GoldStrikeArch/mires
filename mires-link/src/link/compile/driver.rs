@@ -3465,11 +3465,15 @@ struct PruneDropsAssumptions {
 }
 
 impl PruneDropsAssumptions {
-    const fn from_heap(heap: &HeapPlan) -> Self {
+    fn from_heap(heap: &HeapPlan) -> Self {
         Self {
             nstr: heap.native_string_enabled,
-            nvec: heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
-            typed_dealloc_noop: heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable,
+            nvec: heap.native_vec_enabled
+                && !heap.non_rc_raw_alloc_reachable
+                && !heap.has_disqualified_vecs(),
+            typed_dealloc_noop: heap.typed_heap_enabled
+                && !heap.non_rc_raw_alloc_reachable
+                && !heap.has_vec_from_raw_disqualified(),
             typed_dealloc_raw_noop: heap.typed_heap_enabled && !heap.raw_alloc_reachable,
         }
     }
@@ -4351,10 +4355,11 @@ impl<'a> PhaseABuilt<'a> {
             let (effects, o_range_asserts, o_range_comparisons) = if passes.o_group() {
                 if allow_pre_o_prune_drops {
                     let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
+                        let prune_heap = self.core.indexes.heap().for_prune_drops();
                         crate::opt::prune_drops::run_with_extra_noops_and_rcfree(
                             self.core.table,
                             &mut self.funcs,
-                            self.core.indexes.heap(),
+                            prune_heap.as_ref(),
                             &repr.outcome().noop_drop_glues,
                             &repr.outcome().committed_rcfree_types,
                         )
@@ -4551,10 +4556,11 @@ impl<'a> PhaseABuilt<'a> {
         if passes.o_group() {
             let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
             let post_pruned_drops = crate::profile::time("lane.B1.post_prune_drops", || {
+                let prune_heap = self.core.indexes.heap().for_prune_drops();
                 crate::opt::prune_drops::run_with_extra_noops(
                     self.core.table,
                     &mut self.funcs,
-                    self.core.indexes.heap(),
+                    prune_heap.as_ref(),
                     &repr.outcome().noop_drop_glues,
                 )
             });
@@ -6104,25 +6110,26 @@ fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
         pod_flat,
     );
     let mut heap = analysis.plan;
-    heap.smi_u32_fields = if byte_views.mode() == ByteViewMode::RawByteDerefs {
-        BTreeSet::new()
-    } else if let Some(enum_plan) = enum_plan {
-        crate::analysis::heap::filter_smi_u32_fields_post_ssa(
+    let raw_bv = byte_views.mode() == ByteViewMode::RawByteDerefs;
+    heap.smi_u32_fields = if let Some(enum_plan) = enum_plan {
+        let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
             table,
-            funcs,
+            heap.ptr_world(),
+            raw_bv,
             &enum_plan.smi_u32_fields,
-        )
+        );
+        crate::analysis::heap::filter_smi_u32_fields_post_ssa(table, funcs, &filtered)
     } else {
         BTreeSet::new()
     };
-    heap.split_i64_fields = if byte_views.mode() == ByteViewMode::RawByteDerefs {
-        BTreeSet::new()
-    } else if let Some(enum_plan) = enum_plan {
-        crate::analysis::heap::filter_split_i64_fields_post_ssa(
+    heap.split_i64_fields = if let Some(enum_plan) = enum_plan {
+        let filtered = crate::analysis::heap::filter_ptr_world_escaped_fields(
             table,
-            funcs,
+            heap.ptr_world(),
+            raw_bv,
             &enum_plan.split_i64_fields,
-        )
+        );
+        crate::analysis::heap::filter_split_i64_fields_post_ssa(table, funcs, &filtered)
     } else {
         BTreeSet::new()
     };
@@ -7391,6 +7398,34 @@ fn lower_one_item(
     .expect("pre-filtered item has JIR inputs");
     if let Some(heap) = heap_override {
         input.heap = Some(heap);
+    }
+    let disqualified_vec_drop_heap;
+    if let Some(h) = input.heap {
+        if h.has_disqualified_vecs() {
+            if let Some(mires_object::jir::semantic::BodySemantic::DropGlue { ty, .. }) =
+                input.body.semantic()
+            {
+                if crate::analysis::heap::is_direct_global_vec_ty(input.table, ty) {
+                    let elem_needs_drop =
+                        crate::analysis::heap::global_vec_elem_ty(input.table, ty).is_some_and(
+                            |e| {
+                                crate::analysis::heap::ty_effectively_needs_drop(
+                                    input.table,
+                                    e,
+                                    h.native_string_enabled,
+                                    false,
+                                )
+                            },
+                        );
+                    if !h.is_native_vec_ty(input.table, ty) || elem_needs_drop {
+                        let mut cloned = h.clone();
+                        cloned.native_vec_enabled = false;
+                        disqualified_vec_drop_heap = cloned;
+                        input.heap = Some(&disqualified_vec_drop_heap);
+                    }
+                }
+            }
+        }
     }
     input.str_repr = str_repr;
     input.vtables = lcx.fat_region.vtables_for(is_fat, lcx.ctx.vtables);

@@ -6,7 +6,7 @@ use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use mires_object::jir::semantic::BinaryOp;
 use mires_object::opts::Profile;
 
-use super::super::JsCx;
+use super::super::{value, JsCx};
 use super::bitwise::{bitwise_pair_typed, shl_pair_typed, shr_pair_typed};
 use super::carriers::{
     discard_i32_effect, discard_pair_effects, materialize, I64PairExpr, Int32Expr,
@@ -749,6 +749,45 @@ pub fn div_rem_both_pair(
     (q.into_pair(), r.into_pair())
 }
 
+fn js_cmp_binop(op: BinaryOp) -> JsBinOp {
+    match op {
+        BinaryOp::Eq => JsBinOp::StrictEq,
+        BinaryOp::Ne => JsBinOp::StrictNe,
+        BinaryOp::Lt => JsBinOp::Lt,
+        BinaryOp::Le => JsBinOp::Le,
+        BinaryOp::Gt => JsBinOp::Gt,
+        BinaryOp::Ge => JsBinOp::Ge,
+        _ => unreachable!(),
+    }
+}
+
+fn direct_bigint_cmp_operands(
+    cx: &JsCx<'_>,
+    signed: bool,
+    a: &I64PairExpr,
+    b: &I64PairExpr,
+) -> Option<(Expr, Expr)> {
+    if cx.env.i64_analysis.has_cross_sign_i64_cast {
+        return None;
+    }
+    match (a.as_unpacked_bigint(), b.as_unpacked_bigint()) {
+        (Some(ax), Some(bx)) => Some((ax.clone(), bx.clone())),
+        (Some(ax), None) => b.const_u64().map(|bv| {
+            (
+                ax.clone(),
+                value::wide_int_literal(signed, 64, u128::from(bv)),
+            )
+        }),
+        (None, Some(bx)) => a.const_u64().map(|av| {
+            (
+                value::wide_int_literal(signed, 64, u128::from(av)),
+                bx.clone(),
+            )
+        }),
+        (None, None) => None,
+    }
+}
+
 fn cmp_pair_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
@@ -757,6 +796,47 @@ fn cmp_pair_typed(
     a: I64PairExpr,
     b: I64PairExpr,
 ) -> Expr {
+    if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
+        let res = match op {
+            BinaryOp::Eq => av == bv,
+            BinaryOp::Ne => av != bv,
+            BinaryOp::Lt => {
+                if signed {
+                    (av as i64) < (bv as i64)
+                } else {
+                    av < bv
+                }
+            }
+            BinaryOp::Le => {
+                if signed {
+                    (av as i64) <= (bv as i64)
+                } else {
+                    av <= bv
+                }
+            }
+            BinaryOp::Gt => {
+                if signed {
+                    (av as i64) > (bv as i64)
+                } else {
+                    av > bv
+                }
+            }
+            BinaryOp::Ge => {
+                if signed {
+                    (av as i64) >= (bv as i64)
+                } else {
+                    av >= bv
+                }
+            }
+            _ => unreachable!(),
+        };
+        return jsast::boolean(res);
+    }
+
+    if let Some((lhs_big, rhs_big)) = direct_bigint_cmp_operands(cx, signed, &a, &b) {
+        return jsast::binary(js_cmp_binop(op), lhs_big, rhs_big);
+    }
+
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
         if b.is_zero() || a.is_zero() {
             let x = if b.is_zero() { a } else { b };
@@ -838,6 +918,25 @@ fn three_way_ordering_typed(
     b: I64PairExpr,
     [less, equal, greater]: [Expr; 3],
 ) -> Expr {
+    if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
+        let ord = if signed {
+            (av as i64).cmp(&(bv as i64))
+        } else {
+            av.cmp(&bv)
+        };
+        return match ord {
+            std::cmp::Ordering::Less => less,
+            std::cmp::Ordering::Equal => equal,
+            std::cmp::Ordering::Greater => greater,
+        };
+    }
+    if let Some((lhs_big, rhs_big)) = direct_bigint_cmp_operands(cx, signed, &a, &b) {
+        return jsast::cond(
+            jsast::binary(JsBinOp::Lt, lhs_big.clone(), rhs_big.clone()),
+            less,
+            jsast::cond(jsast::binary(JsBinOp::Gt, lhs_big, rhs_big), greater, equal),
+        );
+    }
     let a = a.materialize(cx, stmts);
     let b = b.materialize(cx, stmts);
     let hi_lt = if signed {

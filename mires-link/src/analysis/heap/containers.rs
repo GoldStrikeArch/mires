@@ -67,6 +67,54 @@ pub fn view_final_struct_field(
 /// Post-SSA defense-in-depth filter for `smi_u32_fields`: removes any `(struct_ty, field)` whose
 /// `BorrowView`/`RawView` in any live SSA `Func` ever escapes to a use other than direct
 /// `OpKind::Deref` / `OpKind::StoreThrough { ptr, .. }` / no-op `OpKind::Drop`.
+/// Filters candidate `(struct_ty, field_idx)` entries (for `smi_u32_fields` / `split_i64_fields`)
+/// under `ByteViewMode::RawByteDerefs`, preserving every pure World-1 struct whose pointer never
+/// escapes into a `RawByteDerefs` / raw-byte component.
+pub fn filter_ptr_world_escaped_fields(
+    table: &BTreeMap<JsName, LinkItem>,
+    ptr_world: Option<&crate::analysis::ptr_world::PtrWorldPlan>,
+    raw_byte_derefs: bool,
+    candidates: &BTreeSet<(TypeId, u32)>,
+) -> BTreeSet<(TypeId, u32)> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    if !raw_byte_derefs {
+        return candidates.clone();
+    }
+    let Some(pw) = ptr_world else {
+        return BTreeSet::new();
+    };
+    let candidate_tys: BTreeSet<TypeId> = candidates.iter().map(|&(ty, _)| ty).collect();
+    let mut resolved_tys: BTreeSet<TypeId> = BTreeSet::new();
+    let mut escaped_tys: BTreeSet<TypeId> = BTreeSet::new();
+    let mut seen_tables = BTreeSet::new();
+    for item in table.values() {
+        let Some(types) = item.jir.interns().map(|i| &i.types) else {
+            continue;
+        };
+        if !seen_tables.insert(crate::analysis::type_escape::TypeTableKey::of(types)) {
+            continue;
+        }
+        for &ty in &candidate_tys {
+            if escaped_tys.contains(&ty) {
+                continue;
+            }
+            if let Some(TypeKind::Adt { def, .. }) = types.get(types.peeled(ty)).map(|d| &d.kind) {
+                resolved_tys.insert(ty);
+                if pw.struct_escapes_to_raw_byte_derefs(*def) {
+                    escaped_tys.insert(ty);
+                }
+            }
+        }
+    }
+    candidates
+        .iter()
+        .copied()
+        .filter(|&(ty, _)| resolved_tys.contains(&ty) && !escaped_tys.contains(&ty))
+        .collect()
+}
+
 pub fn filter_smi_u32_fields_post_ssa<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -705,8 +753,9 @@ pub(super) fn describe_vec_internals_use(
     .map(|op| format_container_internal_op(op, func, table, interns))
 }
 
-/// If `item` is `DropGlue(Vec<T, Global>)` under `heap.native_vec_enabled`, returns `Some(T)` so
-/// callers can follow only `DropGlue(T)` instead of the dead `RawVec::deallocate` fallback body.
+/// If `item` is `DropGlue(Vec<T, Global>)` under `heap.is_native_vec_ty(table, ty)`, returns
+/// `Some(T)` so callers can follow only `DropGlue(T)` instead of the dead `RawVec::deallocate`
+/// fallback body.
 pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<TypeId> {
     if !heap.native_vec_enabled || !is_global_vec_drop_glue(Some(item)) {
         return None;
@@ -715,10 +764,73 @@ pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<Typ
         return None;
     };
     let table = &item.jir.interns()?.types;
+    if !heap.is_native_vec_ty(table, ty) {
+        return None;
+    }
     let TypeKind::Adt { args, .. } = &table.get(table.peeled(ty))?.kind else {
         return None;
     };
     args.first().copied()
+}
+
+/// Extracts the peeled `Vec<T, Global>` `TypeId` targeted by a `Vec` stdlib hook or `DropGlue`
+/// item, if any.
+pub(crate) fn vec_item_ty(item: Option<&LinkItem>) -> Option<TypeId> {
+    let item = item?;
+    let table = &item.jir.interns()?.types;
+    match item.jir.semantic()? {
+        BodySemantic::DropGlue { ty, .. } if is_direct_global_vec_ty(table, ty) => {
+            Some(table.peeled(ty))
+        }
+        BodySemantic::Standard(op) => {
+            let sig = item.jir.fn_signature()?;
+            match op {
+                mires_object::jir::semantic::StandardOperation::VecNew
+                | mires_object::jir::semantic::StandardOperation::VecWithCapacity
+                | mires_object::jir::semantic::StandardOperation::NativeVecNew
+                | mires_object::jir::semantic::StandardOperation::NativeVecWithCapacity
+                | mires_object::jir::semantic::StandardOperation::NativeVecFromElemZeroed
+                | mires_object::jir::semantic::StandardOperation::NativeVecFromArray
+                | mires_object::jir::semantic::StandardOperation::NativeVecFromRawParts => {
+                    is_global_vec_ty(table, sig.result).then(|| table.peeled(sig.result))
+                }
+                _ if super::super::ptr_world::is_vec_op_for_heap(op) => {
+                    sig.arguments.first().and_then(|&arg_ty| {
+                        let cand = value::pointee_of(table, table.peeled(arg_ty)).unwrap_or(arg_ty);
+                        is_global_vec_ty(table, cand).then(|| table.peeled(cand))
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the peeled `RcInner<T>` and leaf unsized tail `TypeId`s targeted by an
+/// `RcAllocSlice`/`ArcAllocSlice` hook item, if any.
+pub(crate) fn rc_alloc_slice_item_tys(item: Option<&LinkItem>) -> Option<(TypeId, Option<TypeId>)> {
+    let item = item?;
+    let BodySemantic::Standard(
+        mires_object::jir::semantic::StandardOperation::RcAllocSlice
+        | mires_object::jir::semantic::StandardOperation::ArcAllocSlice,
+    ) = item.jir.semantic()?
+    else {
+        return None;
+    };
+    let table = &item.jir.interns()?.types;
+    let sig = item.jir.fn_signature()?;
+    let rc_inner = value::pointee_of(table, sig.result)?;
+    let mut cur = rc_inner;
+    let mut tail_leaf = None;
+    for _ in 0..8 {
+        let Some(t) = table.unsized_tail(cur) else {
+            break;
+        };
+        tail_leaf = Some(table.peeled(t.ty));
+        cur = t.ty;
+    }
+    Some((table.peeled(rc_inner), tail_leaf))
 }
 
 /// Whether `ty` (after peeling transparent wrappers) is `alloc::vec::Vec<T, Global>`.
@@ -1227,18 +1339,277 @@ pub fn drop_targets_noop_native_vec_with_rcfree(
     })
 }
 
-pub(super) fn func_uses_vec_internals(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
-    find_container_internals_use(
-        func,
+/// Per-`TypeId` variant of [`drop_targets_noop_native_vec`] that consults
+/// [`super::HeapPlan::is_native_vec_ty`] so disqualified `Vec<B, Global>` drops are never elided.
+pub fn drop_targets_noop_native_vec_for_heap(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    root: &Root,
+    path: &[Proj],
+    heap: &super::HeapPlan,
+) -> bool {
+    if !heap.native_vec_enabled || heap.non_rc_raw_alloc_reachable {
+        return false;
+    }
+    let (ty, crosses_vec_buf) =
+        place_ty_and_forbidden_field_proj(func, table, root, path, |cur, field| {
+            is_direct_global_vec_ty(table, cur)
+                && heap.is_native_vec_ty(table, cur)
+                && !is_vec_len_field(table, interns, cur, field)
+        });
+    if crosses_vec_buf {
+        return true;
+    }
+    let Some(t) = ty else {
+        return false;
+    };
+    if !is_direct_global_vec_ty(table, t) || !heap.is_native_vec_ty(table, t) {
+        return false;
+    }
+    if !heap.has_disqualified_vecs() {
+        return !ty_effectively_needs_drop_with_rcfree(
+            table,
+            t,
+            heap.native_string_enabled,
+            true,
+            &BTreeSet::new(),
+        );
+    }
+    let Some(elem_ty) = global_vec_elem_ty(table, t) else {
+        return false;
+    };
+    !ty_effectively_needs_drop_with_rcfree(
         table,
-        interns,
-        is_direct_global_vec_ty,
-        is_global_vec_ty,
-        |cur, field| {
-            is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
-        },
+        elem_ty,
+        heap.native_string_enabled,
+        false,
+        &BTreeSet::new(),
     )
-    .is_some()
+}
+
+pub(super) fn collect_vec_internals_uses(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    out_types: &mut BTreeSet<TypeId>,
+    out_all: &mut bool,
+) {
+    let collect_by_val = |ty: TypeId, out: &mut BTreeSet<TypeId>| {
+        table.visit_types(
+            ty,
+            mires_object::jir::types::TypeWalk::ByValue,
+            &mut |cur| {
+                let p = table.peeled(cur);
+                if is_global_vec_ty(table, p) {
+                    out.insert(p);
+                }
+            },
+        );
+    };
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
+                    if let Some(ty) = func.ty(*base) {
+                        if is_direct_global_vec_ty(table, ty)
+                            && !is_vec_len_field(table, interns, ty, *field)
+                        {
+                            out_types.insert(table.peeled(ty));
+                        }
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    let mut cur_ty = match func.root_ty(*root) {
+                        Some(t) => t,
+                        None => continue,
+                    };
+                    for proj in path {
+                        match proj {
+                            Proj::Deref => {
+                                let Some(pt) = value::pointee_of(table, cur_ty) else {
+                                    break;
+                                };
+                                cur_ty = pt;
+                            }
+                            Proj::Field { field, ty } => {
+                                if is_direct_global_vec_ty(table, cur_ty)
+                                    && !is_vec_len_field(table, interns, cur_ty, *field)
+                                {
+                                    out_types.insert(table.peeled(cur_ty));
+                                }
+                                cur_ty = *ty;
+                            }
+                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                cur_ty = match value::kind(table, cur_ty) {
+                                    Some(
+                                        TypeKind::Array { element, .. } | TypeKind::Slice(element),
+                                    ) => *element,
+                                    _ => break,
+                                };
+                            }
+                            Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                        }
+                    }
+                }
+                OpKind::Aggregate { ty, .. } => {
+                    if is_direct_global_vec_ty(table, *ty) {
+                        out_types.insert(table.peeled(*ty));
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } => {
+                    if transmute_exposes_layout(table, *from, *to, is_global_vec_ty) {
+                        let before = out_types.len();
+                        collect_by_val(*from, out_types);
+                        collect_by_val(*to, out_types);
+                        if out_types.len() == before {
+                            *out_all = true;
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, types, .. } => {
+                    if matches!(
+                        interns.str(*name),
+                        Some("transmute" | "transmute_unchecked")
+                    ) {
+                        if let [from, to] = types.as_slice() {
+                            if transmute_exposes_layout(table, *from, *to, is_global_vec_ty) {
+                                let before = out_types.len();
+                                collect_by_val(*from, out_types);
+                                collect_by_val(*to, out_types);
+                                if out_types.len() == before {
+                                    *out_all = true;
+                                }
+                            }
+                        } else if types
+                            .iter()
+                            .any(|&t| ty_contains_by_value(table, t, is_global_vec_ty))
+                        {
+                            let before = out_types.len();
+                            for &t in types {
+                                collect_by_val(t, out_types);
+                            }
+                            if out_types.len() == before {
+                                *out_all = true;
+                            }
+                        }
+                    }
+                }
+                OpKind::Const(tree) => {
+                    if let Some(ty) = op.result.and_then(|res| func.ty(res)) {
+                        if const_has_nonempty_container(table, tree, ty, is_global_vec_ty) {
+                            collect_by_val(ty, out_types);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Collects peeled `Vec<T, Global>` types that cross unowned global `heap.native_vec_enabled`
+/// boundaries (`OpKind::Const`, `OpKind::Host`, `OpKind::NativeMap`, `#[js_export]` signatures,
+/// or `NativeVecAsMutSlice`/`NativeVecAsMutPtr` on TypedArray elements) so that disqualifying any
+/// such `Vec<B>` fails closed on the global `native_vec_enabled` flag rather than silently
+/// mismatching an unowned lowerer.
+pub(super) fn collect_unowned_vec_consumers(
+    item: &LinkItem,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    out_types: &mut BTreeSet<TypeId>,
+) {
+    let record_vecs = |ty: TypeId, out: &mut BTreeSet<TypeId>| {
+        table.visit_types(
+            ty,
+            mires_object::jir::types::TypeWalk::ByValue,
+            &mut |cur| {
+                let p = table.peeled(cur);
+                if is_global_vec_ty(table, p) {
+                    out.insert(p);
+                }
+            },
+        );
+    };
+    if matches!(
+        item.jir.semantic(),
+        Some(
+            BodySemantic::JsExport
+                | BodySemantic::JsExportOut
+                | BodySemantic::JsMarshalToJs
+                | BodySemantic::JsMarshalFromJs
+                | BodySemantic::JsCodecToJs
+        )
+    ) {
+        for &arg in &func.sig.arguments {
+            record_vecs(arg, out_types);
+        }
+        record_vecs(func.sig.result, out_types);
+    }
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Const(_) => {
+                    if let Some(ty) = op.result.and_then(|r| func.ty(r)) {
+                        record_vecs(ty, out_types);
+                    }
+                }
+                OpKind::Host { args, .. }
+                | OpKind::Call {
+                    semantic: CallSemantic::Host(_),
+                    args,
+                    ..
+                } => {
+                    for &a in args {
+                        if let Some(ty) = func.ty(a) {
+                            record_vecs(ty, out_types);
+                        }
+                    }
+                    if let Some(ty) = op.result.and_then(|r| func.ty(r)) {
+                        record_vecs(ty, out_types);
+                    }
+                }
+                OpKind::NativeMap(_) => {
+                    if let Some(ty) = op.result.and_then(|r| func.ty(r)) {
+                        record_vecs(ty, out_types);
+                    }
+                }
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            mires_object::jir::semantic::StandardOperation::NativeVecAsMutSlice
+                            | mires_object::jir::semantic::StandardOperation::NativeVecAsMutPtr,
+                        ),
+                    args,
+                    ..
+                } => {
+                    if let Some(&a0) = args.first() {
+                        if let Some(ty) = func.ty(a0) {
+                            let cand = value::pointee_of(table, table.peeled(ty)).unwrap_or(ty);
+                            if let Some(elem) = global_vec_elem_ty(table, cand) {
+                                if native_vec_ta_kind(table, interns, elem).is_some() {
+                                    out_types.insert(table.peeled(cand));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 pub(super) fn arr_global_vec_ty(

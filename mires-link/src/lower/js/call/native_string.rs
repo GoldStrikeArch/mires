@@ -52,7 +52,7 @@ impl JsCx<'_> {
             | StandardOperation::NativeStrShrinkTo
             | StandardOperation::NativeStrFromVec
             | StandardOperation::NativeStrIntoBytes => {
-                self.lower_native_str_capacity_and_convert(operation, args)
+                self.lower_native_str_capacity_and_convert(operation, args, result)
             }
             StandardOperation::NativeStrToAsciiLowercase
             | StandardOperation::NativeStrToAsciiUppercase
@@ -595,6 +595,7 @@ impl JsCx<'_> {
         &mut self,
         operation: StandardOperation,
         args: &[ValueId],
+        result: NativeStrResult,
     ) -> Res<Option<Lowered>> {
         match operation {
             StandardOperation::NativeStrReserve => {
@@ -644,7 +645,10 @@ impl JsCx<'_> {
                 let v_expr = self.expr_of(*vec_v)?;
                 let v = self.bind_atom(v_expr, &mut setup);
                 let len = jsast::member(v.clone(), "len");
-                if self.heap().native_vec_enabled {
+                let vec_is_native = self
+                    .ty_of(*vec_v)
+                    .is_ok_and(|vt| self.heap().is_native_vec_ty(self.table, vt));
+                if vec_is_native {
                     let buf = jsast::member(v, "buf");
                     let s_expr = jsast::cond(
                         jsast::binary(jsast::BinOp::StrictEq, len.clone(), jsast::num(0)),
@@ -668,7 +672,7 @@ impl JsCx<'_> {
                 let (b_p, p_name) = self.temp_var(jsast::member(inner.clone(), "ptr"));
                 let p_id = jsast::id(p_name.clone());
                 let mut branch = vec![b_p];
-                if self.has_int_to_ptr() {
+                if self.ptr_has_int_to_ptr_of_val(Some(*vec_v)) {
                     let resolve_num = jsast::if_else(
                         jsast::binary(
                             jsast::BinOp::StrictEq,
@@ -730,7 +734,15 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let s = self.expr_of(*s_v)?;
-                let helper = if self.heap().native_vec_enabled {
+                let vec_is_native = match result {
+                    NativeStrResult::Typed(res_ty) => {
+                        self.heap().is_native_vec_ty(self.table, res_ty)
+                    }
+                    NativeStrResult::Unused => {
+                        self.heap().native_vec_enabled && !self.heap().has_disqualified_vecs()
+                    }
+                };
+                let helper = if vec_is_native {
                     ShimHelper::NstrIntoNvec
                 } else {
                     ShimHelper::NstrIntoVec
@@ -1183,7 +1195,11 @@ impl JsCx<'_> {
                 Ok(Some(Lowered::Value(setup, count)))
             }
             StandardOperation::VecFromEncodeUtf16 => {
-                if !self.heap().native_vec_enabled || self.is_fat_str() {
+                let vec_is_native = op.result.is_some_and(|r| {
+                    self.ty_of(r)
+                        .is_ok_and(|vt| self.heap().is_native_vec_ty(self.table, vt))
+                });
+                if !vec_is_native || self.is_fat_str() {
                     return Ok(None);
                 }
                 let [iter_v] = args else {
@@ -1291,12 +1307,17 @@ impl JsCx<'_> {
                 Ok(Some(Lowered::Value(setup, call)))
             }
             StandardOperation::VecExtendEncodeUtf16 => {
-                if !self.heap().native_vec_enabled || self.is_fat_str() {
-                    return Ok(None);
-                }
                 let [vec_ref_v, iter_v] = args else {
                     return Ok(None);
                 };
+                let vec_is_native = self
+                    .ty_of(*vec_ref_v)
+                    .ok()
+                    .and_then(|t| value::pointee_of(self.table, t))
+                    .is_some_and(|vt| self.heap().is_native_vec_ty(self.table, vt));
+                if !vec_is_native || self.is_fat_str() {
+                    return Ok(None);
+                }
                 if self.utf16_str_enabled() {
                     if let Some(s_v) = self.direct_encode_utf16_str_arg(*iter_v) {
                         let mut setup = Vec::new();
@@ -1735,13 +1756,32 @@ impl JsCx<'_> {
                 mires_jir_ssa::repr::OpKind::Call {
                     semantic:
                         mires_object::jir::semantic::CallSemantic::Standard(
-                            StandardOperation::VecFromEncodeUtf16
-                            | StandardOperation::VecExtendEncodeUtf16,
+                            StandardOperation::VecFromEncodeUtf16,
                         ),
                     args,
                     ..
                 } => {
-                    return args.last() == Some(&cur);
+                    return args.last() == Some(&cur)
+                        && op.result.is_some_and(|r| {
+                            self.ty_of(r)
+                                .is_ok_and(|vt| self.heap().is_native_vec_ty(self.table, vt))
+                        });
+                }
+                mires_jir_ssa::repr::OpKind::Call {
+                    semantic:
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            StandardOperation::VecExtendEncodeUtf16,
+                        ),
+                    args,
+                    ..
+                } => {
+                    return args.last() == Some(&cur)
+                        && args.first().is_some_and(|&rv| {
+                            self.ty_of(rv)
+                                .ok()
+                                .and_then(|t| value::pointee_of(self.table, t))
+                                .is_some_and(|vt| self.heap().is_native_vec_ty(self.table, vt))
+                        });
                 }
                 _ => return false,
             }

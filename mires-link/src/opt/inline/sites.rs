@@ -291,6 +291,10 @@ impl SiteCollector<'_> {
                     && (std_op.is_str()
                         || std_op.is_native_string()
                         || std_op.is_fast_str_op()))
+                    || matches!(
+                        std_op,
+                        crate::jir::semantic::StandardOperation::SliceContainsU8
+                    )
                     || std_op.is_typed_heap()
                     || std_op.is_native_vec() =>
             {
@@ -349,26 +353,51 @@ impl SiteCollector<'_> {
         }
     }
 
-    /// Under `ReleaseSpeed`, allows inlining a single-callsite sole-caller mutually recursive
-    /// helper when `callee` is not directly self-recursive. Splicing eliminates `callee`, converts
-    /// its back-edge into direct self-recursion on `caller`, and prevents downstream minifiers
-    /// from turning `callee` into a hot closure IIFE.
+    /// Under `ReleaseSpeed`, allows inlining a non-self-recursive callee belonging to a mutual
+    /// recursion SCC in two bounded, cycle-free cases:
+    ///
+    /// 1. **Intra-SCC sole-caller flattening:** `callee` is called once from its sole referrer,
+    ///    turning mutual recursion into direct self-recursion on `caller` and eliminating `callee`.
+    /// 2. **External (non-SCC) wrapper unfolding:** `caller` sits strictly outside `callee`'s SCC
+    ///    (`scc(caller) != scc(callee)`), and `callee` fits the small/hinted wrapper footprint,
+    ///    unfolding one wrapper step at the SCC entry boundary without creating a cycle.
     pub(super) fn can_inline_recursive_callee(
         &self,
         cx: &CollectSiteCx<'_, '_>,
         callee: &JsName,
         name: &str,
     ) -> bool {
-        self.is_speed()
-            && (self.config.sole_referrer)(callee, cx.caller)
+        if !self.is_speed() {
+            return false;
+        }
+        let Some(cf) = cx.lookup.func(callee) else {
+            return false;
+        };
+        let Some(cm) = cx.lookup.metadata(callee) else {
+            return false;
+        };
+        let view = self.resolver.callee_view(cm, cx.lookup.delta(callee));
+        if directly_calls_self(cf, view, callee) {
+            return false;
+        }
+        if (self.config.sole_referrer)(callee, cx.caller)
             && !self.is_mutual_callee_inlined(callee)
             && cx.direct_site_counts.get(name).copied().unwrap_or(0) == 1
-            && cx.lookup.func(callee).is_some_and(|cf| {
-                cx.lookup.metadata(callee).is_some_and(|cm| {
-                    let view = self.resolver.callee_view(cm, cx.lookup.delta(callee));
-                    !directly_calls_self(cf, view, callee)
-                })
-            })
+        {
+            return true;
+        }
+        if in_same_scc(self.config.graph, cx.caller, callee) {
+            return false;
+        }
+        let callee_bytes = self.config.sizes.get(callee).copied().unwrap_or(u64::MAX);
+        let wrapper_limit = if cf.sig.abi.inline.is_always() {
+            super::SPEED_INLINE_ALWAYS_FOOTPRINT
+        } else if cf.sig.abi.inline.is_hint() {
+            super::SPEED_INLINE_HINT_FOOTPRINT
+        } else {
+            super::SPEED_SHARED_CALLEE_FOOTPRINT
+        };
+        callee_bytes <= wrapper_limit
     }
 
     /// Whether `callee` is a protected container drop glue or standard operation whose identity
@@ -507,6 +536,7 @@ impl SiteCollector<'_> {
                         op,
                         crate::jir::semantic::StandardOperation::SliceSort
                             | crate::jir::semantic::StandardOperation::SliceSortCmp
+                            | crate::jir::semantic::StandardOperation::SliceContainsU8
                     )
                     || op.is_typed_heap()
                     || (!self.config.fat_str && op.is_native_string())
@@ -960,6 +990,15 @@ pub(super) fn is_conditional_loop_block(func: &Func, block: RBlockId) -> bool {
     in_natural_loop
 }
 
+/// Whether `a` and `b` belong to the same strongly connected component of `graph`.
+fn in_same_scc(graph: &crate::analysis::callgraph::Callgraph, a: &JsName, b: &JsName) -> bool {
+    a == b
+        || graph
+            .sccs
+            .iter()
+            .any(|scc| scc.len() > 1 && scc.contains(a) && scc.contains(b))
+}
+
 /// Shared caller-level inputs for [`InlineCx::collect_sites`] and its helper checks.
 pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller: &'a JsName,
@@ -972,4 +1011,287 @@ pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller_has_c0_anchor: bool,
     pub(super) caller_requires_bytes: bool,
     pub(super) caller_preserve_host_str: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::callgraph;
+    use crate::jir::interns::Interns;
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, PreAbi, RCallee, RTerm, SwitchCase};
+    use crate::jir::semantic::{
+        AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature, StandardOperation,
+        TypeId,
+    };
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::lower::js::host::ItemIndex;
+    use crate::opt::inline::{run_with_config, InlineConfig, Metadata};
+    use std::borrow::Cow;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn non_scc_caller_inlines_small_mutual_scc_wrapper_and_protects_slice_contains_u8() {
+        const I32: TypeId = TypeId(1);
+        const O: OriginId = OriginId(0);
+        let item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: I32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let eval_sym = interns.intern_str("eval_core");
+        let wrap_sym = interns.intern_str("eval_wrapper");
+        let contains_sym = interns.intern_str("slice_contains_u8");
+
+        let mk_sig = |hint: InlineHint| Signature {
+            arguments: vec![I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 1,
+                inline: hint,
+                ..AbiSignature::default()
+            },
+        };
+
+        // `eval_wrapper` (small #[inline] non-self-recursive wrapper in SCC {eval_core, eval_wrapper})
+        let mut wb = FuncBuilder::new(item(2), mk_sig(InlineHint::Hint));
+        let wp = wb.param(I32, O);
+        let wcall = wb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(1),
+                    link_name: eval_sym,
+                },
+                args: vec![wp],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wcall)));
+        let wrap_func = wb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        // `eval_core` calls `eval_wrapper` (completing mutual-recursion SCC)
+        let mut eb = FuncBuilder::new(item(1), mk_sig(InlineHint::None));
+        let ep = eb.param(I32, O);
+        let b_base = eb.block();
+        let b_rec = eb.block();
+        eb.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: ep,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, b_base)],
+                default: BlockTarget::bare(b_rec),
+            },
+        );
+        eb.terminate(b_base, RTerm::Return(Some(ep)));
+        let ecall = eb.op(
+            b_rec,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(2),
+                    link_name: wrap_sym,
+                },
+                args: vec![ep],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        eb.terminate(b_rec, RTerm::Return(Some(ecall)));
+        let eval_func = eb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        // `slice_contains_u8`: trivial callee tagged with `StandardOperation::SliceContainsU8`
+        let mut sb = FuncBuilder::new(item(4), mk_sig(InlineHint::Hint));
+        let sp = sb.param(I32, O);
+        sb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sp)));
+        let contains_func = sb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        // External non-SCC caller `cmp_closure` calls `eval_wrapper` twice AND calls `slice_contains_u8`
+        let mut cb = FuncBuilder::new(item(3), mk_sig(InlineHint::None));
+        let cp = cb.param(I32, O);
+        let c1 = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(2),
+                    link_name: wrap_sym,
+                },
+                args: vec![cp],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        let c2 = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(2),
+                    link_name: wrap_sym,
+                },
+                args: vec![c1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        let c3 = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(4),
+                    link_name: contains_sym,
+                },
+                args: vec![c2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+            },
+            I32,
+            O,
+        );
+        cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c3)));
+        let cmp_func = cb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        let e_name = JsName::new("eval_core".to_owned());
+        let w_name = JsName::new("eval_wrapper".to_owned());
+        let c_name = JsName::new("cmp_closure".to_owned());
+        let s_name = JsName::new("slice_contains_u8".to_owned());
+
+        let mut funcs = BTreeMap::from([
+            (e_name.clone(), Ok(eval_func)),
+            (w_name.clone(), Ok(wrap_func)),
+            (c_name.clone(), Ok(cmp_func)),
+            (s_name.clone(), Ok(contains_func)),
+        ]);
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|name| (name.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        assert!(graph.recursive(&e_name) && graph.recursive(&w_name));
+        assert!(!graph.recursive(&c_name));
+        assert!(in_same_scc(&graph, &e_name, &w_name));
+        assert!(!in_same_scc(&graph, &c_name, &w_name));
+
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        // `eval_core` is large (2_400 B), `eval_wrapper` is small (120 B), `slice_contains_u8` is tiny (40 B).
+        let sizes = BTreeMap::from([
+            (e_name.clone(), 2_400),
+            (w_name, 120),
+            (c_name.clone(), 300),
+            (s_name, 40),
+        ]);
+        let stats = run_with_config(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let calls = func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.all_ops())
+                        .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                        .count() as u64;
+                    let base = if name == &e_name { 2_400 } else { 120 };
+                    Some((base + calls * 32, BTreeSet::new()))
+                },
+                // Neither `eval_core` nor `eval_wrapper` has a sole referrer.
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 50_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: true,
+            },
+        );
+        assert_eq!(
+            stats.applied, 2,
+            "external non-SCC caller should inline both calls to small mutual-SCC wrapper (declined={:?})",
+            stats.declined
+        );
+        let cmp_after = funcs[&c_name].as_ref().unwrap();
+        let mut calls_wrapper = 0usize;
+        let mut calls_eval = 0usize;
+        let mut calls_contains = 0usize;
+        for blk in &cmp_after.blocks {
+            for op in blk.all_ops() {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } = &op.kind
+                {
+                    if *id == item(2) {
+                        calls_wrapper += 1;
+                    } else if *id == item(1) {
+                        calls_eval += 1;
+                    } else if *id == item(4) {
+                        calls_contains += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            calls_wrapper, 0,
+            "eval_wrapper must be inlined into cmp_closure"
+        );
+        assert_eq!(
+            calls_eval, 2,
+            "cmp_closure must now call eval_core directly twice"
+        );
+        assert_eq!(
+            calls_contains, 1,
+            "SliceContainsU8 must stay protected even under fat_str=true"
+        );
+    }
 }

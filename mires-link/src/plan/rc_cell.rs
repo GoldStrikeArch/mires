@@ -695,7 +695,7 @@ fn discover_candidates(
                             .then_some("legality.rc-new requires sized payload"),
                         RcOpKind::FromVec => match payload_kind {
                             RcPayloadKind::Slice { elem_ty, .. }
-                                if cx.heap.native_vec_enabled
+                                if cx.heap.is_native_vec_ty(types, sig.arguments[0])
                                     && crate::analysis::heap::global_vec_elem_ty(
                                         types,
                                         sig.arguments[0],
@@ -1322,7 +1322,12 @@ fn payload_is_drop_free(
                         RepresentationCandidate::String if !heap.non_rc_raw_alloc_reachable => {
                             continue;
                         }
-                        RepresentationCandidate::Vec if !heap.non_rc_raw_alloc_reachable => {
+                        RepresentationCandidate::Vec
+                            if !heap.non_rc_raw_alloc_reachable
+                                && (heap.is_native_vec_ty(table, ty)
+                                    || (heap.is_unregistered_typed_heap()
+                                        && !heap.has_vec_from_raw_disqualified())) =>
+                        {
                             if let Some(&elem) = args.first() {
                                 stack.push(elem);
                                 continue;

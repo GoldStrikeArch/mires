@@ -26,7 +26,7 @@ use crate::jir::repr::{
     BlockTarget, Carrier, Func, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm, SwitchCase,
     ValueDef, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, ConstTree, TypeId, UnaryOp};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, Cfg};
@@ -929,17 +929,9 @@ fn loop_has_lim_minus_iv(
 ) -> bool {
     for &bb in loop_blocks {
         for op in func.blocks[bb].all_ops() {
-            if let OpKind::Binary {
-                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                l,
-                r,
-                ty,
-            } = &op.kind
-            {
-                if *ty == tg.int_ty
-                    && same_invariant_len(func, defs, *l, tg.lim)
-                    && peel_copy(func, defs, *r) == tg.iv
-                {
+            let Some(res) = op.result else { continue };
+            if let Some((l, r)) = extract_sub_operands(func, defs, res, tg.int_ty) {
+                if same_invariant_len(func, defs, l, tg.lim) && peel_copy(func, defs, r) == tg.iv {
                     return true;
                 }
             }
@@ -963,42 +955,30 @@ fn idx_matches_trip_iv(
     if p == tg.iv {
         return true;
     }
-    match def_kind(func, defs, p) {
-        Some(OpKind::Binary {
-            op: BinaryOp::Add | BinaryOp::AddUnchecked,
-            l,
-            r,
-            ty,
-        }) if *ty == tg.int_ty => {
-            let (lp, rp) = (peel_copy(func, defs, *l), peel_copy(func, defs, *r));
-            if lp == tg.iv {
-                if const_u128(func, defs, rp).is_some_and(|d| d <= tg.k) {
-                    return true;
-                }
-                if has_lim_minus_iv {
-                    return true;
-                }
+    if let Some((l, r)) = extract_add_operands(func, defs, p, tg.int_ty) {
+        let (lp, rp) = (peel_copy(func, defs, l), peel_copy(func, defs, r));
+        if lp == tg.iv {
+            if const_u128(func, defs, rp).is_some_and(|d| d <= tg.k) {
+                return true;
             }
-            if rp == tg.iv {
-                if const_u128(func, defs, lp).is_some_and(|d| d <= tg.k) {
-                    return true;
-                }
-                if has_lim_minus_iv {
-                    return true;
-                }
+            if has_lim_minus_iv {
+                return true;
             }
-            false
         }
-        Some(OpKind::Binary {
-            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-            l,
-            ty,
-            ..
-        }) if *ty == tg.int_ty => {
-            idx_matches_trip_iv(func, defs, *l, tg, has_lim_minus_iv, depth + 1)
+        if rp == tg.iv {
+            if const_u128(func, defs, lp).is_some_and(|d| d <= tg.k) {
+                return true;
+            }
+            if has_lim_minus_iv {
+                return true;
+            }
         }
-        _ => false,
+        return false;
     }
+    if let Some((l, _)) = extract_sub_operands(func, defs, p, tg.int_ty) {
+        return idx_matches_trip_iv(func, defs, l, tg, has_lim_minus_iv, depth + 1);
+    }
+    false
 }
 
 fn peel_sub_base(
@@ -1008,24 +988,15 @@ fn peel_sub_base(
     base: ValueId,
     int_ty: TypeId,
 ) -> Option<ValueId> {
-    let vp = peel_copy(func, defs, v);
-    let OpKind::Binary {
-        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-        l,
-        r,
-        ty,
-    } = def_kind(func, defs, vp)?
-    else {
-        return None;
-    };
-    if *ty == int_ty && peel_copy(func, defs, *r) == base {
-        Some(peel_copy(func, defs, *l))
+    let (l, r) = extract_sub_operands(func, defs, v, int_ty)?;
+    if peel_copy(func, defs, r) == base {
+        Some(peel_copy(func, defs, l))
     } else {
         None
     }
 }
 
-/// Checks whether `lim` equals `hi - base` (directly or as a 2-predecessor acyclic merge such as
+/// Checks whether `lim` equals `hi - base` (directly or as a 2-edge acyclic merge such as
 /// `min(hi - base, C)` dominating `header`) for a loop-invariant `hi`.
 fn find_sum_cancel_hi(
     func: &Func,
@@ -1048,43 +1019,92 @@ fn find_sum_cancel_hi(
         }
     }
     let mb = def_block[lim];
-    if !cfg.doms.dominates(mb, header) || cfg.preds[mb].len() != 2 {
+    let preds = &cfg.preds[mb];
+    if !cfg.doms.dominates(mb, header)
+        || preds.is_empty()
+        || preds.len() > 2
+        || preds.iter().any(|&p| cfg.doms.dominates(mb, p))
+    {
         return None;
     }
     let pos = func.blocks[mb].params.iter().position(|&p| p == lim)?;
-    for &pred in &cfg.preds[mb] {
-        let check_target = |target: &BlockTarget| {
-            if target.block == mb {
-                if let Some(&arg) = target.args.get(pos) {
-                    if let Some(hi) = peel_sub_base(func, defs, arg, base, int_ty) {
-                        if is_invariant(hi) {
-                            return Some(hi);
+    let mut edge_count = 0usize;
+    let mut found_hi = None;
+    for &pred in preds {
+        for (target, args) in func.blocks[pred].term.edges() {
+            if target == mb {
+                edge_count += 1;
+                if found_hi.is_none() {
+                    if let Some(&arg) = args.get(pos) {
+                        if let Some(hi) = peel_sub_base(func, defs, arg, base, int_ty) {
+                            if is_invariant(hi) {
+                                found_hi = Some(hi);
+                            }
                         }
                     }
                 }
             }
-            None
-        };
-        match &func.blocks[pred].term {
-            RTerm::Goto(t) => {
-                if let Some(hi) = check_target(t) {
-                    return Some(hi);
-                }
-            }
-            RTerm::Switch { cases, default, .. } => {
-                for c in cases {
-                    if let Some(hi) = check_target(&c.target) {
-                        return Some(hi);
-                    }
-                }
-                if let Some(hi) = check_target(default) {
-                    return Some(hi);
-                }
-            }
-            _ => {}
         }
     }
-    None
+    (edge_count == 2).then_some(found_hi).flatten()
+}
+
+/// Extracts a sound constant upper bound from `(x & K)`, `((x & K) as T)`, `(x & K) + C`, or
+/// `((x & K) as T) + C` when the result cannot wrap and stays strictly below `width_max(bits)`.
+fn peel_bitmask_const_upper_bound(
+    func: &Func,
+    table: &TypeTable,
+    defs: &OpDefMap,
+    idx: ValueId,
+    int_ty: TypeId,
+    bits: u32,
+) -> Option<u128> {
+    let max = width_max(bits);
+    let idx_p = peel_copy(func, defs, idx);
+    let (inner, offset) = if let Some((al, ar)) = extract_add_operands(func, defs, idx_p, int_ty) {
+        let (alp, arp) = (peel_copy(func, defs, al), peel_copy(func, defs, ar));
+        if let Some(c) = const_u128(func, defs, arp) {
+            (alp, c.min(max))
+        } else if let Some(c) = const_u128(func, defs, alp) {
+            (arp, c.min(max))
+        } else {
+            (idx_p, 0)
+        }
+    } else {
+        (idx_p, 0)
+    };
+    let mut cur = peel_copy(func, defs, inner);
+    if let Some(OpKind::Cast {
+        kind: CastKind::IntToInt,
+        v,
+        from,
+        to,
+    }) = def_kind(func, defs, cur)
+    {
+        if *to == int_ty && matches!(table.int_info(*from), Some((false, _))) {
+            cur = peel_copy(func, defs, *v);
+        }
+    }
+    let OpKind::Binary {
+        op: BinaryOp::BitAnd,
+        l,
+        r,
+        ty,
+    } = def_kind(func, defs, cur)?
+    else {
+        return None;
+    };
+    let (false, mask_bits) = table.int_info(*ty)? else {
+        return None;
+    };
+    let mask_max = width_max(mask_bits);
+    let m = const_u128(func, defs, *l)
+        .or_else(|| const_u128(func, defs, *r))?
+        .min(mask_max);
+    if m > max {
+        return None;
+    }
+    m.checked_add(offset).filter(|&hi| hi < max)
 }
 
 fn extract_add_operands(
@@ -1486,7 +1506,8 @@ fn synthesize_preconds(
             let max = width_max(bits);
             let mut check_hoisted = false;
 
-            // Family 1: Bitmask bound `(x & m) < len` -> `m < len`.
+            // Family 1: Bitmask bound `(x & m) < len` -> `m < len`, and `(x & K) + C < len`
+            // (including unsigned `IntToInt` casts of `x & K`) -> `Const(K + C) < len`.
             let idx_p = peel_copy(func, defs, idx);
             if let Some(OpKind::Binary {
                 op: BinaryOp::BitAnd,
@@ -1518,6 +1539,14 @@ fn synthesize_preconds(
                             check_hoisted = true;
                         }
                     }
+                }
+            }
+            if !check_hoisted {
+                if let Some(max_idx) =
+                    peel_bitmask_const_upper_bound(func, table, defs, idx_p, int_ty, bits)
+                {
+                    record_const_len_guard(len_p, max_idx, int_ty, bytes);
+                    check_hoisted = true;
                 }
             }
 
@@ -1577,39 +1606,67 @@ fn synthesize_preconds(
                             check_hoisted = true;
                         }
                     } else if !check_hoisted {
-                        if let Some(OpKind::Binary {
-                            op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                            l: al,
-                            r: ar,
-                            ty: aty,
-                        }) = def_kind(func, defs, idx_p)
-                        {
+                        if let Some((al, ar)) = extract_add_operands(func, defs, idx_p, int_ty) {
                             // Family 2b: Affine `base + iv < len` where `lim <= hi - base`
-                            // (e.g. `lim = min(hi - base, C)`). Hoists `base <= hi`, `hi <= len`,
-                            // and 32-bit Smi headroom `hi <= i32::MAX - headroom` so `range` proves
-                            // `SumCancel` (`base + iv < hi <= len`) and non-wrapping Smi arithmetic.
-                            if *aty == int_ty && tg.k == 0 {
+                            // (or `base = sub_base - dist` with `lim <= hi - sub_base`). Hoists
+                            // `dist <= sub_base`, `sub_base <= hi`, `hi <= len`, and 32-bit Smi
+                            // headroom so `range` proves `SumCancel` without wrap.
+                            if tg.k == 0 {
                                 let (alp, arp) =
-                                    (peel_copy(func, defs, *al), peel_copy(func, defs, *ar));
-                                let base_opt = if alp == tg.iv && is_invariant(arp) {
+                                    (peel_copy(func, defs, al), peel_copy(func, defs, ar));
+                                let other_opt = if alp == tg.iv {
                                     Some(arp)
-                                } else if arp == tg.iv && is_invariant(alp) {
+                                } else if arp == tg.iv {
                                     Some(alp)
                                 } else {
                                     None
                                 };
-                                if let Some(base_v) = base_opt {
-                                    if let Some(hi_v) = find_sum_cancel_hi(
-                                        func,
-                                        cfg,
-                                        header,
-                                        (defs, def_block),
-                                        tg,
-                                        base_v,
-                                        is_invariant,
-                                    ) {
+                                if let Some(base_v) = other_opt {
+                                    let resolved = if is_invariant(base_v) {
+                                        find_sum_cancel_hi(
+                                            func,
+                                            cfg,
+                                            header,
+                                            (defs, def_block),
+                                            tg,
+                                            base_v,
+                                            is_invariant,
+                                        )
+                                        .map(|hi_v| (base_v, hi_v, None))
+                                    } else {
+                                        None
+                                    }
+                                    .or_else(|| {
+                                        let (sub_base, dist) =
+                                            extract_sub_operands(func, defs, base_v, int_ty)?;
+                                        let sb = peel_copy(func, defs, sub_base);
+                                        let dp = peel_copy(func, defs, dist);
+                                        if !is_invariant(sb) || !is_invariant(dp) {
+                                            return None;
+                                        }
+                                        let hi_v = find_sum_cancel_hi(
+                                            func,
+                                            cfg,
+                                            header,
+                                            (defs, def_block),
+                                            tg,
+                                            sb,
+                                            is_invariant,
+                                        )?;
+                                        Some((sb, hi_v, Some(dp)))
+                                    });
+                                    if let Some((sub_base, hi_v, dist_opt)) = resolved {
+                                        if let Some(dist_v) = dist_opt {
+                                            push(Precond {
+                                                lhs: PrecondOperand::Val(dist_v),
+                                                op: PrecondOp::Le,
+                                                rhs: PrecondOperand::Val(sub_base),
+                                                int_ty,
+                                                bytes,
+                                            });
+                                        }
                                         push(Precond {
-                                            lhs: PrecondOperand::Val(base_v),
+                                            lhs: PrecondOperand::Val(sub_base),
                                             op: PrecondOp::Le,
                                             rhs: PrecondOperand::Val(hi_v),
                                             int_ty,
@@ -2804,5 +2861,450 @@ mod tests {
             "3-check loop + 7 single-check loops = 10 hoisted checks (not 8!): {stats:?}"
         );
         witness::check_all(&range_w, &func, &table).expect("all range witnesses verify");
+    }
+
+    #[test]
+    fn hoists_bitmask_plus_const_with_witness() {
+        let mut table = make_table();
+        const TUP_U32_BOOL: TypeId = TypeId(90);
+        table.insert(TypeDescriptor {
+            id: TUP_U32_BOOL,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, BOOL]),
+            layout: LayoutFacts::unknown(true),
+            js: base_js(TUP_U32_BOOL),
+        });
+
+        // 1. Family 1: `((s >>> 18) & 31) + 257 < slice.len()` inside a loop hoists `288 < len`
+        //    so `range::run` eliminates the fast-loop check and verifies all witnesses.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 910,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![REF_SLICE_U8, U32, U32],
+                    result: U32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let slice = b.param(REF_SLICE_U8, O);
+            let n = b.param(U32, O);
+            let seed = b.param(U32, O);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c18 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 18, bytes: 4 }),
+                U32,
+                O,
+            );
+            let m31 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 31, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c257 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 257,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+
+            let header = b.block();
+            let iv = b.block_param(header, U32, O);
+            let body = b.block();
+            let exit = b.block();
+            b.terminate(e, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: iv,
+                    r: n,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let mixed = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: seed,
+                    r: iv,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let sh = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Shr,
+                    l: mixed,
+                    r: c18,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let masked = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    l: sh,
+                    r: m31,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let idx_p = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow,
+                    l: masked,
+                    r: c257,
+                    ty: U32,
+                },
+                TUP_U32_BOOL,
+                O,
+            );
+            let idx = b.op(
+                body,
+                OpKind::Field {
+                    base: idx_p,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: idx,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: idx,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: iv,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(iv)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let mut hoist_w = Vec::new();
+            assert!(
+                run(&mut func, &table, &mut hoist_w),
+                "Family 1 must hoist `(x & 31) + 257 < len`"
+            );
+            witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
+            let mut range_w = Vec::new();
+            let stats = range::run(&mut func, &table, &mut range_w);
+            assert_eq!(
+                stats.asserts_removed, 1,
+                "hoisted `(x & 31) + 257 < len` must elide in fast loop: {stats:?}"
+            );
+            witness::check_all(&range_w, &func, &table).expect("range witness verifies");
+        }
+    }
+
+    #[test]
+    fn hoists_single_pred_switch_min_lz77_sub_base_with_witness() {
+        let mut table = make_table();
+        const TUP_U32_BOOL: TypeId = TypeId(90);
+        table.insert(TypeDescriptor {
+            id: TUP_U32_BOOL,
+            name: None,
+            kind: TypeKind::Tuple(vec![U32, BOOL]),
+            layout: LayoutFacts::unknown(true),
+            js: base_js(TUP_U32_BOOL),
+        });
+
+        // Family 2b: single-pred 2-way `Switch` `min(258, r - i)` + `h < g` with BOTH
+        // `buf[i + h]` AND `buf[(i - dist) + h]` (`SubWithOverflow`/`AddWithOverflow`)!
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 911,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 4,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![REF_SLICE_U8, U32, U32, U32],
+                    result: U32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let slice = b.param(REF_SLICE_U8, O);
+            let r = b.param(U32, O);
+            let i = b.param(U32, O);
+            let dist = b.param(U32, O);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                O,
+            );
+            let c258 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 258,
+                    bytes: 4,
+                }),
+                U32,
+                O,
+            );
+
+            let b_min_sw = b.block();
+            let b_merge = b.block();
+            let g = b.block_param(b_merge, U32, O);
+            let header = b.block();
+            let h = b.block_param(header, U32, O);
+            let body = b.block();
+            let exit = b.block();
+
+            // Establish `i <= r` before computing `r - i`.
+            let i_le_r = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Le,
+                    l: i,
+                    r,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: i_le_r,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(b_min_sw),
+                },
+            );
+
+            let checked_f0 =
+                |b: &mut FuncBuilder, blk: RBlockId, op: BinaryOp, l: ValueId, r: ValueId| {
+                    let pair = b.op(blk, OpKind::Binary { op, l, r, ty: U32 }, TUP_U32_BOOL, O);
+                    b.op(
+                        blk,
+                        OpKind::Field {
+                            base: pair,
+                            variant: None,
+                            field: 0,
+                        },
+                        U32,
+                        O,
+                    )
+                };
+            let assert_lt = |b: &mut FuncBuilder, blk: RBlockId, idx: ValueId, length: ValueId| {
+                let chk = b.op(
+                    blk,
+                    OpKind::Binary {
+                        op: BinaryOp::Lt,
+                        l: idx,
+                        r: length,
+                        ty: U32,
+                    },
+                    BOOL,
+                    O,
+                );
+                b.effect(
+                    blk,
+                    OpKind::Assert {
+                        cond: chk,
+                        expected: true,
+                        msg: RAssertMessage::BoundsCheck { index: idx, length },
+                        track_caller: CallerLocation::NotTracked,
+                    },
+                    O,
+                );
+            };
+
+            let diff = checked_f0(&mut b, b_min_sw, BinaryOp::SubWithOverflow, r, i);
+            let lt_min = b.op(
+                b_min_sw,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: diff,
+                    r: c258,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            // Single-predecessor 2-way Switch diamond directly into `b_merge(g)`!
+            b.terminate(
+                b_min_sw,
+                RTerm::Switch {
+                    scrut: lt_min,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget::new(b_merge, vec![c258]),
+                    }],
+                    default: BlockTarget::new(b_merge, vec![diff]),
+                },
+            );
+            b.terminate(b_merge, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: h,
+                    r: g,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+
+            // Check 1: `buf[i + h]`
+            let idx1 = checked_f0(&mut b, body, BinaryOp::AddWithOverflow, i, h);
+            assert_lt(&mut b, body, idx1, len);
+
+            // Check 2: `buf[(i - dist) + h]`
+            let prev = checked_f0(&mut b, body, BinaryOp::SubWithOverflow, i, dist);
+            let idx2 = checked_f0(&mut b, body, BinaryOp::AddWithOverflow, prev, h);
+            assert_lt(&mut b, body, idx2, len);
+
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: h,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(c0)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let mut hoist_w = Vec::new();
+            assert!(
+                run(&mut func, &table, &mut hoist_w),
+                "Family 2b must hoist r <= len and dist <= i for single-pred Switch min + sub_base"
+            );
+            witness::check_all(&hoist_w, &func, &table).expect("LoopVersioned witness verifies");
+            let mut range_w = Vec::new();
+            let stats = range::run(&mut func, &table, &mut range_w);
+            assert_eq!(
+                stats.asserts_removed, 2,
+                "both buf[i + h] and buf[(i - dist) + h] checks must elide in fast loop: {stats:?}"
+            );
+            witness::check_all(&range_w, &func, &table).expect("all range witnesses verify");
+        }
     }
 }

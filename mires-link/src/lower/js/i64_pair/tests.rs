@@ -7602,4 +7602,199 @@ if (unpackU64(h1, 9) !== exp1) throw new Error("mutating h0 must not affect h1")
             &script,
         );
     }
+
+    #[test]
+    fn bigint_cmp_elides_as_int_n_and_preserves_cross_sign_cast_soundness() {
+        const U64: TypeId = TypeId(0);
+        const I64: TypeId = TypeId(1);
+        const BOOL: TypeId = TypeId(2);
+        const BOX_STRUCT: TypeId = TypeId(3);
+
+        let mut interns = Interns::default();
+        let sym_box = interns.intern_str("GenHolder");
+        let sym_gen = interns.intern_str("generation");
+        let sym_other = interns.intern_str("other");
+        interns.intern_type(int_desc(U64, false, 64, IntRepr::BigInt));
+        interns.intern_type(int_desc(I64, true, 64, IntRepr::BigInt));
+        interns.intern_type(base_desc(BOOL, TypeKind::Bool, 1));
+        let holder_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(sym_gen),
+                ty: U64,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(sym_other),
+                ty: U64,
+                offset: 8,
+            },
+        ];
+        let mut holder_d = base_desc(
+            BOX_STRUCT,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: sym_box,
+                    fields: holder_fields.clone(),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+        );
+        holder_d.js.is_indirect = true;
+        holder_d.js.fields = holder_fields;
+        interns.intern_type(holder_d);
+
+        let empty_flat = crate::plan::flat_i64_array::FlatI64ArrayPlan::default();
+
+        // 1. Struct-field `u64 == u64` (like `SyncStorage::try_write`): ZERO `BigInt.asIntN` / `>> 32n`.
+        let mut b1 = FuncBuilder::new(item(901), sig(vec![BOX_STRUCT], BOOL));
+        let h = b1.param(BOX_STRUCT, NO_ORIGIN);
+        let f_gen = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: h,
+                variant: None,
+                field: 0,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let f_other = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: h,
+                variant: None,
+                field: 1,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let eq = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: f_gen,
+                r: f_other,
+                ty: U64,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(eq)));
+        let field_eq = lower_func_e2e_with_flat("field_eq", b1.finish(), &interns, &empty_flat);
+        let field_eq_js = jsast::stmt_to_string(&field_eq.item.decl);
+        assert!(
+            !field_eq_js.contains("asIntN") && !field_eq_js.contains("32n"),
+            "struct field u64 == u64 must compare BigInts directly without asIntN:\n{field_eq_js}"
+        );
+
+        // 2. Non-inline `u64` param compared with `0` and returned: stays `bigint_native` end-to-end.
+        let mut b2 = FuncBuilder::new(item(902), sig(vec![U64, U64], U64));
+        let p0 = b2.param(U64, NO_ORIGIN);
+        let p1 = b2.param(U64, NO_ORIGIN);
+        let z0 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 8 }),
+            U64,
+            NO_ORIGIN,
+        );
+        let is_zero = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: p0,
+                r: z0,
+                ty: U64,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let bb_t = b2.block();
+        let bb_f = b2.block();
+        b2.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: is_zero,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::new(1, BlockTarget::bare(bb_t))],
+                default: BlockTarget::bare(bb_f),
+            },
+        );
+        b2.terminate(bb_t, RTerm::Return(Some(p1)));
+        b2.terminate(bb_f, RTerm::Return(Some(p0)));
+        let param_nz = lower_func_e2e_with_flat("param_nz", b2.finish(), &interns, &empty_flat);
+        let param_nz_js = jsast::stmt_to_string(&param_nz.item.decl);
+        assert!(
+            !param_nz_js.contains("asIntN") && !param_nz_js.contains("<< 32n"),
+            "bigint_native u64 compared with 0 and returned must emit ZERO unpack/repack:\n{param_nz_js}"
+        );
+
+        // 3. Cross-signedness soundness: `(x_i64 as u64) == y_u64` with `-1i64` vs `u64::MAX`
+        //    MUST evaluate to `true` (must NOT compare `-1n === 18446744073709551615n`).
+        let mut b3 = FuncBuilder::new(item(903), sig(vec![I64, U64], BOOL));
+        let x_i64 = b3.param(I64, NO_ORIGIN);
+        let y_u64 = b3.param(U64, NO_ORIGIN);
+        let x_as_u64 = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: x_i64,
+                from: I64,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let cross_eq = b3.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: x_as_u64,
+                r: y_u64,
+                ty: U64,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b3.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cross_eq)));
+        let cross_cmp = lower_func_e2e_with_flat("cross_cmp", b3.finish(), &interns, &empty_flat);
+        let cross_cmp_js = jsast::stmt_to_string(&cross_cmp.item.decl);
+
+        // 4. `into_bigint` folds constant pairs and already-unpacked BigInts without `<< 32n`.
+        let const_packed = jsast::expr_to_string(
+            &I64PairExpr::literal(u128::from(0x0123_4567_89ab_cdefu64))
+                .into_bigint(false)
+                .into_expr(),
+        );
+        assert!(
+            !const_packed.contains("<<"),
+            "constant pair into_bigint must fold to literal: {const_packed}"
+        );
+        let roundtrip_packed = jsast::expr_to_string(
+            &BigIntExpr::from_bigint(jsast::id("k"))
+                .unpack_to_pair()
+                .into_bigint(false)
+                .into_expr(),
+        );
+        assert_eq!(roundtrip_packed, "BigInt.asUintN(64, k)");
+
+        let script = format!(
+            r#"{field_eq_js}
+{param_nz_js}
+{cross_cmp_js}
+if (field_eq({{ generation: 0xdeadbeef12345678n, other: 0xdeadbeef12345678n }}) !== true) throw new Error("field_eq true failed");
+if (field_eq({{ generation: 0xdeadbeef12345678n, other: 0xdeadbeef12345679n }}) !== false) throw new Error("field_eq false failed");
+if (param_nz(0n, 42n) !== 42n) throw new Error("param_nz zero failed");
+if (param_nz(99n, 42n) !== 99n) throw new Error("param_nz nonzero failed");
+if (cross_cmp(-1n, 18446744073709551615n) !== true) throw new Error("cross_cmp (-1 as u64) == u64::MAX failed");
+if (cross_cmp(-1n, 0n) !== false) throw new Error("cross_cmp (-1 as u64) == 0 failed");
+"#
+        );
+        run_node("bigint_cmp_and_cross_sign_soundness", &script);
+    }
 }

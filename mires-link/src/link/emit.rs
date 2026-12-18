@@ -98,13 +98,14 @@ fn prepare_unit_items<'a>(
     items: &'a [&'a LinkItem],
     opts: &Opts,
     renames: &BTreeMap<String, String>,
+    noinline_callees: &BTreeSet<String>,
 ) -> PreparedItems<'a> {
     let needs_static_var =
         opts.esm_var_statics() && items.iter().any(|item| item.kind == ItemKind::Static);
-    if renames.is_empty() && !needs_static_var {
+    if renames.is_empty() && noinline_callees.is_empty() && !needs_static_var {
         return PreparedItems::Borrowed(items);
     }
-    PreparedItems::Owned(rename_unit_items(items, opts, renames))
+    PreparedItems::Owned(rename_unit_items(items, opts, renames, noinline_callees))
 }
 
 fn count_newlines(text: &str) -> u32 {
@@ -342,8 +343,8 @@ pub(super) fn print_units_with_box_sym_mode(
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
-    let renames = match opts.minify.renames_items() {
-        false => BTreeMap::new(),
+    let (renames, noinline_callees) = match opts.minify.renames_items() {
+        false => (BTreeMap::new(), BTreeSet::new()),
         true => {
             let items: Vec<&LinkItem> = units
                 .iter()
@@ -351,13 +352,21 @@ pub(super) fn print_units_with_box_sym_mode(
                 .collect();
             warn_short_fixed_names(dcx, &items);
             let prologues: Vec<String> = units.iter().map(|unit| prologue(&unit.label)).collect();
-            compute_item_renames(&prologues, &items)
+            let (renames, single_use) = compute_item_renames_with_single_use(&prologues, &items);
+            let noinline = if opts.profile == Some(crate::opts::Profile::ReleaseSpeed)
+                && !single_use.is_empty()
+            {
+                collect_module_noinline_callees(&items, &single_use)
+            } else {
+                BTreeSet::new()
+            };
+            (renames, noinline)
         }
     };
 
     let mut printed = Vec::with_capacity(units.len());
     for unit in units {
-        let mut prepared = prepare_unit_items(&unit.items, opts, &renames);
+        let mut prepared = prepare_unit_items(&unit.items, opts, &renames, &noinline_callees);
         let item_members = {
             let refs = prepared.as_refs();
             let js_slices: Vec<&str> = refs.iter().map(|item| item.js.as_str()).collect();
@@ -498,10 +507,40 @@ pub(super) fn print_units_with_box_sym_mode(
     printed
 }
 
+/// Non-exported single-use functions whose compact JS body is at least this many bytes (or
+/// contains a loop) receive `/*#__NOINLINE__*/` at their call site under `ReleaseSpeed` so
+/// downstream bundlers/Terser `reduce_funcs` do not collapse them into per-call anonymous IIFEs.
+const MODULE_NOINLINE_MIN_BYTES: usize = 400;
+
+fn collect_module_noinline_callees(
+    items: &[&LinkItem],
+    single_use: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in items {
+        if item.kind != ItemKind::Fn || item.linkage.fixed_name().is_some() {
+            continue;
+        }
+        let name = item.name.as_str();
+        if !single_use.contains(name) {
+            continue;
+        }
+        if item.js.len() >= MODULE_NOINLINE_MIN_BYTES
+            || crate::minify::js_contains_loop_keyword(&item.js)
+        {
+            out.insert(name.to_owned());
+        }
+    }
+    out
+}
+
 /// Computes whole-program item renames in a single parallel lexer pass over `prologues` and
 /// `items` without allocating a concatenated corpus string, producing bit-identical output to
-/// [`crate::minify::item_renames`].
-fn compute_item_renames(prologues: &[String], items: &[&LinkItem]) -> BTreeMap<String, String> {
+/// [`crate::minify::item_renames`], along with the single-use (`count == 2`) original item names.
+fn compute_item_renames_with_single_use(
+    prologues: &[String],
+    items: &[&LinkItem],
+) -> (BTreeMap<String, String>, BTreeSet<String>) {
     let mut renamable: BTreeSet<&str> = BTreeSet::new();
     let mut kept: BTreeSet<&str> = BTreeSet::new();
     let mut renamable_lookup: HashSet<&str> = HashSet::with_capacity(items.len());
@@ -515,7 +554,7 @@ fn compute_item_renames(prologues: &[String], items: &[&LinkItem]) -> BTreeMap<S
         }
     }
     if renamable.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     }
 
     let is_renamable = |ident: &str| renamable_lookup.contains(ident);
@@ -568,7 +607,12 @@ fn compute_item_renames(prologues: &[String], items: &[&LinkItem]) -> BTreeMap<S
         partials
     };
 
-    crate::minify::finalize_item_renames(renamable, kept, scans)
+    crate::minify::finalize_item_renames_with_single_use(renamable, kept, scans)
+}
+
+#[cfg(test)]
+fn compute_item_renames(prologues: &[String], items: &[&LinkItem]) -> BTreeMap<String, String> {
+    compute_item_renames_with_single_use(prologues, items).0
 }
 
 /// Builds slim emit-only copies of every item in a unit, applying whole-program item renames in
@@ -579,13 +623,22 @@ fn rename_unit_items(
     items: &[&LinkItem],
     opts: &Opts,
     renames: &BTreeMap<String, String>,
+    noinline_callees: &BTreeSet<String>,
 ) -> Vec<LinkItem> {
     let lookup: HashMap<&str, &str> = renames
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    let noinline_lookup: HashSet<&str> = noinline_callees.iter().map(String::as_str).collect();
     let rename_one = |orig: &LinkItem| {
-        let (js, map) = if !lookup.is_empty() {
+        let (js, map) = if !noinline_lookup.is_empty() {
+            crate::minify::apply_renames_and_noinline_mapped_with(
+                &orig.js,
+                &orig.map,
+                |id| lookup.get(id).copied(),
+                |id| noinline_lookup.contains(id),
+            )
+        } else if !lookup.is_empty() {
             crate::minify::apply_renames_mapped_with(&orig.js, &orig.map, |id| {
                 lookup.get(id).copied()
             })
@@ -597,7 +650,7 @@ fn rename_unit_items(
         item
     };
     let workers = crate::par::num_threads();
-    if lookup.is_empty() || items.len() <= 64 || workers <= 1 {
+    if (lookup.is_empty() && noinline_lookup.is_empty()) || items.len() <= 64 || workers <= 1 {
         return items.iter().map(|item| rename_one(item)).collect();
     }
     let chunks = byte_balanced_indexed_item_chunks(items, workers);
@@ -3643,6 +3696,7 @@ assert.strictEqual(bare('ok'), 'ok');
             &[&s_let, &s_let_init, &s_const],
             &esm_speed,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         );
         assert_eq!(renamed_esm[0].js, "var $r1;\n");
         assert_eq!(renamed_esm[0].map.segments[0].col, 4);
@@ -3660,7 +3714,12 @@ assert.strictEqual(bare('ok'), 'ok');
             optimizer: OptimizerConfig::default(),
             ..Opts::default()
         };
-        let renamed_unopt = rename_unit_items(&[&s_let], &esm_speed_unopt, &BTreeMap::new());
+        let renamed_unopt = rename_unit_items(
+            &[&s_let],
+            &esm_speed_unopt,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
         assert_eq!(renamed_unopt[0].js, "let $r1;\n");
 
         // ESM + ReleaseSize must NOT rewrite `let ` -> `var `.
@@ -3674,6 +3733,7 @@ assert.strictEqual(bare('ok'), 'ok');
             &[&s_let, &s_let_init, &s_const],
             &esm_size,
             &BTreeMap::new(),
+            &BTreeSet::new(),
         );
         assert_eq!(renamed_size[0].js, "let $r1;\n");
         assert!(has_bare_rt_ref(
@@ -4534,7 +4594,7 @@ assert.strictEqual(bare('ok'), 'ok');
             minify: crate::opts::MinifyMode::All,
             ..Opts::default()
         };
-        let parallel_renamed = rename_unit_items(&refs, &opts, &parallel_renames);
+        let parallel_renamed = rename_unit_items(&refs, &opts, &parallel_renames, &BTreeSet::new());
         assert_eq!(parallel_renamed.len(), refs.len());
         for (orig, got) in refs.iter().zip(&parallel_renamed) {
             let (exp_js, exp_map) =

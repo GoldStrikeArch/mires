@@ -12,7 +12,8 @@ use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::mask;
 use super::super::witness::{
-    ArenaIndexSource, BoundsFact, ChainStep, GuardSite, NumericBound, SentinelGuard, SubOffset,
+    ArenaIndexSource, BoundsFact, ChainStep, GuardSite, MinBridge, NumericBound, SentinelGuard,
+    SubOffset, SumBaseRel,
 };
 use super::gvn::LenOrigin;
 use super::iv::width_max;
@@ -885,7 +886,7 @@ impl Analysis {
             return None;
         }
 
-        let cur_p = self.peel_copy(func, cur);
+        let cur_p = self.peel_identity(func, table, cur);
 
         // Rule B: Unsigned `BitAnd`: `(a & m) <= m`.
         if let Some(OpKind::Binary {
@@ -964,8 +965,7 @@ impl Analysis {
                         }
                     }
 
-                    type MinBridge = Option<(ValueId, GuardSite)>;
-                    let mut cert: Option<(GuardSite, MinBridge, bool)> = None;
+                    let mut cert: Option<(GuardSite, Option<MinBridge>, bool)> = None;
                     for &(base, already_nonwrap) in &bases {
                         if let Some((sg, bm)) = self.find_le_or_min_cert(
                             ctx,
@@ -1136,16 +1136,11 @@ impl Analysis {
             }
         }
 
-        // Rule D: Sum cancellation `base + x < hi` (or `<= hi`) via `x </<= (mid <=) hi - base`.
-        if let Some(OpKind::Binary {
-            op: BinaryOp::Add | BinaryOp::AddUnchecked,
-            l: al,
-            r: ar,
-            ty,
-        }) = self.def_kind(func, cur_p)
-        {
-            if let Some((false, bits)) = table.int_info(*ty) {
-                for (base, x) in [(*al, *ar), (*ar, *al)] {
+        // Rule D: Sum cancellation `base + x < hi` (or `<= hi`) via `base <= sub_base <= hi` and
+        // `x </<= (mid <=) hi - sub_base`, supporting both plain and `*WithOverflow` `Field(0)` ops.
+        if let Some((al, ar, ty)) = add_operands {
+            if let Some((false, bits)) = table.int_info(ty) {
+                for (base, x) in [(al, ar), (ar, al)] {
                     let (x_base, x_k) = self.peel(func, table, block, x);
                     for &fi in active_facts {
                         let fact = &self.facts[fi];
@@ -1168,51 +1163,141 @@ impl Analysis {
                         if lhs_reread && self.effect_between(ctx, fact.site, block, index) {
                             continue;
                         }
-                        let mut diffs: Vec<(ValueId, Option<(ValueId, GuardSite)>)> =
-                            vec![(fy, None)];
+                        let mut diffs: Vec<(ValueId, Option<MinBridge>)> = vec![(fy, None)];
                         let fyc = self.canon(fy);
                         for mp in &self.min_param_facts {
                             if self.canon(mp.param) == fyc
                                 && self.doms.dominates(mp.block, block)
                                 && !Self::is_site_deleted(mp.other_guard, deleted)
                             {
-                                diffs.push((mp.rhs, Some((mp.param, mp.other_guard.guard()))));
+                                diffs.push((
+                                    mp.rhs,
+                                    Some(MinBridge::Param {
+                                        mid: mp.param,
+                                        guard: mp.other_guard.guard(),
+                                    }),
+                                ));
+                            }
+                        }
+                        for mf in &self.min_intrinsic_facts {
+                            if self.canon(mf.res) == fyc && self.doms.dominates(mf.block, block) {
+                                diffs.push((mf.rhs, Some(MinBridge::Intrinsic { mid: mf.res })));
                             }
                         }
                         for (diff, bridge_min) in diffs {
-                            let match_rhs = bridge_min.map_or(diff, |(mid, _)| mid);
+                            let match_rhs = match bridge_min {
+                                None => diff,
+                                Some(
+                                    MinBridge::Param { mid, .. } | MinBridge::Intrinsic { mid },
+                                ) => mid,
+                            };
                             let rhs_reread = !self.same_ssa_scalar(func, table, fy, match_rhs);
                             if rhs_reread && self.effect_between(ctx, fact.site, block, index) {
                                 continue;
                             }
-                            let diff_p = self.peel_copy(func, diff);
-                            let Some(OpKind::Binary {
-                                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                                l: hi,
-                                r: sub_base,
-                                ty: sty,
-                            }) = self.def_kind(func, diff_p)
-                            else {
+                            let diff_p = self.peel_identity(func, table, diff);
+                            let diff_sub = match self.def_kind(func, diff_p) {
+                                Some(OpKind::Binary {
+                                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                                    l: hi,
+                                    r: sub_base,
+                                    ty: sty,
+                                }) => Some((*hi, *sub_base, *sty)),
+                                Some(OpKind::Field {
+                                    base: fb,
+                                    variant: None,
+                                    field: 0,
+                                }) => match self
+                                    .def_kind(func, self.peel_identity(func, table, *fb))
+                                {
+                                    Some(OpKind::Binary {
+                                        op: BinaryOp::SubWithOverflow,
+                                        l: hi,
+                                        r: sub_base,
+                                        ty: sty,
+                                    }) => Some((*hi, *sub_base, *sty)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let Some((hi, sub_base, sty)) = diff_sub else {
                                 continue;
                             };
-                            if table.int_info(*sty) != Some((false, bits))
-                                || self.canon(*sub_base) != self.canon(base)
-                            {
+                            if table.int_info(sty) != Some((false, bits)) {
                                 continue;
                             }
-                            let hic = self.canon(*hi);
+                            let base_rel = if self.canon(sub_base) == self.canon(base) {
+                                SumBaseRel::Same
+                            } else if let Some(guard) =
+                                self.find_direct_le_guard(ctx, base, sub_base, site, active_facts)
+                            {
+                                SumBaseRel::LeGuard { sub_base, guard }
+                            } else {
+                                let base_p = self.peel_identity(func, table, base);
+                                let base_sub = match self.def_kind(func, base_p) {
+                                    Some(OpKind::Binary {
+                                        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                                        l: bl,
+                                        r: br,
+                                        ty: bty,
+                                    }) => Some((*bl, *br, *bty)),
+                                    Some(OpKind::Field {
+                                        base: fb,
+                                        variant: None,
+                                        field: 0,
+                                    }) => match self
+                                        .def_kind(func, self.peel_identity(func, table, *fb))
+                                    {
+                                        Some(OpKind::Binary {
+                                            op: BinaryOp::SubWithOverflow,
+                                            l: bl,
+                                            r: br,
+                                            ty: bty,
+                                        }) => Some((*bl, *br, *bty)),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                let Some((bl, br, bty)) = base_sub else {
+                                    continue;
+                                };
+                                if table.int_info(bty) != Some((false, bits))
+                                    || self.canon(bl) != self.canon(sub_base)
+                                {
+                                    continue;
+                                }
+                                let Some(dist_guard) = self.find_direct_le_guard(
+                                    ctx,
+                                    br,
+                                    sub_base,
+                                    site,
+                                    active_facts,
+                                ) else {
+                                    continue;
+                                };
+                                SumBaseRel::SubMonotone {
+                                    sub_base,
+                                    dist_guard,
+                                }
+                            };
+                            let hic = self.canon(hi);
                             if visited.contains(&hic) {
                                 continue;
                             }
-                            let Some(base_guard) =
-                                self.find_direct_le_guard(ctx, base, *hi, site, active_facts)
-                            else {
+                            let Some((base_guard, base_bridge_min)) = self.find_le_or_min_cert(
+                                ctx,
+                                sub_base,
+                                hi,
+                                site,
+                                active_facts,
+                                deleted,
+                            ) else {
                                 continue;
                             };
                             visited.push(hic);
                             let tail = self.prove_chain_to_len(
                                 ctx,
-                                *hi,
+                                hi,
                                 0,
                                 target_len,
                                 length_term,
@@ -1230,12 +1315,14 @@ impl Analysis {
                                     ChainStep::SumCancel {
                                         lhs: cur_p,
                                         base,
+                                        base_rel,
                                         x,
                                         diff: diff_p,
-                                        rhs: *hi,
+                                        rhs: hi,
                                         x_guard: fact.site.guard(),
                                         x_strict: fact.rel == Rel::Lt,
                                         base_guard,
+                                        base_bridge_min,
                                         bridge_min,
                                     },
                                 );
@@ -1341,6 +1428,41 @@ impl Analysis {
                     return Some(tail);
                 }
             }
+
+            for mf in &self.min_intrinsic_facts {
+                if self.canon(mf.res) != cur_c || !self.doms.dominates(mf.block, block) {
+                    continue;
+                }
+                let rhsc = self.canon(mf.rhs);
+                if visited.contains(&rhsc) {
+                    continue;
+                }
+                visited.push(rhsc);
+                let tail = self.prove_chain_to_len(
+                    ctx,
+                    mf.rhs,
+                    0,
+                    target_len,
+                    length_term,
+                    any_strict,
+                    site,
+                    active_facts,
+                    deleted,
+                    depth + 1,
+                    visited,
+                );
+                visited.pop();
+                if let Some(mut tail) = tail {
+                    tail.insert(
+                        0,
+                        ChainStep::MinIntrinsic {
+                            lhs: mf.res,
+                            rhs: mf.rhs,
+                        },
+                    );
+                    return Some(tail);
+                }
+            }
         }
 
         None
@@ -1395,7 +1517,7 @@ impl Analysis {
         site: OpSite,
         active_facts: &[usize],
         deleted: &BTreeSet<OpSite>,
-    ) -> Option<(GuardSite, Option<(ValueId, GuardSite)>)> {
+    ) -> Option<(GuardSite, Option<MinBridge>)> {
         if let Some(guard) = self.find_direct_le_guard(ctx, lo, hi, site, active_facts) {
             return Some((guard, None));
         }
@@ -1408,7 +1530,21 @@ impl Analysis {
                 if let Some(guard) =
                     self.find_direct_le_guard(ctx, lo, mp.param, site, active_facts)
                 {
-                    return Some((guard, Some((mp.param, mp.other_guard.guard()))));
+                    return Some((
+                        guard,
+                        Some(MinBridge::Param {
+                            mid: mp.param,
+                            guard: mp.other_guard.guard(),
+                        }),
+                    ));
+                }
+            }
+        }
+        for mf in &self.min_intrinsic_facts {
+            if self.canon(mf.rhs) == hic && self.doms.dominates(mf.block, site.block) {
+                if let Some(guard) = self.find_direct_le_guard(ctx, lo, mf.res, site, active_facts)
+                {
+                    return Some((guard, Some(MinBridge::Intrinsic { mid: mf.res })));
                 }
             }
         }

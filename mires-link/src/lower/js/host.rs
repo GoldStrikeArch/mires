@@ -319,7 +319,7 @@ fn host_marker(
             let [closure] = args else {
                 return wrong("takes one closure");
             };
-            let (setup, arrow, _) = closure_thunk(cx, *closure)?;
+            let (setup, arrow, _) = closure_thunk_for_op(cx, Some(op), *closure)?;
             let value = match intrinsic {
                 HostIntrinsic::CallbackMut => {
                     jsast::rt_call(ShimHelper::CbMut.js_name(), vec![arrow])
@@ -333,7 +333,7 @@ fn host_marker(
             let [closure] = args else {
                 return wrong("takes one closure");
             };
-            let (setup, arrow, drop) = closure_thunk_and_drop(cx, *closure, true)?;
+            let (setup, arrow, drop) = closure_thunk_and_drop_for_op(cx, Some(op), *closure, true)?;
             let mut arguments = vec![arrow];
             arguments.extend(drop);
             let rt_helper = match intrinsic {
@@ -352,10 +352,11 @@ fn host_marker(
             let [closure, scope] = args else {
                 return wrong("takes a closure and a scope closure");
             };
-            let (setup_f, f_arrow, _) = closure_thunk(cx, *closure)?;
+            let (setup_f, f_arrow, _) = closure_thunk_for_op(cx, Some(op), *closure)?;
             // `scope` receives the wrapped JS callback and returns `Out` straight back to Rust
             // (`return scope(wrapped)`), so its result never crosses the JS host boundary.
-            let (setup_scope, scope_arrow, _) = closure_thunk_with(cx, *scope, false, false)?;
+            let (setup_scope, scope_arrow, _) =
+                closure_thunk_with_for_op(cx, Some(op), *scope, false, false)?;
             let rt_helper = match intrinsic {
                 HostIntrinsic::CallbackScoped => ShimHelper::CbScoped,
                 HostIntrinsic::CallbackScopedMut => ShimHelper::CbScopedMut,
@@ -376,7 +377,8 @@ fn host_marker(
             let [closure] = args else {
                 return wrong("takes one closure");
             };
-            let (setup, arrow, drop) = closure_thunk_and_drop(cx, *closure, false)?;
+            let (setup, arrow, drop) =
+                closure_thunk_and_drop_for_op(cx, Some(op), *closure, false)?;
             let mut arguments = vec![arrow];
             arguments.extend(drop);
             return Ok(super::ptr::sequenced(
@@ -389,7 +391,7 @@ fn host_marker(
                 return wrong("takes a value and a closure");
             };
             let value = cx.expr_of(*value)?;
-            let (setup, arrow, _) = closure_thunk(cx, *closure)?;
+            let (setup, arrow, _) = closure_thunk_for_op(cx, Some(op), *closure)?;
             return Ok(super::ptr::sequenced(
                 setup,
                 jsast::rt_call(ShimHelper::Settled.js_name(), vec![value, arrow]),
@@ -411,6 +413,14 @@ fn host_marker(
             ));
         }
         _ => {}
+    }
+
+    if cx.opts.is_optimized()
+        && intrinsic == HostIntrinsic::IsNull
+        && args.len() == 1
+        && is_dominated_host_object(cx, op, args[0])
+    {
+        return Ok(jsast::boolean(false));
     }
 
     let values = values(cx)?;
@@ -668,43 +678,68 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 ///
 /// A bare identifier in a body with no cycle needs neither and is spelled directly. The call form
 /// runs in the marker's own effect or accessor.
-pub(super) fn closure_thunk(
-    cx: &mut JsCx<'_>,
-    closure: ValueId,
-) -> Res<(Option<Expr>, Expr, Expr)> {
-    closure_thunk_with(cx, closure, true, true)
-}
-
 pub(super) fn closure_thunk_with(
     cx: &mut JsCx<'_>,
     closure: ValueId,
     convert_params_in: bool,
     convert_result_out: bool,
 ) -> Res<(Option<Expr>, Expr, Expr)> {
-    let (setup, _, arrow, call) =
-        closure_thunk_parts(cx, closure, convert_params_in, convert_result_out)?;
-    Ok((setup, arrow, call))
+    closure_thunk_with_for_op(cx, None, closure, convert_params_in, convert_result_out)
+}
+
+fn closure_thunk_for_op(
+    cx: &mut JsCx<'_>,
+    op: Option<&Op>,
+    closure: ValueId,
+) -> Res<(Option<Expr>, Expr, Expr)> {
+    closure_thunk_with_for_op(cx, op, closure, true, true)
+}
+
+struct ClosureThunkParts {
+    setup: Option<Expr>,
+    environment: Option<Expr>,
+    needs_snapshot: bool,
+    arrow: Expr,
+    call: Expr,
+}
+
+fn closure_thunk_with_for_op(
+    cx: &mut JsCx<'_>,
+    op: Option<&Op>,
+    closure: ValueId,
+    convert_params_in: bool,
+    convert_result_out: bool,
+) -> Res<(Option<Expr>, Expr, Expr)> {
+    let parts = closure_thunk_parts(cx, op, closure, convert_params_in, convert_result_out)?;
+    Ok((parts.setup, parts.arrow, parts.call))
 }
 
 /// Lowers a closure argument into `(setup, arrow, drop)`, sharing any hoisted environment temp
 /// between the invocation thunk and its drop callback (and snapshotting loop-reused environments
 /// for escaping callbacks when `snapshot_drop_in_cycle` is set).
-fn closure_thunk_and_drop(
+fn closure_thunk_and_drop_for_op(
     cx: &mut JsCx<'_>,
+    op: Option<&Op>,
     closure: ValueId,
     snapshot_drop_in_cycle: bool,
 ) -> Res<(Option<Expr>, Expr, Option<Expr>)> {
-    let (setup, environment, arrow, _) = closure_thunk_parts(cx, closure, true, true)?;
-    let drop = closure_drop_with_env(cx, closure, environment.as_ref(), snapshot_drop_in_cycle)?;
-    Ok((setup, arrow, drop))
+    let parts = closure_thunk_parts(cx, op, closure, true, true)?;
+    let drop = closure_drop_with_env(
+        cx,
+        closure,
+        parts.environment.as_ref(),
+        snapshot_drop_in_cycle && parts.needs_snapshot,
+    )?;
+    Ok((parts.setup, parts.arrow, drop))
 }
 
 fn closure_thunk_parts(
     cx: &mut JsCx<'_>,
+    op: Option<&Op>,
     closure: ValueId,
     convert_params_in: bool,
     convert_result_out: bool,
-) -> Res<(Option<Expr>, Option<Expr>, Expr, Expr)> {
+) -> Res<ClosureThunkParts> {
     let ty = cx.ty_of(closure)?;
     let (name, arity, param_tys, result_ty, has_environment) =
         closure_item(cx, ty, convert_params_in, convert_result_out)?;
@@ -759,7 +794,9 @@ fn closure_thunk_parts(
     raw_arguments.extend(params.iter().cloned().map(jsast::id));
     let call = convert_result(jsast::call(jsast::id(name.clone()), raw_arguments))?;
 
-    let arrow = match environment.clone().filter(|_| function_has_cycle(cx)) {
+    let needs_snapshot =
+        environment.is_some() && closure_needs_cycle_snapshot(cx, op, closure, setup.is_some());
+    let arrow = match environment.clone().filter(|_| needs_snapshot) {
         Some(captured) => {
             let mut arguments = Vec::with_capacity(arity + 1);
             arguments.push(jsast::id(CAPTURED_ENVIRONMENT));
@@ -779,53 +816,82 @@ fn closure_thunk_parts(
             jsast::arrow(params, arrow_call)
         }
     };
-    Ok((setup, environment, arrow, call))
+    Ok(ClosureThunkParts {
+        setup,
+        environment,
+        needs_snapshot,
+        arrow,
+        call,
+    })
 }
 
-/// Whether this function's control flow graph has a cycle at all.
-///
-/// Because closure thunks are lowered per-op without region nesting context from `emit/`,
-/// checking the whole function's CFG is conservatively sound: it never misses a loop-reused
-/// environment that must be snapshotted by value.
-fn function_has_cycle(cx: &JsCx<'_>) -> bool {
-    let n = cx.func.blocks.len();
-    // 0 = unvisited, 1 = on the stack, 2 = done. An edge to a block on the stack is a back edge.
-    let mut state = vec![0u8; n];
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for start in 0..n {
-        if state[start] != 0 {
-            continue;
+fn op_block_of(cx: &JsCx<'_>, op: &Op) -> Option<mires_jir_ssa::repr::RBlockId> {
+    if let Some(res) = op.result {
+        if let Some((block, _)) = cx.def_loc(res) {
+            return Some(mires_jir_ssa::repr::RBlockId(block));
         }
-        state[start] = 1;
-        stack.push((start, 0));
-        while let Some((block, next)) = stack.pop() {
-            let successors: Vec<usize> = cx.func.blocks
-                [mires_jir_ssa::repr::RBlockId(block as u32)]
+    }
+    for (bid, block) in cx.func.blocks.iter_enumerated() {
+        if block.all_ops().any(|cand| std::ptr::eq(cand, op)) {
+            return Some(bid);
+        }
+    }
+    None
+}
+
+fn value_def_block(cx: &JsCx<'_>, v: ValueId) -> Option<mires_jir_ssa::repr::RBlockId> {
+    if let Some((block, _)) = cx.def_loc(v) {
+        return Some(mires_jir_ssa::repr::RBlockId(block));
+    }
+    for (bid, block) in cx.func.blocks.iter_enumerated() {
+        if block.params.contains(&v) {
+            return Some(bid);
+        }
+    }
+    None
+}
+
+/// Whether a closure thunk's captured JS environment binding may be overwritten by a subsequent
+/// loop iteration after the thunk is created.
+///
+/// Only thunks created inside a directed cycle (loop SCC) whose captured binding is reassigned on
+/// each iteration need an IIFE snapshot `(c => (...args) => fn(c, ...args))(env)`. Thunks created
+/// outside all cycles—or inside a cycle when capturing a non-inlined SSA value defined outside all
+/// cycles—can capture their binding directly because JS local coalescing excludes arrow captures.
+fn closure_needs_cycle_snapshot(
+    cx: &JsCx<'_>,
+    op: Option<&Op>,
+    closure: ValueId,
+    has_setup: bool,
+) -> bool {
+    let n = cx.func.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let cyclic = crate::analysis::graph::cyclic_nodes(n, |b| {
+        cx.func.blocks[mires_jir_ssa::repr::RBlockId(b as u32)]
             .term
             .successors()
             .into_iter()
             .map(|id| id.0 as usize)
-            .collect();
-            if next >= successors.len() {
-                state[block] = 2;
-                continue;
-            }
-            stack.push((block, next + 1));
-            let successor = successors[next];
-            if successor >= n {
-                continue;
-            }
-            match state[successor] {
-                0 => {
-                    state[successor] = 1;
-                    stack.push((successor, 0));
-                }
-                1 => return true,
-                _ => {}
-            }
-        }
+            .filter(|&succ| succ < n)
+    });
+    if !cyclic.iter().any(|&in_cycle| in_cycle) {
+        return false;
     }
-    false
+    let Some(op_bb) = op.and_then(|op| op_block_of(cx, op)) else {
+        return true;
+    };
+    if !cyclic[op_bb.0 as usize] {
+        return false;
+    }
+    if !has_setup
+        && !cx.is_inline(closure)
+        && value_def_block(cx, closure).is_some_and(|def_bb| !cyclic[def_bb.0 as usize])
+    {
+        return false;
+    }
+    true
 }
 
 type ClosureItem = (String, usize, Vec<TypeId>, Option<TypeId>, bool);
@@ -975,7 +1041,7 @@ fn closure_drop_with_env(
         Some(expr) => expr.clone(),
         None => cx.expr_of(closure)?,
     };
-    if snapshot_in_cycle && function_has_cycle(cx) {
+    if snapshot_in_cycle {
         let inner = jsast::arrow(
             Vec::new(),
             jsast::call(jsast::id(glue), vec![jsast::id(CAPTURED_ENVIRONMENT)]),
@@ -1352,11 +1418,190 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
         passed.push(jsast::spread(spread_target));
     }
 
-    js_extern_value(cx, op, &descriptor, &arguments, passed, &mut setup).and_then(|value| {
+    js_extern_value(
+        cx,
+        op,
+        &descriptor,
+        &arguments,
+        passed,
+        args.get(required).copied(),
+        &mut setup,
+    )
+    .and_then(|value| {
         super::call::Lowered::Value(setup, value)
             .into_expr()
             .ok_or_else(|| decline(OpClass::Host, "host argument capture is not an expression"))
     })
+}
+
+fn unwrap_copy_move_chain(cx: &JsCx<'_>, mut v: ValueId) -> Vec<ValueId> {
+    let mut chain = Vec::with_capacity(4);
+    chain.push(v);
+    for _ in 0..8 {
+        let Some(def_op) = cx.def_of(v) else {
+            break;
+        };
+        match def_op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) if !chain.contains(&src) => {
+                chain.push(src);
+                v = src;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
+fn is_non_null_object_producer(cx: &JsCx<'_>, v: ValueId) -> bool {
+    let Some(def_op) = cx.def_of(v) else {
+        return false;
+    };
+    match family(cx, def_op) {
+        Some(Family::Host(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)) => true,
+        Some(Family::Extern(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| Descriptor::decode(text).ok())
+            .is_some_and(|desc| {
+                matches!(desc.op, JsOp::New { .. })
+                    && !desc.acts_on_argument()
+                    && matches!(desc.segments().as_slice(), ["Object"] | ["Array"])
+            }),
+        _ => false,
+    }
+}
+
+fn cond_proves_host_object(
+    cx: &JsCx<'_>,
+    mut cond: ValueId,
+    mut expected: bool,
+    target_equiv: &[ValueId],
+) -> bool {
+    for _ in 0..6 {
+        let Some(def_op) = cx.def_of(cond) else {
+            return false;
+        };
+        match &def_op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cond = *src,
+            OpKind::Unary {
+                op: mires_object::jir::semantic::UnaryOp::Not,
+                v,
+                ..
+            } => {
+                expected = !expected;
+                cond = *v;
+            }
+            OpKind::Call { args, .. }
+                if expected
+                    && args.len() == 1
+                    && matches!(
+                        family(cx, def_op),
+                        Some(Family::Host(HostIntrinsic::IsObject))
+                    ) =>
+            {
+                let arg_chain = unwrap_copy_move_chain(cx, args[0]);
+                return arg_chain.iter().any(|u| target_equiv.contains(u));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `target` is proven to satisfy `typeof target === "object" && target !== null` at `op`
+/// (either constructed as a non-null JS object/array literal or dominated by a `HostIntrinsic::IsObject`
+/// guard branch or assertion).
+fn is_dominated_host_object(cx: &JsCx<'_>, op: &Op, target: ValueId) -> bool {
+    let equiv = unwrap_copy_move_chain(cx, target);
+    if equiv.iter().any(|&v| is_non_null_object_producer(cx, v)) {
+        return true;
+    }
+    let has_is_object = cx.func.blocks.iter().any(|block| {
+        block.all_ops().any(|cand| {
+            matches!(
+                family(cx, cand),
+                Some(Family::Host(HostIntrinsic::IsObject))
+            )
+        })
+    });
+    if !has_is_object {
+        return false;
+    }
+    let Some(op_bb) = op_block_of(cx, op) else {
+        return false;
+    };
+    let cfg = crate::opt::cfg::Cfg::of(cx.func);
+    let mut cur = op_bb;
+    loop {
+        let block = &cx.func.blocks[cur];
+        for cand in &block.plain_ops {
+            if cur == op_bb && std::ptr::eq(cand, op) {
+                break;
+            }
+            if let OpKind::Assert { cond, expected, .. } = &cand.kind {
+                if cond_proves_host_object(cx, *cond, *expected, &equiv) {
+                    return true;
+                }
+            }
+        }
+        let Some(idom) = cfg.doms.idom[cur] else {
+            break;
+        };
+        let mut preds = cfg.reachable_preds(cur);
+        let is_sole_pred = matches!((preds.next(), preds.next()), (Some(p), None) if p == idom);
+        if is_sole_pred {
+            if let mires_jir_ssa::repr::RTerm::Switch {
+                scrut,
+                scrut_ty,
+                cases,
+                default,
+            } = &cx.func.blocks[idom].term
+            {
+                let is_bool = matches!(
+                    cx.table.get(cx.table.peeled(*scrut_ty)).map(|d| &d.kind),
+                    Some(TypeKind::Bool)
+                );
+                if is_bool {
+                    let default_matches = default.block == cur;
+                    let mut matched: Option<u128> = None;
+                    let mut multi = false;
+                    for case in cases {
+                        if case.target.block != cur {
+                            continue;
+                        }
+                        let val = case.value & 1;
+                        match matched {
+                            None => matched = Some(val),
+                            Some(prev) if prev == val => {}
+                            Some(_) => {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                    let forced = if !default_matches {
+                        (!multi).then_some(matched).flatten().map(|v| v != 0)
+                    } else if matched.is_none() {
+                        let has_zero = cases.iter().any(|c| (c.value & 1) == 0);
+                        let has_one = cases.iter().any(|c| (c.value & 1) == 1);
+                        match (has_zero, has_one) {
+                            (true, false) => Some(true),
+                            (false, true) => Some(false),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(expected) = forced {
+                        if cond_proves_host_object(cx, *scrut, expected, &equiv) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        cur = idom;
+    }
+    false
 }
 
 fn is_safe_ascii_ident(name: &str) -> bool {
@@ -1379,6 +1624,7 @@ fn js_extern_value(
     descriptor: &Descriptor,
     acted_on: &[Expr],
     passed: Vec<jsast::ArgOrElem>,
+    first_passed_arg: Option<ValueId>,
     setup: &mut Vec<jsast::Stmt>,
 ) -> Res<Expr> {
     let mut operands = acted_on.iter();
@@ -1406,35 +1652,44 @@ fn js_extern_value(
             let mut it = passed.into_iter().map(jsast::ArgOrElem::into_expr);
             let target_raw = it.next().expect("checked len == 2");
             let key_raw = it.next().expect("checked len == 2");
-            let target = cx.bind_temp_if_needed(target_raw, setup);
-            let is_obj = jsast::binary(
-                jsast::BinOp::And,
-                jsast::binary(
-                    jsast::BinOp::StrictEq,
-                    jsast::type_of(target.clone()),
-                    jsast::string("object"),
-                ),
-                jsast::binary(jsast::BinOp::StrictNe, target.clone(), jsast::null()),
-            );
-            match key_raw {
-                Expr::Str(ref s) if is_safe_ascii_ident(s) => {
-                    let fast = jsast::member(target.clone(), s.clone());
-                    let fallback =
-                        jsast::method_call(jsast::id("Reflect"), "get", vec![target, key_raw]);
-                    jsast::cond(is_obj, fast, fallback)
+            if first_passed_arg.is_some_and(|v| is_dominated_host_object(cx, op, v)) {
+                match key_raw {
+                    Expr::Str(ref s) if is_safe_ascii_ident(s) => {
+                        jsast::member(target_raw, s.clone())
+                    }
+                    other => jsast::index(target_raw, other),
                 }
-                Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Ident(_) => {
-                    let fast = jsast::index(target.clone(), key_raw.clone());
-                    let fallback =
-                        jsast::method_call(jsast::id("Reflect"), "get", vec![target, key_raw]);
-                    jsast::cond(is_obj, fast, fallback)
-                }
-                other => {
-                    let key = cx.bind_temp_if_needed(other, setup);
-                    let fast = jsast::index(target.clone(), key.clone());
-                    let fallback =
-                        jsast::method_call(jsast::id("Reflect"), "get", vec![target, key]);
-                    jsast::cond(is_obj, fast, fallback)
+            } else {
+                let target = cx.bind_temp_if_needed(target_raw, setup);
+                let is_obj = jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::type_of(target.clone()),
+                        jsast::string("object"),
+                    ),
+                    jsast::binary(jsast::BinOp::StrictNe, target.clone(), jsast::null()),
+                );
+                match key_raw {
+                    Expr::Str(ref s) if is_safe_ascii_ident(s) => {
+                        let fast = jsast::member(target.clone(), s.clone());
+                        let fallback =
+                            jsast::method_call(jsast::id("Reflect"), "get", vec![target, key_raw]);
+                        jsast::cond(is_obj, fast, fallback)
+                    }
+                    Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Ident(_) => {
+                        let fast = jsast::index(target.clone(), key_raw.clone());
+                        let fallback =
+                            jsast::method_call(jsast::id("Reflect"), "get", vec![target, key_raw]);
+                        jsast::cond(is_obj, fast, fallback)
+                    }
+                    other => {
+                        let key = cx.bind_temp_if_needed(other, setup);
+                        let fast = jsast::index(target.clone(), key.clone());
+                        let fallback =
+                            jsast::method_call(jsast::id("Reflect"), "get", vec![target, key]);
+                        jsast::cond(is_obj, fast, fallback)
+                    }
                 }
             }
         }
@@ -2387,14 +2642,30 @@ mod tests {
             };
             let mut b = FuncBuilder::new(item(100), sig);
             let p_cl = b.param(cl_ty, NO_ORIGIN);
+            let (call_block, cl_val) = if with_cycle {
+                let loop_bb = b.block();
+                let loop_cl = b.block_param(loop_bb, cl_ty, NO_ORIGIN);
+                b.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Goto(crate::jir::repr::BlockTarget::new(loop_bb, vec![p_cl])),
+                );
+                b.terminate(
+                    loop_bb,
+                    RTerm::Goto(crate::jir::repr::BlockTarget::new(loop_bb, vec![loop_cl])),
+                );
+                (loop_bb, loop_cl)
+            } else {
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                (FuncBuilder::ENTRY, p_cl)
+            };
             let _ = b.op(
-                FuncBuilder::ENTRY,
+                call_block,
                 OpKind::Call {
                     callee: RCallee::Direct {
                         item: item(101),
                         link_name: link,
                     },
-                    args: vec![p_cl],
+                    args: vec![cl_val],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host(HostPayload::Marker {
                         section,
@@ -2405,26 +2676,13 @@ mod tests {
                 JS_VAL,
                 NO_ORIGIN,
             );
-            if with_cycle {
-                let loop_bb = b.block();
-                b.terminate(
-                    FuncBuilder::ENTRY,
-                    RTerm::Goto(crate::jir::repr::BlockTarget::bare(loop_bb)),
-                );
-                b.terminate(
-                    loop_bb,
-                    RTerm::Goto(crate::jir::repr::BlockTarget::bare(loop_bb)),
-                );
-            } else {
-                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
-            }
             let func = b.finish();
-            let op = func.blocks[RBlockId(0)]
+            let op = func.blocks[call_block]
                 .all_ops()
                 .next()
                 .expect("closure call op");
             let mut plan = Plan::default();
-            plan.names.insert(p_cl, "cl".to_owned());
+            plan.names.insert(cl_val, "cl".to_owned());
             let mut cx = JsCx::with_plans(
                 &func,
                 &plan,
@@ -4260,5 +4518,340 @@ console.log("FAST_AST_MARKERS_OK");
             }
             _ => panic!("expected Lowered::Done for Throw"),
         }
+    }
+
+    #[test]
+    fn closure_thunk_elides_cycle_iife_outside_loop_scc_and_keeps_inside_loop() {
+        use mires_jir_ssa::repr::BlockTarget;
+
+        const UNIT: TypeId = TypeId(10);
+        const BOOL: TypeId = TypeId(11);
+        const I32: TypeId = TypeId(12);
+        const CLOSURE: TypeId = TypeId(13);
+        const JS_VAL: TypeId = TypeId(14);
+
+        let mut interns = Interns::new();
+        interns.intern_type(type_desc(UNIT, TypeKind::Tuple(Vec::new()), false, false));
+        interns.intern_type(type_desc(BOOL, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            I32,
+            TypeKind::Integer {
+                signed: true,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CLOSURE,
+            TypeKind::Closure {
+                def: def(950),
+                upvars: vec![I32],
+                fn_pointer_shim: None,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+
+        let s_cb2 = interns.intern_str("mires.host.callback2");
+        let s_dummy = interns.intern_str("dummy");
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![BOOL, CLOSURE],
+            result: JS_VAL,
+        };
+        let mut b = FuncBuilder::new(item(951), sig);
+        let flag = b.param(BOOL, NO_ORIGIN);
+        let env_param = b.param(CLOSURE, NO_ORIGIN);
+        let loop_bb = b.block();
+        let exit_bb = b.block();
+
+        let cb_call = |hash: u64, arg: ValueId| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(hash),
+                link_name: s_dummy,
+            },
+            args: vec![arg],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: s_cb2,
+                def: def(hash),
+                helpers: Vec::new(),
+            }),
+        };
+
+        // Entry block (NOT in loop): creates callback even though the function has a loop below.
+        let _cb_entry = b.op(
+            FuncBuilder::ENTRY,
+            cb_call(952, env_param),
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(loop_bb)));
+
+        // Loop block (IN loop): constructs fresh per-iteration env `loop_env` and creates callback.
+        let one = b.op(
+            loop_bb,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 1, bytes: 4 }),
+            I32,
+            NO_ORIGIN,
+        );
+        let loop_env = b.op(
+            loop_bb,
+            OpKind::Aggregate {
+                ty: CLOSURE,
+                variant: 0,
+                active_field: None,
+                fields: vec![one],
+            },
+            CLOSURE,
+            NO_ORIGIN,
+        );
+        let _cb_in_loop = b.op(loop_bb, cb_call(953, loop_env), JS_VAL, NO_ORIGIN);
+        // Loop block capturing entry param `env_param` (invariant outside loop SCC).
+        let _cb_in_loop_inv = b.op(loop_bb, cb_call(954, env_param), JS_VAL, NO_ORIGIN);
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: BOOL,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, loop_bb)],
+                default: BlockTarget::bare(exit_bb),
+            },
+        );
+
+        // Post-loop exit block (NOT in loop): creates callback after loop finishes.
+        let cb_exit = b.op(exit_bb, cb_call(955, env_param), JS_VAL, NO_ORIGIN);
+        b.terminate(exit_bb, RTerm::Return(Some(cb_exit)));
+
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(flag, "flag".to_owned());
+        plan.names.insert(env_param, "env".to_owned());
+        plan.names.insert(loop_env, "loop_env".to_owned());
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: def(950),
+                instantiation: CLOSURE.0,
+            },
+            ItemEntry {
+                name: "cmp_body".to_owned(),
+                params: Some(3),
+                arguments: vec![CLOSURE, JS_VAL, JS_VAL],
+                result: Some(JS_VAL),
+                caller_location: false,
+                caller_location_def: None,
+                standard: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+            },
+        );
+        let opts = Opts::default();
+        let summary = empty_summary();
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                ..ProgramPlans::for_opts(&opts)
+            },
+        );
+
+        let entry_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[FuncBuilder::ENTRY].plain_ops[0]).unwrap(),
+        );
+        assert_eq!(
+            entry_js, "($a0, $a1) => cmp_body(env, $a0, $a1)",
+            "callback outside loop SCC must not wrap in IIFE"
+        );
+
+        let loop_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[loop_bb].plain_ops[2]).unwrap(),
+        );
+        assert_eq!(
+            loop_js, "(($c) => ($a0, $a1) => cmp_body($c, $a0, $a1))(loop_env)",
+            "callback inside loop SCC capturing loop-defined env must snapshot via IIFE"
+        );
+
+        let loop_inv_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[loop_bb].plain_ops[3]).unwrap(),
+        );
+        assert_eq!(
+            loop_inv_js, "($a0, $a1) => cmp_body(env, $a0, $a1)",
+            "callback inside loop SCC capturing non-cyclic SSA param needs no IIFE"
+        );
+
+        let exit_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[exit_bb].plain_ops[0]).unwrap(),
+        );
+        assert_eq!(
+            exit_js, "($a0, $a1) => cmp_body(env, $a0, $a1)",
+            "callback in post-loop block must not wrap in IIFE"
+        );
+    }
+
+    #[test]
+    fn dominated_host_is_object_elides_reflect_get_guard_and_host_is_null() {
+        use mires_jir_ssa::repr::BlockTarget;
+
+        const BOOL: TypeId = TypeId(20);
+        const JS_VAL: TypeId = TypeId(21);
+
+        let mut interns = Interns::new();
+        interns.intern_type(type_desc(BOOL, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+
+        let s_is_obj = interns.intern_str("mires.host.isobject");
+        let s_is_null = interns.intern_str("mires.host.isnull");
+        let s_dummy = interns.intern_str("dummy");
+        let b_reflect_get = interns.intern_bytes(b"3.c-.-.0,11.Reflect.get");
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![JS_VAL, JS_VAL],
+            result: JS_VAL,
+        };
+        let mut b = FuncBuilder::new(item(960), sig);
+        let obj = b.param(JS_VAL, NO_ORIGIN);
+        let key = b.param(JS_VAL, NO_ORIGIN);
+        let then_bb = b.block();
+        let else_bb = b.block();
+
+        let is_obj = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(961),
+                    link_name: s_dummy,
+                },
+                args: vec![obj],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_is_obj,
+                    def: def(961),
+                    helpers: Vec::new(),
+                }),
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: is_obj,
+                scrut_ty: BOOL,
+                cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, then_bb)],
+                default: BlockTarget::bare(else_bb),
+            },
+        );
+
+        let reflect_call = |hash: u64| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(hash),
+                link_name: s_dummy,
+            },
+            args: vec![obj, key],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Extern(b_reflect_get)),
+        };
+        let null_call = |hash: u64| OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(hash),
+                link_name: s_dummy,
+            },
+            args: vec![obj],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section: s_is_null,
+                def: def(hash),
+                helpers: Vec::new(),
+            }),
+        };
+
+        let then_get = b.op(then_bb, reflect_call(962), JS_VAL, NO_ORIGIN);
+        let _then_null = b.op(then_bb, null_call(963), BOOL, NO_ORIGIN);
+        b.terminate(then_bb, RTerm::Return(Some(then_get)));
+
+        let else_get = b.op(else_bb, reflect_call(964), JS_VAL, NO_ORIGIN);
+        let _else_null = b.op(else_bb, null_call(965), BOOL, NO_ORIGIN);
+        b.terminate(else_bb, RTerm::Return(Some(else_get)));
+
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(obj, "o".to_owned());
+        plan.names.insert(key, "k".to_owned());
+        let mut opts = Opts::default();
+        opts.optimizer = crate::opts::OptimizerConfig::on();
+        let summary = empty_summary();
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[then_bb].plain_ops[0]).unwrap()),
+            "o[k]",
+            "Reflect.get dominated by HostIsObject must emit direct index without typeof/null guard"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &lower_call(&mut cx, &func.blocks[then_bb].plain_ops[1]).unwrap()
+            ),
+            "false",
+            "HostIsNull dominated by HostIsObject must fold to false"
+        );
+        let else_get_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[else_bb].plain_ops[0]).unwrap(),
+        );
+        assert!(
+            else_get_js.contains("Reflect.get("),
+            "Reflect.get in else branch must preserve fallback guard, got {else_get_js}"
+        );
+        let else_null_js = jsast::expr_to_string(
+            &lower_call(&mut cx, &func.blocks[else_bb].plain_ops[1]).unwrap(),
+        );
+        assert_eq!(
+            else_null_js, "o === null",
+            "HostIsNull in else branch must not fold"
+        );
     }
 }

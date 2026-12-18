@@ -33,6 +33,10 @@ use crate::analysis::byte_views::{
     solve_raw_alloc_initialized, ByteViewHazard, ByteViewPlan, CallSiteHandling, RawAllocCallSite,
     RawAllocCarrier, RawAllocFnSummary,
 };
+use crate::analysis::ptr_world::{
+    extract_single_item_ptr_world, solve_ptr_world, PtrNode, PtrSkipContext,
+    PtrWorldPartitionSummary, PtrWorldSolveConfig,
+};
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
 use crate::analysis::type_escape::{InternsKey, TrackedSet, TypeTableKey};
@@ -52,18 +56,18 @@ use super::boxes::{
     PendingFieldSlotBorrow,
 };
 use super::containers::{
-    arr_global_vec_ty, collect_embedded_arr_vecs, drop_targets_native_string,
-    drop_targets_noop_native_vec, func_uses_string_internals, func_uses_vec_internals,
-    is_global_vec_drop_glue, is_noop_global_vec_drop_glue, is_raw_vec_drop_glue,
-    is_string_drop_glue, scan_func_for_packed_arr_vecs_cached, vec_resize_is_ta,
-    EmbeddedArrVecCache,
+    arr_global_vec_ty, collect_embedded_arr_vecs, collect_unowned_vec_consumers,
+    collect_vec_internals_uses, drop_targets_native_string, drop_targets_noop_native_vec,
+    func_uses_string_internals, is_global_vec_drop_glue, is_noop_global_vec_drop_glue,
+    is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys,
+    scan_func_for_packed_arr_vecs_cached, vec_item_ty, vec_resize_is_ta, EmbeddedArrVecCache,
 };
-use super::isolation::{func_has_byte_retype_candidate, func_has_rc_retype};
+use super::isolation::{collect_func_rc_retyped_types, func_has_byte_retype_candidate};
 use super::{
     dead_inline_intrinsic_fallbacks, debug_enabled, debug_verbose, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
     scan_func_for_int_to_ptr, scan_func_for_world2_flags, AddrFreeRefParams, HeapAnalysis,
-    HeapPlan, NonAdtBoxKey, NonAdtElemKey, RawAllocReach, TypedHeapMode, World2Demand,
+    HeapPlan, HeapPlanExt, NonAdtBoxKey, NonAdtElemKey, RawAllocReach, TypedHeapMode, World2Demand,
     World2FuncFlags, World2Mode, ZstKey,
 };
 
@@ -212,7 +216,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 8;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 9;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -308,6 +312,8 @@ struct PartFieldRefParamSummary {
 struct CompactBoxedSet {
     boxed_defs: Vec<DefinitionId>,
     boxed_non_adt_keys: Vec<NonAdtBoxKey>,
+    boxed_array_elems: Vec<NonAdtElemKey>,
+    all_arrays_boxed: bool,
     all_non_adt_boxed: bool,
     all_adts_boxed: bool,
 }
@@ -317,6 +323,8 @@ impl CompactBoxedSet {
         Self {
             boxed_defs: set.boxed_defs.iter().copied().collect(),
             boxed_non_adt_keys: set.boxed_non_adt_keys.iter().cloned().collect(),
+            boxed_array_elems: set.boxed_array_elems.iter().copied().collect(),
+            all_arrays_boxed: set.all_arrays_boxed,
             all_non_adt_boxed: set.all_non_adt_boxed,
             all_adts_boxed: set.all_adts_boxed,
         }
@@ -326,6 +334,8 @@ impl CompactBoxedSet {
         BoxedSet {
             boxed_defs: self.boxed_defs.iter().copied().collect(),
             boxed_non_adt_keys: self.boxed_non_adt_keys.iter().cloned().collect(),
+            boxed_array_elems: self.boxed_array_elems.iter().copied().collect(),
+            all_arrays_boxed: self.all_arrays_boxed,
             all_non_adt_boxed: self.all_non_adt_boxed,
             all_adts_boxed: self.all_adts_boxed,
         }
@@ -641,6 +651,19 @@ pub struct PartitionHeapFacts {
     pub referenced_non_adt_keys: Vec<NonAdtBoxKey>,
     pub referenced_zst_keys: Vec<ZstKey>,
     pub referenced_arr_vec_types: Vec<TypeId>,
+    /// Per-item `(specific Vec<T, Global> types, all_vecs_flag)` whose internals are accessed.
+    vec_int_types: BTreeMap<u32, (Vec<TypeId>, bool)>,
+    /// Per-item peeled `RcInner<[T]>`/`[T]`/`str` types targeted by `retype_rc`.
+    rc_retype_types: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item `Vec<T, Global>` types crossing unowned global `native_vec_enabled` consumers.
+    unowned_vec_consumers: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item peeled `Vec<T, Global>` target type for Vec hooks / `DropGlue(Vec<T, Global>)`.
+    item_vec_tys: BTreeMap<u32, TypeId>,
+    /// Per-item peeled `(RcInner, leaf_tail)` for `RcAllocSlice`/`ArcAllocSlice` hooks.
+    item_rc_slice_tys: BTreeMap<u32, (TypeId, Option<TypeId>)>,
+    /// Per-item pointer-world subgraphs keyed by item index in `self.items` so Stage 1 merges
+    /// ONLY whole-program reachable, non-skipped items (bit-for-bit monolithic parity).
+    pub ptr_world_items: BTreeMap<u32, PtrWorldPartitionSummary>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged
@@ -665,7 +688,14 @@ type WireNonAdtElemKey = (u8, u32, u64);
 type WireNonAdtBoxKey = (u8, u32, Vec<WireNonAdtElemKey>);
 type WireZstKey = (u8, u32);
 type WireFieldSlotKey = (u8, u32, u64);
-type WireBoxedSet = (Vec<u32>, Vec<WireNonAdtBoxKey>, bool, bool);
+type WireBoxedSet = (
+    Vec<u32>,
+    Vec<WireNonAdtBoxKey>,
+    Vec<WireNonAdtElemKey>,
+    bool,
+    bool,
+    bool,
+);
 type WireTrackedZsts = (bool, Vec<WireZstKey>);
 type WireBoxScanAccPart1 = (
     WireBoxedSet,
@@ -751,6 +781,7 @@ type WirePartitionHeapFacts = (
     Vec<WireItemHeapFact>,
     Vec<WireVtable>,
     WireRefs,
+    Vec<u8>,
 );
 
 type WireItemCoreRef<'a> = (
@@ -773,6 +804,7 @@ type WirePartitionHeapFactsRef<'a> = (
     Vec<WireItemHeapFactRef<'a>>,
     Vec<WireVtable>,
     WireRefs,
+    Vec<u8>,
 );
 
 #[derive(Default)]
@@ -1028,6 +1060,11 @@ fn encode_boxed_set(set: &CompactBoxedSet, pools: &mut WirePoolsBuilder) -> Wire
             .iter()
             .map(|k| encode_non_adt_box_key(k, pools))
             .collect(),
+        set.boxed_array_elems
+            .iter()
+            .map(|e| encode_non_adt_elem(e, pools))
+            .collect(),
+        set.all_arrays_boxed,
         set.all_non_adt_boxed,
         set.all_adts_boxed,
     )
@@ -1037,12 +1074,15 @@ fn decode_boxed_set(
     raw: WireBoxedSet,
     resolver: &WirePoolsResolver<'_>,
 ) -> Option<CompactBoxedSet> {
-    let (defs, keys, all_non_adt_boxed, all_adts_boxed) = raw;
+    let (defs, keys, arr_elems, all_arrays_boxed, all_non_adt_boxed, all_adts_boxed) = raw;
     let boxed_defs = try_map_vec(defs, |d| resolver.def(d))?;
     let boxed_non_adt_keys = try_map_vec(keys, |k| decode_non_adt_box_key(k, resolver))?;
+    let boxed_array_elems = try_map_vec(arr_elems, |e| decode_non_adt_elem(e, resolver))?;
     Some(CompactBoxedSet {
         boxed_defs,
         boxed_non_adt_keys,
+        boxed_array_elems,
+        all_arrays_boxed,
         all_non_adt_boxed,
         all_adts_boxed,
     })
@@ -1355,6 +1395,63 @@ impl PartitionHeapFacts {
                 .collect(),
         );
 
+        let v9_extra_wire = (
+            self.ptr_world_items
+                .iter()
+                .map(|(&idx, pw)| (idx, pw.to_wire_bytes()))
+                .collect::<Vec<_>>(),
+            self.vec_int_types
+                .iter()
+                .map(|(&idx, (tys, all))| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                        *all,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.rc_retype_types
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.unowned_vec_consumers
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.item_vec_tys
+                .iter()
+                .map(|(&idx, &t)| (idx, pools.intern_type(t)))
+                .collect::<Vec<_>>(),
+            self.item_rc_slice_tys
+                .iter()
+                .map(|(&idx, &(rc_in, tail))| {
+                    (
+                        idx,
+                        pools.intern_type(rc_in),
+                        tail.map(|t| pools.intern_type(t)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let v9_extra_bytes = postcard::to_allocvec(&v9_extra_wire)
+            .expect("invariant: PartitionHeapFacts v9 extra serialization is infallible");
+
         let wire: WirePartitionHeapFactsRef<'_> = (
             PARTITION_HEAP_FACTS_SCHEMA,
             self.allocator_provider,
@@ -1363,6 +1460,7 @@ impl PartitionHeapFacts {
             items,
             vtables,
             refs,
+            v9_extra_bytes,
         );
         postcard::to_allocvec(&wire)
             .expect("invariant: PartitionHeapFacts postcard serialization is infallible")
@@ -1384,6 +1482,7 @@ impl PartitionHeapFacts {
                 items_raw,
                 vtables_raw,
                 (ref_defs_raw, ref_adt_tys_raw, ref_non_adt_raw, ref_zst_raw, ref_arr_vec_raw),
+                v9_extra_bytes,
             ),
             rest,
         ) = postcard::take_from_bytes::<WirePartitionHeapFacts>(bytes).ok()?;
@@ -1417,6 +1516,50 @@ impl PartitionHeapFacts {
         let referenced_zst_keys = try_map_vec(ref_zst_raw, |z| decode_zst_key(z, &resolver))?;
         let referenced_arr_vec_types = try_map_vec(ref_arr_vec_raw, |t| resolver.ty(t))?;
 
+        type WireV9Extra = (
+            Vec<(u32, Vec<u8>)>,
+            Vec<(u32, Vec<u32>, bool)>,
+            Vec<(u32, Vec<u32>)>,
+            Vec<(u32, Vec<u32>)>,
+            Vec<(u32, u32)>,
+            Vec<(u32, u32, Option<u32>)>,
+        );
+        let (
+            (pw_items_raw, vec_int_raw, rc_retype_raw, unowned_vec_raw, item_vec_raw, item_rc_raw),
+            v9_rest,
+        ) = postcard::take_from_bytes::<WireV9Extra>(&v9_extra_bytes).ok()?;
+        if !v9_rest.is_empty() {
+            return None;
+        }
+        let mut ptr_world_items = BTreeMap::new();
+        for (idx, pw_bytes) in pw_items_raw {
+            ptr_world_items.insert(idx, PtrWorldPartitionSummary::from_wire_bytes(&pw_bytes)?);
+        }
+        let mut vec_int_types = BTreeMap::new();
+        for (idx, tys, all) in vec_int_raw {
+            vec_int_types.insert(idx, (try_map_vec(tys, |t| resolver.ty(t))?, all));
+        }
+        let mut rc_retype_types = BTreeMap::new();
+        for (idx, tys) in rc_retype_raw {
+            rc_retype_types.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+        let mut unowned_vec_consumers = BTreeMap::new();
+        for (idx, tys) in unowned_vec_raw {
+            unowned_vec_consumers.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+        let mut item_vec_tys = BTreeMap::new();
+        for (idx, t) in item_vec_raw {
+            item_vec_tys.insert(idx, resolver.ty(t)?);
+        }
+        let mut item_rc_slice_tys = BTreeMap::new();
+        for (idx, rc_in, tail) in item_rc_raw {
+            let tail_ty = match tail {
+                Some(t) => Some(resolver.ty(t)?),
+                None => None,
+            };
+            item_rc_slice_tys.insert(idx, (resolver.ty(rc_in)?, tail_ty));
+        }
+
         Some(Self {
             allocator_provider,
             has_native_type_candidate,
@@ -1428,6 +1571,12 @@ impl PartitionHeapFacts {
             referenced_non_adt_keys,
             referenced_zst_keys,
             referenced_arr_vec_types,
+            vec_int_types,
+            rc_retype_types,
+            unowned_vec_consumers,
+            item_vec_tys,
+            item_rc_slice_tys,
+            ptr_world_items,
         })
     }
 }
@@ -2213,6 +2362,17 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
     let mut embedded_arr_vec_cache = EmbeddedArrVecCache::default();
     let mut str_pool = StrPoolBuilder::default();
     let mut items: Vec<ItemHeapFact> = Vec::with_capacity(sorted_names.len());
+    let mut vec_int_types: BTreeMap<u32, (Vec<TypeId>, bool)> = BTreeMap::new();
+    let mut rc_retype_types: BTreeMap<u32, Vec<TypeId>> = BTreeMap::new();
+    let mut unowned_vec_consumers: BTreeMap<u32, Vec<TypeId>> = BTreeMap::new();
+    let mut item_vec_tys: BTreeMap<u32, TypeId> = BTreeMap::new();
+    let mut item_rc_slice_tys: BTreeMap<u32, (TypeId, Option<TypeId>)> = BTreeMap::new();
+    let mut ptr_world_items: BTreeMap<u32, PtrWorldPartitionSummary> = BTreeMap::new();
+    let part_roots: BTreeSet<JsName> = sorted_names
+        .iter()
+        .filter(|&&n| table.get(n).is_some_and(|i| i.linkage.is_root()))
+        .map(|&n| n.clone())
+        .collect();
 
     for name in sorted_names {
         let Some(item) = table.get(name) else {
@@ -2271,10 +2431,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
         if is_global_alloc_impl_item(item) {
             flags |= FLAG_IS_GLOBAL_ALLOC_IMPL;
         }
-        let is_drop_glue = matches!(
-            item.jir.body().and_then(Body::semantic),
-            Some(BodySemantic::DropGlue { .. })
-        );
+        let is_drop_glue = matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }));
         if is_drop_glue {
             flags |= FLAG_IS_DROP_GLUE;
         }
@@ -2347,14 +2504,34 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
             if !is_typed_heap_alloc_hook && func_uses_string_internals(func, ty_table, interns) {
                 flags |= FLAG_USES_STRING_INTERNALS;
             }
-            if !global_vec_drop && func_uses_vec_internals(func, ty_table, interns) {
-                flags |= FLAG_USES_VEC_INTERNALS;
+            let cur_item_idx = items.len() as u32;
+            if let Some(vt) = vec_item_ty(Some(item)) {
+                item_vec_tys.insert(cur_item_idx, vt);
+            }
+            if let Some(rc_tys) = rc_alloc_slice_item_tys(Some(item)) {
+                item_rc_slice_tys.insert(cur_item_idx, rc_tys);
+            }
+            if !global_vec_drop {
+                let mut vtypes = BTreeSet::new();
+                let mut vall = false;
+                collect_vec_internals_uses(func, ty_table, interns, &mut vtypes, &mut vall);
+                if vall || !vtypes.is_empty() {
+                    flags |= FLAG_USES_VEC_INTERNALS;
+                    vec_int_types.insert(cur_item_idx, (vtypes.into_iter().collect(), vall));
+                }
+            }
+            let mut unowned_vecs = BTreeSet::new();
+            collect_unowned_vec_consumers(item, func, ty_table, interns, &mut unowned_vecs);
+            if !unowned_vecs.is_empty() {
+                unowned_vec_consumers.insert(cur_item_idx, unowned_vecs.into_iter().collect());
             }
             if func_has_byte_retype_candidate(func, ty_table, pod_flat) {
                 flags |= FLAG_HAS_BYTE_RETYPE_CANDIDATE;
             }
-            if func_has_rc_retype(func, ty_table, interns) {
+            let mut rc_tys = BTreeSet::new();
+            if collect_func_rc_retyped_types(func, ty_table, interns, &mut rc_tys) {
                 flags |= FLAG_HAS_RC_RETYPE;
+                rc_retype_types.insert(cur_item_idx, rc_tys.into_iter().collect());
             }
 
             let mut packed_cands = BTreeSet::new();
@@ -2445,6 +2622,17 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 raw_alloc: None,
             });
         }
+        let item_idx = (items.len() - 1) as u32;
+        let item_pw = extract_single_item_ptr_world(
+            name,
+            table,
+            funcs,
+            &part_roots,
+            &PtrSkipContext::baseline(),
+        );
+        if !item_pw.is_empty() {
+            ptr_world_items.insert(item_idx, item_pw);
+        }
     }
 
     let vtables: Vec<(TypeId, Option<DefinitionId>, u32)> = vtables_set
@@ -2463,6 +2651,12 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
         referenced_non_adt_keys: ref_non_adt_keys.into_iter().collect(),
         referenced_zst_keys: ref_zst_keys.into_iter().collect(),
         referenced_arr_vec_types: ref_arr_vec_types.into_iter().collect(),
+        vec_int_types,
+        rc_retype_types,
+        unowned_vec_consumers,
+        item_vec_tys,
+        item_rc_slice_tys,
+        ptr_world_items,
     }
 }
 
@@ -2483,6 +2677,7 @@ struct IndexedItem<'a> {
     name: &'a JsName,
     fact: &'a ItemHeapFact,
     part_idx: u32,
+    local_idx: u32,
     is_raw_alloc_shim: bool,
 }
 
@@ -2529,7 +2724,7 @@ impl<'a> DenseHeapIndex<'a> {
         for (part_idx, &part) in facts.iter().enumerate() {
             let str_pool = &part.str_pool;
             let part_idx_u32 = part_idx as u32;
-            for fact in &part.items {
+            for (local_i, fact) in part.items.iter().enumerate() {
                 let name = &str_pool[fact.name as usize];
                 let key = name.as_str();
                 let next_idx = items.len() as u32;
@@ -2544,6 +2739,7 @@ impl<'a> DenseHeapIndex<'a> {
                         name,
                         fact,
                         part_idx: part_idx_u32,
+                        local_idx: local_i as u32,
                         is_raw_alloc_shim,
                     });
                 }
@@ -2824,11 +3020,73 @@ struct DenseReachFlags {
     any_byte_retype_candidate: bool,
 }
 
+fn dense_item_vec_disqualified(
+    facts: &[&PartitionHeapFacts],
+    item: &IndexedItem<'_>,
+    disqualified_vecs: &BTreeSet<TypeId>,
+) -> bool {
+    !disqualified_vecs.is_empty()
+        && facts[item.part_idx as usize]
+            .item_vec_tys
+            .get(&item.local_idx)
+            .is_some_and(|vt| disqualified_vecs.contains(vt))
+}
+
+fn dense_item_rc_retyped(
+    facts: &[&PartitionHeapFacts],
+    item: &IndexedItem<'_>,
+    retyped_rc_types: &BTreeSet<TypeId>,
+) -> bool {
+    !retyped_rc_types.is_empty()
+        && facts[item.part_idx as usize]
+            .item_rc_slice_tys
+            .get(&item.local_idx)
+            .is_some_and(|&(rc_in, tail)| {
+                retyped_rc_types.contains(&rc_in)
+                    || tail.is_some_and(|t| retyped_rc_types.contains(&t))
+            })
+}
+
+fn dense_skips_hook_item(
+    facts: &[&PartitionHeapFacts],
+    item: &IndexedItem<'_>,
+    policy: InterceptedOpPolicy,
+    disqualified_vecs: &BTreeSet<TypeId>,
+    retyped_rc_types: &BTreeSet<TypeId>,
+) -> bool {
+    let Some(op) = item.fact.std_op else {
+        return false;
+    };
+    if !policy.is_dead_hook_item(op) {
+        return false;
+    }
+    if crate::analysis::ptr_world::is_vec_op_for_heap(op)
+        && dense_item_vec_disqualified(facts, item, disqualified_vecs)
+    {
+        return false;
+    }
+    if matches!(
+        op,
+        StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice
+    ) && dense_item_rc_retyped(facts, item, retyped_rc_types)
+    {
+        return false;
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dense fallback reachability visitor threads partition facts, index, policy, per-type disqualification sets, and mutable scratch"
+)]
 fn visit_fallback_item_dense(
+    facts: &[&PartitionHeapFacts],
     index: &DenseHeapIndex<'_>,
     idx: u32,
     next_non_rc: bool,
     policy: InterceptedOpPolicy,
+    disqualified_vecs: &BTreeSet<TypeId>,
+    retyped_rc_types: &BTreeSet<TypeId>,
     scratch: &mut DenseReachScratch,
     flags: &mut DenseReachFlags,
 ) {
@@ -2894,26 +3152,40 @@ fn visit_fallback_item_dense(
         if target == TARGET_NONE {
             continue;
         }
-        let ref_fact = index.items[target as usize].fact;
-        if ref_fact
-            .std_op
-            .is_some_and(|op| fallback_policy.is_dead_hook_item(op))
-        {
+        let ref_item = &index.items[target as usize];
+        let ref_fact = ref_item.fact;
+        if dense_skips_hook_item(
+            facts,
+            ref_item,
+            fallback_policy,
+            disqualified_vecs,
+            retyped_rc_types,
+        ) {
             continue;
         }
         if policy.native_string && ref_fact.is_string_drop_glue() {
             continue;
         }
-        if policy.native_vec && ref_fact.is_noop_vec_drop(policy.native_string) {
+        if policy.native_vec
+            && ref_fact.is_noop_vec_drop(policy.native_string)
+            && !dense_item_vec_disqualified(facts, ref_item, disqualified_vecs)
+        {
             continue;
         }
         enqueue_two_color(&mut scratch.color, &mut scratch.queue, target, next_non_rc);
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dense two-color reachability BFS over intercepted ops, per-type vec/rc tracking, and fallback hooks"
+)]
 fn run_partition_heap_reachability_dense(
+    facts: &[&PartitionHeapFacts],
     index: &DenseHeapIndex<'_>,
     policy: InterceptedOpPolicy,
+    disqualified_vecs: &BTreeSet<TypeId>,
+    retyped_rc_types: &BTreeSet<TypeId>,
     scratch: &mut DenseReachScratch,
 ) -> DenseReachFlags {
     for &seed in &index.seeds {
@@ -2963,11 +3235,11 @@ fn run_partition_heap_reachability_dense(
             }
             continue;
         }
-        if fact
-            .std_op
-            .is_some_and(|op| pop_policy.skips_hook_in_reachability(op))
+        if dense_skips_hook_item(facts, item, pop_policy, disqualified_vecs, retyped_rc_types)
             || (policy.native_string && fact.is_string_drop_glue())
-            || (policy.native_vec && fact.is_noop_vec_drop(policy.native_string))
+            || (policy.native_vec
+                && fact.is_noop_vec_drop(policy.native_string)
+                && !dense_item_vec_disqualified(facts, item, disqualified_vecs))
         {
             continue;
         }
@@ -3063,15 +3335,61 @@ fn run_partition_heap_reachability_dense(
                         }
                     }
                 }
-                if edge.guard.is_skipped(policy) {
+                let edge_skipped = if target != TARGET_NONE {
+                    let target_item = &index.items[target as usize];
+                    match edge.guard {
+                        HeapCalleeGuard::StandardCall(op) => {
+                            policy.skips_hook_in_reachability(op)
+                                && !(crate::analysis::ptr_world::is_vec_op_for_heap(op)
+                                    && dense_item_vec_disqualified(
+                                        facts,
+                                        target_item,
+                                        disqualified_vecs,
+                                    ))
+                                && !(matches!(
+                                    op,
+                                    StandardOperation::RcAllocSlice
+                                        | StandardOperation::ArcAllocSlice
+                                ) && dense_item_rc_retyped(
+                                    facts,
+                                    target_item,
+                                    retyped_rc_types,
+                                ))
+                        }
+                        HeapCalleeGuard::VecResizeTa => {
+                            policy.native_vec
+                                && !dense_item_vec_disqualified(
+                                    facts,
+                                    target_item,
+                                    disqualified_vecs,
+                                )
+                        }
+                        HeapCalleeGuard::DropMask(_) => {
+                            edge.guard.is_skipped(policy)
+                                && !dense_item_vec_disqualified(
+                                    facts,
+                                    target_item,
+                                    disqualified_vecs,
+                                )
+                        }
+                        HeapCalleeGuard::Always => false,
+                    }
+                } else {
+                    edge.guard.is_skipped(policy)
+                };
+                if edge_skipped {
                     continue;
                 }
                 if target != TARGET_NONE {
-                    let target_fact = index.items[target as usize].fact;
+                    let target_item = &index.items[target as usize];
+                    let target_fact = target_item.fact;
                     if policy.native_string && target_fact.is_string_drop_glue() {
                         continue;
                     }
-                    if policy.native_vec && target_fact.is_noop_vec_drop(policy.native_string) {
+                    if policy.native_vec
+                        && target_fact.is_noop_vec_drop(policy.native_string)
+                        && !dense_item_vec_disqualified(facts, target_item, disqualified_vecs)
+                    {
                         continue;
                     }
                 }
@@ -3104,19 +3422,26 @@ fn run_partition_heap_reachability_dense(
                 if target == TARGET_NONE {
                     continue;
                 }
-                let ref_fact = index.items[target as usize].fact;
-                if ref_fact
-                    .std_op
-                    .is_some_and(|op| policy.is_dead_hook_item(op))
-                {
+                let ref_item = &index.items[target as usize];
+                let ref_fact = ref_item.fact;
+                if dense_skips_hook_item(
+                    facts,
+                    ref_item,
+                    policy,
+                    disqualified_vecs,
+                    retyped_rc_types,
+                ) {
                     continue;
                 }
                 if policy.native_string && ref_fact.is_string_drop_glue() {
                     continue;
                 }
                 if policy.native_vec
-                    && (ref_fact.is_noop_vec_drop(policy.native_string)
-                        || (fact.is_global_vec_drop_glue() && ref_fact.is_raw_vec_drop_glue()))
+                    && ((ref_fact.is_noop_vec_drop(policy.native_string)
+                        && !dense_item_vec_disqualified(facts, ref_item, disqualified_vecs))
+                        || (fact.is_global_vec_drop_glue()
+                            && !dense_item_vec_disqualified(facts, item, disqualified_vecs)
+                            && ref_fact.is_raw_vec_drop_glue()))
                 {
                     continue;
                 }
@@ -3133,7 +3458,17 @@ fn run_partition_heap_reachability_dense(
                 enqueue_two_color(&mut scratch.color, &mut scratch.queue, target, next_non_rc);
             }
         } else {
-            visit_fallback_item_dense(index, idx, next_non_rc, policy, scratch, &mut flags);
+            visit_fallback_item_dense(
+                facts,
+                index,
+                idx,
+                next_non_rc,
+                policy,
+                disqualified_vecs,
+                retyped_rc_types,
+                scratch,
+                &mut flags,
+            );
         }
     }
 
@@ -3144,6 +3479,8 @@ fn run_partition_heap_reachability_dense(
 struct FastBoxedSet {
     boxed_defs: FastSet<DefinitionId>,
     boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
+    boxed_array_elems: BTreeSet<NonAdtElemKey>,
+    all_arrays_boxed: bool,
     all_non_adt_boxed: bool,
     all_adts_boxed: bool,
 }
@@ -3155,6 +3492,11 @@ impl FastBoxedSet {
             self.boxed_non_adt_keys
                 .extend(other.boxed_non_adt_keys.iter().cloned());
         }
+        if !other.boxed_array_elems.is_empty() {
+            self.boxed_array_elems
+                .extend(other.boxed_array_elems.iter().copied());
+        }
+        self.all_arrays_boxed |= other.all_arrays_boxed;
         self.all_non_adt_boxed |= other.all_non_adt_boxed;
         self.all_adts_boxed |= other.all_adts_boxed;
     }
@@ -3163,6 +3505,8 @@ impl FastBoxedSet {
         BoxedSet {
             boxed_defs: self.boxed_defs.into_iter().collect(),
             boxed_non_adt_keys: self.boxed_non_adt_keys,
+            boxed_array_elems: self.boxed_array_elems,
+            all_arrays_boxed: self.all_arrays_boxed,
             all_non_adt_boxed: self.all_non_adt_boxed,
             all_adts_boxed: self.all_adts_boxed,
         }
@@ -3460,10 +3804,10 @@ fn solve_addr_free_ref_params_dense(
             }
         }
     }
-    let result = AddrFreeRefParams {
+    let result = AddrFreeRefParams::from(super::addr_free::AddrFreeRefParams {
         no_addr_no_ret,
         no_addr_may_ret,
-    };
+    });
 
     if cfg!(debug_assertions) && reachable_jir_list.len() <= 16 {
         let mut owned_summaries: Vec<(&JsName, Vec<FieldRefParamSummary>)> = Vec::new();
@@ -3493,9 +3837,9 @@ fn solve_addr_free_ref_params_dense(
                 .collect();
             owned_summaries.push((item.name, params));
         }
-        let ref_result = solve_addr_free_ref_params_from_summaries(
+        let ref_result = AddrFreeRefParams::from(solve_addr_free_ref_params_from_summaries(
             owned_summaries.iter().map(|(n, ps)| (*n, ps.as_slice())),
-        );
+        ));
         debug_assert_eq!(
             result, ref_result,
             "invariant: dense AddrFreeRefParams solve must match reference addr_free.rs solver"
@@ -3683,6 +4027,10 @@ pub fn solve_heap_and_byte_views_from_partition_facts(
 ///
 /// Use this overload when the crate graph's allocator marker item (`__rust_no_alloc_shim_is_unstable`)
 /// may live outside all reachable partitions.
+#[expect(
+    clippy::too_many_lines,
+    reason = "staged whole-program ThinLTO heap, byte-view, per-type container, and ptr_world solver"
+)]
 pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
     facts: &[&PartitionHeapFacts],
     allocator_provider: AllocatorProvider,
@@ -3710,6 +4058,8 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
     let mut any_byte_retype_candidate = false;
 
     let mut scratch = DenseReachScratch::new(index.items.len(), index.seeds.len());
+    let mut disqualified_vecs: BTreeSet<TypeId> = BTreeSet::new();
+    let mut retyped_rc_types: BTreeSet<TypeId> = BTreeSet::new();
     let mut first_iter = true;
 
     loop {
@@ -3727,7 +4077,14 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
             skip_fast_str_hooks: typed_heap_enabled,
         };
         let reach = crate::profile::time("heap_solve.bfs", || {
-            run_partition_heap_reachability_dense(&index, policy, &mut scratch)
+            run_partition_heap_reachability_dense(
+                facts,
+                &index,
+                policy,
+                &disqualified_vecs,
+                &retyped_rc_types,
+                &mut scratch,
+            )
         });
 
         let (eff_non_rc_raw_alloc, byte_buf_retyped_on_tier_a) = if typed_heap_enabled {
@@ -3736,13 +4093,8 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
             let (non_rc, retype) = match isolation_override {
                 Some((iso_non_rc, iso_retype)) => (iso_non_rc, iso_retype),
                 None => {
-                    // Exact `verify_tier_a_isolation` short-circuits `eff_non_rc_raw_alloc = true`
-                    // whenever `!byte_views.raw_byte_derefs() || has_fallback_fn`, and
-                    // `byte_buf_retyped_on_tier_a = true` whenever `has_fallback_byte_retype`.
-                    // Only request exact isolation when it can actually refine the conservative outcome.
-                    let raw_alloc_isolatable = reach.raw_alloc_reach.non_rc()
-                        && byte_views.raw_byte_derefs()
-                        && !reach.has_fallback_fn;
+                    let raw_alloc_isolatable =
+                        reach.raw_alloc_reach.non_rc() && !reach.has_fallback_fn;
                     let retype_isolatable =
                         reach.any_byte_retype_candidate && !reach.has_fallback_byte_retype;
                     if default_opt && (raw_alloc_isolatable || retype_isolatable) {
@@ -3763,21 +4115,43 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
             )
         };
 
+        let mut next_disq_vecs = disqualified_vecs.clone();
+        let mut all_vecs_int = reach.has_fallback_fn && reach.vec_internally_accessed;
+        let mut unowned_vec_consumers = BTreeSet::new();
+        let mut next_rc_retyped = retyped_rc_types.clone();
+        for &idx in &scratch.reachable_jir_list {
+            let item = &index.items[idx as usize];
+            let part = facts[item.part_idx as usize];
+            if let Some((tys, all)) = part.vec_int_types.get(&item.local_idx) {
+                next_disq_vecs.extend(tys.iter().copied());
+                all_vecs_int |= *all;
+            }
+            if let Some(tys) = part.rc_retype_types.get(&item.local_idx) {
+                next_rc_retyped.extend(tys.iter().copied());
+            }
+            if let Some(tys) = part.unowned_vec_consumers.get(&item.local_idx) {
+                unowned_vec_consumers.extend(tys.iter().copied());
+            }
+        }
+        if next_disq_vecs
+            .iter()
+            .any(|v| unowned_vec_consumers.contains(v))
+        {
+            all_vecs_int = true;
+        }
+        let all_rc_retyped = reach.has_fallback_fn;
+
         let next_typed = typed_heap_enabled && !eff_non_rc_raw_alloc && !byte_buf_retyped_on_tier_a;
-        let next_rc_alloc_slice = next_typed
-            && skip_rc_alloc_slice
-            && !reach.rc_retype_reachable
-            && !reach.has_fallback_fn;
-        let next_vec = next_typed
-            && skip_native_vec
-            && !reach.vec_internally_accessed
-            && !eff_non_rc_raw_alloc;
+        let next_rc_alloc_slice = next_typed && skip_rc_alloc_slice && !all_rc_retyped;
+        let next_vec = next_typed && skip_native_vec && !all_vecs_int && !eff_non_rc_raw_alloc;
         let next_string = skip_native_string && !reach.string_internally_accessed;
 
         if next_typed == typed_heap_enabled
             && next_rc_alloc_slice == skip_rc_alloc_slice
             && next_string == skip_native_string
             && next_vec == skip_native_vec
+            && next_disq_vecs == disqualified_vecs
+            && next_rc_retyped == retyped_rc_types
         {
             return crate::profile::time("heap_solve.finalize", || {
                 if !default_opt {
@@ -3838,6 +4212,9 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                         &scratch.reachable_jir_list,
                         &scratch.fallback_items_list,
                     )
+                    .into_iter()
+                    .filter(|ty| !next_disq_vecs.contains(ty))
+                    .collect()
                 } else {
                     BTreeSet::new()
                 };
@@ -3845,6 +4222,7 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                     solve_addr_free_ref_params_dense(facts, &index, &scratch.reachable_jir_list);
                 let (all_adts_boxed, boxed_defs) = boxes.boxed_defs.into_parts();
                 let (all_non_adt_boxed, boxed_non_adt_keys) = boxes.boxed_non_adt_keys.into_parts();
+                let (all_arrays_boxed, boxed_array_elems) = boxes.boxed_array_elems.into_parts();
                 let (all_zst_fields_observed, observed_zst_fields) =
                     boxes.observed_zst_fields.into_parts();
                 let reachable_jir = if needs_tier_a_isolation {
@@ -3859,6 +4237,33 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                     BTreeSet::new()
                 };
                 let has_int_to_ptr = reach.has_int_to_ptr || reach.has_fallback_fn;
+                // Collect per-type Vec/Rc facts across reachable JIR items.
+                let mut vec_internally_accessed_types = BTreeSet::new();
+                let mut all_vecs_internally_accessed =
+                    reach.has_fallback_fn && reach.vec_internally_accessed;
+                let mut rc_retyped_types = BTreeSet::new();
+                let all_rc_retyped = reach.has_fallback_fn;
+                let mut unowned_vec_consumers = BTreeSet::new();
+                for &idx in &scratch.reachable_jir_list {
+                    let item = &index.items[idx as usize];
+                    let part = facts[item.part_idx as usize];
+                    if let Some((tys, all)) = part.vec_int_types.get(&item.local_idx) {
+                        vec_internally_accessed_types.extend(tys.iter().copied());
+                        all_vecs_internally_accessed |= *all;
+                    }
+                    if let Some(tys) = part.rc_retype_types.get(&item.local_idx) {
+                        rc_retyped_types.extend(tys.iter().copied());
+                    }
+                    if let Some(tys) = part.unowned_vec_consumers.get(&item.local_idx) {
+                        unowned_vec_consumers.extend(tys.iter().copied());
+                    }
+                }
+                if vec_internally_accessed_types
+                    .iter()
+                    .any(|v| unowned_vec_consumers.contains(v))
+                {
+                    all_vecs_internally_accessed = true;
+                }
                 // Use pre-isolation `reach.raw_alloc_reach.non_rc()` matching monolithic
                 // `ReachOutcome::finalize_plan`.
                 let world2_mode = World2Mode::compute(World2Demand {
@@ -3872,36 +4277,110 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                 if debug_enabled() {
                     eprintln!("[heap.part.w2] world2_mode={world2_mode:?}");
                 }
-                let analysis = HeapAnalysis {
-                    plan: HeapPlan {
-                        typed_heap_enabled: typed_heap_mode.is_unregistered(),
-                        typed_heap_mode,
+                let isolated_raw_alloc_needs_byte_slice_ref = reach.raw_alloc_reach.non_rc()
+                    && !eff_non_rc_raw_alloc
+                    && !byte_views.raw_byte_derefs();
+                let mut merged_ptr_world = PtrWorldPartitionSummary::default();
+                let final_op_policy = InterceptedOpPolicy {
+                    typed_heap: !matches!(typed_heap_mode, TypedHeapMode::Off),
+                    native_string: next_string,
+                    native_vec: next_vec && !all_vecs_internally_accessed,
+                    fat_str,
+                    rc_alloc_slice: typed_heap_mode.is_unregistered() && !all_rc_retyped,
+                    skip_fast_str_hooks: false,
+                };
+                let cli_roots: BTreeSet<&str> = opts.roots.iter().map(String::as_str).collect();
+                for (idx, item) in index.items.iter().enumerate() {
+                    if scratch.color[idx] == 0 {
+                        continue;
+                    }
+                    if dense_skips_hook_item(
+                        facts,
+                        item,
+                        final_op_policy,
+                        &vec_internally_accessed_types,
+                        &rc_retyped_types,
+                    ) {
+                        continue;
+                    }
+                    if let Some(pw) = facts[item.part_idx as usize]
+                        .ptr_world_items
+                        .get(&item.local_idx)
+                    {
+                        merged_ptr_world.merge(pw);
+                        if cli_roots.contains(item.name.as_str()) {
+                            for (&item_id, &(pc, _)) in &pw.item_nodes {
+                                for pi in 0..pc {
+                                    merged_ptr_world.add_edge(
+                                        PtrNode::FnParam {
+                                            item: item_id,
+                                            param_idx: pi,
+                                        },
+                                        PtrNode::OpaqueExternal,
+                                    );
+                                }
+                                merged_ptr_world.add_edge(
+                                    PtrNode::FnRet { item: item_id },
+                                    PtrNode::OpaqueExternal,
+                                );
+                            }
+                        }
+                    }
+                }
+                let ptr_world = solve_ptr_world(
+                    &merged_ptr_world,
+                    PtrWorldSolveConfig::from_modes(
+                        default_allocator,
+                        opts.is_optimized(),
                         world2_mode,
-                        native_string_enabled: next_string,
-                        string_capacity_observed: reach.native_str_capacity_reachable
-                            || reach.native_str_into_bytes_reachable
-                            || reach.has_fallback_fn,
-                        native_vec_enabled: next_vec,
-                        utf16_str_enabled: false,
-                        rc_retype_reachable: reach.rc_retype_reachable || reach.has_fallback_fn,
-                        raw_alloc_reachable: effective_raw_alloc.any(),
-                        non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),
-                        any_boxed: boxes.any_boxed,
-                        boxed_defs,
-                        boxed_non_adt_keys,
-                        all_non_adt_boxed,
-                        all_adts_boxed,
-                        raw_field_projected_defs: boxes.raw_field_projected_defs,
-                        raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
-                        smi_u32_fields: BTreeSet::new(),
-                        split_i64_fields: BTreeSet::new(),
-                        packed_arr_vec_types,
-                        fat_str,
-                        identity_free_array_params: BTreeMap::new(),
-                        addr_free_ref_params,
-                        observed_zst_fields,
-                        all_zst_fields_observed,
-                    },
+                        byte_views.mode(),
+                        effective_raw_alloc.any(),
+                        has_int_to_ptr,
+                    ),
+                );
+                let mut plan = HeapPlan {
+                    typed_heap_enabled: typed_heap_mode.is_unregistered(),
+                    typed_heap_mode,
+                    world2_mode,
+                    native_string_enabled: next_string,
+                    string_capacity_observed: reach.native_str_capacity_reachable
+                        || reach.native_str_into_bytes_reachable
+                        || reach.has_fallback_fn,
+                    native_vec_enabled: next_vec && !all_vecs_internally_accessed,
+                    utf16_str_enabled: false,
+                    rc_retype_reachable: reach.rc_retype_reachable || reach.has_fallback_fn,
+                    raw_alloc_reachable: effective_raw_alloc.any(),
+                    non_rc_raw_alloc_reachable: effective_raw_alloc.non_rc(),
+                    any_boxed: boxes.any_boxed,
+                    boxed_defs,
+                    boxed_non_adt_keys,
+                    all_non_adt_boxed,
+                    all_adts_boxed,
+                    raw_field_projected_defs: boxes.raw_field_projected_defs,
+                    raw_field_projected_non_adt_keys: boxes.raw_field_projected_non_adt_keys,
+                    smi_u32_fields: BTreeSet::new(),
+                    split_i64_fields: BTreeSet::new(),
+                    packed_arr_vec_types,
+                    fat_str,
+                    identity_free_array_params: BTreeMap::new(),
+                    addr_free_ref_params,
+                    observed_zst_fields,
+                    all_zst_fields_observed,
+                };
+                plan.set_ext(HeapPlanExt {
+                    vec_internally_accessed_types,
+                    all_vecs_internally_accessed,
+                    vec_from_raw_disqualified_types: BTreeSet::new(),
+                    all_vecs_from_raw_disqualified: false,
+                    rc_retyped_types,
+                    all_rc_retyped,
+                    boxed_array_elems,
+                    all_arrays_boxed,
+                    isolated_raw_alloc_needs_byte_slice_ref,
+                    ptr_world: Some(ptr_world),
+                });
+                let analysis = HeapAnalysis {
+                    plan,
                     typed_heap_mode,
                     plain_box_only: boxes.plain_box_only,
                     windowed_chunk_slice_params: BTreeMap::new(),
@@ -3922,6 +4401,8 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
         skip_rc_alloc_slice = next_rc_alloc_slice;
         skip_native_string = next_string;
         skip_native_vec = next_vec;
+        disqualified_vecs = next_disq_vecs;
+        retyped_rc_types = next_rc_retyped;
     }
 }
 
@@ -4308,6 +4789,100 @@ pub(crate) fn hash_partition_heap_slice(
             hasher.write(&no_ret.to_le_bytes());
             hasher.write(&may_ret.to_le_bytes());
         }
+    }
+
+    // Section 11: Narrow partition-referenced extended per-type container, box-array, and
+    // PtrWorldPlan state (so unrelated partitions never bust this partition's cache key).
+    hasher.write(&[11]);
+    if let Some(ext) = heap.ext() {
+        hasher.write(&[
+            1,
+            u8::from(ext.all_vecs_internally_accessed),
+            u8::from(ext.all_vecs_from_raw_disqualified),
+            u8::from(ext.all_rc_retyped),
+            u8::from(ext.all_arrays_boxed),
+            u8::from(ext.isolated_raw_alloc_needs_byte_slice_ref),
+        ]);
+        let need_vec_types = (!ext.all_vecs_internally_accessed
+            && !ext.vec_internally_accessed_types.is_empty())
+            || (!ext.all_vecs_from_raw_disqualified
+                && !ext.vec_from_raw_disqualified_types.is_empty());
+        let rel_vec_tys: BTreeSet<TypeId> = if need_vec_types {
+            let mut s: BTreeSet<TypeId> = facts.referenced_adt_types.iter().copied().collect();
+            for &ty in facts.item_vec_tys.values() {
+                s.insert(ty);
+            }
+            for (tys, _) in facts.vec_int_types.values() {
+                s.extend(tys.iter().copied());
+            }
+            s
+        } else {
+            BTreeSet::new()
+        };
+        if !ext.all_vecs_internally_accessed && !ext.vec_internally_accessed_types.is_empty() {
+            for &ty in &rel_vec_tys {
+                if ext.vec_internally_accessed_types.contains(&ty) {
+                    hasher.write(&[1]);
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if !ext.all_vecs_from_raw_disqualified && !ext.vec_from_raw_disqualified_types.is_empty() {
+            for &ty in &rel_vec_tys {
+                if ext.vec_from_raw_disqualified_types.contains(&ty) {
+                    hasher.write(&[1]);
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if !ext.all_rc_retyped && !ext.rc_retyped_types.is_empty() {
+            let mut rel_rc_tys: BTreeSet<TypeId> =
+                facts.referenced_adt_types.iter().copied().collect();
+            for &(tail_ty, elem_ty) in facts.item_rc_slice_tys.values() {
+                rel_rc_tys.insert(tail_ty);
+                if let Some(e) = elem_ty {
+                    rel_rc_tys.insert(e);
+                }
+            }
+            for tys in facts.rc_retype_types.values() {
+                rel_rc_tys.extend(tys.iter().copied());
+            }
+            for &ty in &rel_rc_tys {
+                if ext.rc_retyped_types.contains(&ty) {
+                    hasher.write(&[1]);
+                    hasher.write(&ty.0.to_le_bytes());
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if !ext.all_arrays_boxed && !ext.boxed_array_elems.is_empty() {
+            let rel_defs = dedup_sorted(&facts.referenced_adt_defs);
+            for elem in &ext.boxed_array_elems {
+                let relevant = match elem {
+                    NonAdtElemKey::Adt(def) => rel_defs.binary_search(def).is_ok(),
+                    _ => true,
+                };
+                if relevant {
+                    hasher.write(&[1]);
+                    hash_non_adt_elem_key(hasher, elem);
+                }
+            }
+        }
+        hasher.write(&[0]);
+        if let Some(pw) = &ext.ptr_world {
+            hasher.write(&[1]);
+            pw.update_partition_hash(
+                hasher,
+                facts.ptr_world_items.values(),
+                &facts.referenced_adt_defs,
+            );
+        } else {
+            hasher.write(&[0]);
+        }
+    } else {
+        hasher.write(&[0]);
     }
 }
 
@@ -4884,6 +5459,12 @@ mod tests {
             referenced_non_adt_keys: vec![non_adt_tuple],
             referenced_zst_keys: vec![ZstKey::Unit, ZstKey::Adt(def_a)],
             referenced_arr_vec_types: vec![TypeId(10)],
+            ptr_world_items: BTreeMap::new(),
+            vec_int_types: BTreeMap::new(),
+            rc_retype_types: BTreeMap::new(),
+            unowned_vec_consumers: BTreeMap::new(),
+            item_vec_tys: BTreeMap::new(),
+            item_rc_slice_tys: BTreeMap::new(),
         };
 
         let bytes1 = facts.to_wire_bytes();
@@ -4936,6 +5517,7 @@ mod tests {
             )],
             Vec::new(),
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
         );
         let bad_flag_bytes = postcard::to_allocvec(&bad_flag_wire).unwrap();
         assert_eq!(PartitionHeapFacts::from_wire_bytes(&bad_flag_bytes), None);
@@ -4969,6 +5551,7 @@ mod tests {
             )],
             Vec::new(),
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
         );
         let bad_drop_bytes = postcard::to_allocvec(&bad_drop_wire).unwrap();
         assert_eq!(PartitionHeapFacts::from_wire_bytes(&bad_drop_bytes), None);
@@ -5002,6 +5585,7 @@ mod tests {
             )],
             Vec::new(),
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
         );
         let oob_pool_bytes = postcard::to_allocvec(&oob_pool_wire).unwrap();
         assert_eq!(PartitionHeapFacts::from_wire_bytes(&oob_pool_bytes), None);
@@ -5042,6 +5626,7 @@ mod tests {
             )],
             Vec::new(),
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
         );
         let bad_raw_alloc_bytes = postcard::to_allocvec(&bad_raw_alloc_wire).unwrap();
         assert_eq!(
@@ -6291,9 +6876,9 @@ mod tests {
             ],
         ];
 
-        // Case A: Unisolated non-RC raw dealloc + clean byte views -> `BlkRegistered` directly
-        // without needing exact isolation (`verify_tier_a_isolation` short-circuits on
-        // `!byte_views.raw_byte_derefs()`).
+        // Case A: Unisolated non-RC raw dealloc + clean byte views -> Stage 1 requests exact
+        // Tier-A isolation (no Catch-22 bailout on `!raw_byte_derefs`), and exact isolation still
+        // fails closed to `BlkRegistered` for an unisolated raw dealloc parameter.
         let mut funcs_clean = BTreeMap::new();
         funcs_clean.insert(JsName::from("entry"), Ok(entry_dealloc_param.clone()));
         funcs_clean.insert(JsName::from("part1_helper"), Ok(clean_helper));
@@ -6307,7 +6892,7 @@ mod tests {
             None,
             false,
         );
-        assert!(!solved_blk.needs_tier_a_isolation);
+        assert!(solved_blk.needs_tier_a_isolation);
         assert!(solved_blk.raw_alloc_non_rc_pre_iso);
         assert_eq!(solved_blk.byte_views, ByteViewPlan::ProxyFreeElideScalar);
         assert_eq!(
@@ -6987,6 +7572,12 @@ mod tests {
             referenced_non_adt_keys: Vec::new(),
             referenced_zst_keys: Vec::new(),
             referenced_arr_vec_types: Vec::new(),
+            ptr_world_items: BTreeMap::new(),
+            vec_int_types: BTreeMap::new(),
+            rc_retype_types: BTreeMap::new(),
+            unowned_vec_consumers: BTreeMap::new(),
+            item_vec_tys: BTreeMap::new(),
+            item_rc_slice_tys: BTreeMap::new(),
         };
 
         let hash_of = |heap: &HeapPlan| {

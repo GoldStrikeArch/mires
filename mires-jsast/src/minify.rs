@@ -1704,19 +1704,21 @@ pub fn scan_js_for_renames<'a>(
 }
 
 /// Deterministically merges per-fragment [`ItemRenameScan`]s and assigns short `$a`, `$b`, ...
-/// names to every surviving renamable item by descending occurrence count.
-pub fn finalize_item_renames<'a>(
+/// names to every surviving renamable item by descending occurrence count, also returning the
+/// original names of surviving items whose whole-program code-position occurrence count is
+/// exactly `2` (one declaration plus one call/reference site).
+pub fn finalize_item_renames_with_single_use<'a>(
     mut renamable: BTreeSet<&'a str>,
     kept: BTreeSet<&'a str>,
     scans: impl IntoIterator<Item = ItemRenameScan<'a>>,
-) -> BTreeMap<String, String> {
+) -> (BTreeMap<String, String>, BTreeSet<String>) {
     if renamable.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     }
 
     let mut iter = scans.into_iter();
     let Some(mut merged) = iter.next() else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     };
     for scan in iter {
         merged.merge(scan);
@@ -1743,7 +1745,7 @@ pub fn finalize_item_renames<'a>(
         }
     }
     if renamable.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeSet::new());
     }
 
     for &(dollar, hash) in &merged.dollar_kept.entries {
@@ -1755,8 +1757,12 @@ pub fn finalize_item_renames<'a>(
     // Walk `renamable` linearly and probe `merged.counts` in O(1), avoiding `BTreeSet::contains`
     // binary searches across the whole item table.
     let mut order: Vec<(&str, usize)> = Vec::with_capacity(merged.counts.entries.len());
+    let mut single_use = BTreeSet::new();
     for &name in &renamable {
         if let Some(count) = merged.counts.get(name) {
+            if count == 2 {
+                single_use.insert(name.to_owned());
+            }
             order.push((name, count));
         }
     }
@@ -1769,10 +1775,21 @@ pub fn finalize_item_renames<'a>(
         .collect();
     // Sort by original name so `BTreeMap` builds strictly along its rightmost edge.
     assigned.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    assigned
+    let renames = assigned
         .into_iter()
         .map(|(name, short)| (name.to_owned(), short.as_str().to_owned()))
-        .collect()
+        .collect();
+    (renames, single_use)
+}
+
+/// Deterministically merges per-fragment [`ItemRenameScan`]s and assigns short `$a`, `$b`, ...
+/// names to every surviving renamable item by descending occurrence count.
+pub fn finalize_item_renames<'a>(
+    renamable: BTreeSet<&'a str>,
+    kept: BTreeSet<&'a str>,
+    scans: impl IntoIterator<Item = ItemRenameScan<'a>>,
+) -> BTreeMap<String, String> {
+    finalize_item_renames_with_single_use(renamable, kept, scans).0
 }
 
 /// The short name every item whose name is not fixed is renamed to: `$a`, `$b`, ...
@@ -1870,6 +1887,144 @@ pub fn apply_renames_mapped(
         return (program.to_owned(), map.clone());
     }
     apply_renames_mapped_with(program, map, |id| renames.get(id).map(String::as_str))
+}
+
+const NOINLINE_CALL_PREFIX: &str = "/*#__NOINLINE__*/";
+
+/// Whether `program` contains a loop keyword (`for`, `while`, `do`) in code position.
+pub fn js_contains_loop_keyword(program: &str) -> bool {
+    let mut found = false;
+    for_each_ident(program, |_, ident| {
+        if !found && matches!(ident, "for" | "while" | "do") {
+            found = true;
+        }
+    });
+    found
+}
+
+fn is_direct_noinline_call_site(program: &str, at: usize, len: usize) -> bool {
+    let bytes = program.as_bytes();
+    let mut after = at + len;
+    while after < bytes.len() && is_ascii_space(bytes[after]) {
+        after += 1;
+    }
+    if bytes.get(after) != Some(&b'(') {
+        return false;
+    }
+    let mut before = at;
+    while before > 0 && is_ascii_space(bytes[before - 1]) {
+        before -= 1;
+    }
+    let prefix = &program[..before];
+    if prefix.ends_with(NOINLINE_CALL_PREFIX) || prefix.ends_with('*') {
+        return false;
+    }
+    let mut word_start = before;
+    while word_start > 0 && ASCII_IDENT_CONT[bytes[word_start - 1] as usize] {
+        word_start -= 1;
+    }
+    !matches!(&program[word_start..before], "function" | "new" | "class")
+}
+
+/// Like [`apply_renames_mapped_with`], also inserting `/*#__NOINLINE__*/` before direct calls to
+/// identifiers matched by `is_noinline` (preventing downstream bundlers/Terser `reduce_funcs` from
+/// turning single-use module functions into per-call anonymous IIFEs).
+pub fn apply_renames_and_noinline_mapped_with<'a, F, N>(
+    program: &str,
+    map: &ItemMap,
+    lookup: F,
+    is_noinline: N,
+) -> (String, ItemMap)
+where
+    F: Fn(&str) -> Option<&'a str>,
+    N: Fn(&str) -> bool,
+{
+    if map.segments.is_empty() {
+        let mut out = String::new();
+        let mut output_cursor = 0usize;
+        for_each_ident(program, |at, ident| {
+            let short = lookup(ident);
+            let noinline =
+                is_noinline(ident) && is_direct_noinline_call_site(program, at, ident.len());
+            if short.is_some() || noinline {
+                if output_cursor == 0 {
+                    out.reserve(
+                        program.len()
+                            + if noinline {
+                                NOINLINE_CALL_PREFIX.len()
+                            } else {
+                                0
+                            },
+                    );
+                }
+                out.push_str(&program[output_cursor..at]);
+                if noinline {
+                    out.push_str(NOINLINE_CALL_PREFIX);
+                }
+                out.push_str(short.unwrap_or(ident));
+                output_cursor = at + ident.len();
+            }
+        });
+        if output_cursor == 0 {
+            return (program.to_owned(), map.clone());
+        }
+        out.push_str(&program[output_cursor..]);
+        return (out, map.clone());
+    }
+
+    let mut out = String::new();
+    let mut output_cursor = 0usize;
+    let mut scan_cursor = 0usize;
+    let mut line = 0u32;
+    let mut col = 0u32;
+    let mut replacements = Vec::new();
+    for_each_ident(program, |at, ident| {
+        let short = lookup(ident);
+        let noinline = is_noinline(ident) && is_direct_noinline_call_site(program, at, ident.len());
+        if short.is_some() || noinline {
+            let target = short.unwrap_or(ident);
+            if output_cursor == 0 {
+                out.reserve(
+                    program.len()
+                        + if noinline {
+                            NOINLINE_CALL_PREFIX.len()
+                        } else {
+                            0
+                        },
+                );
+            }
+            advance_position(&program[scan_cursor..at], &mut line, &mut col);
+            let start = col;
+            advance_position(ident, &mut line, &mut col);
+            scan_cursor = at + ident.len();
+            out.push_str(&program[output_cursor..at]);
+            if noinline {
+                out.push_str(NOINLINE_CALL_PREFIX);
+            }
+            out.push_str(target);
+            output_cursor = at + ident.len();
+            let prefix_len = if noinline {
+                NOINLINE_CALL_PREFIX.len() as u32
+            } else {
+                0
+            };
+            replacements.push(Replacement {
+                line,
+                start,
+                end: col,
+                replacement_len: prefix_len + target.encode_utf16().count() as u32,
+            });
+        }
+    });
+    if output_cursor == 0 {
+        return (program.to_owned(), map.clone());
+    }
+    out.push_str(&program[output_cursor..]);
+    let mut map = map.clone();
+    for segment in &mut map.segments {
+        segment.col = renamed_column(segment.line, segment.col, &replacements);
+    }
+    (out, map)
 }
 
 /// Like [`apply_renames_mapped`], taking a custom lookup closure (e.g. a borrowed O(1) map) and
@@ -3957,5 +4112,40 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         let mut ba = scan_js_for_renames(&js_b, |id| set.contains(id));
         ba.merge(scan_js_for_renames(&js_a, |id| set.contains(id)));
         assert_eq!(ab, ba);
+    }
+
+    #[test]
+    fn apply_renames_and_noinline_annotates_only_direct_call_sites_and_rebases_maps() {
+        let js = "function helper_long(x){for(let i=0;i<x;i++){}return x;}\n\
+                  function entry(v){const a=helper_long(v);const b=/*#__NOINLINE__*/helper_long(v);const c=new helper_long(v);return a+b+c;}\n";
+        assert!(js_contains_loop_keyword(js));
+        assert!(!js_contains_loop_keyword(
+            "function plain(){return \"for while do\";}"
+        ));
+        let map = ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: Vec::new(),
+            segments: vec![mires_object::item::MapSegment {
+                line: 1,
+                col: 41, // `;const b=...`
+                source: 0,
+                src_line: 1,
+                src_col: 0,
+                name: None,
+            }],
+        };
+        let (out, rebased) = apply_renames_and_noinline_mapped_with(
+            js,
+            &map,
+            |id| (id == "helper_long").then_some("$a"),
+            |id| id == "helper_long",
+        );
+        assert!(out.starts_with("function $a(x){"), "{out}");
+        assert!(out.contains("const a=/*#__NOINLINE__*/$a(v);"), "{out}");
+        assert!(out.contains("const b=/*#__NOINLINE__*/$a(v);"), "{out}");
+        assert!(!out.contains("/*#__NOINLINE__*//*#__NOINLINE__*/"), "{out}");
+        assert!(out.contains("const c=new $a(v);"), "{out}");
+        // Line 1: `helper_long` (11) -> `/*#__NOINLINE__*/$a` (19): +8 cols before col 41 -> 49.
+        assert_eq!(rebased.segments[0].col, 49);
     }
 }

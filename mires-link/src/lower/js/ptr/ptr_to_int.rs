@@ -114,15 +114,95 @@ fn unwrap_addr_ptr_for_mask(expr: &Expr, mask: u32) -> Option<(Expr, Expr)> {
     None
 }
 
+/// Threshold above which a live bare object or offset-0 slot cannot reach when `_addrNext < 2^31`
+/// (matching `02_addrs.js::ptr_is_null`). Sentinels like `usize::MAX` (`Weak::is_dangling`) can
+/// skip `ptr_align_mask`/`addr` whenever `_addrNext < 2^31` and the pointer is a bare object or
+/// offset-0 array/TypedArray slot, falling back to exact checks if `_addrNext` ever reaches `2^31`.
+const UNMINTABLE_HIGH_ADDR: u32 = 0xFFFF_0001;
+const HIGH_ADDR_NEXT_GUARD: f64 = 2_147_483_648.0;
+
+fn may_hold_unmintable_high_addr(ptr: &Expr) -> Expr {
+    let is_num_buf = jsast::binary(
+        BinOp::StrictEq,
+        jsast::unary(UnOp::TypeOf, ptr::slot_buf(ptr.clone())),
+        jsast::string("number"),
+    );
+    let non_zero_off = jsast::binary(BinOp::StrictNe, ptr::slot_off(ptr.clone()), jsast::num(0.0));
+    let has_byte_off = jsast::binary(
+        BinOp::StrictNe,
+        ptr::prop(ptr.clone(), PtrProp::ByteOff),
+        jsast::undefined(),
+    );
+    let not_arr_or_view = jsast::binary(
+        BinOp::And,
+        jsast::not(jsast::call(
+            jsast::member(jsast::id("Array"), "isArray"),
+            vec![ptr::slot_buf(ptr.clone())],
+        )),
+        jsast::not(jsast::call(
+            jsast::member(jsast::id("ArrayBuffer"), "isView"),
+            vec![ptr::slot_buf(ptr.clone())],
+        )),
+    );
+    let slot_slow = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::StrictNe,
+            ptr::slot_buf(ptr.clone()),
+            jsast::undefined(),
+        ),
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::Or, is_num_buf, non_zero_off),
+            jsast::binary(BinOp::Or, has_byte_off, not_arr_or_view),
+        ),
+    );
+    jsast::binary(
+        BinOp::Or,
+        jsast::binary(
+            BinOp::StrictNe,
+            ptr::prop(ptr.clone(), PtrProp::Provenance),
+            jsast::undefined(),
+        ),
+        slot_slow,
+    )
+}
+
+fn may_hold_small_dangling_addr(ptr: &Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::StrictNe,
+                ptr::prop(ptr.clone(), PtrProp::Provenance),
+                jsast::undefined(),
+            ),
+            jsast::binary(
+                BinOp::StrictNe,
+                ptr::slot_buf(ptr.clone()),
+                jsast::undefined(),
+            ),
+        ),
+        jsast::call(
+            jsast::member(jsast::id("Array"), "isArray"),
+            vec![ptr.clone()],
+        ),
+    )
+}
+
 /// Matches a strict comparison between `__rt.addr(ptr, align)` (optionally `>>> 0` or `| 0`) and:
 /// - `0`: returns `__rt.ptr_is_null(ptr)` (or `__rt.ptr_is_null(ptr, align)` when `align != 1`);
-/// - any non-16-aligned constant `C` (`(C & 15) != 0`, including `4294967295` / `usize::MAX` in
-///   `Weak::is_dangling`, `-1` for `| 0`, and `1, 2, 4, 8` dangling alignments): guards `__rt.addr`
-///   with `typeof ptr === "number"` and `__rt.ptr_align_mask(ptr, align, 15) === (C & 15)` so live
-///   aligned pointers never trigger `_addr_mint` or `FinalizationRegistry.register`;
+/// - an unmintable high sentinel `C >= 0xFFFF_0001` (including `4294967295` / `usize::MAX` in
+///   `Weak::is_dangling` and `-1` for `| 0`): short-circuits live bare JS objects and offset-0
+///   array/TypedArray slots without calling `__rt.ptr_align_mask` or `__rt.addr`;
+/// - any other non-16-aligned constant `C` (`(C & 15) != 0`, including `1, 2, 4, 8`): guards
+///   `__rt.addr` with `typeof ptr === "number"` and `__rt.ptr_align_mask(ptr, align, 15) === (C & 15)`
+///   (and short-circuits bare non-array objects for `C < 4096`) so live aligned pointers never
+///   trigger `_addr_mint` or `FinalizationRegistry.register`;
 /// - any 16-aligned dangling constant `16 <= C < 4096`: handles bare integers directly and
-///   short-circuits non-empty TypedArray offset-0 slots (`ArrayBuffer.isView(p.$b) && p.$b.byteLength > 0`)
-///   without touching private `__rt._*` state or minting a synthetic address.
+///   short-circuits bare non-array objects and non-empty TypedArray offset-0 slots without touching
+///   private `__rt._*` state or minting a synthetic address.
 pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
     let ((ptr, align, wrap), const_expr) = if let Some(info) = unwrap_addr_ptr_wrapped(lhs) {
         (info, rhs)
@@ -180,10 +260,34 @@ pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
     );
 
     let low = c_u32 & 15;
+    if c_u32 >= UNMINTABLE_HIGH_ADDR {
+        let high_minted = jsast::binary(
+            BinOp::Ge,
+            jsast::member(jsast::id("__rt"), ShimHelper::AddrNext.name()),
+            jsast::num(HIGH_ADDR_NEXT_GUARD),
+        );
+        let may_match = jsast::binary(BinOp::Or, high_minted, may_hold_unmintable_high_addr(&ptr));
+        let mut guard = jsast::binary(BinOp::And, non_nullish, may_match);
+        if low != 0 {
+            let mask_match = jsast::binary(
+                BinOp::StrictEq,
+                shim_call(ShimHelper::PtrAlignMask, vec![ptr, align, jsast::num(15.0)]),
+                jsast::num(f64::from(low)),
+            );
+            guard = jsast::binary(BinOp::And, guard, mask_match);
+        }
+        let obj_branch = jsast::binary(BinOp::And, guard, addr_cmp);
+        return Some(jsast::cond(is_num, num_cmp, obj_branch));
+    }
+
     if low != 0 {
         // Every synthetic base minted by `_addr_mint` is a multiple of at least 16, and
         // `_zst_addr` (`2^29`) is also a multiple of 16, so `ptr_align_mask(ptr, align, 15)`
         // filters out all offset-0 / 16-aligned live pointers without minting.
+        let mut guard = non_nullish;
+        if c_u32 < 4096 {
+            guard = jsast::binary(BinOp::And, guard, may_hold_small_dangling_addr(&ptr));
+        }
         let mask_match = jsast::binary(
             BinOp::StrictEq,
             shim_call(ShimHelper::PtrAlignMask, vec![ptr, align, jsast::num(15.0)]),
@@ -191,17 +295,17 @@ pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
         );
         let obj_branch = jsast::binary(
             BinOp::And,
-            jsast::binary(BinOp::And, non_nullish, mask_match),
+            jsast::binary(BinOp::And, guard, mask_match),
             addr_cmp,
         );
         return Some(jsast::cond(is_num, num_cmp, obj_branch));
     }
 
     if c_u32 < 4096 {
-        // 16-aligned dangling constant `16 <= C < 4096`: a live non-empty TypedArray slot at
-        // offset 0 with no `$pr`/`$f` cannot be `_dangling(C)` (which uses frozen empty `[]`),
-        // `_boxed`, or `_field_view_of`, and its synthetic base is always in `[4096, 2^32 - span]`.
-        // Uses only standard JS predicates so InlinePrelude/ESM shim pruning is unaffected.
+        // 16-aligned dangling constant `16 <= C < 4096`: a live bare non-array object or a live
+        // non-empty TypedArray slot at offset 0 with no `$pr`/`$f` cannot be `_dangling(C)` (which
+        // uses frozen empty `[]`), `_boxed`, or `_field_view_of`, and its synthetic base is always
+        // in `[4096, 0xFFFF_0000 - span]`.
         let is_live_typed_array_slot0 = [
             jsast::binary(
                 BinOp::StrictEq,
@@ -225,7 +329,7 @@ pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
             ),
             jsast::binary(
                 BinOp::Gt,
-                jsast::member(ptr::slot_buf(ptr), "byteLength"),
+                jsast::member(ptr::slot_buf(ptr.clone()), "byteLength"),
                 jsast::num(0.0),
             ),
         ]
@@ -233,15 +337,12 @@ pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
         .reduce(|acc, item| jsast::binary(BinOp::And, acc, item))
         .expect("non-empty predicate list");
 
-        let obj_branch = jsast::binary(
+        let guard = jsast::binary(
             BinOp::And,
-            jsast::binary(
-                BinOp::And,
-                non_nullish,
-                jsast::not(is_live_typed_array_slot0),
-            ),
-            addr_cmp,
+            jsast::binary(BinOp::And, non_nullish, may_hold_small_dangling_addr(&ptr)),
+            jsast::not(is_live_typed_array_slot0),
         );
+        let obj_branch = jsast::binary(BinOp::And, guard, addr_cmp);
         return Some(jsast::cond(is_num, num_cmp, obj_branch));
     }
 
@@ -644,7 +745,7 @@ fn round_align_mask(mask: u32) -> u32 {
 }
 
 fn is_zero_eq_const_eligible(c_u32: u32) -> bool {
-    c_u32 == 0 || (c_u32 & 15) != 0 || (16..4096).contains(&c_u32)
+    c_u32 == 0 || (c_u32 & 15) != 0 || (16..4096).contains(&c_u32) || c_u32 >= UNMINTABLE_HIGH_ADDR
 }
 
 fn match_sub_32_op(
@@ -2520,5 +2621,122 @@ impl<'a> JsCx<'a> {
             }
         }
         self.view_may_observe_addr(&seeds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn run_node(tag: &str, script: &str) {
+        let out = Command::new("node")
+            .args(["-e", script])
+            .output()
+            .expect("node executable must be available");
+        assert!(
+            out.status.success(),
+            "node `{tag}` failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    fn unmintable_high_addr_short_circuits_live_objects_without_rt_calls() {
+        let addr_u32 = jsast::u32_wrap(shim_call(
+            ShimHelper::Addr,
+            vec![jsast::id("p"), jsast::num(1.0)],
+        ));
+        let eq_max = simplify_addr_zero_eq(&addr_u32, &jsast::num(f64::from(u32::MAX)))
+            .expect("usize::MAX must simplify");
+        let eq_max_js = jsast::expr_to_string(&eq_max);
+        assert!(
+            eq_max_js.contains("__rt.ptr_align_mask(p, 1, 15) === 15"),
+            "fallback mask check must remain present for slow-path pointers: {eq_max_js}"
+        );
+
+        let eq_high_aligned =
+            simplify_addr_zero_eq(&addr_u32, &jsast::num(f64::from(0xFFFF_0010u32)))
+                .expect("16-aligned unmintable high address must simplify");
+        let eq_high_aligned_js = jsast::expr_to_string(&eq_high_aligned);
+        assert!(
+            !eq_high_aligned_js.contains("ptr_align_mask"),
+            "16-aligned high sentinel needs no align-mask call: {eq_high_aligned_js}"
+        );
+
+        let eq_small = simplify_addr_zero_eq(&addr_u32, &jsast::num(8.0))
+            .expect("small dangling address must simplify");
+        let eq_small_js = jsast::expr_to_string(&eq_small);
+
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            r#"
+{shim}
+let maskCalls = 0;
+let addrCalls = 0;
+const origMask = __rt.ptr_align_mask;
+const origAddr = __rt.addr;
+__rt.ptr_align_mask = (...a) => {{ maskCalls++; return origMask(...a); }};
+__rt.addr = (...a) => {{ addrCalls++; return origAddr(...a); }};
+
+const checkMax = (p) => ({eq_max_js});
+const checkHighAligned = (p) => ({eq_high_aligned_js});
+const checkSmall = (p) => ({eq_small_js});
+
+const liveObj = {{ strong: 1, weak: 1, value: 42 }};
+const boxedSlot = __rt.box(liveObj);
+const vecSlot = {{ $b: [liveObj], $o: 0 }};
+const taSlot = {{ $b: new Uint8Array(16), $o: 0 }};
+
+if (checkMax(liveObj) !== false) throw new Error("liveObj must not match MAX");
+if (checkMax(boxedSlot) !== false) throw new Error("boxedSlot must not match MAX");
+if (checkMax(vecSlot) !== false) throw new Error("vecSlot must not match MAX");
+if (checkMax(taSlot) !== false) throw new Error("taSlot must not match MAX");
+if (checkHighAligned(liveObj) !== false) throw new Error("liveObj must not match 0xFFFF0010");
+if (checkHighAligned(taSlot) !== false) throw new Error("taSlot must not match 0xFFFF0010");
+if (checkSmall(liveObj) !== false) throw new Error("liveObj must not match 8");
+if (maskCalls !== 0 || addrCalls !== 0) {{
+  throw new Error(`expected 0 rt calls on live objects/slots, got mask=${{maskCalls}}, addr=${{addrCalls}}`);
+}}
+
+// Sentinels and adversarial pointer shapes must remain exact.
+if (checkMax(4294967295) !== true) throw new Error("u32::MAX number failed");
+if (checkMax(-1) !== true) throw new Error("-1 number failed");
+if (checkMax(null) !== false) throw new Error("null failed");
+if (checkMax(undefined) !== false) throw new Error("undefined failed");
+if (checkMax({{ $b: 4294967295, $o: 0 }}) !== true) throw new Error("numeric-base slot failed");
+if (checkMax({{ $pr: 4294967295 }}) !== true) throw new Error("provenance wrapper failed");
+if (checkHighAligned({{ $b: 0xFFFF0010, $o: 0 }}) !== true) throw new Error("0xFFFF0010 slot failed");
+if (checkSmall(__rt._dangling(8)) !== true) throw new Error("dangling(8) failed");
+if (checkSmall(__rt._dangling(8).$b) !== true) throw new Error("dangling(8).$b failed");
+
+// Wrapping negative offset / negative byte offset to 0xFFFF_FFFF must stay exact.
+const buf = new Uint8Array(16);
+const base = origAddr({{ $b: buf, $o: 0 }}, 1) >>> 0;
+if (checkMax({{ $b: buf, $o: -base - 1 }}) !== true) throw new Error("negative-offset wrap failed");
+if (checkMax({{ $b: buf, $o: 0, $bo: -base - 1 }}) !== true) throw new Error("negative-$bo wrap failed");
+
+// Verify sound fallback when `_addrNext >= 2^31` reaches high addresses (`0xFFFF_0010`).
+__rt._addrNext = 0xFFFF0010;
+const topBuf = new Uint8Array(16);
+const topSlot = {{ $b: topBuf, $o: 0 }};
+if (checkHighAligned(topSlot) !== true) throw new Error("expected high-address fallback match at 0xFFFF0010");
+
+// Verify --polluted-proto safety: polluted `$b`/`$pr` falls through to exact slow path.
+__rt._addrNext = 65536;
+Object.prototype.$pr = undefined;
+Object.prototype.$b = 123;
+try {{
+  if (checkMax({{ strong: 1 }}) !== false) throw new Error("polluted liveObj returned true");
+  if (checkMax(4294967295) !== true) throw new Error("polluted MAX returned false");
+}} finally {{
+  delete Object.prototype.$pr;
+  delete Object.prototype.$b;
+}}
+"#
+        );
+        run_node("unmintable_high_addr_short_circuit", &script);
     }
 }

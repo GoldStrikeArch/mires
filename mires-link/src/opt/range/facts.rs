@@ -20,8 +20,8 @@ use super::iv::{width_max, Iv};
 use super::metadata::is_slice_pointer;
 use super::signed::SignedAnalysis;
 use super::{
-    is_bool_ty, peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, MinParamFact, NeFact,
-    OpSite, RangeInputs, RangeMode, Rel, Site,
+    is_bool_ty, peeled_desc, AffineDef, Analysis, Bound, Fact, FastMap, MinIntrinsicFact,
+    MinParamFact, NeFact, OpSite, RangeInputs, RangeMode, Rel, Site,
 };
 
 fn inspect_val_ty(table: &TypeTable, ty: TypeId, need_vec_check: bool) -> (Option<u32>, bool) {
@@ -202,6 +202,7 @@ impl Analysis {
             arena_val_origin: BTreeMap::new(),
             ret_vec_elem_len: BTreeMap::new(),
             min_param_facts: Vec::new(),
+            min_intrinsic_facts: Vec::new(),
             nonempty_vec_lens: BTreeSet::new(),
             mode,
         };
@@ -220,7 +221,7 @@ impl Analysis {
         analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
         if has_unsigned {
-            analysis.collect_min_param_facts(func, table);
+            analysis.collect_min_param_facts(func, table, interns);
             analysis.compute_intervals_with_signed_bridge(ctx, &no_excluded);
         }
         (analysis, has_vec)
@@ -781,9 +782,10 @@ impl Analysis {
         self.intervals.as_mut_slice().fill(None);
         self.downward_bounds.clear();
         self.min_param_facts.clear();
+        self.min_intrinsic_facts.clear();
         self.collect_facts(ctx.func, ctx.table, ctx.interns, excluded);
         self.scope_facts(ctx.func);
-        self.collect_min_param_facts(ctx.func, ctx.table);
+        self.collect_min_param_facts(ctx.func, ctx.table, ctx.interns);
         self.compute_intervals_with_signed_bridge(ctx, excluded);
         self.compute_downward_bounds(ctx.func, ctx.table);
     }
@@ -1266,12 +1268,133 @@ impl Analysis {
         }
     }
 
+    fn collect_min_intrinsic_facts(&mut self, func: &Func, interns: &Interns) {
+        let mut intrinsic_derived: Vec<MinIntrinsicFact> = Vec::new();
+        for &blk in &self.doms.rpo {
+            for op in func.blocks[blk].all_ops() {
+                let Some(res) = op.result else { continue };
+                let Some(bits) = self.widths[res] else {
+                    continue;
+                };
+                if let OpKind::Intrinsic { name, args, .. } = &op.kind {
+                    if args.len() == 2
+                        && interns.str(*name) == Some("integer_min")
+                        && self.widths[args[0]] == Some(bits)
+                        && self.widths[args[1]] == Some(bits)
+                    {
+                        intrinsic_derived.push(MinIntrinsicFact {
+                            res,
+                            block: blk,
+                            rhs: args[0],
+                        });
+                        if self.canon(args[1]) != self.canon(args[0]) {
+                            intrinsic_derived.push(MinIntrinsicFact {
+                                res,
+                                block: blk,
+                                rhs: args[1],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for mf in intrinsic_derived {
+            self.min_intrinsic_facts.push(mf);
+            let fact_idx = self.facts.len();
+            self.facts.push(Fact {
+                x: Bound::Value(mf.res),
+                rel: Rel::Le,
+                y: Bound::Value(mf.rhs),
+                site: Site::Edge {
+                    target: mf.block,
+                    cond: mf.res,
+                },
+                synthetic_interval_only: true,
+            });
+            for &b in &self.doms.rpo {
+                if self.doms.dominates(mf.block, b) {
+                    self.entry_facts[b].push(fact_idx);
+                }
+            }
+        }
+    }
+
     /// Derives `param <= rhs` facts for two-edge acyclic merge parameters `param = min(a, b)`
-    /// (both two-predecessor diamonds and single-predecessor 2-way `Switch` diamonds).
-    pub(super) fn collect_min_param_facts(&mut self, func: &Func, table: &TypeTable) {
+    /// (two-predecessor diamonds, one-sided `if` clamp diamonds, and single-predecessor 2-way
+    /// `Switch` diamonds) plus unsigned `integer_min(a, b)` intrinsics (`res <= a`, `res <= b`).
+    pub(super) fn collect_min_param_facts(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+    ) {
+        if let Some(interns) = interns {
+            self.collect_min_intrinsic_facts(func, interns);
+        }
         if func.blocks.len() <= 1 {
             return;
         }
+        let switch_edge_le_site =
+            |pred: RBlockId, blk: RBlockId, lo_c: ValueId, hi_c: ValueId| -> Option<Site> {
+                let RTerm::Switch {
+                    scrut,
+                    scrut_ty,
+                    cases,
+                    default,
+                } = &func.blocks[pred].term
+                else {
+                    return None;
+                };
+                let mut only_edge: Option<Option<u128>> = None;
+                let mut many = false;
+                for c in cases {
+                    if c.target.block == blk {
+                        if only_edge.is_some() {
+                            many = true;
+                            break;
+                        }
+                        only_edge = Some(Some(c.value));
+                    }
+                }
+                if !many && default.block == blk {
+                    if only_edge.is_some() {
+                        many = true;
+                    } else {
+                        only_edge = Some(None);
+                    }
+                }
+                let positive = match (!many).then_some(only_edge).flatten()? {
+                    Some(0) => false,
+                    Some(1) => true,
+                    None if cases.iter().all(|c| c.value == 0) => true,
+                    None if is_bool_ty(table, *scrut_ty)
+                        && !cases.is_empty()
+                        && cases.iter().all(|c| c.value == 1) =>
+                    {
+                        false
+                    }
+                    _ => return None,
+                };
+                let Some(OpKind::Binary { op, l, r, ty }) = self.def_kind(func, self.canon(*scrut))
+                else {
+                    return None;
+                };
+                if !matches!(table.int_info(*ty), Some((false, _))) {
+                    return None;
+                }
+                let pair =
+                    match (*op, positive) {
+                        (BinaryOp::Lt | BinaryOp::Le, true)
+                        | (BinaryOp::Gt | BinaryOp::Ge, false) => (self.canon(*l), self.canon(*r)),
+                        (BinaryOp::Gt | BinaryOp::Ge, true)
+                        | (BinaryOp::Lt | BinaryOp::Le, false) => (self.canon(*r), self.canon(*l)),
+                        _ => return None,
+                    };
+                (pair == (lo_c, hi_c)).then_some(Site::Edge {
+                    target: blk,
+                    cond: *scrut,
+                })
+            };
         let mut derived: Vec<(RBlockId, ValueId, ValueId, Site)> = Vec::new();
         for &blk in &self.doms.rpo {
             if blk.0 == 0 || func.blocks[blk].params.is_empty() {
@@ -1416,12 +1539,16 @@ impl Analysis {
                         })
                     };
                 if let Some(rhs) = resolve_dom_rhs(a1, c1) {
-                    if let Some(g0) = find_le_guard(&tf0, c0, c1) {
+                    if let Some(g0) =
+                        find_le_guard(&tf0, c0, c1).or_else(|| switch_edge_le_site(p0, blk, c0, c1))
+                    {
                         derived.push((blk, param, rhs, g0));
                     }
                 }
                 if let Some(rhs) = resolve_dom_rhs(a0, c0) {
-                    if let Some(g1) = find_le_guard(&tf1, c1, c0) {
+                    if let Some(g1) =
+                        find_le_guard(&tf1, c1, c0).or_else(|| switch_edge_le_site(p1, blk, c1, c0))
+                    {
                         derived.push((blk, param, rhs, g1));
                     }
                 }

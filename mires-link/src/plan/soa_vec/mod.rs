@@ -528,6 +528,33 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
         return SoaPlan::default();
     }
 
+    if heap.has_disqualified_vecs() {
+        let mut seen_tables = BTreeSet::new();
+        for name in &effective_live {
+            let Some(types) = table
+                .get(name)
+                .and_then(|it| it.jir.interns())
+                .map(|i| &i.types)
+            else {
+                continue;
+            };
+            if !seen_tables.insert(crate::analysis::type_escape::TypeTableKey::of(types)) {
+                continue;
+            }
+            for desc in types.iter() {
+                let ty = desc.id;
+                if let Some(elem) = crate::analysis::heap::global_vec_elem_ty(types, ty) {
+                    if !heap.is_native_vec_ty(types, ty) {
+                        state.disqualify(types.peeled(elem));
+                    }
+                }
+            }
+        }
+        if state.candidates.is_empty() {
+            return SoaPlan::default();
+        }
+    }
+
     match pod_flat {
         Some(_) => audit_live_items_with_pod_flat(
             table,

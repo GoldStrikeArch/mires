@@ -886,6 +886,7 @@ globalThis.__rt._bsub_of = null;
 // checks are statically proven or omitted; propagates parent byte views only for
 // long slices (> 64 bytes) when `_bsub_prop` is active.
 globalThis.__rt.bstr_slice = (s, start, end) => {
+  if (start === 0 && (end === undefined || end === s.length)) return s;
   const sub = s.slice(start, end);
   if (sub.length > 64 && globalThis.__rt._bsub_prop !== null) globalThis.__rt._bsub_prop(s, start, sub);
   return sub;

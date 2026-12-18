@@ -101,7 +101,17 @@ impl<'a> JsCx<'a> {
                 .offset_elements(count.clone())
                 .into_raw()
         };
-        let result = if count_nonzero_const {
+        let pointer_proven_numeric_slot = !is_array
+            && !keep_scale
+            && self.byte_views.proxy_free()
+            && matches!(
+                &pointer,
+                Expr::Ident(name)
+                    if self
+                        .unique_ssa_ident_value(name)
+                        .is_some_and(|v| self.is_proven_numeric_off_slot_val(v))
+            );
+        let result = if count_nonzero_const || pointer_proven_numeric_slot {
             slot.into_expr()
         } else {
             jsast::cond(
@@ -386,6 +396,9 @@ impl<'a> JsCx<'a> {
             if heap.is_unregistered_typed_heap()
                 && !heap.raw_alloc_reachable
                 && !heap.needs_box_tracking(self.table, pointee)
+                && !heap.is_rc_retyped(self.table.peeled(pointee))
+                && !crate::analysis::heap::leaf_unsized_tail_ty(self.table, pointee)
+                    .is_some_and(|t| heap.is_rc_retyped(self.table.peeled(t)))
             {
                 let rp_id = jsast::id("$rp");
                 let s_id = jsast::id("$s");
@@ -1299,14 +1312,59 @@ impl<'a> JsCx<'a> {
         false
     }
 
+    fn is_non_zst_slice_ref_ty(&self, ty: TypeId) -> bool {
+        let table = self.table;
+        if table.crosses_transparent_union(ty) {
+            return false;
+        }
+        matches!(
+            value::kind(table, table.peeled(ty)),
+            Some(TypeKind::Reference { pointee, .. })
+                if !table.crosses_transparent_union(*pointee)
+                    && matches!(
+                        value::kind(table, table.peeled(*pointee)),
+                        Some(TypeKind::Slice(el))
+                            if !table.is_zst(*el) && !table.crosses_transparent_union(*el)
+                    )
+        )
+    }
+
+    fn is_safe_slice_ref_param_buf(&self, v: ValueId) -> bool {
+        self.byte_views.proxy_free()
+            && self.func.params().contains(&v)
+            && self.byte_view(v).is_none()
+            && self.is_non_zst_slice_ref_ty(self.func.values[v].ty)
+    }
+
     pub(super) fn is_definitely_number_expr(&self, expr: &Expr) -> bool {
         if is_definitely_number_expr(expr) {
             return true;
         }
         match expr {
-            Expr::Ident(name) => self
-                .unique_ssa_ident_value(name)
-                .is_some_and(|v| self.is_definitely_number_value(v)),
+            Expr::Ident(name) => {
+                if self
+                    .unique_ssa_ident_value(name)
+                    .is_some_and(|v| self.is_definitely_number_value(v))
+                {
+                    return true;
+                }
+                if let Some(base) = name
+                    .strip_suffix("$off")
+                    .or_else(|| name.strip_suffix("$len"))
+                {
+                    if let Some(v) = self.unique_ssa_ident_value(base) {
+                        if value::pointee_of(self.table, self.func.values[v].ty).is_some_and(|pt| {
+                            matches!(
+                                value::kind(self.table, self.table.peeled(pt)),
+                                Some(TypeKind::Slice(el)) if !self.table.is_zst(*el)
+                            )
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
             Expr::Member(obj, prop) if prop == OFF => {
                 let Expr::Ident(name) = obj.as_ref() else {
                     return false;
@@ -1328,9 +1386,23 @@ impl<'a> JsCx<'a> {
         match expr {
             Expr::Array(_) | Expr::New(..) => true,
             Expr::Member(obj, prop) if prop == "buf" => !is_non_object_literal(obj),
-            Expr::Ident(name) => self
-                .unique_ident_raw_ty(name)
-                .is_some_and(|raw_ty| self.is_flat_buf_or_safe_ref_ty(raw_ty)),
+            Expr::Ident(name) => {
+                if self
+                    .unique_ident_raw_ty(name)
+                    .is_some_and(|raw_ty| self.is_flat_buf_or_safe_ref_ty(raw_ty))
+                {
+                    return true;
+                }
+                if let Some(base) = name.strip_suffix("$buf") {
+                    if self
+                        .unique_ssa_ident_value(base)
+                        .is_some_and(|v| self.is_safe_slice_ref_param_buf(v))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
             Expr::Member(obj, prop) if prop == BUF => {
                 let Expr::Ident(name) = obj.as_ref() else {
                     return false;
@@ -1486,7 +1558,8 @@ impl<'a> JsCx<'a> {
                 return false;
             }
             let Some(def) = self.def_of(v) else {
-                return false;
+                return self.func.params().contains(&v)
+                    && self.is_non_zst_slice_ref_ty(self.func.values[v].ty);
             };
             match &def.kind {
                 OpKind::Copy(src) | OpKind::Move(src) => v = *src,
@@ -1609,7 +1682,7 @@ impl<'a> JsCx<'a> {
                 return true;
             }
             let Some(def) = self.def_of(v) else {
-                return false;
+                return self.is_safe_slice_ref_param_buf(v);
             };
             match &def.kind {
                 OpKind::Copy(src) | OpKind::Move(src) => v = *src,
@@ -2019,5 +2092,222 @@ mod offset_tests {
         let ident_js =
             jsast::expr_to_string(&cx.ptr_add(u8_ty, Expr::Ident("p".to_owned()), jsast::id("c")));
         assert!(ident_js.contains("c === 0 ?"), "{ident_js}");
+    }
+
+    #[test]
+    fn ptr_add_and_slice_view_on_safe_flat_slice_param_elide_sfp_and_polymorphism() {
+        use mires_jir_ssa::repr::OpKind;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{BinaryOp, Body, BodySemantic, CastKind, FnBody};
+        use mires_object::jir::types::PointerForm;
+
+        use crate::lower::plan::NO_ORIGIN;
+
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let slice_u8_ty = TypeId(3);
+        let ref_slice_u8_ty = TypeId(4);
+        let raw_ptr_u8_ty = TypeId(5);
+        let mut interns = Interns::new();
+        let mk_js =
+            |peeled: TypeId, int: Option<IntFacts>, pf: Option<PointerForm>, byte_el: bool| {
+                JsFacts {
+                    int,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: pf,
+                    byte_element: byte_el,
+                    fields: Vec::new(),
+                }
+            };
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: mk_js(
+                u8_ty,
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                None,
+                true,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                usize_ty,
+                Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                None,
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: slice_u8_ty,
+            name: None,
+            kind: TypeKind::Slice(u8_ty),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: mk_js(slice_u8_ty, None, None, false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_slice_u8_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_slice_u8_ty, None, Some(PointerForm::FatSlice), false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: raw_ptr_u8_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(raw_ptr_u8_ty, None, Some(PointerForm::Slot), false),
+        });
+
+        let lower_subslice = |param_is_ref_slice: bool| -> String {
+            let arg0_ty = if param_is_ref_slice {
+                ref_slice_u8_ty
+            } else {
+                raw_ptr_u8_ty
+            };
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: if param_is_ref_slice { 11 } else { 12 },
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    arguments: vec![arg0_ty, usize_ty, usize_ty],
+                    result: ref_slice_u8_ty,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p0 = b.param(arg0_ty, NO_ORIGIN);
+            let g = b.param(usize_ty, NO_ORIGIN);
+            let h = b.param(usize_ty, NO_ORIGIN);
+            let raw = if param_is_ref_slice {
+                b.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: p0,
+                        from: ref_slice_u8_ty,
+                        to: raw_ptr_u8_ty,
+                    },
+                    raw_ptr_u8_ty,
+                    NO_ORIGIN,
+                )
+            } else {
+                p0
+            };
+            let added = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: raw,
+                    r: g,
+                    ty: raw_ptr_u8_ty,
+                },
+                raw_ptr_u8_ty,
+                NO_ORIGIN,
+            );
+            let sub = b.op(
+                e,
+                OpKind::SliceView { ptr: added, len: h },
+                ref_slice_u8_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(sub)));
+            let func = b.finish();
+            let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+            let structured = crate::lower::structure::structure(&func, &plan, &interns.types)
+                .expect("structure subslice_test");
+            let js_name = JsName::new("subslice_test".to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let body = Body::Function(FnBody {
+                item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: crate::lower::js::host::EMPTY_ITEMS,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: None,
+                nested_clone: crate::lower::NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let lowered =
+                crate::lower::js::function::lower(&input, &func, &plan, structured.region)
+                    .expect("lower subslice_test");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // Positive: safe `&[u8]` slice param emits monomorphic `{ $b: ..., $o: ... + ..., $l: ... }`
+        // with ZERO `=== 0 ?` polymorphism and ZERO `__rt.sfp` / `__rt.slice_from_parts` calls!
+        let safe_js = lower_subslice(true);
+        assert!(
+            !safe_js.contains("__rt.sfp")
+                && !safe_js.contains("__rt.slice_from_parts")
+                && !safe_js.contains("=== 0 ?"),
+            "safe &[u8] slice param subslice must elide __rt.sfp/__rt.slice_from_parts and zero-branch polymorphism:\n{safe_js}"
+        );
+        assert!(
+            safe_js.contains("$b:") && safe_js.contains("$l:"),
+            "expected direct fat-slice object literal:\n{safe_js}"
+        );
+
+        // Negative: raw `*const u8` param can be a dangling address or scaled slot -> must retain helper call.
+        let raw_js = lower_subslice(false);
+        assert!(
+            raw_js.contains("__rt.sfp") || raw_js.contains("__rt.slice_from_parts"),
+            "raw *const u8 param must fail closed and retain slice_from_parts/sfp:\n{raw_js}"
+        );
     }
 }

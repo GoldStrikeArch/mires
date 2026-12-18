@@ -937,71 +937,79 @@ impl Analysis {
                     let bin_op = match iname {
                         "wrapping_mul" | "unchecked_mul" => Some(BinaryOp::Mul),
                         "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
+                        "wrapping_sub" | "unchecked_sub" => Some(BinaryOp::Sub),
+                        "disjoint_bitor" => Some(BinaryOp::BitOr),
                         _ => None,
                     };
                     if let Some(op) = bin_op {
                         return self
                             .transfer_unsigned_binary(ctx, block, op, args[0], args[1], bits, max);
                     }
+                    match iname {
+                        "saturating_add" => {
+                            let (l_iv, r_iv) = (
+                                self.interval_in(args[0], block)?,
+                                self.interval_in(args[1], block)?,
+                            );
+                            return Iv::try_new(
+                                l_iv.lo().saturating_add(r_iv.lo()).min(max),
+                                l_iv.hi().saturating_add(r_iv.hi()).min(max),
+                            );
+                        }
+                        "saturating_sub" => {
+                            let (l_iv, r_iv) = (
+                                self.interval_in(args[0], block)?,
+                                self.interval_in(args[1], block)?,
+                            );
+                            return Iv::try_new(
+                                l_iv.lo().saturating_sub(r_iv.hi()),
+                                l_iv.hi().saturating_sub(r_iv.lo()),
+                            );
+                        }
+                        "integer_min" => {
+                            let (l_iv, r_iv) = (
+                                self.interval_in(args[0], block)?,
+                                self.interval_in(args[1], block)?,
+                            );
+                            return Iv::try_new(l_iv.lo().min(r_iv.lo()), l_iv.hi().min(r_iv.hi()));
+                        }
+                        "integer_max" => {
+                            let (l_iv, r_iv) = (
+                                self.interval_in(args[0], block)?,
+                                self.interval_in(args[1], block)?,
+                            );
+                            return Iv::try_new(l_iv.lo().max(r_iv.lo()), l_iv.hi().max(r_iv.hi()));
+                        }
+                        _ => {}
+                    }
+                }
+                if args.len() == 2 && self.widths[args[0]] == Some(bits) && iname == "unchecked_shr"
+                {
+                    return self.transfer_unsigned_binary(
+                        ctx,
+                        block,
+                        BinaryOp::Shr,
+                        args[0],
+                        args[1],
+                        bits,
+                        max,
+                    );
+                }
+                if matches!(
+                    iname,
+                    "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop"
+                ) {
+                    return Some(Iv::full(128u128.min(max)));
                 }
                 if !self.mode.is_smi() {
                     return top;
                 }
                 match iname {
-                    "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => {
-                        Some(Iv::full(128u128.min(max)))
-                    }
-                    "saturating_add" if args.len() == 2 => {
-                        let (l_iv, r_iv) = (
-                            self.interval_in(args[0], block)?,
-                            self.interval_in(args[1], block)?,
-                        );
-                        Iv::try_new(
-                            l_iv.lo().saturating_add(r_iv.lo()).min(max),
-                            l_iv.hi().saturating_add(r_iv.hi()).min(max),
-                        )
-                    }
-                    "saturating_sub" if args.len() == 2 => {
-                        let (l_iv, r_iv) = (
-                            self.interval_in(args[0], block)?,
-                            self.interval_in(args[1], block)?,
-                        );
-                        Iv::try_new(
-                            l_iv.lo().saturating_sub(r_iv.hi()),
-                            l_iv.hi().saturating_sub(r_iv.lo()),
-                        )
-                    }
-                    "integer_min"
-                        if args.len() == 2
-                            && self.widths[args[0]] == Some(bits)
-                            && self.widths[args[1]] == Some(bits) =>
-                    {
-                        let (l_iv, r_iv) = (
-                            self.interval_in(args[0], block)?,
-                            self.interval_in(args[1], block)?,
-                        );
-                        Iv::try_new(l_iv.lo().min(r_iv.lo()), l_iv.hi().min(r_iv.hi()))
-                    }
-                    "integer_max"
-                        if args.len() == 2
-                            && self.widths[args[0]] == Some(bits)
-                            && self.widths[args[1]] == Some(bits) =>
-                    {
-                        let (l_iv, r_iv) = (
-                            self.interval_in(args[0], block)?,
-                            self.interval_in(args[1], block)?,
-                        );
-                        Iv::try_new(l_iv.lo().max(r_iv.lo()), l_iv.hi().max(r_iv.hi()))
-                    }
                     _ if args.len() == 2 => {
                         let mapped = match iname {
-                            "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
-                            "wrapping_sub" | "unchecked_sub" => Some(BinaryOp::Sub),
                             "unchecked_div" | "exact_div" => Some(BinaryOp::Div),
                             "unchecked_rem" => Some(BinaryOp::Rem),
-                            "disjoint_bitor" => Some(BinaryOp::BitOr),
                             "unchecked_shl" => Some(BinaryOp::Shl),
-                            "unchecked_shr" => Some(BinaryOp::Shr),
                             _ => None,
                         };
                         match mapped {
@@ -1797,20 +1805,36 @@ impl Analysis {
                     }
                     let fyc = self.canon(fy);
                     let strict = cur_strict || fact.rel == Rel::Lt;
-                    if let Some(OpKind::Binary {
-                        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                        l: hi,
-                        r: sub_base,
-                        ty: sty,
-                    }) = self.def_kind(func, fyc)
-                    {
-                        if table.int_info(*sty) == Some((false, bits))
-                            && self.canon(*sub_base) == base_c
+                    let sub_pair = match self.def_kind(func, fyc) {
+                        Some(OpKind::Binary {
+                            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                            l: hi,
+                            r: sub_base,
+                            ty: sty,
+                        }) => Some((*hi, *sub_base, *sty)),
+                        Some(OpKind::Field {
+                            base: fb,
+                            variant: None,
+                            field: 0,
+                        }) => match self.def_kind(func, self.canon(*fb)) {
+                            Some(OpKind::Binary {
+                                op: BinaryOp::SubWithOverflow,
+                                l: hi,
+                                r: sub_base,
+                                ty: sty,
+                            }) => Some((*hi, *sub_base, *sty)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((hi, sub_base, sty)) = sub_pair {
+                        if table.int_info(sty) == Some((false, bits))
+                            && self.canon(sub_base) == base_c
                             && self
-                                .proves_le_in_block(func, table, block, base_c, *hi, bits, max)
+                                .proves_le_in_block(func, table, block, base_c, hi, bits, max)
                                 .is_some()
                         {
-                            if let Some(hi_iv) = self.interval_in(*hi, block) {
+                            if let Some(hi_iv) = self.interval_in(hi, block) {
                                 let bound = if strict {
                                     hi_iv.hi().checked_sub(1)
                                 } else {

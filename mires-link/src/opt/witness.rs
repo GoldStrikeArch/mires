@@ -395,6 +395,29 @@ pub enum BoundsFact {
     Chain(Vec<ChainStep>),
 }
 
+/// Certified `mid <= rhs` bridge inside a [`ChainStep`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MinBridge {
+    /// Merge-parameter diamond `mid = min(a, b)` certified by `guard`.
+    Param { mid: ValueId, guard: GuardSite },
+    /// Unsigned `integer_min(a, b)` intrinsic where `rhs` is one of the two operands.
+    Intrinsic { mid: ValueId },
+}
+
+/// Relation connecting `base` in `lhs = base + x` to `sub_base` in `diff = rhs - sub_base`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SumBaseRel {
+    /// `base` and `sub_base` are the same SSA value.
+    Same,
+    /// Dominating guard proving `base <= sub_base`.
+    LeGuard { sub_base: ValueId, guard: GuardSite },
+    /// Non-underflowing subtraction `base = sub_base - d` with `d <= sub_base`.
+    SubMonotone {
+        sub_base: ValueId,
+        dist_guard: GuardSite,
+    },
+}
+
 /// One checked relational inequality step inside [`BoundsFact::Chain`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChainStep {
@@ -415,39 +438,44 @@ pub enum ChainStep {
         rhs: ValueId,
         other_guard: GuardSite,
     },
+    /// Unsigned `integer_min(a, b)` intrinsic implies `lhs <= rhs` where `rhs` is `a` or `b`.
+    MinIntrinsic { lhs: ValueId, rhs: ValueId },
     /// Non-underflowing unsigned subtraction `lhs = minuend - subtrahend` implies `lhs <= minuend`
     /// when `subtrahend <= minuend` (certified by `sub_guard`, optionally bridged through a
-    /// `MinParam` `J` with `subtrahend <= J <= base` where `base` is `minuend` or a non-wrapping
+    /// `MinBridge` `J` with `subtrahend <= J <= base` where `base` is `minuend` or a non-wrapping
     /// addend of `minuend`).
     SubMonotone {
         lhs: ValueId,
         minuend: ValueId,
         sub_guard: GuardSite,
-        bridge_min: Option<(ValueId, GuardSite)>,
+        bridge_min: Option<MinBridge>,
     },
     /// Non-underflowing subtraction followed by non-wrapping constant addition:
     /// `lhs = (base - d) + offset` implies `lhs <= base + offset` when `d <= base`
-    /// (`sub_guard`, optionally bridged through a `MinParam`) and `base <= width_max(bits) - offset`.
+    /// (`sub_guard`, optionally bridged through a `MinBridge`) and `base <= width_max(bits) - offset`.
     AddSubMonotone {
         lhs: ValueId,
         base: ValueId,
         offset: u128,
         sub_guard: GuardSite,
-        bridge_min: Option<(ValueId, GuardSite)>,
+        bridge_min: Option<MinBridge>,
     },
-    /// Non-wrapping sum cancellation `lhs = base + x`, where `diff = rhs - base`, `base <= rhs`
-    /// (`base_guard`), and `x < diff` (`x_strict`) or `x <= diff` (`!x_strict`), optionally bridged
-    /// through a `MinParam` `z = min(c, diff)`.
+    /// Non-wrapping sum cancellation `lhs = base + x`, where `base <= sub_base` (`base_rel`),
+    /// `diff = rhs - sub_base`, `sub_base <= rhs` (`base_guard`, optional `base_bridge_min`), and
+    /// `x < diff` (`x_strict`) or `x <= diff` (`!x_strict`), optionally bridged through a
+    /// [`MinBridge`] `z <= diff`.
     SumCancel {
         lhs: ValueId,
         base: ValueId,
+        base_rel: SumBaseRel,
         x: ValueId,
         diff: ValueId,
         rhs: ValueId,
         x_guard: GuardSite,
         x_strict: bool,
         base_guard: GuardSite,
-        bridge_min: Option<(ValueId, GuardSite)>,
+        base_bridge_min: Option<MinBridge>,
+        bridge_min: Option<MinBridge>,
     },
 }
 
@@ -2319,6 +2347,22 @@ fn witness_signed_nonneg_upper_at(
     };
     let mut lo: Option<i128> = None;
     let mut hi: i128 = max_signed;
+    if let Some(OpKind::Binary {
+        op: BinaryOp::BitAnd,
+        l,
+        r,
+        ty,
+    }) = cx.def_kind(p)
+    {
+        if cx.table.int_info(*ty) == Some((true, from_bits)) {
+            for side in [*l, *r] {
+                if let Some(k) = const_signed(side).filter(|&k| k >= 0) {
+                    lo = Some(lo.map_or(0, |cur| cur.max(0)));
+                    hi = hi.min(k);
+                }
+            }
+        }
+    }
     let mut observe_cmp = |expected: bool, bop: BinaryOp, l: ValueId, r: ValueId, ty: TypeId| {
         if cx.table.int_info(ty) != Some((true, from_bits)) {
             return;
@@ -2847,6 +2891,22 @@ fn witness_upper_bound_at_depth(
                         }
                     }
                 }
+            }
+        }
+        Some(OpKind::Intrinsic { name, args, .. })
+            if args.len() == 2
+                && cx
+                    .interns
+                    .and_then(|i| i.str(*name))
+                    .is_some_and(|n| n == "integer_min")
+                && cx.unsigned_bits(args[0]) == Some(bits)
+                && cx.unsigned_bits(args[1]) == Some(bits) =>
+        {
+            if let Some(ah) = recurse(args[0]) {
+                hi = hi.min(ah);
+            }
+            if let Some(bh) = recurse(args[1]) {
+                hi = hi.min(bh);
             }
         }
         Some(OpKind::Deref(ptr)) => {
@@ -3591,6 +3651,74 @@ fn check_min_param_step(
             "MinParam rhs does not match either incoming argument",
         ));
     };
+    if other_guard.block == blk {
+        // One-sided `if` clamp diamond: `other_pred` ends in a `Switch` whose single edge to `blk`
+        // directly establishes `other_arg <= rhs`.
+        if let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &cx.func.blocks[other_pred].term
+        {
+            if same_ssa_value(cx, other_guard.cond, *scrut, 0) {
+                let mut only_edge: Option<Option<u128>> = None;
+                let mut many = false;
+                for c in cases {
+                    if c.target.block == blk {
+                        if only_edge.is_some() {
+                            many = true;
+                            break;
+                        }
+                        only_edge = Some(Some(c.value));
+                    }
+                }
+                if !many && default.block == blk {
+                    if only_edge.is_some() {
+                        many = true;
+                    } else {
+                        only_edge = Some(None);
+                    }
+                }
+                let is_bool = matches!(
+                    cx.table.get(cx.table.peeled(*scrut_ty)).map(|d| &d.kind),
+                    Some(TypeKind::Bool)
+                );
+                let positive = match (!many).then_some(only_edge).flatten() {
+                    Some(Some(0)) => Some(false),
+                    Some(Some(1)) => Some(true),
+                    Some(None) if cases.iter().all(|c| c.value == 0) => Some(true),
+                    Some(None)
+                        if is_bool && !cases.is_empty() && cases.iter().all(|c| c.value == 1) =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                if let (Some(pos), Some(OpKind::Binary { op, l, r, ty })) =
+                    (positive, cx.def_kind(cx.peel(*scrut)))
+                {
+                    if matches!(cx.table.int_info(*ty), Some((false, _))) {
+                        let pair = match (*op, pos) {
+                            (BinaryOp::Lt | BinaryOp::Le, true)
+                            | (BinaryOp::Gt | BinaryOp::Ge, false) => Some((*l, *r)),
+                            (BinaryOp::Gt | BinaryOp::Ge, true)
+                            | (BinaryOp::Lt | BinaryOp::Le, false) => Some((*r, *l)),
+                            _ => None,
+                        };
+                        if let Some((fx, fy)) = pair {
+                            if affine_le_match(cx, other_arg, fx)
+                                && (same_ssa_value(cx, fy, rhs, 0)
+                                    || same_length_value(cx, arena_facts, fy, rhs))
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     guard_proves_rel(
         cx,
         arena_facts,
@@ -3601,6 +3729,120 @@ fn check_min_param_step(
         rhs,
         false,
     )
+}
+
+fn check_min_intrinsic_step(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Result<(), WitnessFailure> {
+    let req = |ok: bool, msg| ok.then_some(()).ok_or(WitnessFailure::BoundsInvalid(msg));
+    let p_lhs = cx.peel(lhs);
+    let Some(OpKind::Intrinsic { name, args, .. }) = cx.def_kind(p_lhs) else {
+        return Err(WitnessFailure::BoundsInvalid(
+            "MinIntrinsic lhs is not an intrinsic op",
+        ));
+    };
+    let is_min = cx
+        .interns
+        .and_then(|i| i.str(*name))
+        .is_some_and(|n| n == "integer_min");
+    req(
+        is_min && args.len() == 2,
+        "MinIntrinsic is not binary integer_min",
+    )?;
+    let bits = cx
+        .unsigned_bits(p_lhs)
+        .ok_or(WitnessFailure::BoundsInvalid(
+            "MinIntrinsic result is not an unsigned integer",
+        ))?;
+    req(
+        cx.unsigned_bits(args[0]) == Some(bits) && cx.unsigned_bits(args[1]) == Some(bits),
+        "MinIntrinsic operand widths mismatch",
+    )?;
+    let matches_operand = |arg: ValueId| {
+        same_ssa_value(cx, arg, rhs, 0) || same_length_value(cx, arena_facts, arg, rhs)
+    };
+    req(
+        matches_operand(args[0]) || matches_operand(args[1]),
+        "MinIntrinsic rhs does not match either operand",
+    )
+}
+
+fn check_min_bridge(
+    cx: &WitnessCheckCx<'_>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    block: RBlockId,
+    bridge: MinBridge,
+    rhs: ValueId,
+) -> Result<ValueId, WitnessFailure> {
+    match bridge {
+        MinBridge::Param { mid, guard } => {
+            check_min_param_step(cx, arena_facts, block, mid, rhs, guard)?;
+            Ok(mid)
+        }
+        MinBridge::Intrinsic { mid } => {
+            check_min_intrinsic_step(cx, arena_facts, mid, rhs)?;
+            Ok(mid)
+        }
+    }
+}
+
+fn extract_unsigned_add(
+    cx: &WitnessCheckCx<'_>,
+    val: ValueId,
+) -> Option<(ValueId, ValueId, TypeId)> {
+    match cx.def_kind(cx.peel(val)) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Add | BinaryOp::AddUnchecked,
+            l,
+            r,
+            ty,
+        }) if matches!(cx.table.int_info(*ty), Some((false, _))) => Some((*l, *r, *ty)),
+        Some(OpKind::Field {
+            base: fb,
+            variant: None,
+            field: 0,
+        }) => match cx.def_kind(cx.peel(*fb)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l,
+                r,
+                ty,
+            }) if matches!(cx.table.int_info(*ty), Some((false, _))) => Some((*l, *r, *ty)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_unsigned_sub(
+    cx: &WitnessCheckCx<'_>,
+    val: ValueId,
+) -> Option<(ValueId, ValueId, TypeId)> {
+    match cx.def_kind(cx.peel(val)) {
+        Some(OpKind::Binary {
+            op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+            l,
+            r,
+            ty,
+        }) if matches!(cx.table.int_info(*ty), Some((false, _))) => Some((*l, *r, *ty)),
+        Some(OpKind::Field {
+            base: fb,
+            variant: None,
+            field: 0,
+        }) => match cx.def_kind(cx.peel(*fb)) {
+            Some(OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l,
+                r,
+                ty,
+            }) if matches!(cx.table.int_info(*ty), Some((false, _))) => Some((*l, *r, *ty)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[expect(
@@ -3711,6 +3953,19 @@ fn check_bounds_chain(
                 check_min_param_step(cx, arena_facts, block, lhs, rhs, other_guard)?;
                 cur = rhs;
             }
+            ChainStep::MinIntrinsic { lhs, rhs } => {
+                if (lhs.0 as usize) >= cx.func.values.len()
+                    || (rhs.0 as usize) >= cx.func.values.len()
+                {
+                    return Err(WitnessFailure::OperandsOutOfRange);
+                }
+                req(
+                    same_ssa_value(cx, cur, lhs, 0),
+                    "chain MinIntrinsic lhs does not connect to previous value",
+                )?;
+                check_min_intrinsic_step(cx, arena_facts, lhs, rhs)?;
+                cur = rhs;
+            }
             ChainStep::SubMonotone {
                 lhs,
                 minuend,
@@ -3756,7 +4011,10 @@ fn check_bounds_chain(
                         valid_bases.push(*ar);
                     }
                 }
-                let sub_ok = if let Some((mid, mid_guard)) = bridge_min {
+                let sub_ok = if let Some(bridge) = bridge_min {
+                    let mid = match bridge {
+                        MinBridge::Param { mid, .. } | MinBridge::Intrinsic { mid } => mid,
+                    };
                     guard_proves_rel(
                         cx,
                         arena_facts,
@@ -3769,8 +4027,7 @@ fn check_bounds_chain(
                     )
                     .is_ok()
                         && valid_bases.iter().any(|&base| {
-                            check_min_param_step(cx, arena_facts, block, mid, base, mid_guard)
-                                .is_ok()
+                            check_min_bridge(cx, arena_facts, block, bridge, base).is_ok()
                         })
                 } else {
                     valid_bases.iter().any(|&base| {
@@ -3896,7 +4153,10 @@ fn check_bounds_chain(
                     nonwrap,
                     "chain AddSubMonotone base + offset is not certified non-wrapping",
                 )?;
-                let sub_ok = if let Some((mid, mid_guard)) = bridge_min {
+                let sub_ok = if let Some(bridge) = bridge_min {
+                    let mid = match bridge {
+                        MinBridge::Param { mid, .. } | MinBridge::Intrinsic { mid } => mid,
+                    };
                     guard_proves_rel(
                         cx,
                         arena_facts,
@@ -3908,8 +4168,7 @@ fn check_bounds_chain(
                         false,
                     )
                     .is_ok()
-                        && check_min_param_step(cx, arena_facts, block, mid, base, mid_guard)
-                            .is_ok()
+                        && check_min_bridge(cx, arena_facts, block, bridge, base).is_ok()
                 } else {
                     guard_proves_rel(
                         cx,
@@ -3933,12 +4192,14 @@ fn check_bounds_chain(
             ChainStep::SumCancel {
                 lhs,
                 base,
+                base_rel,
                 x,
                 diff,
                 rhs,
                 x_guard,
                 x_strict,
                 base_guard,
+                base_bridge_min,
                 bridge_min,
             } => {
                 if [lhs, base, x, diff, rhs]
@@ -3951,41 +4212,98 @@ fn check_bounds_chain(
                     same_ssa_value(cx, cur, lhs, 0),
                     "chain SumCancel lhs does not connect to previous value",
                 )?;
-                let add_ok = matches!(
-                    cx.def_kind(cx.peel(lhs)),
-                    Some(OpKind::Binary {
-                        op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                        l,
-                        r,
-                        ty,
-                    }) if matches!(cx.table.int_info(*ty), Some((false, _)))
-                        && ((same_ssa_value(cx, *l, base, 0) && same_ssa_value(cx, *r, x, 0))
-                            || (same_ssa_value(cx, *r, base, 0) && same_ssa_value(cx, *l, x, 0)))
-                );
+                let Some((add_l, add_r, add_ty)) = extract_unsigned_add(cx, lhs) else {
+                    return Err(WitnessFailure::BoundsInvalid(
+                        "chain SumCancel lhs is not base + x",
+                    ));
+                };
+                let add_ok = (same_ssa_value(cx, add_l, base, 0)
+                    && same_ssa_value(cx, add_r, x, 0))
+                    || (same_ssa_value(cx, add_r, base, 0) && same_ssa_value(cx, add_l, x, 0));
                 req(add_ok, "chain SumCancel lhs is not base + x")?;
-                let diff_ok = matches!(
-                    cx.def_kind(cx.peel(diff)),
-                    Some(OpKind::Binary {
-                        op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                        l,
-                        r,
-                        ty,
-                    }) if matches!(cx.table.int_info(*ty), Some((false, _)))
-                        && same_ssa_value(cx, *l, rhs, 0)
-                        && same_ssa_value(cx, *r, base, 0)
-                );
+                let sub_base = match base_rel {
+                    SumBaseRel::Same => base,
+                    SumBaseRel::LeGuard { sub_base, guard } => {
+                        if (sub_base.0 as usize) >= cx.func.values.len() {
+                            return Err(WitnessFailure::OperandsOutOfRange);
+                        }
+                        guard_proves_rel(
+                            cx,
+                            arena_facts,
+                            "sum cancel base<=sub_base",
+                            guard,
+                            block,
+                            base,
+                            sub_base,
+                            false,
+                        )?;
+                        sub_base
+                    }
+                    SumBaseRel::SubMonotone {
+                        sub_base,
+                        dist_guard,
+                    } => {
+                        if (sub_base.0 as usize) >= cx.func.values.len() {
+                            return Err(WitnessFailure::OperandsOutOfRange);
+                        }
+                        let Some((bl, br, bty)) = extract_unsigned_sub(cx, base) else {
+                            return Err(WitnessFailure::BoundsInvalid(
+                                "chain SumCancel SubMonotone base is not unsigned subtraction",
+                            ));
+                        };
+                        req(
+                            cx.table.int_info(bty) == cx.table.int_info(add_ty)
+                                && same_ssa_value(cx, bl, sub_base, 0),
+                            "chain SumCancel SubMonotone minuend mismatch",
+                        )?;
+                        guard_proves_rel(
+                            cx,
+                            arena_facts,
+                            "sum cancel dist<=sub_base",
+                            dist_guard,
+                            block,
+                            br,
+                            sub_base,
+                            false,
+                        )?;
+                        sub_base
+                    }
+                };
+                let Some((sub_l, sub_r, sub_ty)) = extract_unsigned_sub(cx, diff) else {
+                    return Err(WitnessFailure::BoundsInvalid(
+                        "chain SumCancel diff is not rhs - base",
+                    ));
+                };
+                let diff_ok = cx.table.int_info(sub_ty) == cx.table.int_info(add_ty)
+                    && same_ssa_value(cx, sub_l, rhs, 0)
+                    && same_ssa_value(cx, sub_r, sub_base, 0);
                 req(diff_ok, "chain SumCancel diff is not rhs - base")?;
-                guard_proves_rel(
-                    cx,
-                    arena_facts,
-                    "sum cancel base",
-                    base_guard,
-                    block,
-                    base,
-                    rhs,
-                    false,
-                )?;
-                if let Some((mid, mid_guard)) = bridge_min {
+                if let Some(bbridge) = base_bridge_min {
+                    let mid = check_min_bridge(cx, arena_facts, block, bbridge, rhs)?;
+                    guard_proves_rel(
+                        cx,
+                        arena_facts,
+                        "sum cancel base",
+                        base_guard,
+                        block,
+                        sub_base,
+                        mid,
+                        false,
+                    )?;
+                } else {
+                    guard_proves_rel(
+                        cx,
+                        arena_facts,
+                        "sum cancel base",
+                        base_guard,
+                        block,
+                        sub_base,
+                        rhs,
+                        false,
+                    )?;
+                }
+                if let Some(bridge) = bridge_min {
+                    let mid = check_min_bridge(cx, arena_facts, block, bridge, diff)?;
                     guard_proves_rel(
                         cx,
                         arena_facts,
@@ -3996,7 +4314,6 @@ fn check_bounds_chain(
                         mid,
                         x_strict,
                     )?;
-                    check_min_param_step(cx, arena_facts, block, mid, diff, mid_guard)?;
                 } else {
                     guard_proves_rel(
                         cx,

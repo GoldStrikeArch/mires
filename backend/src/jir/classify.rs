@@ -1659,16 +1659,81 @@ fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
 /// `core::ops` shapes). Anything else, a user method of the same name included, is untagged.
 /// One method of `impl [u8]` joins them, `is_ascii` (`&[u8] -> bool`), which `str::is_ascii` is
 /// written with: an inherent impl of a primitive type is one only `core` can write.
-pub(crate) fn str_op<'tcx>(
+fn byte_slice_op<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,
     arguments: ty::GenericArgs<'tcx>,
 ) -> Option<StandardOperation> {
-    if let Some(diag) = tcx.get_diagnostic_name(definition) {
-        match diag.as_str() {
-            "mires_str_byte_at" => return Some(StandardOperation::StrByteAt),
-            "mires_str_slice_unchecked" => return Some(StandardOperation::StrSliceUnchecked),
-            _ => {}
+    let byte_slice = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Slice(element) if matches!(element.kind(), ty::Uint(ty::UintTy::U8))
+        )
+    };
+    let byte_slice_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, pointee, Mutability::Not) if byte_slice(pointee)
+        )
+    };
+    let byte_slice_ref_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, pointee, Mutability::Not) if byte_slice_ref(pointee)
+        )
+    };
+    let byte_array_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, pointee, Mutability::Not)
+                if matches!(
+                    pointee.kind(),
+                    ty::Array(element, _) if matches!(element.kind(), ty::Uint(ty::UintTy::U8))
+                )
+        )
+    };
+    let byte_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, pointee, Mutability::Not)
+                if matches!(pointee.kind(), ty::Uint(ty::UintTy::U8))
+        )
+    };
+    let lang = tcx.lang_items();
+    if tcx.crate_name(definition.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(definition)
+            .is_some_and(|s| s.as_str() == "memchr")
+        && tcx.opt_parent(definition).is_some_and(|p| {
+            tcx.opt_item_name(p).is_some_and(|s| s.as_str() == "memchr")
+                && tcx
+                    .opt_parent(p)
+                    .and_then(|gp| tcx.opt_item_name(gp))
+                    .is_some_and(|s| s.as_str() == "slice")
+        })
+    {
+        let signature = tcx
+            .fn_sig(definition)
+            .instantiate(tcx, arguments)
+            .skip_binder();
+        let is_option_usize = matches!(
+            signature.output().kind(),
+            ty::Adt(def, out_args)
+                if lang.option_type() == Some(def.did())
+                    && out_args
+                        .types()
+                        .next()
+                        .is_some_and(|t| matches!(t.kind(), ty::Uint(ty::UintTy::Usize)))
+        );
+        if is_option_usize
+            && matches!(
+                signature.inputs(),
+                [needle, haystack]
+                    if matches!(needle.kind(), ty::Uint(ty::UintTy::U8))
+                        && byte_slice_ref(*haystack)
+            )
+        {
+            return Some(StandardOperation::SliceContainsU8);
         }
     }
     let associated = tcx.opt_associated_item(definition)?;
@@ -1688,16 +1753,36 @@ pub(crate) fn str_op<'tcx>(
         .skip_binder();
     let symbol = associated.name();
     let name = symbol.as_str();
-    let byte_slice = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Slice(element) if matches!(element.kind(), ty::Uint(ty::UintTy::U8)));
+    if trait_id.is_some_and(|tid| {
+        tcx.crate_name(tid.krate).as_str() == "core"
+            && tcx.item_name(tid).as_str() == "SliceContains"
+    }) && matches!(owner.kind(), ty::Uint(ty::UintTy::U8))
+        && name == "slice_contains"
+        && signature.output().is_bool()
+        && matches!(
+            signature.inputs(),
+            [needle, haystack] if byte_ref(*needle) && byte_slice_ref(*haystack)
+        )
+    {
+        return Some(StandardOperation::SliceContainsU8);
+    }
+    if trait_id.is_some()
+        && lang.get(LangItem::PartialEq) == trait_id
+        && name == "eq"
+        && signature.output().is_bool()
+        && tcx.crate_name(definition.krate).as_str() == "core"
+    {
+        let is_slice_side = |ty: Ty<'tcx>| byte_slice_ref(ty) || byte_slice_ref_ref(ty);
+        if matches!(
+            signature.inputs(),
+            [a, b]
+                if (is_slice_side(*a) && byte_array_ref(*b))
+                    || (byte_array_ref(*a) && is_slice_side(*b))
+        ) {
+            return Some(StandardOperation::SliceStartsWithU8);
+        }
+    }
     if byte_slice(owner) {
-        let byte_slice_ref = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, pointee, Mutability::Not) if byte_slice(pointee));
-        let byte_ref = |ty: Ty<'tcx>| {
-            matches!(
-                ty.kind(),
-                ty::Ref(_, pointee, Mutability::Not)
-                    if matches!(pointee.kind(), ty::Uint(ty::UintTy::U8))
-            )
-        };
         if trait_id.is_some() || !signature.output().is_bool() {
             return None;
         }
@@ -1721,9 +1806,44 @@ pub(crate) fn str_op<'tcx>(
             _ => None,
         };
     }
+    None
+}
+
+pub(crate) fn str_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    definition: DefId,
+    arguments: ty::GenericArgs<'tcx>,
+) -> Option<StandardOperation> {
+    if let Some(diag) = tcx.get_diagnostic_name(definition) {
+        match diag.as_str() {
+            "mires_str_byte_at" => return Some(StandardOperation::StrByteAt),
+            "mires_str_slice_unchecked" => return Some(StandardOperation::StrSliceUnchecked),
+            _ => {}
+        }
+    }
+    if let Some(op) = byte_slice_op(tcx, definition, arguments) {
+        return Some(op);
+    }
+    let associated = tcx.opt_associated_item(definition)?;
+    let trait_id = match associated.container {
+        ty::AssocContainer::InherentImpl => None,
+        ty::AssocContainer::TraitImpl(Ok(trait_item)) => Some(tcx.parent(trait_item)),
+        _ => return None,
+    };
+    let owner = tcx.normalize_erasing_regions(
+        typing_env(),
+        tcx.type_of(tcx.parent(definition))
+            .instantiate(tcx, arguments),
+    );
     if !owner.is_str() {
         return None;
     }
+    let signature = tcx
+        .fn_sig(definition)
+        .instantiate(tcx, arguments)
+        .skip_binder();
+    let symbol = associated.name();
+    let name = symbol.as_str();
     let [receiver, rest @ ..] = signature.inputs() else {
         return None;
     };

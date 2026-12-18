@@ -187,7 +187,7 @@ struct LoopMatch {
     removed_header_params: Vec<usize>,
     removed_invariant_params: BTreeMap<RBlockId, Vec<usize>>,
     rewrite_blocks: BTreeSet<RBlockId>,
-    exit: RBlockId,
+    exit_target: BlockTarget,
     source: ValueId,
     len: ValueId,
     item_ref_ty: TypeId,
@@ -218,7 +218,7 @@ struct HeaderShape {
     cmp_r: ValueId,
     cmp_origin: OriginId,
     continue_to: RBlockId,
-    exit_target: RBlockId,
+    exit_target: BlockTarget,
 }
 
 struct LoopRegion {
@@ -438,14 +438,14 @@ impl<'a> MatchCx<'a> {
         else {
             return None;
         };
-        if *scrut_ty != bool_ty || !default.args.is_empty() {
+        if *scrut_ty != bool_ty {
             return None;
         }
         let (case_val, case_target) = match cases.as_slice() {
             [SwitchCase {
                 value: val @ (0 | 1),
                 target,
-            }] if target.args.is_empty() => (*val, target.block),
+            }] => (*val, target),
             _ => return None,
         };
         let cmp_val = self.strip_copies_local(header_id, *scrut);
@@ -462,19 +462,35 @@ impl<'a> MatchCx<'a> {
         else {
             return None;
         };
-        let (continue_to, exit_target) = match (cmp_kind, case_val) {
-            (BinaryOp::Eq, 0) | (BinaryOp::Ne, 1) => (case_target, default.block),
-            (BinaryOp::Eq, 1) | (BinaryOp::Ne, 0) => (default.block, case_target),
+        let (continue_target, exit_target) = match (cmp_kind, case_val) {
+            (BinaryOp::Eq, 0) | (BinaryOp::Ne, 1) => (case_target, default),
+            (BinaryOp::Eq, 1) | (BinaryOp::Ne, 0) => (default, case_target),
             _ => return None,
         };
+        if !continue_target.args.is_empty() {
+            return None;
+        }
+        let continue_to = continue_target.block;
+        let exit_target = exit_target.clone();
 
-        // Header ops must only compute the comparison driving the switch and must not escape header.
+        // Header ops must only compute the comparison driving the switch (or pure constants
+        // forwarded exclusively as `exit_target.args`) and must not escape header.
         let header_results: BTreeSet<ValueId> =
             header.plain_ops.iter().filter_map(|op| op.result).collect();
+        let header_const_results: BTreeSet<ValueId> = header
+            .plain_ops
+            .iter()
+            .filter_map(|op| {
+                matches!(op.kind, OpKind::Const(_))
+                    .then_some(op.result)
+                    .flatten()
+            })
+            .collect();
         for op in &header.plain_ops {
             let allowed = matches!(
                 op.kind,
-                OpKind::Copy(_)
+                OpKind::Const(_)
+                    | OpKind::Copy(_)
                     | OpKind::Move(_)
                     | OpKind::Cast { .. }
                     | OpKind::Field { .. }
@@ -489,7 +505,11 @@ impl<'a> MatchCx<'a> {
                 return None;
             }
         }
-        if term_uses_any(&header.term, |u| header_results.contains(&u) && u != *scrut) {
+        if term_uses_any(&header.term, |u| {
+            header_results.contains(&u)
+                && u != *scrut
+                && !(header_const_results.contains(&u) && exit_target.args.contains(&u))
+        }) {
             return None;
         }
 
@@ -512,8 +532,10 @@ impl<'a> MatchCx<'a> {
         let header = self.block(header_id)?;
         let mut predecessors = Vec::new();
         for (block_id, block) in self.func.blocks.iter_enumerated() {
-            if matches!(&block.term, RTerm::Goto(target) if target.block == header_id && target.args.len() == header.params.len())
-            {
+            if let Some(args) = unique_edge_args(&block.term, header_id) {
+                if args.len() != header.params.len() {
+                    return None;
+                }
                 predecessors.push(block_id);
             } else if block.term.successors().contains(&header_id) {
                 return None;
@@ -528,6 +550,9 @@ impl<'a> MatchCx<'a> {
             return None;
         };
         let preheader = *preheader;
+        if !matches!(&self.block(preheader)?.term, RTerm::Goto(t) if t.block == header_id) {
+            return None;
+        }
         let backedges: Vec<RBlockId> = predecessors
             .into_iter()
             .filter(|&b| doms.dominates(header_id, b))
@@ -537,7 +562,7 @@ impl<'a> MatchCx<'a> {
         }
         let scc: BTreeSet<RBlockId> = self.cfg.natural_loop(header_id);
         if !scc.contains(&shape.continue_to)
-            || scc.contains(&shape.exit_target)
+            || scc.contains(&shape.exit_target.block)
             || !scc.iter().all(|&block| doms.dominates(header_id, block))
         {
             return None;
@@ -635,10 +660,8 @@ impl<'a> MatchCx<'a> {
                     return None;
                 }
                 for &be in &region.backedges {
-                    let RTerm::Goto(target) = &self.block(be)?.term else {
-                        return None;
-                    };
-                    if target.args.get(e_idx).copied() != Some(end_leaf) {
+                    let args = unique_edge_args(&self.block(be)?.term, region.header)?;
+                    if args.get(e_idx).copied() != Some(end_leaf) {
                         return None;
                     }
                 }
@@ -773,10 +796,8 @@ impl<'a> MatchCx<'a> {
         let mut invariant_param_candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
         for &be in &region.backedges {
             driver_reach[be.0 as usize]?;
-            let RTerm::Goto(target) = &self.block(be)?.term else {
-                return None;
-            };
-            let arg = target.args[bounds.p_idx];
+            let args = unique_edge_args(&self.block(be)?.term, region.header)?;
+            let arg = args[bounds.p_idx];
             if self.strip_ptr_wrapper(arg) != Some(next_ptr) {
                 return None;
             }
@@ -1083,6 +1104,20 @@ impl<'a> MatchCx<'a> {
             return None;
         }
 
+        let removed_header_vals: BTreeSet<ValueId> = enumerated
+            .removed_header_params
+            .iter()
+            .filter_map(|&idx| self.block(region.header)?.params.get(idx).copied())
+            .collect();
+        if _shape
+            .exit_target
+            .args
+            .iter()
+            .any(|v| removed_header_vals.contains(v) || tainted.contains(v))
+        {
+            return None;
+        }
+
         let mut exits = BTreeSet::new();
         for &block in &region.scc {
             for target in self.func.blocks[block].term.successors() {
@@ -1091,14 +1126,35 @@ impl<'a> MatchCx<'a> {
                 }
             }
         }
-        let exit = self.common_exit(&region.scc, &exits)?;
-        if !self.block(exit)?.params.is_empty()
-            || !exits
-                .iter()
-                .all(|&start| self.discardable_exit_chain(&tainted, start, exit))
-        {
-            return None;
-        }
+        let collapsed_exit = if _shape.exit_target.args.is_empty() {
+            self.common_exit(&region.scc, &exits).filter(|&common| {
+                self.block(common).is_some_and(|b| b.params.is_empty())
+                    && exits
+                        .iter()
+                        .all(|&start| self.discardable_exit_chain(&tainted, start, common))
+            })
+        } else {
+            None
+        };
+        let exit_target = if let Some(common) = collapsed_exit {
+            BlockTarget::bare(common)
+        } else {
+            let outside_tainted_free = self
+                .func
+                .blocks
+                .iter_enumerated()
+                .filter(|(bid, _)| !region.scc.contains(bid))
+                .all(|(_, block)| {
+                    !block
+                        .all_ops()
+                        .any(|op| op_uses_any(&op.kind, |value| tainted.contains(&value)))
+                        && !term_uses_any(&block.term, |value| tainted.contains(&value))
+                });
+            if !outside_tainted_free {
+                return None;
+            }
+            _shape.exit_target.clone()
+        };
 
         let (_, usize_bits) = self.table.int_info(bounds.usize_ty)?;
         let usize_bytes = u8::try_from(usize_bits / 8).ok()?;
@@ -1117,7 +1173,7 @@ impl<'a> MatchCx<'a> {
             removed_header_params: enumerated.removed_header_params,
             removed_invariant_params: driver.removed_invariant_params,
             rewrite_blocks: region.scc,
-            exit,
+            exit_target,
             source: bounds.source,
             len: bounds.len,
             item_ref_ty: driver.item_ref_ty,
@@ -1168,10 +1224,8 @@ impl<'a> MatchCx<'a> {
         let before_val = before_val?;
         let one_val = one_val?;
         for &be in &region.backedges {
-            let RTerm::Goto(target) = &self.block(be)?.term else {
-                return None;
-            };
-            if self.strip_copies(target.args[i_idx])? != next_idx {
+            let args = unique_edge_args(&self.block(be)?.term, region.header)?;
+            if self.strip_copies(args[i_idx])? != next_idx {
                 return None;
             }
         }
@@ -2339,7 +2393,18 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     let next = fresh_with_type(func, found.cursor_ty, found.origin);
     let direct = RBlockId(func.blocks.len() as u32);
 
-    let header_ops = vec![Op {
+    let mut header_ops: Vec<Op> = func.blocks[found.header]
+        .plain_ops
+        .iter()
+        .filter(|op| {
+            matches!(op.kind, OpKind::Const(_))
+                && op
+                    .result
+                    .is_some_and(|r| found.exit_target.args.contains(&r))
+        })
+        .cloned()
+        .collect();
+    header_ops.push(Op {
         result: Some(condition),
         origin: found.origin,
         kind: OpKind::Binary {
@@ -2348,7 +2413,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             r: bound_len,
             ty: found.cursor_ty,
         },
-    }];
+    });
     let mut removed_params = found.removed_header_params.clone();
     removed_params.sort_unstable();
     removed_params.dedup();
@@ -2357,10 +2422,11 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     }
     func.blocks[found.header].params.push(cursor);
     func.blocks[found.header].plain_ops = header_ops;
+    let exit_block = found.exit_target.block;
     func.blocks[found.header].term = RTerm::Switch {
         scrut: condition,
         scrut_ty: found.bool_ty,
-        cases: vec![SwitchCase::bare(0, found.exit)],
+        cases: vec![SwitchCase::new(0, found.exit_target)],
         default: BlockTarget::new(direct, vec![cursor]),
     };
 
@@ -2506,7 +2572,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         header: found.header,
         direct,
         body: found.body,
-        exit: found.exit,
+        exit: exit_block,
         source: found.source,
         len: found.len,
         bound_len,
@@ -2563,9 +2629,48 @@ fn is_str_ref_to_byte_slice_ref(table: &TypeTable, from: TypeId, to: TypeId) -> 
     table.int_info(table.peeled(*elem)) == Some((false, 8))
 }
 
+fn unique_edge_args(term: &RTerm, target: RBlockId) -> Option<&[ValueId]> {
+    match term {
+        RTerm::Goto(goto_target) if goto_target.block == target => Some(&goto_target.args),
+        RTerm::Switch { cases, default, .. } => {
+            let mut found: Option<&[ValueId]> = None;
+            for c in cases {
+                if c.target.block == target {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(&c.target.args);
+                }
+            }
+            if default.block == target {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(&default.args);
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
 fn edge_to(term: &mut RTerm, target: RBlockId) -> Option<&mut Vec<ValueId>> {
     match term {
         RTerm::Goto(goto_target) if goto_target.block == target => Some(&mut goto_target.args),
+        RTerm::Switch { cases, default, .. } => {
+            let case_hits = cases.iter().filter(|c| c.target.block == target).count();
+            let def_hit = usize::from(default.block == target);
+            if case_hits + def_hit != 1 {
+                return None;
+            }
+            if default.block == target {
+                return Some(&mut default.args);
+            }
+            cases
+                .iter_mut()
+                .find(|c| c.target.block == target)
+                .map(|c| &mut c.target.args)
+        }
         _ => None,
     }
 }

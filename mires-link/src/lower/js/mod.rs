@@ -771,6 +771,12 @@ pub struct LowerEnv<'a> {
     pub(super) soa_boxed_cells: BTreeSet<CellId>,
     /// Per-function plan of non-escaping `StdHashMap::entry` sites lowered directly to scalar locals.
     scalar_entries: map_entry::ScalarEntryPlan,
+    /// Per-function resolved connected-component pointer-world and byte-view facts.
+    pub(super) fn_ptr_world: Option<crate::analysis::ptr_world::FnPtrWorld>,
+    /// Joined per-identifier `ComponentSummary` lookup for lowered `Expr::Ident` pointer queries.
+    ident_ptr_world: BTreeMap<String, crate::analysis::ptr_world::ComponentSummary>,
+    /// Set of boxed-cell JS identifier names (so `c[0]` can peel to `c`'s joined summary).
+    boxed_cell_ident_names: BTreeSet<String>,
 }
 
 const VF_ZST: u16 = 1 << 0;
@@ -1619,11 +1625,137 @@ impl<'a> LowerEnv<'a> {
 
     /// Whether byte-slice references need the `__rt.byte_slice_ref` runtime barrier.
     ///
-    /// Under unregistered Tier A (`is_unregistered_typed_heap`) with no wide-to-byte aliasing
-    /// (`!raw_byte_derefs`), `_bv` is `null` and no fresh 1-byte raw `_blocks` entry can ever be
-    /// retyped, making `byte_slice_ref(p)` an identity no-op.
+    /// Under unregistered Tier A (`is_unregistered_typed_heap`):
+    /// - When `!raw_byte_derefs`, `_bv` is `null` and only functions that touch an isolated raw
+    ///   allocator component (`isolated_raw_alloc_needs_byte_slice_ref && func_may_touch_raw_alloc`)
+    ///   can observe a fresh 1-byte raw `_blocks` entry.
+    /// - When `raw_byte_derefs`, pure `World1Managed` + non-`RawByteDerefs` functions omit the
+    ///   barrier while straddling/raw-byte functions keep it.
     pub(super) fn needs_byte_slice_ref(&self) -> bool {
-        !(self.heap().is_unregistered_typed_heap() && !self.byte_views.raw_byte_derefs())
+        if !self.heap().is_unregistered_typed_heap() {
+            return true;
+        }
+        if !self.byte_views.raw_byte_derefs() {
+            return self.heap().isolated_raw_alloc_needs_byte_slice_ref()
+                && self.func_may_touch_raw_alloc();
+        }
+        if self.fn_ptr_world.is_some() {
+            let s = self.func_ptr_summary();
+            return s.byte_view.raw_byte_derefs() || s.may_be_raw_alloc;
+        }
+        true
+    }
+
+    #[inline]
+    fn fallback_ptr_summary(&self) -> crate::analysis::ptr_world::ComponentSummary {
+        use crate::analysis::ptr_world::{ComponentByteView, ComponentSummary};
+        ComponentSummary::conservative(
+            ComponentByteView::from_mode(self.byte_views.mode()),
+            self.heap().raw_alloc_reachable,
+            self.has_int_to_ptr(),
+            self.heap().world2_mode.is_all_raw(),
+        )
+    }
+
+    #[inline]
+    pub(super) fn func_ptr_summary(&self) -> crate::analysis::ptr_world::ComponentSummary {
+        self.fn_ptr_world
+            .as_ref()
+            .map_or_else(|| self.fallback_ptr_summary(), |fpw| fpw.func_join())
+    }
+
+    #[inline]
+    pub(super) fn ptr_summary_of_val(
+        &self,
+        v: Option<ValueId>,
+    ) -> crate::analysis::ptr_world::ComponentSummary {
+        match (self.fn_ptr_world.as_ref(), v) {
+            (Some(fpw), Some(vid)) => fpw.summary_of(vid),
+            (Some(fpw), None) => fpw.func_join(),
+            (None, _) => self.fallback_ptr_summary(),
+        }
+    }
+
+    pub(super) fn ptr_summary_of_expr(
+        &self,
+        expr: &Expr,
+    ) -> crate::analysis::ptr_world::ComponentSummary {
+        if self.fn_ptr_world.is_none() {
+            return self.fallback_ptr_summary();
+        }
+        let mut cur = expr;
+        loop {
+            match cur {
+                Expr::Ident(name) => {
+                    return self
+                        .ident_ptr_world
+                        .get(name.as_str())
+                        .copied()
+                        .unwrap_or_else(|| self.func_ptr_summary());
+                }
+                Expr::Member(object, property) if property == "$b" => {
+                    cur = object;
+                }
+                Expr::Index(object, index) if matches!(index.as_ref(), Expr::Num(n) if *n == 0.0) =>
+                {
+                    if let Expr::Ident(name) = object.as_ref() {
+                        if self.boxed_cell_ident_names.contains(name.as_str()) {
+                            return self
+                                .ident_ptr_world
+                                .get(name.as_str())
+                                .copied()
+                                .unwrap_or_else(|| self.func_ptr_summary());
+                        }
+                    }
+                    return self.func_ptr_summary();
+                }
+                _ => return self.func_ptr_summary(),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn ptr_byte_view_of_expr(
+        &self,
+        expr: &Expr,
+    ) -> crate::analysis::ptr_world::ComponentByteView {
+        self.ptr_summary_of_expr(expr).byte_view
+    }
+
+    #[inline]
+    pub(super) fn ptr_world_of_val(
+        &self,
+        v: Option<ValueId>,
+    ) -> crate::analysis::ptr_world::PtrWorldKind {
+        self.ptr_summary_of_val(v).world
+    }
+
+    #[inline]
+    pub(super) fn ptr_world_of_expr(
+        &self,
+        expr: &Expr,
+    ) -> crate::analysis::ptr_world::PtrWorldKind {
+        self.ptr_summary_of_expr(expr).world
+    }
+
+    #[inline]
+    pub(super) fn ptr_has_int_to_ptr_of_val(&self, v: Option<ValueId>) -> bool {
+        self.ptr_summary_of_val(v).has_int_to_ptr
+    }
+
+    #[inline]
+    pub(super) fn ptr_may_be_raw_alloc_of_val(&self, v: Option<ValueId>) -> bool {
+        self.ptr_summary_of_val(v).may_be_raw_alloc
+    }
+
+    #[inline]
+    pub(super) fn ptr_may_be_raw_alloc_of_expr(&self, expr: &Expr) -> bool {
+        self.ptr_summary_of_expr(expr).may_be_raw_alloc
+    }
+
+    #[inline]
+    pub(super) fn func_may_touch_raw_alloc(&self) -> bool {
+        self.func_ptr_summary().may_be_raw_alloc
     }
 
     /// Whether every value in this function uses the baseline carrier (no `NativeVec`,
@@ -3938,6 +4070,57 @@ impl<'a> JsCx<'a> {
         let has_scalar_compare_eq_skipped = !scalar_compare_eq.skipped_ops.is_empty();
         let scalar_entries =
             map_entry::ScalarEntryPlan::analyze(func, table, interns, plans.map_inline_ops);
+        let fn_ptr_world = plans.heap.and_then(|hp| {
+            let pw = hp.ptr_world()?;
+            let item_id = summary.key.item?;
+            Some(pw.resolve_func(item_id, func, interns, plans.items, hp))
+        });
+        let mut ident_ptr_world: BTreeMap<String, crate::analysis::ptr_world::ComponentSummary> =
+            BTreeMap::new();
+        let mut boxed_cell_ident_names: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref fpw) = fn_ptr_world {
+            for (&v, name) in &plan.names {
+                let s = fpw.summary_of(v);
+                ident_ptr_world
+                    .entry(name.clone())
+                    .and_modify(|prev| *prev = prev.join(s))
+                    .or_insert(s);
+            }
+            for (&c, name) in &plan.cell_names {
+                let s = fpw.cell_summary_of(c);
+                ident_ptr_world
+                    .entry(name.clone())
+                    .and_modify(|prev| *prev = prev.join(s))
+                    .or_insert(s);
+                if func.cells.get(c).is_some_and(|def| def.boxed) {
+                    boxed_cell_ident_names.insert(name.clone());
+                }
+            }
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    if let (
+                        Some(res),
+                        OpKind::BorrowView {
+                            root: mires_jir_ssa::repr::Root::Cell(c),
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: mires_jir_ssa::repr::Root::Cell(c),
+                            ..
+                        },
+                    ) = (op.result, &op.kind)
+                    {
+                        if let Some(name) = plan.cell_names.get(c) {
+                            let s = fpw.summary_of(res);
+                            ident_ptr_world
+                                .entry(name.clone())
+                                .and_modify(|prev| *prev = prev.join(s))
+                                .or_insert(s);
+                        }
+                    }
+                }
+            }
+        }
         let mut loc_files: BTreeMap<StrId, Arc<str>> = BTreeMap::new();
         if emit_locs {
             if let Some(origins) = plans.origins {
@@ -4021,6 +4204,9 @@ impl<'a> JsCx<'a> {
                 utf16_chains,
                 soa_boxed_cells,
                 scalar_entries,
+                fn_ptr_world,
+                ident_ptr_world,
+                boxed_cell_ident_names,
             },
             state: EmitState::default(),
         }

@@ -3,7 +3,7 @@
 
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp};
 
-use super::super::{ast_util, JsCx};
+use super::super::{ast_util, value, JsCx};
 use super::helpers::{
     HELPER_BITS_TO_F64, HELPER_F2I, HELPER_F64_TO_BITS, HELPER_HI, HELPER_I64_F32, HELPER_U64_F32,
 };
@@ -256,12 +256,34 @@ impl I64PairExpr {
         )
     }
 
+    /// If this pair came directly from `unpack_bigint_exprs(X)` on a trivial `BigInt` expression
+    /// `X` (i.e. `(Number(BigInt.asIntN(32, X)) [| 0], Number(BigInt.asIntN(32, X >> 32n)) [| 0])`),
+    /// returns `Some(&X)` so comparisons and repacks can avoid redundant `BigInt.asIntN` splits.
+    #[must_use]
+    pub fn as_unpacked_bigint(&self) -> Option<&Expr> {
+        let lo_src = match_number_bigint_as_int_n_32(self.lo.as_expr())?;
+        let hi_arg = match_number_bigint_as_int_n_32(self.hi.as_expr())?;
+        let Expr::Binary(JsBinOp::Shr, hi_src, shift) = hi_arg else {
+            return None;
+        };
+        if !matches!(shift.as_ref(), Expr::BigInt(s) if s == "32") {
+            return None;
+        }
+        (is_trivial(lo_src) && hi_src.as_ref() == lo_src).then_some(lo_src)
+    }
+
     /// Packs normalized signed-`Int32` `(lo, hi)` into a canonical 64-bit [`BigIntExpr`].
     ///
     /// Uses `BigInt("32")` under `EcmaTarget::Es2018` via `jsast::bigint(32u32)` so both ES2018
     /// and latest JS syntax targets validate cleanly.
     #[must_use]
     pub fn into_bigint(self, signed: bool) -> BigIntExpr {
+        if let Some(v) = self.const_u64() {
+            return BigIntExpr::from_bigint(value::wide_int_literal(signed, 64, u128::from(v)));
+        }
+        if let Some(src) = self.as_unpacked_bigint() {
+            return BigIntExpr::from_bigint(jsast::bigint_mask(signed, 64, src.clone()));
+        }
         let lo_u32 = jsast::call(jsast::id("BigInt"), vec![self.lo.into_u32_expr()]);
         let hi_word = if signed {
             self.hi.into_expr()
@@ -286,6 +308,39 @@ impl I64PairExpr {
     pub fn into_pair(self) -> (Expr, Expr) {
         (self.lo.into_expr(), self.hi.into_expr())
     }
+}
+
+fn strip_i32_or0(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Binary(JsBinOp::BitOr, lhs, rhs) if const_i32(rhs) == Some(0) => lhs,
+        other => other,
+    }
+}
+
+fn match_number_bigint_as_int_n_32(expr: &Expr) -> Option<&Expr> {
+    let Expr::Call(num_callee, num_args) = strip_i32_or0(expr) else {
+        return None;
+    };
+    if !matches!(num_callee.as_ref(), Expr::Ident(n) if n == "Number") {
+        return None;
+    }
+    let [jsast::ArgOrElem::Value(inner)] = num_args.as_slice() else {
+        return None;
+    };
+    let Expr::Call(as_int_callee, as_int_args) = inner else {
+        return None;
+    };
+    let Expr::Member(obj, prop) = as_int_callee.as_ref() else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(n) if n == "BigInt") || prop != "asIntN" {
+        return None;
+    }
+    let [jsast::ArgOrElem::Value(width), jsast::ArgOrElem::Value(arg)] = as_int_args.as_slice()
+    else {
+        return None;
+    };
+    (const_i32(width) == Some(32)).then_some(arg)
 }
 
 /// Splits a raw 64-bit bit pattern into normalized signed `Int32` literals `(lo, hi)`.

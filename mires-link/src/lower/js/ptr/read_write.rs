@@ -38,7 +38,7 @@ impl<'a> JsCx<'a> {
     ) -> Option<Expr> {
         let table = self.table;
         if !self.opts.is_optimized()
-            || self.byte_views.raw_byte_derefs()
+            || self.ptr_byte_view_of_expr(&pointer).raw_byte_derefs()
             || !is_slot_pointee(table, pointee)
         {
             return None;
@@ -155,7 +155,11 @@ impl<'a> JsCx<'a> {
                     return inlined;
                 }
                 if let Some(elem) = pod_flat {
-                    if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() && length > 0
+                    if self.opts.is_optimized()
+                        && !self
+                            .ptr_byte_view_of_expr(pointer.as_expr())
+                            .raw_byte_derefs()
+                        && length > 0
                     {
                         return self.emit_pod_flat_window_read(pointer.into_expr(), length, elem);
                     }
@@ -166,9 +170,13 @@ impl<'a> JsCx<'a> {
             }
         }
         if is_slot_pointee(table, pointee) {
-            if self.world2_inline_active() {
-                if let Some(inlined) = self.try_emit_world2_scalar_read(pointee, pointer.as_expr())
-                {
+            let ptr_summary = self.ptr_summary_of_expr(pointer.as_expr());
+            if ptr_summary.world.is_world2_linear() || ptr_summary.world.needs_w2_guard() {
+                if let Some(inlined) = self.try_emit_world2_scalar_read(
+                    pointee,
+                    pointer.as_expr(),
+                    ptr_summary.world.is_world2_linear(),
+                ) {
                     return inlined;
                 }
             }
@@ -179,7 +187,7 @@ impl<'a> JsCx<'a> {
                     return inlined;
                 }
             }
-            if self.byte_views.raw_byte_derefs() {
+            if ptr_summary.byte_view.raw_byte_derefs() {
                 if let Some(TypeKind::Integer {
                     signed,
                     width: IntWidth::W8,
@@ -202,6 +210,16 @@ impl<'a> JsCx<'a> {
     /// `scale === undefined ? __rt.read_byte_at(buf, off[, true]) : __rt.read_byte(...)` when an
     /// explicit `$s` field is present) to eliminate per-byte throwaway slot allocations.
     pub(in super::super) fn emit_read_byte(&mut self, pointer: Expr, signed: bool) -> Expr {
+        let ptr_summary = self.ptr_summary_of_expr(&pointer);
+        if ptr_summary.world.is_world2_linear() {
+            let w2 = jsast::member(jsast::id("__rt"), ShimHelper::W2State.name());
+            let view = if signed { "i8" } else { "u8" };
+            let byte_off = jsast::binary(BinOp::BitAnd, pointer, jsast::num(0x7fff_ffff_u32));
+            return jsast::index(jsast::member(w2, view), byte_off);
+        }
+        if ptr_summary.world.is_world1_managed() && !ptr_summary.byte_view.raw_byte_derefs() {
+            return SlotExpr::from_expr(pointer).read(self);
+        }
         let read_byte_at = |buf: Expr, off: Expr| {
             let mut args = vec![buf, off];
             if signed {
@@ -247,7 +265,8 @@ impl<'a> JsCx<'a> {
                             return sequenced_vec(prefix, read_byte_at(buf.clone(), off.clone()));
                         }
                         Some(s)
-                            if self.byte_views.elide_scale_scalar() && jsast::is_droppable(s) =>
+                            if ptr_summary.byte_view.elide_scale_scalar()
+                                && jsast::is_droppable(s) =>
                         {
                             return sequenced_vec(prefix, read_byte_at(buf.clone(), off.clone()));
                         }
@@ -320,8 +339,9 @@ impl<'a> JsCx<'a> {
             stmts.extend(self.write_indirect(pointee, ptr_expr, value)?);
             return Ok(stmts);
         }
+        let ptr_summary = self.ptr_summary_of_expr(pointer.as_expr());
         if let Some((element, _)) = self.flat_array_shape(pointee) {
-            if self.opts.is_optimized() && !self.byte_views.raw_byte_derefs() {
+            if self.opts.is_optimized() && !ptr_summary.byte_view.raw_byte_derefs() {
                 if let Some(layout) = self.pod_flat_layout(pointee) {
                     if layout.len > 0 {
                         return Ok(self.emit_pod_flat_deref_write(
@@ -341,14 +361,19 @@ impl<'a> JsCx<'a> {
                     .write_array(value, indirect, direct_plain),
             )]);
         }
-        if self.world2_inline_active() && !table.is_indirect(pointee) {
-            if let Some(stmts) =
-                self.try_emit_world2_scalar_write(pointee, pointer.as_expr(), &value)
-            {
+        if (ptr_summary.world.is_world2_linear() || ptr_summary.world.needs_w2_guard())
+            && !table.is_indirect(pointee)
+        {
+            if let Some(stmts) = self.try_emit_world2_scalar_write(
+                pointee,
+                pointer.as_expr(),
+                &value,
+                ptr_summary.world.is_world2_linear(),
+            ) {
                 return Ok(stmts);
             }
         }
-        if self.byte_views.raw_byte_derefs()
+        if ptr_summary.byte_view.raw_byte_derefs()
             && matches!(
                 value::kind(table, table.peeled(pointee)),
                 Some(TypeKind::Integer {
@@ -398,11 +423,6 @@ impl<'a> JsCx<'a> {
         Ok(stmts)
     }
 
-    #[inline]
-    fn world2_inline_active(&self) -> bool {
-        self.heap.is_some_and(|h| h.world2_mode.is_all_raw())
-    }
-
     /// Guard `typeof p === "number" && (p | 0) < 0` identifying a World-2 linear-heap address
     /// in `[0x80000000, 0xFFFFFFFF]`.
     fn world2_ptr_guard(p: &Expr) -> Expr {
@@ -421,10 +441,16 @@ impl<'a> JsCx<'a> {
         )
     }
 
-    /// Emits an inline World-2 aligned TypedArray load (with unaligned `DataView` fallback)
-    /// guarded by `typeof p === "number" && (p | 0) < 0` when `world2_mode.is_all_raw()` is
-    /// enabled, falling back to the normal World-1 dereference path for non-World-2 pointers.
-    fn try_emit_world2_scalar_read(&mut self, pointee: TypeId, raw_ptr: &Expr) -> Option<Expr> {
+    /// Emits an inline World-2 aligned TypedArray load (with unaligned `DataView` fallback).
+    /// When `unconditional_w2` is `true` (`PtrWorldKind::World2Linear`), emits the `_w2` load
+    /// directly with zero world-tag guard; otherwise guards with `typeof p === "number" && (p | 0) < 0`
+    /// and falls back to World-1.
+    fn try_emit_world2_scalar_read(
+        &mut self,
+        pointee: TypeId,
+        raw_ptr: &Expr,
+        unconditional_w2: bool,
+    ) -> Option<Expr> {
         let peeled = self.table.peeled(pointee);
         let kind = value::kind(self.table, peeled)?.clone();
         match &kind {
@@ -544,7 +570,10 @@ impl<'a> JsCx<'a> {
             }
             _ => return None,
         };
-        let world1_fallback = if self.byte_views.raw_byte_derefs() {
+        if unconditional_w2 {
+            return Some(sequenced_vec(seq, w2_load));
+        }
+        let world1_fallback = if self.ptr_byte_view_of_expr(raw_ptr).raw_byte_derefs() {
             if let TypeKind::Integer {
                 signed,
                 width: IntWidth::W8,
@@ -563,14 +592,16 @@ impl<'a> JsCx<'a> {
         ))
     }
 
-    /// Emits an inline World-2 aligned TypedArray store (with unaligned `DataView` fallback)
-    /// guarded by `typeof p === "number" && (p | 0) < 0` when `world2_mode.is_all_raw()` is
-    /// enabled, falling back to the normal World-1 store for non-World-2 pointers.
+    /// Emits an inline World-2 aligned TypedArray store (with unaligned `DataView` fallback).
+    /// When `unconditional_w2` is `true` (`PtrWorldKind::World2Linear`), emits the `_w2` store
+    /// directly with zero world-tag guard; otherwise guards with `typeof p === "number" && (p | 0) < 0`
+    /// and falls back to World-1.
     fn try_emit_world2_scalar_write(
         &mut self,
         pointee: TypeId,
         raw_ptr: &Expr,
         val: &Expr,
+        unconditional_w2: bool,
     ) -> Option<Vec<Stmt>> {
         let peeled = self.table.peeled(pointee);
         let kind = value::kind(self.table, peeled)?.clone();
@@ -660,7 +691,11 @@ impl<'a> JsCx<'a> {
             ))],
             _ => return None,
         };
-        let world1_body = if self.byte_views.raw_byte_derefs()
+        if unconditional_w2 {
+            stmts.extend(w2_body);
+            return Some(stmts);
+        }
+        let world1_body = if self.ptr_byte_view_of_expr(raw_ptr).raw_byte_derefs()
             && matches!(
                 kind,
                 TypeKind::Integer {
@@ -690,28 +725,24 @@ impl<'a> JsCx<'a> {
         Some(stmts)
     }
 
+    #[inline]
+    fn flat_array_needs_box_tracking(&self, pointee: TypeId) -> bool {
+        let heap = self.heap();
+        self.flat_array_shape(pointee).is_some_and(|(elem, _)| {
+            heap.ty_needs_box_tracking(self.table, pointee)
+                || heap.ty_needs_box_tracking(self.table, elem)
+        })
+    }
+
     /// Whether storing an element of type `pointee` into a slot container (`buf[off]`) can use
     /// a direct `buf[off] = value` assignment (or pass `plain = true` to `write_array` /
     /// `copy` / `copy_nonoverlapping`) instead of `__rt._put` / `__rt._put_tracked`.
-    ///
-    /// Sound even when `heap.non_rc_raw_alloc_reachable == true` (and `typed_heap_enabled == false`),
-    /// because `HeapPlan::analyze_reachable_with_fat_str` still scans all reachable functions for
-    /// box/unsize/raw-view sites and merges both `copy_one_boxed` and `tail_adts` into `boxed`.
-    /// Guards:
-    /// - `self.opts.is_optimized()`: preserves conservative unoptimized/dev codegen.
-    /// - `!heap.needs_box_tracking(self.table, pointee)`: `pointee` never participates in
-    ///   `_boxes` tracking or `__rt.box` local boxing.
-    /// - `!heap.any_boxed || !matches!(value::kind(self.table, pointee), Some(TypeKind::Array { .. }))`:
-    ///   `BoxedSet::record` skips `TypeKind::Array`, so `needs_box_tracking` returns `false` for
-    ///   arrays even under `DEFAULT_HEAP_PLAN` or when an array was boxed.
-    /// - `!self.interns.contains_str("__proto__")`: keeps `Object.defineProperty` protection via
-    ///   `_put` when a `"__proto__"` field name exists (`static_proto_field`).
     pub(in super::super) fn can_direct_plain_store(&self, pointee: TypeId) -> bool {
         let heap = self.heap();
         self.opts.is_optimized()
             && !heap.needs_box_tracking(self.table, pointee)
             && !heap.needs_in_place_overwrite(self.table, pointee)
-            && (!heap.any_boxed || self.flat_array_shape(pointee).is_none())
+            && !self.flat_array_needs_box_tracking(pointee)
             && !self.interns.contains_str("__proto__")
     }
 
@@ -765,7 +796,7 @@ impl<'a> JsCx<'a> {
         let heap = self.heap();
         let direct_plain_store = self.can_direct_plain_store(pointee);
         let track_boxes = heap.needs_box_tracking(self.table, pointee)
-            || (heap.any_boxed && self.flat_array_shape(pointee).is_some());
+            || self.flat_array_needs_box_tracking(pointee);
         let put_helper = if heap.is_unregistered_typed_heap() && !heap.non_rc_raw_alloc_reachable {
             ShimHelper::PutTracked
         } else {
@@ -780,7 +811,7 @@ impl<'a> JsCx<'a> {
                     )]);
                 }
                 if self.opts.is_optimized()
-                    && !self.byte_views.raw_byte_derefs()
+                    && !self.ptr_byte_view_of_expr(&base).raw_byte_derefs()
                     && !self.interns.contains_str("__proto__")
                 {
                     match self.try_inline_slot_struct_put(
@@ -1258,7 +1289,8 @@ impl<'a> JsCx<'a> {
         };
         // Strip redundant `.slice()` from `*dst = *src` on `&mut [T; N]` / `&[T; N]`:
         // `TypedArray.prototype.set` is memmove-safe and non-overlapping in safe Rust.
-        let (stripped_slice, value) = if !self.byte_views.raw_byte_derefs() {
+        let target_bv = self.ptr_byte_view_of_expr(&target);
+        let (stripped_slice, value) = if !target_bv.raw_byte_derefs() {
             match value {
                 Expr::Call(callee, args) if args.is_empty() => match *callee {
                     Expr::Member(inner, ref method)
@@ -1273,7 +1305,7 @@ impl<'a> JsCx<'a> {
         } else {
             (false, value)
         };
-        if !stripped_slice && !self.byte_views.elide_scale_scalar() {
+        if !stripped_slice && !target_bv.elide_scale_scalar() {
             return Err((target, value));
         }
         // Overwriting with a freshly allocated zero-initialized numeric `TypedArray` (`new TA(N)`):
@@ -1552,8 +1584,12 @@ impl<'a> JsCx<'a> {
             }
             return Some(sequenced_vec(prefix.to_vec(), arr));
         }
+        let ptr_summary = self.ptr_summary_of_expr(pointer);
+        let needs_raw_array_guard = ptr_summary.byte_view.raw_byte_derefs()
+            || (self.heap().isolated_raw_alloc_needs_byte_slice_ref()
+                && ptr_summary.may_be_raw_alloc);
         if let Some(pf_elem) = pod_flat {
-            if self.byte_views.raw_byte_derefs() || length == 0 {
+            if needs_raw_array_guard || length == 0 {
                 return None;
             }
             if let Expr::Ident(name) = pointer {
@@ -1576,10 +1612,7 @@ impl<'a> JsCx<'a> {
                 pf_elem,
             ));
         }
-        if self.byte_views.raw_byte_derefs()
-            || !(1..=8).contains(&length)
-            || self.table.is_indirect(element)
-        {
+        if needs_raw_array_guard || !(1..=8).contains(&length) || self.table.is_indirect(element) {
             return None;
         }
         if let Expr::Ident(name) = pointer {
@@ -1877,6 +1910,11 @@ impl<'a> JsCx<'a> {
         pointer: &Expr,
         value: &Expr,
     ) -> Option<Vec<Stmt>> {
+        if self.ptr_world_of_expr(pointer).is_world2_linear() {
+            if let Some(stmts) = self.try_emit_world2_scalar_write(pointee, pointer, value, true) {
+                return Some(stmts);
+            }
+        }
         let (_signed, bits) = scalar_int_le_spec(self.table, pointee)?;
         let width = u64::from(bits / 8);
         let Expr::Call(callee, args) = pointer else {
@@ -2401,7 +2439,7 @@ pub(in super::super) fn flat_byte_buf_guard(
         and(and(is_obj, no_tags), bind_and_check_buf),
         bind_and_check_off,
     );
-    if cx.heap().raw_alloc_reachable {
+    if cx.ptr_may_be_raw_alloc_of_expr(ptr_id) {
         let not_freed_or_retyped = and(
             jsast::binary(
                 BinOp::StrictNe,
@@ -2425,12 +2463,19 @@ pub(in super::super) fn flat_byte_buf_guard(
                 BinOp::Or,
                 jsast::binary(BinOp::StrictEq, blk_id.clone(), jsast::undefined()),
                 and(
+                    and(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(blk_id.clone(), "es"),
+                            jsast::num(1),
+                        ),
+                        jsast::unary(UnOp::Not, jsast::member(blk_id.clone(), "fresh")),
+                    ),
                     jsast::binary(
                         BinOp::StrictEq,
-                        jsast::member(blk_id.clone(), "es"),
-                        jsast::num(1),
+                        jsast::member(blk_id, "regions"),
+                        jsast::undefined(),
                     ),
-                    jsast::unary(UnOp::Not, jsast::member(blk_id, "fresh")),
                 ),
             ),
         ]);
@@ -2439,7 +2484,10 @@ pub(in super::super) fn flat_byte_buf_guard(
     guard
 }
 
-/// Narrower variant of [`flat_byte_buf_guard`] accepting only `Uint8Array` (unsigned 0..255).
+/// Narrower variant of [`flat_byte_buf_guard`] accepting `Uint8Array` (unsigned 0..255) and, when
+/// raw allocations may reach `ptr_id`, non-fresh unsigned 1-byte raw heap `Array`s (`es === 1 &&
+/// !fresh && sk !== "i8" && regions === undefined`) so raw byte-slab scalar writes inline directly
+/// without allocating `_scalar_view` Proxies.
 fn flat_u8_ta_guard(
     cx: &mut JsCx<'_>,
     ptr_id: &Expr,
@@ -2451,6 +2499,7 @@ fn flat_u8_ta_guard(
     let off_id = jsast::id(off_var);
     let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
     let rt_prop = |name: &str| jsast::member(jsast::id("__rt"), name);
+    let may_raw_alloc = cx.ptr_may_be_raw_alloc_of_expr(ptr_id);
     let is_obj = and(
         jsast::binary(BinOp::StrictNe, ptr_id.clone(), jsast::null()),
         jsast::binary(
@@ -2485,12 +2534,29 @@ fn flat_u8_ta_guard(
             ),
         ),
     );
+    let is_u8_ta = is_typed_array_of(&buf_id, "Uint8Array");
+    let buf_kind = if may_raw_alloc {
+        let is_plain_arr = and(
+            jsast::call(
+                jsast::member(jsast::id("Array"), "isArray"),
+                vec![buf_id.clone()],
+            ),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::index(buf_id.clone(), rt_prop("_view_sym")),
+                jsast::undefined(),
+            ),
+        );
+        jsast::binary(BinOp::Or, is_u8_ta.clone(), is_plain_arr)
+    } else {
+        is_u8_ta.clone()
+    };
     let bind_and_check_buf = jsast::seq(vec![
         jsast::assign(
             jsast::AssignTarget::ident(buf_var),
             ptr::slot_buf(ptr_id.clone()),
         ),
-        is_typed_array_of(&buf_id, "Uint8Array"),
+        buf_kind,
     ]);
     let off_bounds = and(
         and(
@@ -2518,7 +2584,7 @@ fn flat_u8_ta_guard(
         and(and(is_obj, no_tags), bind_and_check_buf),
         bind_and_check_off,
     );
-    if cx.heap().raw_alloc_reachable {
+    if may_raw_alloc {
         let not_freed_or_retyped = and(
             jsast::binary(
                 BinOp::StrictNe,
@@ -2538,16 +2604,30 @@ fn flat_u8_ta_guard(
                 jsast::AssignTarget::ident(blk_var),
                 shim_call(ShimHelper::BlkGet, vec![buf_id]),
             ),
-            jsast::binary(
-                BinOp::Or,
+            jsast::cond(
                 jsast::binary(BinOp::StrictEq, blk_id.clone(), jsast::undefined()),
+                is_u8_ta,
                 and(
-                    jsast::binary(
-                        BinOp::StrictEq,
-                        jsast::member(blk_id.clone(), "es"),
-                        jsast::num(1),
+                    and(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(blk_id.clone(), "es"),
+                            jsast::num(1),
+                        ),
+                        jsast::unary(UnOp::Not, jsast::member(blk_id.clone(), "fresh")),
                     ),
-                    jsast::unary(UnOp::Not, jsast::member(blk_id, "fresh")),
+                    and(
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::member(blk_id.clone(), "sk"),
+                            jsast::string("i8"),
+                        ),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(blk_id, "regions"),
+                            jsast::undefined(),
+                        ),
+                    ),
                 ),
             ),
         ]);

@@ -13,8 +13,10 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use mires_jir_ssa::repr::{Carrier, Func, OpKind, RBlockId, RCallee, RTerm, Root, ValueId};
-use mires_object::index_vec::Idx;
+use mires_jir_ssa::repr::{
+    Carrier, CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
+use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::item::JsName;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
@@ -417,26 +419,191 @@ fn len_used_only_for_empty_check(func: &Func, len_val: ValueId) -> bool {
 /// Hotness classification of a direct call site for `HostUtf16 -> Bytes` boundary placement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CallHotness {
-    /// Outside any loop, or inside a diverging block.
+    /// Outside any loop on a conditional or diverging path.
     Cold,
-    /// Inside a loop, but in a conditional branch that does not dominate all backedge latches of
-    /// any enclosing natural loop.
+    /// Outside any loop, dominating every normal `Return` of the function (executes on 100% of
+    /// non-panicking invocations, so calling this function unconditionally inside a loop runs its
+    /// callees on every iteration).
+    ColdUnconditional,
+    /// Inside a loop, in a loop-varying conditional branch that does not dominate all backedge
+    /// latches of any enclosing natural loop.
     ConditionalInLoop,
-    /// Executes unconditionally on every iteration of an enclosing loop (or lies in an irreducible
-    /// cycle).
+    /// Executes unconditionally on every iteration of an enclosing loop (including blocks guarded
+    /// solely by loop-invariant conditions, or blocks in an irreducible cycle).
     UnconditionalInLoop,
 }
 
-/// Computes `(in_loop, unconditional_in_loop)` for blocks in `func`.
+/// Whether `v` is loop-invariant with respect to the natural loop `nat`: either defined outside
+/// `nat`, or computed from loop-invariant operands via pure SSA ops, reads of cells not written
+/// inside `nat`, or shared-reference (`&T`) derefs of loop-invariant pointers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursively inspects SSA def tables and loop-mutated cell sets"
+)]
+fn is_value_loop_invariant(
+    func: &Func,
+    types: &TypeTable,
+    nat: &BTreeSet<RBlockId>,
+    mutated_cells: &BTreeSet<CellId>,
+    def_block: &IndexVec<ValueId, Option<RBlockId>>,
+    def_op: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    v: ValueId,
+    depth: u8,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    let Some(db) = def_block.get(v).copied().flatten() else {
+        return false;
+    };
+    if !nat.contains(&db) {
+        return true;
+    }
+    let Some((op_bb, op_idx)) = def_op.get(v).copied().flatten() else {
+        return false;
+    };
+    let Some(op) = func.blocks[op_bb].op(op_idx) else {
+        return false;
+    };
+    let rec = |u: ValueId| {
+        is_value_loop_invariant(
+            func,
+            types,
+            nat,
+            mutated_cells,
+            def_block,
+            def_op,
+            u,
+            depth + 1,
+        )
+    };
+    match &op.kind {
+        OpKind::Const(_) => true,
+        OpKind::Copy(src)
+        | OpKind::Move(src)
+        | OpKind::Unary { v: src, .. }
+        | OpKind::Cast { v: src, .. }
+        | OpKind::Field { base: src, .. }
+        | OpKind::Discriminant(src) => rec(*src),
+        OpKind::Binary { l, r, .. } => rec(*l) && rec(*r),
+        OpKind::CellLoad(cell) => !mutated_cells.contains(cell),
+        OpKind::BorrowView {
+            root,
+            mutable: false,
+            path,
+            ..
+        } => {
+            let root_ok = match root {
+                Root::Value(base) => rec(*base),
+                Root::Cell(cell) => !mutated_cells.contains(cell),
+            };
+            root_ok
+                && path.iter().all(|proj| match proj {
+                    Proj::Index(idx) => rec(*idx),
+                    _ => true,
+                })
+        }
+        OpKind::Deref(ptr) => {
+            if !rec(*ptr) {
+                return false;
+            }
+            let ptr_ty = types.peeled(func.values[*ptr].ty);
+            if matches!(
+                types.get(ptr_ty).map(|d| &d.kind),
+                Some(TypeKind::Reference { mutable: false, .. })
+            ) {
+                return true;
+            }
+            def_op
+                .get(*ptr)
+                .copied()
+                .flatten()
+                .and_then(|(pb, pi)| func.blocks[pb].op(pi))
+                .is_some_and(|pop| {
+                    matches!(
+                        &pop.kind,
+                        OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            ..
+                        } if !mutated_cells.contains(cell)
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `target` is reachable from `start` inside `nat` (avoiding `div_blocks`) and every
+/// non-diverging path in `nat` from `start` to any loop latch in `latches` passes through `target`.
+fn post_dominates_within_loop(
+    func: &Func,
+    nat: &BTreeSet<RBlockId>,
+    latches: &[RBlockId],
+    div_blocks: &BTreeSet<RBlockId>,
+    start: RBlockId,
+    target: RBlockId,
+) -> bool {
+    if start == target || latches.contains(&start) {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start];
+    let mut saw_target = false;
+    while let Some(bb) = stack.pop() {
+        if !visited.insert(bb) {
+            continue;
+        }
+        if latches.contains(&bb) {
+            return false;
+        }
+        func.blocks[bb].term.for_each_target(|edge| {
+            let succ = edge.block;
+            if succ == target {
+                saw_target = true;
+                return;
+            }
+            if nat.contains(&succ) && !div_blocks.contains(&succ) && !visited.contains(&succ) {
+                stack.push(succ);
+            }
+        });
+    }
+    saw_target
+}
+
+/// Computes `(in_loop, unconditional_in_loop, unconditional_return)` for blocks in `func`.
 ///
 /// A block `b` is in `unconditional_in_loop` when it dominates every backedge latch of at least
-/// one enclosing natural loop, or when it belongs to an irreducible cycle.
-fn loop_block_hotness(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
+/// one enclosing natural loop, when it is guarded within that loop solely by loop-invariant
+/// branch conditions (executing on 100% of iterations whenever the invariant guard holds), or
+/// when it belongs to an irreducible cycle. `unconditional_return` contains non-diverging blocks
+/// that dominate every `RTerm::Return` block in `func`.
+fn loop_block_hotness(
+    func: &Func,
+    types: &TypeTable,
+    div_blocks: &BTreeSet<RBlockId>,
+) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
     let mut in_loop = BTreeSet::new();
     let mut unconditional = BTreeSet::new();
+    let mut unconditional_return = BTreeSet::new();
     if func.blocks.is_empty() {
-        return (in_loop, unconditional);
+        return (in_loop, unconditional, unconditional_return);
     }
+    let mut def_block: IndexVec<ValueId, Option<RBlockId>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut def_op: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for &p in &block.params {
+            def_block[p] = Some(bid);
+        }
+        for (oi, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                def_block[res] = Some(bid);
+                def_op[res] = Some((bid, oi));
+            }
+        }
+    }
+
     let cfg = crate::opt::cfg::Cfg::of(func);
     for &header in &cfg.doms.rpo {
         let mut latches = Vec::new();
@@ -450,6 +617,7 @@ fn loop_block_hotness(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
         }
         let nat = cfg.natural_loop(header);
         in_loop.extend(nat.iter().copied());
+        let mut nat_uncond = BTreeSet::new();
         let mut lca = latches[0];
         let mut ok = true;
         for &latch in &latches[1..] {
@@ -464,7 +632,7 @@ fn loop_block_hotness(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
             let mut cur = Some(lca);
             while let Some(b) = cur {
                 if nat.contains(&b) {
-                    unconditional.insert(b);
+                    nat_uncond.insert(b);
                 }
                 if b == header {
                     break;
@@ -472,8 +640,84 @@ fn loop_block_hotness(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
                 cur = cfg.doms.idom[b];
             }
         } else {
-            unconditional.insert(header);
+            nat_uncond.insert(header);
         }
+
+        // Promote blocks inside `nat` that are guarded only by loop-invariant conditions (or
+        // post-dominate such a block within `nat`): when the loop-invariant guard holds, those
+        // blocks run on 100% of iterations and must not be relaxed into per-iteration `$h2b`
+        // bridges by Pass 2.
+        if nat_uncond.len() < nat.len() {
+            let mut mutated_cells = BTreeSet::new();
+            for &bb in &nat {
+                for op in func.blocks[bb].all_ops() {
+                    match &op.kind {
+                        OpKind::CellStore { cell, .. }
+                        | OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            mutable: true,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(cell),
+                            ..
+                        } => {
+                            mutated_cells.insert(*cell);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            loop {
+                let mut changed = false;
+                for &b in &nat {
+                    if nat_uncond.contains(&b) || div_blocks.contains(&b) {
+                        continue;
+                    }
+                    let Some(idom) = cfg.doms.idom[b] else {
+                        continue;
+                    };
+                    if !nat_uncond.contains(&idom) {
+                        continue;
+                    }
+                    let direct_invariant_edge = match &func.blocks[idom].term {
+                        RTerm::Goto(t) => t.block == b,
+                        RTerm::Invoke { normal, .. } => normal.block == b,
+                        RTerm::Switch {
+                            scrut,
+                            cases,
+                            default,
+                            ..
+                        } => {
+                            let reaches_b =
+                                default.block == b || cases.iter().any(|c| c.target.block == b);
+                            reaches_b
+                                && is_value_loop_invariant(
+                                    func,
+                                    types,
+                                    &nat,
+                                    &mutated_cells,
+                                    &def_block,
+                                    &def_op,
+                                    *scrut,
+                                    0,
+                                )
+                        }
+                        _ => false,
+                    };
+                    if direct_invariant_edge
+                        || post_dominates_within_loop(func, &nat, &latches, div_blocks, idom, b)
+                    {
+                        nat_uncond.insert(b);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        unconditional.extend(nat_uncond);
     }
     for (idx, &cyclic) in cfg.looping_blocks().iter().enumerate() {
         if cyclic {
@@ -483,7 +727,35 @@ fn loop_block_hotness(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
             }
         }
     }
-    (in_loop, unconditional)
+    let ret_blocks: Vec<RBlockId> = cfg
+        .doms
+        .rpo
+        .iter()
+        .copied()
+        .filter(|&bid| matches!(func.blocks[bid].term, RTerm::Return(_)))
+        .collect();
+    if let Some(&first_ret) = ret_blocks.first() {
+        let mut lca = first_ret;
+        let mut ok = true;
+        for &ret_bb in &ret_blocks[1..] {
+            if let Some(next) = cfg.dom_lca(lca, ret_bb) {
+                lca = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut cur = Some(lca);
+            while let Some(b) = cur {
+                if !div_blocks.contains(&b) {
+                    unconditional_return.insert(b);
+                }
+                cur = cfg.doms.idom[b];
+            }
+        }
+    }
+    (in_loop, unconditional, unconditional_return)
 }
 
 /// Computes blocks that unconditionally diverge (`Throw` / `Unreachable` / all successors diverge).
@@ -959,13 +1231,20 @@ fn scan_func(
         }
     }
 
-    let (in_loop, unconditional_in_loop) = loop_block_hotness(func);
     let div_blocks = diverging_blocks(func);
+    let (in_loop, unconditional_in_loop, unconditional_return) =
+        loop_block_hotness(func, types, &div_blocks);
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
         let bid = RBlockId::new(b_idx);
-        let call_hotness = if div_blocks.contains(&bid) || !in_loop.contains(&bid) {
+        let call_hotness = if div_blocks.contains(&bid) {
             CallHotness::Cold
+        } else if !in_loop.contains(&bid) {
+            if unconditional_return.contains(&bid) {
+                CallHotness::ColdUnconditional
+            } else {
+                CallHotness::Cold
+            }
         } else if unconditional_in_loop.contains(&bid) {
             CallHotness::UnconditionalInLoop
         } else {
@@ -1670,7 +1949,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                             continue;
                         }
                         let hot_taint = match hotness {
-                            CallHotness::Cold => false,
+                            CallHotness::Cold | CallHotness::ColdUnconditional => false,
                             CallHotness::ConditionalInLoop => taint_conditional_in_loop,
                             CallHotness::UnconditionalInLoop => true,
                         };
@@ -1704,6 +1983,54 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                         {
                             cur_bytes.insert(callee.clone());
                             changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Propagate hotness across thin HostUtf16 wrappers: if a `HostUtf16` helper `mid`
+            // unconditionally executes a string-converting `$h2b` call on every invocation, and a
+            // `HostUtf16` loop calls `mid` unconditionally (or under a loop-invariant guard),
+            // keeping `mid` in `HostUtf16` still pays the `$h2b` crossing on every loop iteration.
+            let mut uncond_h2b_helpers: BTreeSet<JsName> = BTreeSet::new();
+            let mut helper_changed = true;
+            while helper_changed {
+                helper_changed = false;
+                for (name, scan) in &scans {
+                    if cur_bytes.contains(name) || uncond_h2b_helpers.contains(name) {
+                        continue;
+                    }
+                    let hits_h2b = scan.direct_calls.iter().any(|(callee, hotness)| {
+                        matches!(
+                            hotness,
+                            CallHotness::ColdUnconditional | CallHotness::UnconditionalInLoop
+                        ) && ((cur_bytes.contains(callee)
+                            && callee_carries_str(callee)
+                            && bridge_spec(callee).is_none_or(|spec| {
+                                spec.result != HostBridgeKind::Pass
+                                    || spec.params.iter().any(|&p| p != HostBridgeKind::Pass)
+                            }))
+                            || uncond_h2b_helpers.contains(callee))
+                    });
+                    if hits_h2b {
+                        uncond_h2b_helpers.insert(name.clone());
+                        helper_changed = true;
+                    }
+                }
+            }
+            if !uncond_h2b_helpers.is_empty() {
+                for (caller, scan) in &scans {
+                    if cur_bytes.contains(caller) {
+                        continue;
+                    }
+                    for (callee, hotness) in &scan.direct_calls {
+                        if *hotness == CallHotness::UnconditionalInLoop
+                            && uncond_h2b_helpers.contains(callee)
+                        {
+                            cur_bytes.insert(caller.clone());
+                            cur_bytes.insert(callee.clone());
+                            changed = true;
+                            break;
                         }
                     }
                 }
@@ -2169,6 +2496,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises loop-varying, loop-invariant, and unconditional loop-call cases over a shared synthetic IR builder"
+    )]
     fn conditional_loop_h2b_fallback_preserves_host_region_while_unconditional_taints() {
         let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, t_string, _t_ref_mut_string) =
             mk_str_interns();
@@ -2233,7 +2564,13 @@ mod tests {
         let helper_func = hb.finish();
         assert!(is_sig_h2b_bridgeable(&helper_sig, &interns.types));
 
-        let build_caller = |call_unconditional: bool| -> Func {
+        enum CallerBranchMode {
+            LoopVaryingConditional,
+            LoopInvariantConditional,
+            Unconditional,
+        }
+
+        let build_caller = |mode: CallerBranchMode| -> Func {
             let sig = Signature {
                 arguments: vec![t_u32, t_ref_str],
                 result: t_ref_str,
@@ -2246,21 +2583,29 @@ mod tests {
             let n = cb.param(t_u32, OriginId(0));
             let s = cb.param(t_ref_str, OriginId(0));
             let hdr = cb.block();
+            let iter_v = cb.block_param(hdr, t_u32, OriginId(0));
             let body = cb.block();
             let cold = cb.block();
             let latch = cb.block();
             let exit = cb.block();
-            cb.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+            cb.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Goto(BlockTarget::new(hdr, vec![n])),
+            );
             cb.terminate(
                 hdr,
                 RTerm::Switch {
-                    scrut: n,
+                    scrut: iter_v,
                     scrut_ty: t_u32,
                     cases: vec![SwitchCase::bare(0, exit)],
                     default: BlockTarget::bare(body),
                 },
             );
-            let call_block = if call_unconditional { body } else { cold };
+            let (call_block, guard_scrut) = match mode {
+                CallerBranchMode::LoopVaryingConditional => (cold, iter_v),
+                CallerBranchMode::LoopInvariantConditional => (cold, n),
+                CallerBranchMode::Unconditional => (body, iter_v),
+            };
             let _res = cb.op(
                 call_block,
                 OpKind::Call {
@@ -2278,14 +2623,31 @@ mod tests {
             cb.terminate(
                 body,
                 RTerm::Switch {
-                    scrut: n,
+                    scrut: guard_scrut,
                     scrut_ty: t_u32,
                     cases: vec![SwitchCase::bare(1, cold)],
                     default: BlockTarget::bare(latch),
                 },
             );
             cb.terminate(cold, RTerm::Goto(BlockTarget::bare(latch)));
-            cb.terminate(latch, RTerm::Goto(BlockTarget::bare(hdr)));
+            let one = cb.op(
+                latch,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                t_u32,
+                OriginId(0),
+            );
+            let next_v = cb.op(
+                latch,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: iter_v,
+                    r: one,
+                    ty: t_u32,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            cb.terminate(latch, RTerm::Goto(BlockTarget::new(hdr, vec![next_v])));
             cb.terminate(exit, RTerm::Return(Some(s)));
             cb.finish()
         };
@@ -2337,9 +2699,9 @@ mod tests {
         let helper_name = JsName::new("bytes_helper".to_owned());
         let _ = t_string;
 
-        // 1. Conditional in-loop call to bridgeable `bytes_helper`: Pass 2 keeps `export_entry`
-        //    in `HostUtf16` with an `$h2b` adapter on `bytes_helper`!
-        let cond_caller = build_caller(false);
+        // 1. Loop-varying conditional in-loop call to bridgeable `bytes_helper`: Pass 2 keeps
+        //    `export_entry` in `HostUtf16` with an `$h2b` adapter on `bytes_helper`!
+        let cond_caller = build_caller(CallerBranchMode::LoopVaryingConditional);
         let table = BTreeMap::from([
             (
                 export_name.clone(),
@@ -2375,8 +2737,33 @@ mod tests {
             other => panic!("expected Partitioned HostUtf16 via Pass 2 fallback, got {other:?}"),
         }
 
-        // 2. Unconditional in-loop call to `bytes_helper`: still taints `export_entry` -> Disabled!
-        let uncond_caller = build_caller(true);
+        // 2. Loop-invariant conditional in-loop call (`if n == 1` where `n` is defined outside the
+        //    loop): executes on 100% of iterations when taken, so Pass 2 must NOT relax it into a
+        //    per-iteration `$h2b` roundtrip -> taints caller back to `Bytes` (Disabled)!
+        let inv_caller = build_caller(CallerBranchMode::LoopInvariantConditional);
+        let funcs_inv = BTreeMap::from([
+            (export_name.clone(), Ok(&inv_caller)),
+            (helper_name.clone(), Ok(&helper_func)),
+        ]);
+        let region_inv = compute_host_str_region(
+            &table,
+            &funcs_inv,
+            &BTreeMap::new(),
+            &ItemIndex::new(),
+            &DropGlueIndex::new(),
+            &VtableIndex::new(),
+            &[],
+            true,
+            true,
+            false,
+        );
+        assert!(
+            matches!(region_inv, HostStrRegion::Disabled),
+            "loop-invariant guarded in-loop Bytes call must taint caller even in Pass 2, got {region_inv:?}"
+        );
+
+        // 3. Unconditional in-loop call to `bytes_helper`: still taints `export_entry` -> Disabled!
+        let uncond_caller = build_caller(CallerBranchMode::Unconditional);
         let funcs_uncond = BTreeMap::from([
             (export_name, Ok(&uncond_caller)),
             (helper_name, Ok(&helper_func)),

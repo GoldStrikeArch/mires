@@ -179,7 +179,7 @@ impl JsCx<'_> {
                 let Some(&ptr_v) = args.first() else {
                     return Ok(None);
                 };
-                if !blk_registered {
+                if !blk_registered && !heap.has_vec_from_raw_disqualified() {
                     return Ok(Some(Lowered::Done(Vec::new())));
                 }
                 let p = self.expr_of(self.unwrap_dealloc_ptr(ptr_v))?;
@@ -192,7 +192,7 @@ impl JsCx<'_> {
                 let Some(&ptr_v) = args.first() else {
                     return Ok(None);
                 };
-                if !blk_registered && !heap.raw_alloc_reachable {
+                if !blk_registered && !self.ptr_may_be_raw_alloc_of_val(Some(ptr_v)) {
                     return Ok(Some(Lowered::Done(Vec::new())));
                 }
                 let p = self.expr_of(self.unwrap_dealloc_ptr(ptr_v))?;
@@ -203,14 +203,20 @@ impl JsCx<'_> {
             }
             StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice => {
                 // `lower_rc_alloc_slice` emits an unregistered `{ strong, weak, value }` record;
-                // decline to the standard `retype_rc` path under `BlkRegistered` or whenever any
-                // `retype_rc` (`Rc::from_raw` / `Arc::from_raw`) recovery cast is reachable.
-                if !heap.rc_alloc_slice_enabled() {
+                // decline to the standard `retype_rc` path under `BlkRegistered` or whenever this
+                // specific pointee (or unsized tail) type is reachable through `retype_rc`.
+                if !heap.is_unregistered_typed_heap() {
                     return Ok(None);
                 }
                 let Some(rc_inner_ty) = result_pointee() else {
                     return Ok(None);
                 };
+                if heap.is_rc_retyped(table.peeled(rc_inner_ty))
+                    || crate::analysis::heap::leaf_unsized_tail_ty(table, rc_inner_ty)
+                        .is_some_and(|t| heap.is_rc_retyped(table.peeled(t)))
+                {
+                    return Ok(None);
+                }
                 self.lower_rc_alloc_slice(rc_inner_ty, args)
             }
             _ => Ok(None),
@@ -366,7 +372,9 @@ impl JsCx<'_> {
         let p = self.expr_of(*ptr_v)?;
         let old_cap = self.expr_of(*old_cap_v)?;
         let new_cap = self.expr_of(*new_cap_v)?;
-        let checked = heap.is_blk_registered_typed_heap() || !heap.is_unregistered_typed_heap();
+        let checked = heap.is_blk_registered_typed_heap()
+            || !heap.is_unregistered_typed_heap()
+            || heap.has_vec_from_raw_disqualified();
         if let Some((k, _)) =
             crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
         {
@@ -637,7 +645,9 @@ fn uninit_shell(
             ("cap", jsast::num(0)),
         ]));
     }
-    if heap.native_vec_enabled && crate::analysis::heap::is_direct_global_vec_ty(table, peeled) {
+    if heap.is_native_vec_ty(table, peeled)
+        && crate::analysis::heap::is_direct_global_vec_ty(table, peeled)
+    {
         if let Some(plan) = soa {
             if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, peeled) {
                 if let Some(layout) = plan.get(table, elem_ty) {

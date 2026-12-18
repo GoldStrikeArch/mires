@@ -1160,6 +1160,10 @@ fn try_lower_slice_sort(
 /// to a monomorphic runtime helper (`__rt.slice_sort_val`, `__rt.slice_sort_ind`, or
 /// `__rt.slice_sort_str` for `&str`/`NativeString` under `Ord::lt`), or a bare `return;` for ZST
 /// element types.
+#[expect(
+    clippy::too_many_lines,
+    reason = "slice sort lowering handles specialized runtime helpers and monomorphized comparators with shared guard setup"
+)]
 fn try_lower_slice_sort_verified(
     input: &LowerInput<'_>,
     func: &Func,
@@ -1353,11 +1357,18 @@ fn try_lower_slice_sort_verified(
             vec![
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::BUF),
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::OFF),
-                jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN),
+                jsast::id("_sl"),
                 jsast::boolean(is_native_str),
             ],
         );
-        vec![jsast::expr_stmt(call)]
+        vec![
+            jsast::let_("_sl", jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN)),
+            jsast::if_(
+                jsast::binary(jsast::BinOp::Lt, jsast::id("_sl"), jsast::num(2.0)),
+                vec![jsast::ret_void()],
+            ),
+            jsast::expr_stmt(call),
+        ]
     } else if !is_indirect && input.opts.is_optimized() {
         build_monomorphized_direct_slice_sort(&cmp_name, &capture_params)
     } else if is_indirect
@@ -1390,12 +1401,19 @@ fn try_lower_slice_sort_verified(
             vec![
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::BUF),
                 jsast::member(jsast::id("_v"), mires_jsast::ptr::OFF),
-                jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN),
+                jsast::id("_sl"),
                 rt_env,
                 rt_cmp,
             ],
         );
-        vec![jsast::expr_stmt(call)]
+        vec![
+            jsast::let_("_sl", jsast::member(jsast::id("_v"), mires_jsast::ptr::LEN)),
+            jsast::if_(
+                jsast::binary(jsast::BinOp::Lt, jsast::id("_sl"), jsast::num(2.0)),
+                vec![jsast::ret_void()],
+            ),
+            jsast::expr_stmt(call),
+        ]
     };
     let decl = jsast::function(input.name.as_str(), params, body);
     finish(
@@ -1754,21 +1772,19 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
                         jsast::let_("_soi", idx(id("_sa"), id("_si"))),
                         set_ra(id("_soi")),
                         jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(1.0))),
-                        set_rb(idx(id("_sa"), id("_sj"))),
+                        jsast::let_("_soj", idx(id("_sa"), id("_sj"))),
+                        set_rb(id("_soj")),
                         jsast::if_(
                             cmp_call("_sra", "_srb"),
                             vec![
                                 set_id("_sch", jsast::boolean(true)),
-                                set_idx(
-                                    "_sa",
-                                    bin(BinOp::Add, id("_sj"), num(1.0)),
-                                    idx(id("_sa"), id("_sj")),
-                                ),
+                                set_idx("_sa", bin(BinOp::Add, id("_sj"), num(1.0)), id("_soj")),
                                 sub_assign("_sj", num(1.0)),
                                 jsast::while_(
                                     bin(BinOp::Ge, id("_sj"), id("_ss")),
                                     vec![
-                                        set_rb(idx(id("_sa"), id("_sj"))),
+                                        set_id("_soj", idx(id("_sa"), id("_sj"))),
+                                        set_rb(id("_soj")),
                                         jsast::if_(
                                             jsast::not(cmp_call("_sra", "_srb")),
                                             vec![Stmt::Break(None)],
@@ -1776,7 +1792,7 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
                                         set_idx(
                                             "_sa",
                                             bin(BinOp::Add, id("_sj"), num(1.0)),
-                                            idx(id("_sa"), id("_sj")),
+                                            id("_soj"),
                                         ),
                                         sub_assign("_sj", num(1.0)),
                                     ],
@@ -1835,37 +1851,35 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
                                     cmp_call("_sra", "_srb"),
                                     vec![
                                         set_id("_sch", jsast::boolean(true)),
-                                        jsast::while_(
-                                            bin(
-                                                BinOp::And,
-                                                bin(BinOp::Lt, id("_si"), id("_smid")),
-                                                bin(BinOp::Lt, id("_sj"), id("_shi")),
-                                            ),
+                                        jsast::let_("_sai", idx(id("_sa"), id("_si"))),
+                                        jsast::let_("_saj", idx(id("_sa"), id("_sj"))),
+                                        set_ra(id("_saj")),
+                                        set_rb(id("_sai")),
+                                        Stmt::LoopForever(vec![jsast::if_else(
+                                            cmp_call("_sra", "_srb"),
                                             vec![
-                                                set_ra(idx(id("_sa"), id("_sj"))),
-                                                set_rb(idx(id("_sa"), id("_si"))),
-                                                jsast::if_else(
-                                                    cmp_call("_sra", "_srb"),
-                                                    vec![
-                                                        set_idx(
-                                                            "_sc",
-                                                            id("_sk"),
-                                                            idx(id("_sa"), id("_sj")),
-                                                        ),
-                                                        add_assign("_sj", num(1.0)),
-                                                    ],
-                                                    vec![
-                                                        set_idx(
-                                                            "_sc",
-                                                            id("_sk"),
-                                                            idx(id("_sa"), id("_si")),
-                                                        ),
-                                                        add_assign("_si", num(1.0)),
-                                                    ],
-                                                ),
+                                                set_idx("_sc", id("_sk"), id("_saj")),
                                                 add_assign("_sk", num(1.0)),
+                                                add_assign("_sj", num(1.0)),
+                                                jsast::if_(
+                                                    bin(BinOp::Ge, id("_sj"), id("_shi")),
+                                                    vec![Stmt::Break(None)],
+                                                ),
+                                                set_id("_saj", idx(id("_sa"), id("_sj"))),
+                                                set_ra(id("_saj")),
                                             ],
-                                        ),
+                                            vec![
+                                                set_idx("_sc", id("_sk"), id("_sai")),
+                                                add_assign("_sk", num(1.0)),
+                                                add_assign("_si", num(1.0)),
+                                                jsast::if_(
+                                                    bin(BinOp::Ge, id("_si"), id("_smid")),
+                                                    vec![Stmt::Break(None)],
+                                                ),
+                                                set_id("_sai", idx(id("_sa"), id("_si"))),
+                                                set_rb(id("_sai")),
+                                            ],
+                                        )]),
                                     ],
                                 ),
                             ],
@@ -2311,29 +2325,31 @@ pub(crate) fn build_monomorphized_indirect_slice_sort(
                                 ),
                                 vec![
                                     set_id("_sch", jsast::boolean(true)),
-                                    jsast::while_(
-                                        bin(
-                                            BinOp::And,
-                                            bin(BinOp::Lt, id("_si"), id("_smid")),
-                                            bin(BinOp::Lt, id("_sj"), id("_shi")),
-                                        ),
+                                    jsast::let_("_sai", idx(id("_sa"), id("_si"))),
+                                    jsast::let_("_saj", idx(id("_sa"), id("_sj"))),
+                                    Stmt::LoopForever(vec![jsast::if_else(
+                                        cmp_call(id("_saj"), id("_sai")),
                                         vec![
-                                            jsast::let_("_sai", idx(id("_sa"), id("_si"))),
-                                            jsast::let_("_saj", idx(id("_sa"), id("_sj"))),
-                                            jsast::if_else(
-                                                cmp_call(id("_saj"), id("_sai")),
-                                                vec![
-                                                    set_idx("_sc", id("_sk"), id("_saj")),
-                                                    add_assign("_sj", num(1.0)),
-                                                ],
-                                                vec![
-                                                    set_idx("_sc", id("_sk"), id("_sai")),
-                                                    add_assign("_si", num(1.0)),
-                                                ],
-                                            ),
+                                            set_idx("_sc", id("_sk"), id("_saj")),
                                             add_assign("_sk", num(1.0)),
+                                            add_assign("_sj", num(1.0)),
+                                            jsast::if_(
+                                                bin(BinOp::Ge, id("_sj"), id("_shi")),
+                                                vec![Stmt::Break(None)],
+                                            ),
+                                            set_id("_saj", idx(id("_sa"), id("_sj"))),
                                         ],
-                                    ),
+                                        vec![
+                                            set_idx("_sc", id("_sk"), id("_sai")),
+                                            add_assign("_sk", num(1.0)),
+                                            add_assign("_si", num(1.0)),
+                                            jsast::if_(
+                                                bin(BinOp::Ge, id("_si"), id("_smid")),
+                                                vec![Stmt::Break(None)],
+                                            ),
+                                            set_id("_sai", idx(id("_sa"), id("_si"))),
+                                        ],
+                                    )]),
                                 ],
                             )],
                         ),
@@ -3680,8 +3696,9 @@ mod tests {
             },
         );
         assert!(
-            js_str.contains("__rt.slice_sort_str(_v.$b, _v.$o, _v.$l, false)"),
-            "&str Ord::lt must dispatch to slice_sort_str(..., false):\n{js_str}"
+            js_str.contains("if (_sl < 2)")
+                && js_str.contains("__rt.slice_sort_str(_v.$b, _v.$o, _sl, false)"),
+            "&str Ord::lt must guard len < 2 and dispatch to slice_sort_str(..., false):\n{js_str}"
         );
 
         // 3. NativeString (`String`) under Bytes + !fat_str + native_string_enabled -> slice_sort_str(..., true)
@@ -3694,8 +3711,9 @@ mod tests {
             },
         );
         assert!(
-            js_nstr.contains("__rt.slice_sort_str(_v.$b, _v.$o, _v.$l, true)"),
-            "NativeString Ord::lt must dispatch to slice_sort_str(..., true):\n{js_nstr}"
+            js_nstr.contains("if (_sl < 2)")
+                && js_nstr.contains("__rt.slice_sort_str(_v.$b, _v.$o, _sl, true)"),
+            "NativeString Ord::lt must guard len < 2 and dispatch to slice_sort_str(..., true):\n{js_nstr}"
         );
 
         // 4. Negative: `&str` with fat_str=true must NOT use slice_sort_str.

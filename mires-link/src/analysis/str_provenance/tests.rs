@@ -4010,3 +4010,1119 @@ fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled(
         "bounded Range &s[a..b] into callee as_bytes must stay Primitive"
     );
 }
+
+fn with_analysis_state<R>(
+    items: Vec<(JsName, LinkItem, Func)>,
+    f: impl FnOnce(&super::AnalysisState<'_>) -> R,
+) -> R {
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, item, func) in items {
+        table.insert(name.clone(), item);
+        funcs.insert(name, Ok(func));
+    }
+    let state = super::analyze_plan_with_state(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &[],
+        StrProvenanceMode::Auto,
+        false,
+    );
+    f(&state)
+}
+
+fn direct_call_op(
+    result: Option<u32>,
+    crate_id: u64,
+    local_hash: u64,
+    link_name: mires_object::jir::StrId,
+    args: Vec<ValueId>,
+    semantic: CallSemantic,
+) -> Op {
+    op(
+        result,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash,
+                    },
+                    instantiation: 1,
+                },
+                link_name,
+            },
+            args,
+            semantic,
+            track_caller: CallerLocation::None,
+        },
+    )
+}
+
+fn make_str_loop_fn(
+    local_hash: u64,
+    arg_tys: Vec<TypeId>,
+    result_ty: TypeId,
+    loop_extra_tys: Vec<TypeId>,
+    loop_ops: Vec<Op>,
+    next_str: ValueId,
+) -> Func {
+    let mut values = Vec::new();
+    let mut entry_params = Vec::new();
+    for ty in &arg_tys {
+        entry_params.push(ValueId(values.len() as u32));
+        values.push(val_def(*ty));
+    }
+    let loop_param = ValueId(values.len() as u32);
+    values.push(val_def(arg_tys[0]));
+    for ty in loop_extra_tys {
+        values.push(val_def(ty));
+    }
+    Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: arg_tys,
+            result: result_ty,
+        },
+        values: IndexVec::from(values),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: entry_params,
+                plain_ops: Vec::new(),
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: vec![ValueId(0)],
+                }),
+            },
+            RBlock {
+                params: vec![loop_param],
+                plain_ops: loop_ops,
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId(1),
+                    args: vec![next_str],
+                }),
+            },
+        ]),
+    }
+}
+
+fn transmute_op(result: u32, v: ValueId, from: TypeId, to: TypeId) -> Op {
+    op(
+        Some(result),
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v,
+            from,
+            to,
+        },
+    )
+}
+
+#[test]
+fn o1_len_and_byte_index_helpers_do_not_set_uses_bytes_or_trigger_fat_str() {
+    use mires_object::jir::semantic::{DropGlue, StandardOperation, UnaryOp};
+
+    let mut fb = FixtureBuilder::new();
+    let core_as_bytes_name = fb.interns.intern_str("core_as_bytes");
+    let o1_cast_helper_name = fb.interns.intern_str("o1_cast_helper");
+    let o1_call_helper_name = fb.interns.intern_str("o1_call_helper");
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    let ref_u8_ty = TypeId(40);
+    fb.interns.types.insert(make_desc(
+        40,
+        TypeKind::Reference {
+            pointee: fb.u8_ty,
+            mutable: false,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Slot),
+        false,
+    ));
+
+    let ptr_meta = |res: u32, v: ValueId| {
+        op(
+            Some(res),
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ty: fb.ref_slice_u8_ty,
+            },
+        )
+    };
+    let borrow_idx = |res: u32, v: ValueId, proj: Proj| {
+        op(
+            Some(res),
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path: vec![Proj::Deref, proj],
+                mutable: false,
+            },
+        )
+    };
+    let noop_drop = |v: ValueId| {
+        op(
+            None,
+            OpKind::Drop {
+                root: Root::Value(v),
+                path: Vec::new(),
+                glue: DropGlue::None,
+            },
+        )
+    };
+
+    let core_as_bytes_fn = make_func(
+        1,
+        10,
+        vec![fb.ref_str_ty],
+        fb.ref_slice_u8_ty,
+        vec![fb.ref_slice_u8_ty],
+        vec![transmute_op(
+            1,
+            ValueId(0),
+            fb.ref_str_ty,
+            fb.ref_slice_u8_ty,
+        )],
+        RTerm::Return(Some(ValueId(1))),
+    );
+
+    let o1_cast_helper_fn = make_func(
+        99,
+        40,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.u8_ty,
+        vec![
+            fb.ref_slice_u8_ty,
+            fb.ref_slice_u8_ty,
+            fb.usize_ty,
+            ref_u8_ty,
+            ref_u8_ty,
+            fb.u8_ty,
+            ref_u8_ty,
+            fb.u8_ty,
+        ],
+        vec![
+            transmute_op(2, ValueId(0), fb.ref_str_ty, fb.ref_slice_u8_ty),
+            op(Some(3), OpKind::Copy(ValueId(2))),
+            ptr_meta(4, ValueId(3)),
+            borrow_idx(5, ValueId(2), Proj::Index(ValueId(1))),
+            op(Some(6), OpKind::Copy(ValueId(5))),
+            op(Some(7), OpKind::Deref(ValueId(6))),
+            noop_drop(ValueId(6)),
+            borrow_idx(
+                8,
+                ValueId(2),
+                Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 1,
+                    from_end: false,
+                },
+            ),
+            op(Some(9), OpKind::Deref(ValueId(8))),
+            noop_drop(ValueId(2)),
+        ],
+        RTerm::Return(Some(ValueId(7))),
+    );
+
+    let o1_call_helper_fn = make_func(
+        99,
+        41,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.u8_ty,
+        vec![fb.ref_slice_u8_ty, fb.usize_ty, ref_u8_ty, fb.u8_ty],
+        vec![
+            direct_call_op(
+                Some(2),
+                1,
+                10,
+                core_as_bytes_name,
+                vec![ValueId(0)],
+                CallSemantic::Ordinary,
+            ),
+            ptr_meta(3, ValueId(2)),
+            borrow_idx(4, ValueId(2), Proj::Index(ValueId(1))),
+            op(Some(5), OpKind::Deref(ValueId(4))),
+        ],
+        RTerm::Return(Some(ValueId(5))),
+    );
+
+    let loop_fn = make_str_loop_fn(
+        42,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.unit_ty,
+        vec![
+            fb.u8_ty,
+            fb.u8_ty,
+            fb.ref_slice_u8_ty,
+            fb.usize_ty,
+            fb.ref_str_ty,
+        ],
+        vec![
+            direct_call_op(
+                Some(3),
+                99,
+                40,
+                o1_cast_helper_name,
+                vec![ValueId(2), ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                Some(4),
+                99,
+                41,
+                o1_call_helper_name,
+                vec![ValueId(2), ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                Some(5),
+                1,
+                10,
+                core_as_bytes_name,
+                vec![ValueId(2)],
+                CallSemantic::Ordinary,
+            ),
+            ptr_meta(6, ValueId(5)),
+            direct_call_op(
+                Some(7),
+                1,
+                99,
+                str_slice_name,
+                vec![ValueId(2)],
+                CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+            ),
+        ],
+        ValueId(7),
+    );
+
+    let items = vec![
+        fb.make_item(
+            "core_as_bytes",
+            "core",
+            1,
+            10,
+            Linkage::internal(),
+            &[],
+            core_as_bytes_fn,
+        ),
+        fb.make_item(
+            "o1_cast_helper",
+            "user",
+            99,
+            40,
+            Linkage::internal(),
+            &[],
+            o1_cast_helper_fn,
+        ),
+        fb.make_item(
+            "o1_call_helper",
+            "user",
+            99,
+            41,
+            Linkage::internal(),
+            &["core_as_bytes"],
+            o1_call_helper_fn,
+        ),
+        fb.make_item(
+            "o1_loop",
+            "user",
+            99,
+            42,
+            Linkage::exported(JsName::from("o1_loop")),
+            &["o1_cast_helper", "o1_call_helper", "core_as_bytes"],
+            loop_fn,
+        ),
+    ];
+
+    with_analysis_state(items, |state| {
+        assert_eq!(
+            state
+                .summaries
+                .get("core_as_bytes")
+                .unwrap()
+                .param_ret_str_bytes,
+            1
+        );
+        let cast_sum = state.summaries.get("o1_cast_helper").unwrap();
+        assert_eq!(cast_sum.param_uses_str_bytes, 0);
+        assert_eq!(cast_sum.param_ret_str_bytes, 0);
+        let call_sum = state.summaries.get("o1_call_helper").unwrap();
+        assert_eq!(call_sum.param_uses_str_bytes, 0);
+        assert_eq!(call_sum.param_ret_str_bytes, 0);
+        assert_eq!(state.plan, StrProvenancePlan::Primitive);
+    });
+}
+
+#[test]
+fn slice_view_prefix_as_bytes_does_not_set_parent_param_uses_str_bytes() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let consume_bytes_name = fb.interns.intern_str("consume_bytes");
+    let slice_view_helper_name = fb.interns.intern_str("scan_slice_view_prefix");
+    let prefix_wrapper_name = fb.interns.intern_str("prefix_wrapper");
+    let scan_whole_name = fb.interns.intern_str("scan_whole");
+    let scan_via_prefix_wrapper_name = fb.interns.intern_str("scan_via_prefix_wrapper");
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    let consume_bytes_fn = make_func(
+        99,
+        50,
+        vec![fb.ref_slice_u8_ty],
+        fb.unit_ty,
+        Vec::new(),
+        Vec::new(),
+        RTerm::Return(None),
+    );
+    let raw_str_view = |res: u32, src: ValueId| {
+        op(
+            Some(res),
+            OpKind::RawView {
+                root: Root::Value(src),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+        )
+    };
+    let slice_view_helper_fn = make_func(
+        99,
+        51,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.unit_ty,
+        vec![fb.ptr_str_ty, fb.ref_str_ty, fb.ref_slice_u8_ty],
+        vec![
+            raw_str_view(2, ValueId(0)),
+            op(
+                Some(3),
+                OpKind::SliceView {
+                    ptr: ValueId(2),
+                    len: ValueId(1),
+                },
+            ),
+            transmute_op(4, ValueId(3), fb.ref_str_ty, fb.ref_slice_u8_ty),
+            direct_call_op(
+                None,
+                99,
+                50,
+                consume_bytes_name,
+                vec![ValueId(4)],
+                CallSemantic::Ordinary,
+            ),
+        ],
+        RTerm::Return(None),
+    );
+    let prefix_wrapper_fn = make_func(
+        99,
+        54,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.ref_str_ty,
+        vec![fb.ptr_str_ty, fb.ref_str_ty],
+        vec![
+            raw_str_view(2, ValueId(0)),
+            op(
+                Some(3),
+                OpKind::SliceView {
+                    ptr: ValueId(2),
+                    len: ValueId(1),
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(3))),
+    );
+    let scan_whole_fn = make_func(
+        99,
+        55,
+        vec![fb.ref_str_ty],
+        fb.unit_ty,
+        vec![fb.ref_slice_u8_ty],
+        vec![
+            transmute_op(1, ValueId(0), fb.ref_str_ty, fb.ref_slice_u8_ty),
+            direct_call_op(
+                None,
+                99,
+                50,
+                consume_bytes_name,
+                vec![ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+        ],
+        RTerm::Return(None),
+    );
+    let scan_via_prefix_wrapper_fn = make_func(
+        99,
+        56,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.unit_ty,
+        vec![fb.ref_str_ty],
+        vec![
+            direct_call_op(
+                Some(2),
+                99,
+                54,
+                prefix_wrapper_name,
+                vec![ValueId(0), ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                None,
+                99,
+                55,
+                scan_whole_name,
+                vec![ValueId(2)],
+                CallSemantic::Ordinary,
+            ),
+        ],
+        RTerm::Return(None),
+    );
+    let loop_fn = make_str_loop_fn(
+        57,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.unit_ty,
+        vec![fb.ref_str_ty],
+        vec![
+            direct_call_op(
+                None,
+                99,
+                51,
+                slice_view_helper_name,
+                vec![ValueId(2), ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                None,
+                99,
+                56,
+                scan_via_prefix_wrapper_name,
+                vec![ValueId(2), ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                Some(3),
+                1,
+                99,
+                str_slice_name,
+                vec![ValueId(2)],
+                CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+            ),
+        ],
+        ValueId(3),
+    );
+
+    let items = vec![
+        fb.make_item(
+            "consume_bytes",
+            "user",
+            99,
+            50,
+            Linkage::internal(),
+            &[],
+            consume_bytes_fn,
+        ),
+        fb.make_item(
+            "scan_slice_view_prefix",
+            "user",
+            99,
+            51,
+            Linkage::internal(),
+            &["consume_bytes"],
+            slice_view_helper_fn,
+        ),
+        fb.make_item(
+            "prefix_wrapper",
+            "user",
+            99,
+            54,
+            Linkage::internal(),
+            &[],
+            prefix_wrapper_fn,
+        ),
+        fb.make_item(
+            "scan_whole",
+            "user",
+            99,
+            55,
+            Linkage::internal(),
+            &["consume_bytes"],
+            scan_whole_fn,
+        ),
+        fb.make_item(
+            "scan_via_prefix_wrapper",
+            "user",
+            99,
+            56,
+            Linkage::internal(),
+            &["prefix_wrapper", "scan_whole"],
+            scan_via_prefix_wrapper_fn,
+        ),
+        fb.make_item(
+            "prefix_loop",
+            "user",
+            99,
+            57,
+            Linkage::exported(JsName::from("prefix_loop")),
+            &["scan_slice_view_prefix", "scan_via_prefix_wrapper"],
+            loop_fn,
+        ),
+    ];
+
+    with_analysis_state(items, |state| {
+        assert_eq!(
+            state
+                .summaries
+                .get("scan_slice_view_prefix")
+                .unwrap()
+                .param_uses_str_bytes,
+            0
+        );
+        let pw = state.summaries.get("prefix_wrapper").unwrap();
+        assert_eq!(pw.param_ret_passthrough, 1);
+        assert_eq!(pw.param_ret_whole_str, 0);
+        assert_eq!(
+            state
+                .summaries
+                .get("scan_via_prefix_wrapper")
+                .unwrap()
+                .param_uses_str_bytes,
+            0
+        );
+        assert_eq!(state.plan, StrProvenancePlan::Primitive);
+    });
+}
+
+#[test]
+fn str_get_range_to_prefix_as_bytes_does_not_set_parent_param_uses_str_bytes() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let consume_bytes_name = fb.interns.intern_str("consume_bytes");
+    let str_get_name = fb.interns.intern_str("core_str_get");
+    let end_field = fb.interns.intern_str("end");
+    let range_to_name = fb.interns.intern_str("RangeTo");
+
+    let range_to_ty = TypeId(45);
+    fb.interns.types.insert(make_desc(
+        45,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 45,
+            },
+            args: vec![fb.usize_ty],
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: range_to_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(end_field),
+                    ty: fb.usize_ty,
+                    offset: 0,
+                }],
+            },
+            meta: mires_object::jir::types::AdtMeta::default(),
+        },
+        Some(4),
+        None,
+        None,
+        false,
+    ));
+
+    let consume_bytes_fn = make_func(
+        99,
+        50,
+        vec![fb.ref_slice_u8_ty],
+        fb.unit_ty,
+        Vec::new(),
+        Vec::new(),
+        RTerm::Return(None),
+    );
+    let core_str_get_fn = make_func(
+        1,
+        52,
+        vec![fb.ref_str_ty, range_to_ty],
+        fb.ref_str_ty,
+        Vec::new(),
+        Vec::new(),
+        RTerm::Return(Some(ValueId(0))),
+    );
+    let str_get_helper_fn = make_func(
+        99,
+        53,
+        vec![fb.ref_str_ty, range_to_ty],
+        fb.unit_ty,
+        vec![fb.ref_str_ty, fb.ref_slice_u8_ty],
+        vec![
+            direct_call_op(
+                Some(2),
+                1,
+                52,
+                str_get_name,
+                vec![ValueId(0), ValueId(1)],
+                CallSemantic::Standard(StandardOperation::StrGet),
+            ),
+            transmute_op(3, ValueId(2), fb.ref_str_ty, fb.ref_slice_u8_ty),
+            direct_call_op(
+                None,
+                99,
+                50,
+                consume_bytes_name,
+                vec![ValueId(3)],
+                CallSemantic::Ordinary,
+            ),
+        ],
+        RTerm::Return(None),
+    );
+
+    let items = vec![
+        fb.make_item(
+            "consume_bytes",
+            "user",
+            99,
+            50,
+            Linkage::internal(),
+            &[],
+            consume_bytes_fn,
+        ),
+        fb.make_item(
+            "core_str_get",
+            "core",
+            1,
+            52,
+            Linkage::internal(),
+            &[],
+            core_str_get_fn,
+        ),
+        fb.make_item(
+            "scan_str_get_range_to",
+            "user",
+            99,
+            53,
+            Linkage::exported(JsName::from("scan_str_get_range_to")),
+            &["core_str_get", "consume_bytes"],
+            str_get_helper_fn,
+        ),
+    ];
+
+    with_analysis_state(items, |state| {
+        assert_eq!(
+            state
+                .summaries
+                .get("scan_str_get_range_to")
+                .unwrap()
+                .param_uses_str_bytes,
+            0
+        );
+    });
+}
+
+#[test]
+fn whole_param_as_bytes_direct_and_via_wrapper_triggers_fat_decoupled() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let consume_bytes_name = fb.interns.intern_str("consume_bytes");
+    let id_wrapper_name = fb.interns.intern_str("id_wrapper");
+    let scan_direct_name = fb.interns.intern_str("scan_direct");
+    let scan_wrapped_name = fb.interns.intern_str("scan_wrapped");
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    let consume_bytes_fn = make_func(
+        99,
+        60,
+        vec![fb.ref_slice_u8_ty],
+        fb.unit_ty,
+        Vec::new(),
+        Vec::new(),
+        RTerm::Return(None),
+    );
+    let id_wrapper_fn = make_func(
+        99,
+        61,
+        vec![fb.ref_str_ty],
+        fb.ref_str_ty,
+        vec![fb.ref_str_ty],
+        vec![op(
+            Some(1),
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: ValueId(0),
+                from: fb.ref_str_ty,
+                to: fb.ref_str_ty,
+            },
+        )],
+        RTerm::Return(Some(ValueId(1))),
+    );
+    let scan_direct_fn = make_func(
+        99,
+        62,
+        vec![fb.ref_str_ty],
+        fb.unit_ty,
+        vec![fb.ref_slice_u8_ty],
+        vec![
+            op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            direct_call_op(
+                None,
+                99,
+                60,
+                consume_bytes_name,
+                vec![ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+        ],
+        RTerm::Return(None),
+    );
+    let scan_wrapped_fn = make_func(
+        99,
+        63,
+        vec![fb.ref_str_ty],
+        fb.unit_ty,
+        vec![fb.ref_str_ty],
+        vec![
+            direct_call_op(
+                Some(1),
+                99,
+                61,
+                id_wrapper_name,
+                vec![ValueId(0)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                None,
+                99,
+                62,
+                scan_direct_name,
+                vec![ValueId(1)],
+                CallSemantic::Ordinary,
+            ),
+        ],
+        RTerm::Return(None),
+    );
+    let make_loop = |local_hash: u64, callee_hash: u64, callee_name| {
+        make_str_loop_fn(
+            local_hash,
+            vec![fb.ref_str_ty],
+            fb.unit_ty,
+            vec![fb.ref_str_ty],
+            vec![
+                direct_call_op(
+                    None,
+                    99,
+                    callee_hash,
+                    callee_name,
+                    vec![ValueId(1)],
+                    CallSemantic::Ordinary,
+                ),
+                direct_call_op(
+                    Some(2),
+                    1,
+                    99,
+                    str_slice_name,
+                    vec![ValueId(1)],
+                    CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                ),
+            ],
+            ValueId(2),
+        )
+    };
+
+    let direct_items = vec![
+        fb.make_item(
+            "consume_bytes",
+            "user",
+            99,
+            60,
+            Linkage::internal(),
+            &[],
+            consume_bytes_fn.clone(),
+        ),
+        fb.make_item(
+            "scan_direct",
+            "user",
+            99,
+            62,
+            Linkage::internal(),
+            &["consume_bytes"],
+            scan_direct_fn.clone(),
+        ),
+        fb.make_item(
+            "direct_loop",
+            "user",
+            99,
+            64,
+            Linkage::exported(JsName::from("direct_loop")),
+            &["scan_direct"],
+            make_loop(64, 62, scan_direct_name),
+        ),
+    ];
+    with_analysis_state(direct_items, |state| {
+        assert_eq!(
+            state
+                .summaries
+                .get("scan_direct")
+                .unwrap()
+                .param_uses_str_bytes,
+            1
+        );
+        assert!(matches!(state.plan, StrProvenancePlan::FatDecoupled { .. }));
+        assert!(!state.plan.string_provenance_observed());
+    });
+
+    let wrapped_items = vec![
+        fb.make_item(
+            "consume_bytes",
+            "user",
+            99,
+            60,
+            Linkage::internal(),
+            &[],
+            consume_bytes_fn,
+        ),
+        fb.make_item(
+            "id_wrapper",
+            "user",
+            99,
+            61,
+            Linkage::internal(),
+            &[],
+            id_wrapper_fn,
+        ),
+        fb.make_item(
+            "scan_direct",
+            "user",
+            99,
+            62,
+            Linkage::internal(),
+            &["consume_bytes"],
+            scan_direct_fn,
+        ),
+        fb.make_item(
+            "scan_wrapped",
+            "user",
+            99,
+            63,
+            Linkage::internal(),
+            &["id_wrapper", "scan_direct"],
+            scan_wrapped_fn,
+        ),
+        fb.make_item(
+            "wrapped_loop",
+            "user",
+            99,
+            65,
+            Linkage::exported(JsName::from("wrapped_loop")),
+            &["scan_wrapped"],
+            make_loop(65, 63, scan_wrapped_name),
+        ),
+    ];
+    with_analysis_state(wrapped_items, |state| {
+        assert_eq!(
+            state
+                .summaries
+                .get("id_wrapper")
+                .unwrap()
+                .param_ret_whole_str,
+            1
+        );
+        assert_eq!(
+            state
+                .summaries
+                .get("scan_wrapped")
+                .unwrap()
+                .param_uses_str_bytes,
+            1
+        );
+        assert!(matches!(state.plan, StrProvenancePlan::FatDecoupled { .. }));
+        assert!(!state.plan.string_provenance_observed());
+    });
+}
+
+#[test]
+fn byte_loop_slice_view_preserves_loop_carried_only_when_offset() {
+    use mires_object::jir::semantic::StandardOperation;
+
+    let mut fb = FixtureBuilder::new();
+    let consume_bytes_name = fb.interns.intern_str("consume_bytes");
+    let str_slice_name = fb.interns.intern_str("str_slice_unchecked");
+
+    let consume_bytes_fn = make_func(
+        99,
+        70,
+        vec![fb.ref_slice_u8_ty],
+        fb.unit_ty,
+        Vec::new(),
+        Vec::new(),
+        RTerm::Return(None),
+    );
+    let prefix_loop_fn = make_str_loop_fn(
+        71,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.unit_ty,
+        vec![
+            fb.ptr_str_ty,
+            fb.ref_str_ty,
+            fb.ref_slice_u8_ty,
+            fb.ref_str_ty,
+        ],
+        vec![
+            op(
+                Some(3),
+                OpKind::RawView {
+                    root: Root::Value(ValueId(2)),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::SliceView {
+                    ptr: ValueId(3),
+                    len: ValueId(1),
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(4),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            direct_call_op(
+                None,
+                99,
+                70,
+                consume_bytes_name,
+                vec![ValueId(5)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                Some(6),
+                1,
+                99,
+                str_slice_name,
+                vec![ValueId(2)],
+                CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+            ),
+        ],
+        ValueId(6),
+    );
+    let offset_loop_fn = make_str_loop_fn(
+        72,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.unit_ty,
+        vec![
+            fb.ptr_str_ty,
+            fb.ptr_str_ty,
+            fb.ref_str_ty,
+            fb.ref_slice_u8_ty,
+            fb.ref_str_ty,
+        ],
+        vec![
+            op(
+                Some(3),
+                OpKind::RawView {
+                    root: Root::Value(ValueId(2)),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ValueId(3),
+                    r: ValueId(1),
+                    ty: fb.ptr_str_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::SliceView {
+                    ptr: ValueId(4),
+                    len: ValueId(1),
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(5),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            direct_call_op(
+                None,
+                99,
+                70,
+                consume_bytes_name,
+                vec![ValueId(6)],
+                CallSemantic::Ordinary,
+            ),
+            direct_call_op(
+                Some(7),
+                1,
+                99,
+                str_slice_name,
+                vec![ValueId(2)],
+                CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+            ),
+        ],
+        ValueId(7),
+    );
+
+    let consume_item = fb.make_item(
+        "consume_bytes",
+        "user",
+        99,
+        70,
+        Linkage::internal(),
+        &[],
+        consume_bytes_fn,
+    );
+    let prefix_item = fb.make_item(
+        "prefix_slice_view_loop",
+        "user",
+        99,
+        71,
+        Linkage::exported(JsName::from("prefix_slice_view_loop")),
+        &["consume_bytes"],
+        prefix_loop_fn,
+    );
+    assert_eq!(
+        run_plan(vec![prefix_item, consume_item.clone()]),
+        StrProvenancePlan::Primitive
+    );
+
+    let offset_item = fb.make_item(
+        "offset_slice_view_loop",
+        "user",
+        99,
+        72,
+        Linkage::exported(JsName::from("offset_slice_view_loop")),
+        &["consume_bytes"],
+        offset_loop_fn,
+    );
+    let offset_plan = run_plan(vec![offset_item, consume_item]);
+    assert!(matches!(
+        offset_plan,
+        StrProvenancePlan::FatDecoupled { .. }
+    ));
+    assert!(!offset_plan.string_provenance_observed());
+}

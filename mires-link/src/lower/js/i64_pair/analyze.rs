@@ -67,6 +67,10 @@ pub(in super::super) struct I64FuncAnalysis {
     pub fused_divrem: BTreeMap<ValueId, FusedDivRemRole>,
     pub fused_be_bytes: BTreeMap<ValueId, FusedBeBytesRole>,
     pub setfield_bases: BTreeSet<ValueId>,
+    /// True when the function contains a cross-signedness 64-bit cast/transmute/pointer-cast or
+    /// transparent union around `i64`/`u64`, so a `BigInt` value's runtime sign may differ from
+    /// its comparison type and direct `BigInt` comparisons must stay disabled.
+    pub has_cross_sign_i64_cast: bool,
 }
 
 /// Precomputed per-function SSA use/def tables shared by the `i64_pair` analyses.
@@ -184,11 +188,13 @@ pub(in super::super) fn analyze_i64_function(
         return I64FuncAnalysis::default();
     }
     let uses = FuncUseIndex::build(func);
+    let has_cross_sign_i64_cast = has_i64 && func_has_cross_sign_i64_cast(func, table);
     let (pair_arrays, null_niche_i64, bigint_native, fused_divrem) = if has_i64 {
         let pair_arrays = analyze_pair_arrays(func, plan, table, interns, defs, &uses);
         let null_niche_i64 = compute_null_niche_i64(func, plan, table, defs, &uses, &pair_arrays);
         let bigint_native = compute_bigint_native(&BigIntNativeCx {
             func,
+            plan,
             table,
             defs,
             carried_pairs,
@@ -199,6 +205,7 @@ pub(in super::super) fn analyze_i64_function(
             null_niche_i64: &null_niche_i64,
             i128_limb_values,
             split_i64_fields,
+            has_cross_sign_i64_cast,
         });
         let fused_divrem = compute_fused_divrem(func, plan, table, defs, carried_pairs, &uses);
         (pair_arrays, null_niche_i64, bigint_native, fused_divrem)
@@ -222,11 +229,93 @@ pub(in super::super) fn analyze_i64_function(
         fused_divrem,
         fused_be_bytes,
         setfield_bases: uses.setfield_bases,
+        has_cross_sign_i64_cast,
     }
+}
+
+fn func_has_cross_sign_i64_cast(func: &Func, table: &TypeTable) -> bool {
+    if func
+        .values
+        .iter()
+        .any(|v| is_i64(table, v.ty) && table.crosses_transparent_union(v.ty))
+        || func
+            .cells
+            .iter()
+            .any(|c| is_i64(table, c.ty) && table.crosses_transparent_union(c.ty))
+    {
+        return true;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Cast { kind, from, to, .. } = &op.kind {
+                match kind {
+                    CastKind::IntToInt | CastKind::Transmute => {
+                        if is_i64(table, *to)
+                            && i64_signedness(table, *from) != i64_signedness(table, *to)
+                        {
+                            return true;
+                        }
+                        if let Some(to_pt) = value::pointee_of(table, *to) {
+                            if is_i64(table, to_pt)
+                                && value::pointee_of(table, *from)
+                                    .and_then(|p| i64_signedness(table, p))
+                                    != i64_signedness(table, to_pt)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    CastKind::PtrToPtr => {
+                        if let Some(to_pt) = value::pointee_of(table, *to) {
+                            if is_i64(table, to_pt)
+                                && value::pointee_of(table, *from)
+                                    .and_then(|p| i64_signedness(table, p))
+                                    != i64_signedness(table, to_pt)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_scalar_i64_const(
+    func: &Func,
+    table: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
+    mut v: ValueId,
+) -> bool {
+    for _ in 0..8 {
+        if !is_i64(table, func.values[v].ty) {
+            return false;
+        }
+        let Some((bi, oi)) = defs.get(v).copied().flatten() else {
+            return false;
+        };
+        let Some(op) = func
+            .blocks
+            .get(RBlockId(bi))
+            .and_then(|b| b.op(oi as usize))
+        else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Const(ConstTree::Scalar { bytes: 8, .. }) => return true,
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            _ => return false,
+        }
+    }
+    false
 }
 
 struct BigIntNativeCx<'a> {
     func: &'a Func,
+    plan: &'a Plan,
     table: &'a TypeTable,
     defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
     carried_pairs: &'a BTreeMap<ValueId, CarriedPair>,
@@ -237,6 +326,7 @@ struct BigIntNativeCx<'a> {
     null_niche_i64: &'a NullNicheI64Analysis,
     i128_limb_values: Option<&'a IndexVec<ValueId, bool>>,
     split_i64_fields: &'a BTreeSet<(TypeId, u32)>,
+    has_cross_sign_i64_cast: bool,
 }
 
 fn is_split_i64_view_ptr(
@@ -297,6 +387,10 @@ fn is_carried_overflow_root(
 
 /// Identifies `i64`/`u64` SSA values that remain canonical JS `BigInt` end-to-end because both
 /// their producer and every consumer are BigInt-native (avoiding redundant unpack -> repack pairs).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass BigInt-native producer/consumer fixpoint over SSA ops and terminators"
+)]
 fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
     let BigIntNativeCx {
         func,
@@ -396,6 +490,10 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                 }
                 OpKind::Copy(_) | OpKind::Move(_) => true,
                 OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    ..
+                } => true,
+                OpKind::Cast {
                     kind: CastKind::IntToInt,
                     v,
                     from,
@@ -479,9 +577,13 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> IndexVec<ValueId, bool> {
                     continue;
                 }
                 let def_ok = match &op.kind {
-                    OpKind::Copy(src) | OpKind::Move(src) => {
-                        set.get(*src).copied().unwrap_or(false)
-                    }
+                    OpKind::Copy(src)
+                    | OpKind::Move(src)
+                    | OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: src,
+                        ..
+                    } => set.get(*src).copied().unwrap_or(false),
                     OpKind::Field { base, .. } if is_i64(table, func.values[*base].ty) => {
                         set.get(*base).copied().unwrap_or(false)
                     }
@@ -580,6 +682,41 @@ fn bigint_native_op_consumer_ok(
     let in_set = |v: ValueId| set.get(v).copied().unwrap_or(false);
     match &op.kind {
         OpKind::Copy(_) | OpKind::Move(_) => op.result.is_some_and(in_set),
+        OpKind::Cast {
+            kind: CastKind::Subtype,
+            v,
+            ..
+        } if *v == u => op.result.is_some_and(in_set),
+        OpKind::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Cmp,
+            ty,
+            l,
+            r,
+        } if !cx.has_cross_sign_i64_cast
+            && i64_signedness(table, *ty).is_some()
+            && !cx.plan.inline.contains(&u) =>
+        {
+            // Keeping both operands canonical `BigInt` lets `cmp_pair_typed` /
+            // `three_way_ordering_typed` emit `a === b` / `a < b` directly with zero
+            // `BigInt.asIntN` unpacking or repacking. Require non-inline so `expr_of` is an
+            // `Expr::Ident` passing `pair_of`'s trivial-expression check.
+            let other = if *l == u {
+                *r
+            } else if *r == u {
+                *l
+            } else {
+                return false;
+            };
+            (in_set(other) && !cx.plan.inline.contains(&other))
+                || is_scalar_i64_const(func, table, cx.defs, other)
+        }
         OpKind::Cast {
             kind: CastKind::IntToInt,
             v,

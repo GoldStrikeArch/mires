@@ -42,6 +42,7 @@ use crate::jir::semantic::{
 use crate::jir::types::{AdtKind, TypeDescriptor, TypeKind};
 use crate::jir::TypeTable;
 use crate::lower::semantic_ops;
+use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
 use super::cfg::{mask, mask_bits, Cfg};
@@ -146,6 +147,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let mut discr_ops = 0u8;
     let mut std_reads = 0u8;
     let mut js_str_ops = 0u8;
+    let mut host_preds = 0u8;
     let mut has_slice_view = false;
     let mut has_ptr_metadata = false;
     let mut has_eq_ne = false;
@@ -158,7 +160,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
         }
         if matches!(block.term, RTerm::Switch { .. }) {
             switches = switches.saturating_add(1);
-            if switches >= 2 || asserts >= 1 || has_eq_ne {
+            if switches >= 2 || asserts >= 1 || has_eq_ne || host_preds >= 1 {
                 return true;
             }
         }
@@ -166,7 +168,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
             match &op.kind {
                 OpKind::Assert { .. } => {
                     asserts = 1;
-                    if switches >= 1 || has_eq_ne {
+                    if switches >= 1 || has_eq_ne || host_preds >= 1 {
                         return true;
                     }
                 }
@@ -287,6 +289,16 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Marker { .. }),
+                    args,
+                    ..
+                } if op.result.is_some() && args.len() == 1 => {
+                    host_preds = host_preds.saturating_add(1);
+                    if host_preds >= 2 || switches >= 1 || asserts >= 1 {
+                        return true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -367,6 +379,7 @@ pub(crate) fn run_with_dynamic_witness(
         loads: ScopedMap::new(multi_block),
         deref_alias: ScopedMap::new(multi_block),
         known_val: ScopedDenseMap::new(n_values, multi_block),
+        known_host_obj: ScopedDenseMap::new(n_values, multi_block),
         subst: ScopedDenseMap::new(n_values, multi_block),
         dead_stores: BTreeMap::new(),
         emit_dynamic_witness,
@@ -991,6 +1004,7 @@ struct GvnScopeMark {
     loads: usize,
     deref_alias: usize,
     known_val: usize,
+    known_host_obj: usize,
     subst: usize,
 }
 
@@ -1007,6 +1021,9 @@ struct GvnState<'a> {
     /// aggregates while `(root, path)` has not been mutated since the snapshot.
     deref_alias: ScopedMap<ValueId, (PlaceRoot, Vec<ProjKey>)>,
     known_val: ScopedDenseMap<(u128, IntBytes)>,
+    /// Values proven to satisfy `HostIntrinsic::IsObject(v) == true` (`typeof v === "object" &&
+    /// v !== null`) along the dominating path.
+    known_host_obj: ScopedDenseMap<bool>,
     subst: ScopedDenseMap<ValueId>,
     /// Intra-block overwritten `OpKind::StoreThrough` indices queued for post-walk compaction so
     /// `self.defs` op indices stay valid across the entire dominator walk.
@@ -1043,6 +1060,7 @@ impl GvnState<'_> {
             loads: self.loads.mark(),
             deref_alias: self.deref_alias.mark(),
             known_val: self.known_val.mark(),
+            known_host_obj: self.known_host_obj.mark(),
             subst: self.subst.mark(),
         }
     }
@@ -1052,6 +1070,7 @@ impl GvnState<'_> {
         self.loads.rollback(mark.loads);
         self.deref_alias.rollback(mark.deref_alias);
         self.known_val.rollback(mark.known_val);
+        self.known_host_obj.rollback(mark.known_host_obj);
         self.subst.rollback(mark.subst);
     }
 
@@ -1794,6 +1813,25 @@ impl GvnState<'_> {
                     }
                 }
             }
+            Some(OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            }) if bits == 1
+                && args.len() == 1
+                && self
+                    .interns
+                    .and_then(|i| host_marker_intrinsic(callee, semantic, i))
+                    == Some(HostIntrinsic::IsObject) =>
+            {
+                let arg = args[0];
+                let arg_key = self.key_val(func, arg);
+                self.known_host_obj.insert(arg_key, true);
+                if arg != arg_key {
+                    self.known_host_obj.insert(arg, true);
+                }
+            }
             _ => {}
         }
     }
@@ -2121,6 +2159,52 @@ impl GvnState<'_> {
                 return;
             }
             SpecialOp::Other => {}
+        }
+
+        if !self.known_host_obj.is_empty() {
+            if let (Some(res), Some(interns)) = (op_result, self.interns) {
+                if !self.is_excluded(res) && is_bool_ty(self.table, func.values[res].ty) {
+                    if let OpKind::Call {
+                        callee,
+                        semantic,
+                        args,
+                        ..
+                    } = &func.blocks[bb].plain_ops[idx].kind
+                    {
+                        if args.len() == 1 {
+                            if let Some(intrinsic) =
+                                host_marker_intrinsic(callee, semantic, interns)
+                            {
+                                let vk = self.key_val(func, args[0]);
+                                if self.known_host_obj.get(vk) == Some(true)
+                                    || self.known_host_obj.get(args[0]) == Some(true)
+                                {
+                                    let folded = match intrinsic {
+                                        HostIntrinsic::IsObject => Some(true),
+                                        HostIntrinsic::IsNull
+                                        | HostIntrinsic::IsUndefined
+                                        | HostIntrinsic::IsBoolean
+                                        | HostIntrinsic::IsNumber
+                                        | HostIntrinsic::IsInteger
+                                        | HostIntrinsic::IsBigInt
+                                        | HostIntrinsic::IsString
+                                        | HostIntrinsic::IsFunction => Some(false),
+                                        _ => None,
+                                    };
+                                    if let Some(val) = folded {
+                                        let bits = u128::from(val);
+                                        func.blocks[bb].plain_ops[idx].kind =
+                                            OpKind::Const(ConstTree::Scalar { bits, bytes: 1 });
+                                        self.known_val.insert(res, (bits, IntBytes::B1));
+                                        self.changed = true;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let op = &func.blocks[bb].plain_ops[idx];
@@ -3212,6 +3296,25 @@ fn is_pure_total_intrinsic(name: &str) -> bool {
             | "fmuladdf32"
             | "fmuladdf64"
     )
+}
+
+fn host_marker_intrinsic(
+    callee: &RCallee,
+    semantic: &CallSemantic,
+    interns: &Interns,
+) -> Option<HostIntrinsic> {
+    match semantic.host_payload() {
+        Some(HostPayload::Marker { section, .. }) => {
+            interns.str(*section).and_then(HostIntrinsic::from_section)
+        }
+        None => match callee {
+            RCallee::Direct { link_name, .. } => interns
+                .str(*link_name)
+                .and_then(HostIntrinsic::from_section),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -6988,5 +7091,156 @@ mod tests {
             }
             other => panic!("expected BitXor, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dominated_host_is_object_folds_host_is_null_and_branch() {
+        let mut interns = Interns::new();
+        let table = make_table();
+        interns.types = table;
+        let is_obj_sec = interns.intern_str("mires.host.isobject");
+        let is_null_sec = interns.intern_str("mires.host.isnull");
+        let is_obj_link = interns.intern_str("mires.host.isobject");
+        let is_null_link = interns.intern_str("mires.host.isnull");
+
+        let marker_call = |hash: u64, section, link_name, arg: ValueId| OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                link_name,
+            },
+            args: vec![arg],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                helpers: Vec::new(),
+            }),
+        };
+
+        // `if is_object(v) { if is_null(v) { return 1 } else { return 2 } } else { if is_null(v) { return 3 } else { return 4 } }`
+        let mut b = builder(vec![U32], U32);
+        let entry = FuncBuilder::ENTRY;
+        let then_obj = b.block();
+        let else_obj = b.block();
+        let then_null = b.block();
+        let then_nonnull = b.block();
+        let else_null = b.block();
+        let else_nonnull = b.block();
+
+        let v = b.param(U32, O);
+        let is_obj = b.op(entry, marker_call(501, is_obj_sec, is_obj_link, v), BOOL, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: is_obj,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, then_obj)],
+                default: BlockTarget::bare(else_obj),
+            },
+        );
+
+        // Inside `then_obj`: `is_null(v)` MUST fold to `false` and the switch MUST fold to `then_nonnull`.
+        let null_in_obj = b.op(
+            then_obj,
+            marker_call(502, is_null_sec, is_null_link, v),
+            BOOL,
+            O,
+        );
+        b.terminate(
+            then_obj,
+            RTerm::Switch {
+                scrut: null_in_obj,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, then_null)],
+                default: BlockTarget::bare(then_nonnull),
+            },
+        );
+        let c1 = b.op(
+            then_null,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(then_null, RTerm::Return(Some(c1)));
+        let c2 = b.op(
+            then_nonnull,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(then_nonnull, RTerm::Return(Some(c2)));
+
+        // Inside `else_obj`: `v` may be null, so `is_null(v)` MUST NOT fold!
+        let null_in_else = b.op(
+            else_obj,
+            marker_call(502, is_null_sec, is_null_link, v),
+            BOOL,
+            O,
+        );
+        b.terminate(
+            else_obj,
+            RTerm::Switch {
+                scrut: null_in_else,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, else_null)],
+                default: BlockTarget::bare(else_nonnull),
+            },
+        );
+        let c3 = b.op(
+            else_null,
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(else_null, RTerm::Return(Some(c3)));
+        let c4 = b.op(
+            else_nonnull,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(else_nonnull, RTerm::Return(Some(c4)));
+
+        let mut func = b.finish();
+        let mut witnesses = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            &interns.types,
+            Some(&interns),
+            None,
+            &mut witnesses,
+        ));
+        func.verify(&interns.types)
+            .expect("folded HostIsObject->!HostIsNull function verifies");
+        assert!(
+            matches!(
+                func.blocks[then_obj].plain_ops[0].kind,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })
+            ),
+            "dominated HostIsNull must fold to const false, got {:?}",
+            func.blocks[then_obj].plain_ops[0].kind
+        );
+        assert!(
+            matches!(
+                &func.blocks[then_obj].term,
+                RTerm::Goto(t) if t.block == then_nonnull
+            ),
+            "switch on folded HostIsNull must fold to Goto(then_nonnull), got {:?}",
+            func.blocks[then_obj].term
+        );
+        assert!(
+            matches!(func.blocks[else_obj].plain_ops[0].kind, OpKind::Call { .. })
+                && matches!(func.blocks[else_obj].term, RTerm::Switch { .. }),
+            "non-dominated HostIsNull in else branch must stay intact"
+        );
     }
 }

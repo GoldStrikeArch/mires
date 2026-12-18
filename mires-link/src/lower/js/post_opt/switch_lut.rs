@@ -6,11 +6,13 @@ use std::collections::{HashMap, HashSet};
 use mires_jsast::jsast::{
     self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
+use mires_jsast::ptr;
+use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::ast_util::{
     exact_f64_lit, exact_i32, exact_u32, exact_u8, has_unlabeled_switch_break, math_member,
-    num_expr_i32, stmts_definitely_exit, visit_local_writes_expr_with,
-    visit_local_writes_stmts_with, WriteScanMode,
+    num_expr_i32, rt_shim_call, stmts_definitely_exit, visit_local_writes_expr_with,
+    visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
 };
 use super::fold::is_pure_index_expr;
 
@@ -19,12 +21,37 @@ use super::fold::is_pure_index_expr;
 // =============================================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypedArrayElem {
+    NonNegI31,
+    I32,
+    U32,
+}
+
+impl TypedArrayElem {
+    fn to_load_num_kind(self) -> NumKind {
+        match self {
+            Self::NonNegI31 => NumKind::NonNegI31OrUndef,
+            Self::I32 => NumKind::I32OrUndef,
+            Self::U32 => NumKind::U32OrUndef,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumKind {
     NonNegI31,
     U32,
     I32,
     NonNegI31OrNan,
+    NonNegI31OrUndef,
+    U32OrUndef,
+    I32OrUndef,
     Numeric,
+    /// Value loaded from a compiler-generated slice buffer (`x$buf[i]` / `x.$b[i]`) whose
+    /// runtime element type is not statically known in pure JS AST. Only eligible for
+    /// equality-only LUTs and sparse-switch bitmask guards with an explicit `typeof === "number"`
+    /// guard (folded away by V8 for `Uint8Array` loads).
+    MaybeNumSliceElem,
 }
 
 impl NumKind {
@@ -32,12 +59,25 @@ impl NumKind {
         if self == other {
             return self;
         }
+        if matches!(self, Self::MaybeNumSliceElem) || matches!(other, Self::MaybeNumSliceElem) {
+            return Self::MaybeNumSliceElem;
+        }
         match (self, other) {
             (Self::NonNegI31, Self::U32) | (Self::U32, Self::NonNegI31) => Self::U32,
             (Self::NonNegI31, Self::I32) | (Self::I32, Self::NonNegI31) => Self::I32,
             (Self::NonNegI31, Self::NonNegI31OrNan) | (Self::NonNegI31OrNan, Self::NonNegI31) => {
                 Self::NonNegI31OrNan
             }
+            (Self::NonNegI31, Self::NonNegI31OrUndef)
+            | (Self::NonNegI31OrUndef, Self::NonNegI31) => Self::NonNegI31OrUndef,
+            (Self::U32 | Self::NonNegI31 | Self::NonNegI31OrUndef, Self::U32OrUndef)
+            | (Self::U32OrUndef, Self::U32 | Self::NonNegI31 | Self::NonNegI31OrUndef)
+            | (Self::U32, Self::NonNegI31OrUndef)
+            | (Self::NonNegI31OrUndef, Self::U32) => Self::U32OrUndef,
+            (Self::I32 | Self::NonNegI31 | Self::NonNegI31OrUndef, Self::I32OrUndef)
+            | (Self::I32OrUndef, Self::I32 | Self::NonNegI31 | Self::NonNegI31OrUndef)
+            | (Self::I32, Self::NonNegI31OrUndef)
+            | (Self::NonNegI31OrUndef, Self::I32) => Self::I32OrUndef,
             _ => Self::Numeric,
         }
     }
@@ -45,26 +85,71 @@ impl NumKind {
     fn is_exact_int32_or_u32(self) -> bool {
         matches!(self, Self::NonNegI31 | Self::U32 | Self::I32)
     }
+
+    fn is_guaranteed_number(self) -> bool {
+        matches!(
+            self,
+            Self::NonNegI31 | Self::U32 | Self::I32 | Self::NonNegI31OrNan | Self::Numeric
+        )
+    }
+
+    fn is_or_undef(self) -> bool {
+        matches!(
+            self,
+            Self::NonNegI31OrUndef | Self::U32OrUndef | Self::I32OrUndef
+        )
+    }
+
+    fn is_maybe_slice_elem(self) -> bool {
+        self == Self::MaybeNumSliceElem
+    }
+
+    fn is_int_or_nan_or_undef(self) -> bool {
+        matches!(
+            self,
+            Self::NonNegI31
+                | Self::U32
+                | Self::I32
+                | Self::NonNegI31OrNan
+                | Self::NonNegI31OrUndef
+                | Self::U32OrUndef
+                | Self::I32OrUndef
+        )
+    }
+
+    fn refined_finite_non_undef(self) -> Option<Self> {
+        match self {
+            Self::NonNegI31OrNan | Self::NonNegI31OrUndef => Some(Self::NonNegI31),
+            Self::U32OrUndef => Some(Self::U32),
+            Self::I32OrUndef => Some(Self::I32),
+            _ => None,
+        }
+    }
 }
 
-/// Mutually exclusive flow-sensitive numeric/nullability state for one tracked variable.
+/// Mutually exclusive flow-sensitive numeric/nullability/TypedArray state for one tracked variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VarNumState {
     Num(NumKind),
     KnownNull,
     Nullable(NumKind),
+    TypedArr(TypedArrayElem),
+    SliceOf(TypedArrayElem),
 }
 
 impl VarNumState {
-    fn join(self, other: Self) -> Self {
+    fn join(self, other: Self) -> Option<Self> {
         match (self, other) {
-            (Self::Num(a), Self::Num(b)) => Self::Num(a.join(b)),
-            (Self::KnownNull, Self::KnownNull) => Self::KnownNull,
+            (Self::Num(a), Self::Num(b)) => Some(Self::Num(a.join(b))),
+            (Self::KnownNull, Self::KnownNull) => Some(Self::KnownNull),
             (Self::Num(k) | Self::Nullable(k), Self::KnownNull)
-            | (Self::KnownNull, Self::Num(k) | Self::Nullable(k)) => Self::Nullable(k),
+            | (Self::KnownNull, Self::Num(k) | Self::Nullable(k)) => Some(Self::Nullable(k)),
             (Self::Num(a) | Self::Nullable(a), Self::Num(b) | Self::Nullable(b)) => {
-                Self::Nullable(a.join(b))
+                Some(Self::Nullable(a.join(b)))
             }
+            (Self::TypedArr(a), Self::TypedArr(b)) if a == b => Some(Self::TypedArr(a)),
+            (Self::SliceOf(a), Self::SliceOf(b)) if a == b => Some(Self::SliceOf(a)),
+            _ => None,
         }
     }
 }
@@ -182,9 +267,9 @@ impl NumEnv {
     ) {
         for (k, then_val) in then_final {
             let else_val = self.vars.get(k).copied();
-            match (*then_val, else_val) {
-                (Some(v1), Some(v2)) => self.set(k, v1.join(v2)),
-                _ => self.invalidate(k),
+            match then_val.zip(else_val).and_then(|(a, b)| a.join(b)) {
+                Some(joined) => self.set(k, joined),
+                None => self.invalidate(k),
             }
         }
         for (k, orig_val) in else_orig {
@@ -192,9 +277,9 @@ impl NumEnv {
                 continue;
             }
             let else_val = self.vars.get(&k).copied();
-            match (orig_val, else_val) {
-                (Some(v1), Some(v2)) => self.set(&k, v1.join(v2)),
-                _ => self.invalidate(&k),
+            match orig_val.zip(else_val).and_then(|(a, b)| a.join(b)) {
+                Some(joined) => self.set(&k, joined),
+                None => self.invalidate(&k),
             }
         }
     }
@@ -221,6 +306,193 @@ impl NumEnv {
         });
     }
 
+    fn invalidate_written_loop_stmts(&mut self, stmts: &[Stmt]) {
+        if self.vars.is_empty() {
+            return;
+        }
+        let mut keep_numeric: HashMap<String, bool> = HashMap::new();
+        let is_self_numeric_rhs = |name: &str, expr: &Expr| -> bool {
+            match expr {
+                Expr::Num(_) => true,
+                Expr::Binary(BinOp::UShr, _, _) => true,
+                Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
+                    (matches!(l.as_ref(), Expr::Ident(id) if id == name)
+                        && matches!(r.as_ref(), Expr::Num(_)))
+                        || (matches!(r.as_ref(), Expr::Num(_))
+                            && matches!(l.as_ref(), Expr::Ident(id) if id == name))
+                }
+                Expr::Binary(BinOp::BitOr, l, r) => {
+                    matches!(r.as_ref(), Expr::Num(n) if *n == 0.0)
+                        && matches!(
+                            l.as_ref(),
+                            Expr::Binary(BinOp::Add | BinOp::Sub, ll, rr)
+                                if matches!(ll.as_ref(), Expr::Ident(id) if id == name)
+                                    && matches!(rr.as_ref(), Expr::Num(_))
+                        )
+                }
+                _ => false,
+            }
+        };
+        visit_local_writes_stmts_with(stmts, WriteScanMode::ALL, |name, kind, ctx| {
+            if !ctx.scope.targets_outer() {
+                return;
+            }
+            let was_num = matches!(
+                self.vars.get(name),
+                Some(VarNumState::Num(k)) if k.is_guaranteed_number()
+            );
+            if !was_num {
+                keep_numeric.insert(name.to_owned(), false);
+                return;
+            }
+            let ok = match kind {
+                LocalWrite::Assign(rhs) => is_self_numeric_rhs(name, rhs),
+                _ => false,
+            };
+            keep_numeric
+                .entry(name.to_owned())
+                .and_modify(|prev| *prev &= ok)
+                .or_insert(ok);
+        });
+        for (name, preserve) in keep_numeric {
+            if preserve {
+                self.set(&name, VarNumState::Num(NumKind::Numeric));
+            } else {
+                self.invalidate(&name);
+            }
+        }
+    }
+
+    fn classify_typed_array(&self, expr: &Expr) -> Option<TypedArrayElem> {
+        match expr {
+            Expr::Ident(id) => match self.vars.get(id) {
+                Some(&VarNumState::TypedArr(elem)) => Some(elem),
+                _ => None,
+            },
+            Expr::New(ctor, _) => match ctor.as_ref() {
+                Expr::Ident(name) => match name.as_str() {
+                    "Uint8Array" | "Uint8ClampedArray" | "Uint16Array" => {
+                        Some(TypedArrayElem::NonNegI31)
+                    }
+                    "Int8Array" | "Int16Array" | "Int32Array" => Some(TypedArrayElem::I32),
+                    "Uint32Array" => Some(TypedArrayElem::U32),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Expr::Call(callee, _) => {
+                if let Some((helper, _)) = rt_shim_call(expr) {
+                    if matches!(helper, ShimHelper::BstrBytes | ShimHelper::BstrBytesConst) {
+                        return Some(TypedArrayElem::NonNegI31);
+                    }
+                }
+                if let Expr::Member(obj, prop) = callee.as_ref() {
+                    if matches!(prop.as_str(), "subarray" | "slice") {
+                        return self.classify_typed_array(obj);
+                    }
+                }
+                None
+            }
+            Expr::Member(obj, prop) if prop == "buf" => match rt_shim_call(obj) {
+                Some((
+                    ShimHelper::NvWithCapU8
+                    | ShimHelper::NvWithCapU16
+                    | ShimHelper::NvZeroedU8
+                    | ShimHelper::NvZeroedU16,
+                    _,
+                )) => Some(TypedArrayElem::NonNegI31),
+                Some((
+                    ShimHelper::NvWithCapI8
+                    | ShimHelper::NvWithCapI16
+                    | ShimHelper::NvWithCapI32
+                    | ShimHelper::NvZeroedI8
+                    | ShimHelper::NvZeroedI16
+                    | ShimHelper::NvZeroedI32,
+                    _,
+                )) => Some(TypedArrayElem::I32),
+                Some((ShimHelper::NvWithCapU32 | ShimHelper::NvZeroedU32, _)) => {
+                    Some(TypedArrayElem::U32)
+                }
+                _ => None,
+            },
+            Expr::Member(obj, prop) if prop == ptr::BUF => match obj.as_ref() {
+                Expr::Ident(id) => match self.vars.get(id) {
+                    Some(&VarNumState::SliceOf(elem)) => Some(elem),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Expr::Cond(_, t, e) => self
+                .classify_typed_array(t)
+                .zip(self.classify_typed_array(e))
+                .and_then(|(a, b)| (a == b).then_some(a)),
+            _ => None,
+        }
+    }
+
+    fn classify_slice_of_typed_array(&self, expr: &Expr) -> Option<TypedArrayElem> {
+        match expr {
+            Expr::Ident(id) => match self.vars.get(id) {
+                Some(&VarNumState::SliceOf(elem)) => Some(elem),
+                _ => None,
+            },
+            Expr::Object(entries) => {
+                let mut buf = None;
+                for (k, v) in entries {
+                    if k == ptr::BUF {
+                        buf = Some(v);
+                        break;
+                    }
+                }
+                self.classify_typed_array(buf?)
+            }
+            Expr::Cond(_, t, e) => self
+                .classify_slice_of_typed_array(t)
+                .zip(self.classify_slice_of_typed_array(e))
+                .and_then(|(a, b)| (a == b).then_some(a)),
+            _ => None,
+        }
+    }
+
+    fn is_safe_typed_array_index(&self, idx: &Expr) -> bool {
+        match idx {
+            Expr::Num(_) => true,
+            Expr::Ident(_) => self
+                .classify_expr(idx)
+                .is_some_and(NumKind::is_guaranteed_number),
+            Expr::Unary(UnOp::Neg | UnOp::BitNot | UnOp::Pos, inner) => !self
+                .classify_expr(inner)
+                .is_some_and(NumKind::is_maybe_slice_elem),
+            Expr::Binary(
+                BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr,
+                l,
+                r,
+            ) => {
+                !self
+                    .classify_expr(l)
+                    .is_some_and(NumKind::is_maybe_slice_elem)
+                    && !self
+                        .classify_expr(r)
+                        .is_some_and(NumKind::is_maybe_slice_elem)
+            }
+            Expr::Binary(BinOp::Add, l, r) => {
+                self.is_safe_typed_array_index(l) && self.is_safe_typed_array_index(r)
+            }
+            _ => self
+                .classify_expr(idx)
+                .is_some_and(NumKind::is_guaranteed_number),
+        }
+    }
+
     fn is_nonneg_i31_expr(&self, expr: &Expr) -> bool {
         self.classify_expr(expr) == Some(NumKind::NonNegI31)
     }
@@ -231,6 +503,24 @@ impl NumEnv {
                 Some(&VarNumState::Num(k)) => Some(k),
                 _ => None,
             },
+            Expr::Index(obj, idx) => {
+                if let Some(elem) = self.classify_typed_array(obj) {
+                    if self.is_safe_typed_array_index(idx) {
+                        return Some(elem.to_load_num_kind());
+                    }
+                }
+                let is_slice_param_buf = match obj.as_ref() {
+                    Expr::Ident(name) => name.ends_with("$buf"),
+                    Expr::Member(inner, prop) if prop == ptr::BUF => {
+                        matches!(inner.as_ref(), Expr::Ident(_))
+                    }
+                    _ => false,
+                };
+                if is_slice_param_buf && !matches!(idx.as_ref(), Expr::Str(_)) {
+                    return Some(NumKind::MaybeNumSliceElem);
+                }
+                None
+            }
             Expr::Num(_) => Some(if let Some(v) = exact_i32(expr) {
                 if v >= 0 {
                     NumKind::NonNegI31
@@ -252,10 +542,15 @@ impl NumEnv {
                 } else if exact_u32(expr).is_some() {
                     Some(NumKind::U32)
                 } else {
-                    self.classify_expr(inner).map(|_| NumKind::Numeric)
+                    self.classify_expr(inner)
+                        .filter(|k| !k.is_maybe_slice_elem())
+                        .map(|_| NumKind::Numeric)
                 }
             }
-            Expr::Unary(UnOp::BitNot, inner) => self.classify_expr(inner).map(|_| NumKind::I32),
+            Expr::Unary(UnOp::BitNot, inner) => self
+                .classify_expr(inner)
+                .filter(|k| !k.is_maybe_slice_elem())
+                .map(|_| NumKind::I32),
             Expr::Unary(UnOp::Pos, _) => Some(NumKind::Numeric),
             Expr::Binary(BinOp::UShr, _, r) => {
                 Some(if exact_u32(r).is_some_and(|k| (k & 31) >= 1) {
@@ -265,7 +560,9 @@ impl NumEnv {
                 })
             }
             Expr::Binary(BinOp::BitAnd, l, r) => {
-                if self.classify_expr(l).is_none() && self.classify_expr(r).is_none() {
+                let lk = self.classify_expr(l).filter(|k| !k.is_maybe_slice_elem());
+                let rk = self.classify_expr(r).filter(|k| !k.is_maybe_slice_elem());
+                if lk.is_none() && rk.is_none() {
                     None
                 } else {
                     Some(
@@ -278,7 +575,9 @@ impl NumEnv {
                 }
             }
             Expr::Binary(BinOp::BitOr | BinOp::BitXor, l, r) => {
-                if self.classify_expr(l).is_none() && self.classify_expr(r).is_none() {
+                let lk = self.classify_expr(l).filter(|k| !k.is_maybe_slice_elem());
+                let rk = self.classify_expr(r).filter(|k| !k.is_maybe_slice_elem());
+                if lk.is_none() && rk.is_none() {
                     None
                 } else {
                     Some(
@@ -290,15 +589,27 @@ impl NumEnv {
                     )
                 }
             }
-            Expr::Binary(BinOp::Shl | BinOp::Shr, l, r) => (self.classify_expr(l).is_some()
-                || self.classify_expr(r).is_some())
+            Expr::Binary(BinOp::Shl | BinOp::Shr, l, r) => (self
+                .classify_expr(l)
+                .is_some_and(|k| !k.is_maybe_slice_elem())
+                || self
+                    .classify_expr(r)
+                    .is_some_and(|k| !k.is_maybe_slice_elem()))
             .then_some(NumKind::I32),
-            Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => {
-                (self.classify_expr(l).is_some() || self.classify_expr(r).is_some())
-                    .then_some(NumKind::Numeric)
-            }
+            Expr::Binary(BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => (self
+                .classify_expr(l)
+                .is_some_and(|k| !k.is_maybe_slice_elem())
+                || self
+                    .classify_expr(r)
+                    .is_some_and(|k| !k.is_maybe_slice_elem()))
+            .then_some(NumKind::Numeric),
             Expr::Binary(BinOp::Add, l, r)
-                if self.classify_expr(l).is_some() && self.classify_expr(r).is_some() =>
+                if self
+                    .classify_expr(l)
+                    .is_some_and(|k| !k.is_maybe_slice_elem())
+                    && self
+                        .classify_expr(r)
+                        .is_some_and(|k| !k.is_maybe_slice_elem()) =>
             {
                 Some(NumKind::Numeric)
             }
@@ -325,6 +636,10 @@ impl NumEnv {
     fn update_assign(&mut self, dst: &str, rhs: &Expr) {
         let next = if let Some(k) = self.classify_expr(rhs) {
             Some(VarNumState::Num(k))
+        } else if let Some(elem) = self.classify_typed_array(rhs) {
+            Some(VarNumState::TypedArr(elem))
+        } else if let Some(elem) = self.classify_slice_of_typed_array(rhs) {
+            Some(VarNumState::SliceOf(elem))
         } else {
             match rhs {
                 Expr::Null => Some(VarNumState::KnownNull),
@@ -363,7 +678,8 @@ impl NumEnv {
             match self.vars.get(ident).copied() {
                 Some(VarNumState::KnownNull) => self.invalidate(ident),
                 Some(VarNumState::Nullable(nk)) => self.set(ident, VarNumState::Num(nk)),
-                Some(VarNumState::Num(_)) | None => {}
+                Some(VarNumState::Num(_) | VarNumState::TypedArr(_) | VarNumState::SliceOf(_))
+                | None => {}
             }
         }
     }
@@ -385,18 +701,24 @@ impl NumEnv {
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::StrictEq
                 ) {
                     if let Expr::Ident(v) = l.as_ref() {
-                        if self.vars.get(v) == Some(&VarNumState::Num(NumKind::NonNegI31OrNan))
-                            && (exact_f64_lit(r).is_some_and(|n| !n.is_nan())
-                                || matches!(r.as_ref(), Expr::Ident(v2) if v2 == v))
-                        {
-                            self.set(v, VarNumState::Num(NumKind::NonNegI31));
+                        if let Some(&VarNumState::Num(k)) = self.vars.get(v) {
+                            if let Some(refined) = k.refined_finite_non_undef() {
+                                let rhs_ok = exact_f64_lit(r).is_some_and(|n| !n.is_nan())
+                                    || (k == NumKind::NonNegI31OrNan
+                                        && matches!(r.as_ref(), Expr::Ident(v2) if v2 == v));
+                                if rhs_ok {
+                                    self.set(v, VarNumState::Num(refined));
+                                }
+                            }
                         }
                     }
                     if let Expr::Ident(v) = r.as_ref() {
-                        if self.vars.get(v) == Some(&VarNumState::Num(NumKind::NonNegI31OrNan))
-                            && exact_f64_lit(l).is_some_and(|n| !n.is_nan())
-                        {
-                            self.set(v, VarNumState::Num(NumKind::NonNegI31));
+                        if let Some(&VarNumState::Num(k)) = self.vars.get(v) {
+                            if let Some(refined) = k.refined_finite_non_undef() {
+                                if exact_f64_lit(l).is_some_and(|n| !n.is_nan()) {
+                                    self.set(v, VarNumState::Num(refined));
+                                }
+                            }
                         }
                     }
                 }
@@ -419,6 +741,16 @@ impl NumEnv {
 fn is_pure_range_operand(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_) => true,
+        Expr::Index(obj, idx) => {
+            let obj_ok = match obj.as_ref() {
+                Expr::Ident(_) => true,
+                Expr::Member(base, prop) => {
+                    matches!(base.as_ref(), Expr::Ident(_)) && (prop == ptr::BUF || prop == "buf")
+                }
+                _ => false,
+            };
+            obj_ok && is_pure_index_expr(idx)
+        }
         Expr::Unary(UnOp::BitNot, inner) => is_pure_index_expr(inner),
         Expr::Binary(
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
@@ -447,6 +779,8 @@ fn is_pure_range_operand(expr: &Expr) -> bool {
 // =============================================================================================
 
 const MIN_LUT_DISTINCT_BYTES: usize = 6;
+const MIN_SPARSE_SWITCH_CASES: usize = 3;
+const MAX_SPARSE_SWITCH_CASES: usize = 12;
 
 fn build_u8_lut_test(disc: Expr, bytes: &[u8], negated: bool) -> Expr {
     let max_b = bytes.iter().copied().max().unwrap_or(0);
@@ -466,6 +800,43 @@ fn build_u8_lut_test(disc: Expr, bytes: &[u8], negated: bool) -> Expr {
         load,
         Expr::Num(1.0),
     )
+}
+
+fn build_u8_lut_test_for_kind(
+    disc: Expr,
+    bytes: &[u8],
+    negated: bool,
+    kind: NumKind,
+) -> Option<Expr> {
+    if kind.is_guaranteed_number() {
+        Some(build_u8_lut_test(disc, bytes, negated))
+    } else if kind.is_or_undef() {
+        // `+undefined === NaN`, which is a canonical numeric index string on TypedArrays and
+        // returns `undefined` without consulting `Object.prototype` (safe under `--polluted-proto`).
+        Some(build_u8_lut_test(
+            jsast::unary(UnOp::Pos, disc),
+            bytes,
+            negated,
+        ))
+    } else if kind.is_maybe_slice_elem() && matches!(disc, Expr::Ident(_)) {
+        let typeof_expr = jsast::unary(UnOp::TypeOf, disc.clone());
+        let lut_test = build_u8_lut_test(disc, bytes, negated);
+        if negated {
+            Some(jsast::binary(
+                BinOp::Or,
+                jsast::binary(BinOp::StrictNe, typeof_expr, Expr::Str("number".to_owned())),
+                lut_test,
+            ))
+        } else {
+            Some(jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictEq, typeof_expr, Expr::Str("number".to_owned())),
+                lut_test,
+            ))
+        }
+    } else {
+        None
+    }
 }
 
 /// Extracts `(operand, byte)` from `c === k` / `k === c` (when `expect_eq == true`) or
@@ -624,11 +995,14 @@ fn extract_byte_set_term(
             {
                 if x1 == x2 && is_lo1 != is_lo2 {
                     let (lo, hi) = if is_lo1 { (v1, v2) } else { (v2, v1) };
-                    if lo <= hi
-                        && env
-                            .classify_expr(&x1)
-                            .is_some_and(NumKind::is_exact_int32_or_u32)
-                    {
+                    let kind_ok = env.classify_expr(&x1).is_some_and(|k| {
+                        if expect_in {
+                            k.is_int_or_nan_or_undef()
+                        } else {
+                            k.is_exact_int32_or_u32()
+                        }
+                    });
+                    if lo <= hi && kind_ok {
                         return Some((x1, (lo..=hi).collect(), true));
                     }
                 }
@@ -655,8 +1029,12 @@ fn try_fold_byte_lut_chain(expr: &Expr, op: BinOp, env: &NumEnv) -> Option<Expr>
             continue;
         };
         // CRITICAL SOUNDNESS: `lut["92"]` is `1` in JS whereas `"92" === 92` is `false`!
-        // Only lower when `cand_x` is provably a JS number (never a string/object).
-        if env.classify_expr(&cand_x).is_none() {
+        // Only lower when `cand_x` is provably numeric (or a slice-elem local guarded by `typeof`).
+        let Some(cand_kind) = env.classify_expr(&cand_x) else {
+            i += 1;
+            continue;
+        };
+        if has_range && cand_kind.is_maybe_slice_elem() {
             i += 1;
             continue;
         }
@@ -664,7 +1042,7 @@ fn try_fold_byte_lut_chain(expr: &Expr, op: BinOp, env: &NumEnv) -> Option<Expr>
         let mut j = i + 1;
         while j < terms.len() {
             if let Some((x2, b2, is_r)) = extract_byte_set_term(terms[j], expect_eq, env) {
-                if x2 == cand_x {
+                if x2 == cand_x && !(is_r && cand_kind.is_maybe_slice_elem()) {
                     has_range |= is_r;
                     for b in b2 {
                         bytes.push(b);
@@ -683,7 +1061,11 @@ fn try_fold_byte_lut_chain(expr: &Expr, op: BinOp, env: &NumEnv) -> Option<Expr>
             distinct.len() >= MIN_LUT_DISTINCT_BYTES
         };
         if meets_threshold {
-            folded_runs.push((i, j, build_u8_lut_test(cand_x, &bytes, !expect_eq)));
+            if let Some(lut_test) =
+                build_u8_lut_test_for_kind(cand_x, &bytes, !expect_eq, cand_kind)
+            {
+                folded_runs.push((i, j, lut_test));
+            }
         }
         i = j;
     }
@@ -714,7 +1096,8 @@ fn try_lower_ascii_switch_to_lut(
     cases: &[jsast::SwitchCase],
     env: &NumEnv,
 ) -> Option<Stmt> {
-    if env.classify_expr(disc).is_none() || cases.is_empty() {
+    let disc_kind = env.classify_expr(disc)?;
+    if cases.is_empty() {
         return None;
     }
 
@@ -809,13 +1192,13 @@ fn try_lower_ascii_switch_to_lut(
                     (Expr::Bool(true), Expr::Bool(false)) => {
                         return Some(jsast::assign_stmt(
                             jsast::AssignTarget::ident(d1.clone()),
-                            build_u8_lut_test(disc.clone(), &bytes, false),
+                            build_u8_lut_test_for_kind(disc.clone(), &bytes, false, disc_kind)?,
                         ));
                     }
                     (Expr::Bool(false), Expr::Bool(true)) => {
                         return Some(jsast::assign_stmt(
                             jsast::AssignTarget::ident(d1.clone()),
-                            build_u8_lut_test(disc.clone(), &bytes, true),
+                            build_u8_lut_test_for_kind(disc.clone(), &bytes, true, disc_kind)?,
                         ));
                     }
                     _ => {}
@@ -829,22 +1212,219 @@ fn try_lower_ascii_switch_to_lut(
     }
     if match_body.is_empty() {
         return Some(Stmt::If(
-            build_u8_lut_test(disc.clone(), &bytes, true),
+            build_u8_lut_test_for_kind(disc.clone(), &bytes, true, disc_kind)?,
             default_body.to_vec(),
             None,
         ));
     }
     if default_body.is_empty() {
         return Some(Stmt::If(
-            build_u8_lut_test(disc.clone(), &bytes, false),
+            build_u8_lut_test_for_kind(disc.clone(), &bytes, false, disc_kind)?,
             match_body.to_vec(),
             None,
         ));
     }
     Some(Stmt::If(
-        build_u8_lut_test(disc.clone(), &bytes, false),
+        build_u8_lut_test_for_kind(disc.clone(), &bytes, false, disc_kind)?,
         match_body.to_vec(),
         Some(default_body.to_vec()),
+    ))
+}
+
+/// Wraps a sparse small-span byte `switch (ch)` inside a loop (`3..=12` distinct `u8` cases
+/// fitting within a `<= 32`-value span `[min..=min+31]`, e.g., HTML escape `34, 38, 39, 60, 62`)
+/// in a 32-bit bitmask fast-reject guard so the common `default:` path executes in 1 branch.
+fn try_lower_sparse_switch_bitmask(
+    disc: &Expr,
+    cases: &[jsast::SwitchCase],
+    env: &NumEnv,
+) -> Option<Stmt> {
+    if !matches!(disc, Expr::Ident(_)) || cases.is_empty() {
+        return None;
+    }
+    let kind = env.classify_expr(disc)?;
+
+    let mut distinct: HashSet<u8> = HashSet::new();
+    let mut default_idx: Option<usize> = None;
+    let mut non_default_cases: Vec<jsast::SwitchCase> = Vec::with_capacity(cases.len());
+
+    for (idx, c) in cases.iter().enumerate() {
+        match c {
+            jsast::SwitchCase::Default { body } => {
+                if default_idx.is_some() {
+                    return None;
+                }
+                if idx > 0 {
+                    let prev_body = cases[idx - 1].body();
+                    let prev_exits = matches!(prev_body.last(), Some(Stmt::Break(None)))
+                        || stmts_definitely_exit(prev_body);
+                    if !prev_exits {
+                        return None;
+                    }
+                }
+                if idx + 1 < cases.len() {
+                    let def_exits = matches!(body.last(), Some(Stmt::Break(None)))
+                        || stmts_definitely_exit(body);
+                    if !def_exits {
+                        return None;
+                    }
+                }
+                default_idx = Some(idx);
+            }
+            jsast::SwitchCase::Cases { first, rest, body } => {
+                for t in c.tests() {
+                    let b = exact_u8(t)?;
+                    distinct.insert(b);
+                }
+                non_default_cases.push(jsast::SwitchCase::Cases {
+                    first: first.clone(),
+                    rest: rest.clone(),
+                    body: body.clone(),
+                });
+            }
+        }
+    }
+
+    if distinct.len() < MIN_SPARSE_SWITCH_CASES || distinct.len() > MAX_SPARSE_SWITCH_CASES {
+        return None;
+    }
+    let min_b = *distinct.iter().min()?;
+    let max_b = *distinct.iter().max()?;
+    let span = max_b - min_b;
+    if span > 31 || distinct.len() > usize::from(span) {
+        return None;
+    }
+
+    let raw_default_body: &[Stmt] = match default_idx {
+        Some(idx) => cases[idx].body(),
+        None => &[],
+    };
+    let default_body = if matches!(raw_default_body.last(), Some(Stmt::Break(None))) {
+        &raw_default_body[..raw_default_body.len() - 1]
+    } else {
+        raw_default_body
+    };
+    if has_unlabeled_switch_break(default_body) {
+        return None;
+    }
+
+    let mut mask: u32 = 0;
+    for &b in &distinct {
+        mask |= 1u32 << u32::from(b - min_b);
+    }
+
+    let delta = if min_b == 0 {
+        disc.clone()
+    } else {
+        jsast::binary(BinOp::Sub, disc.clone(), Expr::Num(f64::from(min_b)))
+    };
+    let mask_bit = jsast::binary(
+        BinOp::BitAnd,
+        jsast::binary(BinOp::UShr, Expr::Num(f64::from(mask)), delta.clone()),
+        Expr::Num(1.0),
+    );
+    let u32_range_miss = jsast::binary(
+        BinOp::Gt,
+        jsast::binary(BinOp::UShr, delta, Expr::Num(0.0)),
+        Expr::Num(f64::from(span)),
+    );
+    let bit_miss = jsast::unary(UnOp::Not, mask_bit.clone());
+    let inner_switch = vec![Stmt::Switch(disc.clone(), non_default_cases)];
+
+    if default_body.is_empty() {
+        let hit_cond = if kind.is_exact_int32_or_u32() {
+            let range_hit = jsast::binary(
+                BinOp::Le,
+                jsast::binary(
+                    BinOp::UShr,
+                    if min_b == 0 {
+                        disc.clone()
+                    } else {
+                        jsast::binary(BinOp::Sub, disc.clone(), Expr::Num(f64::from(min_b)))
+                    },
+                    Expr::Num(0.0),
+                ),
+                Expr::Num(f64::from(span)),
+            );
+            jsast::binary(BinOp::And, range_hit, mask_bit)
+        } else if kind.is_maybe_slice_elem() {
+            let is_num = jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, disc.clone()),
+                Expr::Str("number".to_owned()),
+            );
+            let le_max = jsast::binary(BinOp::Le, disc.clone(), Expr::Num(f64::from(max_b)));
+            let ge_min = jsast::binary(BinOp::Ge, disc.clone(), Expr::Num(f64::from(min_b)));
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    is_num,
+                    jsast::binary(BinOp::And, le_max, ge_min),
+                ),
+                mask_bit,
+            )
+        } else {
+            let le_max = jsast::binary(BinOp::Le, disc.clone(), Expr::Num(f64::from(max_b)));
+            let ge_min = jsast::binary(BinOp::Ge, disc.clone(), Expr::Num(f64::from(min_b)));
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, le_max, ge_min),
+                mask_bit,
+            )
+        };
+        return Some(Stmt::If(hit_cond, inner_switch, None));
+    }
+
+    let miss_cond = if kind.is_exact_int32_or_u32() {
+        jsast::binary(BinOp::Or, u32_range_miss, bit_miss)
+    } else if kind.is_int_or_nan_or_undef() {
+        let le_max = jsast::binary(BinOp::Le, disc.clone(), Expr::Num(f64::from(max_b)));
+        let ge_min = jsast::binary(BinOp::Ge, disc.clone(), Expr::Num(f64::from(min_b)));
+        jsast::unary(
+            UnOp::Not,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, le_max, ge_min),
+                mask_bit,
+            ),
+        )
+    } else if kind.is_maybe_slice_elem() {
+        let not_num = jsast::binary(
+            BinOp::StrictNe,
+            jsast::unary(UnOp::TypeOf, disc.clone()),
+            Expr::Str("number".to_owned()),
+        );
+        let not_i32 = jsast::binary(
+            BinOp::StrictNe,
+            jsast::binary(BinOp::BitOr, disc.clone(), Expr::Num(0.0)),
+            disc.clone(),
+        );
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(BinOp::Or, not_num, not_i32),
+                u32_range_miss,
+            ),
+            bit_miss,
+        )
+    } else {
+        let not_i32 = jsast::binary(
+            BinOp::StrictNe,
+            jsast::binary(BinOp::BitOr, disc.clone(), Expr::Num(0.0)),
+            disc.clone(),
+        );
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::Or, not_i32, u32_range_miss),
+            bit_miss,
+        )
+    };
+    Some(Stmt::If(
+        miss_cond,
+        default_body.to_vec(),
+        Some(inner_switch),
     ))
 }
 
@@ -876,9 +1456,15 @@ fn extract_first_ladder_operand(expr: &Expr) -> Option<Expr> {
     }
 }
 
-/// Evaluates a pure byte-comparison condition on `cand_x` at integer point `v` (`-1`, `0..=255`,
-/// or `256`), returning `None` if any subexpression is outside the exact byte-comparison grammar.
-fn eval_ladder_cond(expr: &Expr, cand_x: &Expr, v: i64, budget: &mut usize) -> Option<bool> {
+/// Evaluates a pure byte-comparison condition on `cand_x` at integer point `Some(v)` (`-1`,
+/// `0..=255`, or `256`) or at `None` (representing `NaN` / `undefined`), returning `None` if any
+/// subexpression is outside the exact byte-comparison grammar.
+fn eval_ladder_cond(
+    expr: &Expr,
+    cand_x: &Expr,
+    v: Option<i64>,
+    budget: &mut usize,
+) -> Option<bool> {
     if *budget == 0 {
         return None;
     }
@@ -906,7 +1492,11 @@ fn eval_ladder_cond(expr: &Expr, cand_x: &Expr, v: i64, budget: &mut usize) -> O
                         _ => return None,
                     };
                     lo.checked_add(max_w)?;
-                    let shifted = (v as i32).wrapping_sub(i32::from(lo)) as u32;
+                    let shifted = match v {
+                        Some(iv) => (iv as i32).wrapping_sub(i32::from(lo)) as u32,
+                        // In JS, `(NaN - lo) >>> 0 === 0` and `(undefined - lo) >>> 0 === 0`.
+                        None => 0u32,
+                    };
                     let wu = u32::from(w);
                     return Some(match op {
                         BinOp::Le => shifted <= wu,
@@ -926,7 +1516,10 @@ fn eval_ladder_cond(expr: &Expr, cand_x: &Expr, v: i64, budget: &mut usize) -> O
                         _ => return None,
                     };
                     lo.checked_add(max_w)?;
-                    let shifted = (v as i32).wrapping_sub(i32::from(lo)) as u32;
+                    let shifted = match v {
+                        Some(iv) => (iv as i32).wrapping_sub(i32::from(lo)) as u32,
+                        None => 0u32,
+                    };
                     let wu = u32::from(w);
                     return Some(match op {
                         BinOp::Ge => wu >= shifted,
@@ -940,25 +1533,33 @@ fn eval_ladder_cond(expr: &Expr, cand_x: &Expr, v: i64, budget: &mut usize) -> O
             // Direct `cand_x <op> c` or `c <op> cand_x` where `c` is in `0..=255`.
             if l.as_ref() == cand_x {
                 let c = i64::from(exact_u8(r)?);
-                return Some(match op {
-                    BinOp::StrictEq => v == c,
-                    BinOp::StrictNe => v != c,
-                    BinOp::Lt => v < c,
-                    BinOp::Le => v <= c,
-                    BinOp::Gt => v > c,
-                    BinOp::Ge => v >= c,
+                return Some(match (op, v) {
+                    (BinOp::StrictEq, Some(iv)) => iv == c,
+                    (BinOp::StrictNe, Some(iv)) => iv != c,
+                    (BinOp::Lt, Some(iv)) => iv < c,
+                    (BinOp::Le, Some(iv)) => iv <= c,
+                    (BinOp::Gt, Some(iv)) => iv > c,
+                    (BinOp::Ge, Some(iv)) => iv >= c,
+                    (BinOp::StrictNe, None) => true,
+                    (BinOp::StrictEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, None) => {
+                        false
+                    }
                     _ => return None,
                 });
             }
             if r.as_ref() == cand_x {
                 let c = i64::from(exact_u8(l)?);
-                return Some(match op {
-                    BinOp::StrictEq => c == v,
-                    BinOp::StrictNe => c != v,
-                    BinOp::Lt => c < v,
-                    BinOp::Le => c <= v,
-                    BinOp::Gt => c > v,
-                    BinOp::Ge => c >= v,
+                return Some(match (op, v) {
+                    (BinOp::StrictEq, Some(iv)) => c == iv,
+                    (BinOp::StrictNe, Some(iv)) => c != iv,
+                    (BinOp::Lt, Some(iv)) => c < iv,
+                    (BinOp::Le, Some(iv)) => c <= iv,
+                    (BinOp::Gt, Some(iv)) => c > iv,
+                    (BinOp::Ge, Some(iv)) => c >= iv,
+                    (BinOp::StrictNe, None) => true,
+                    (BinOp::StrictEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, None) => {
+                        false
+                    }
                     _ => return None,
                 });
             }
@@ -968,28 +1569,46 @@ fn eval_ladder_cond(expr: &Expr, cand_x: &Expr, v: i64, budget: &mut usize) -> O
     }
 }
 
-fn validate_ladder_stmts(stmts: &[Stmt], cand_x: &Expr, budget: &mut usize) -> bool {
-    for stmt in stmts {
+fn validate_ladder_stmts(
+    stmts: &[Stmt],
+    cand_x: &Expr,
+    in_switch: bool,
+    budget: &mut usize,
+) -> bool {
+    for (idx, stmt) in stmts.iter().enumerate() {
         if *budget == 0 {
             return false;
         }
         *budget -= 1;
         match stmt {
             Stmt::Break(Some(_)) => {}
+            Stmt::Break(None) if in_switch && idx + 1 == stmts.len() => {}
             Stmt::Block(b) => {
-                if !validate_ladder_stmts(b, cand_x, budget) {
+                if !validate_ladder_stmts(b, cand_x, in_switch && idx + 1 == stmts.len(), budget) {
                     return false;
                 }
             }
             Stmt::If(cond, then_b, else_b) => {
-                if eval_ladder_cond(cond, cand_x, 0, budget).is_none() {
+                if eval_ladder_cond(cond, cand_x, Some(0), budget).is_none() {
                     return false;
                 }
-                if !validate_ladder_stmts(then_b, cand_x, budget) {
+                if !validate_ladder_stmts(then_b, cand_x, in_switch, budget) {
                     return false;
                 }
                 if let Some(eb) = else_b {
-                    if !validate_ladder_stmts(eb, cand_x, budget) {
+                    if !validate_ladder_stmts(eb, cand_x, in_switch, budget) {
+                        return false;
+                    }
+                }
+            }
+            Stmt::Switch(disc, cases) if disc == cand_x && !cases.is_empty() => {
+                for c in cases {
+                    for t in c.tests() {
+                        if exact_u8(t).is_none() {
+                            return false;
+                        }
+                    }
+                    if !validate_ladder_stmts(c.body(), cand_x, true, budget) {
                         return false;
                     }
                 }
@@ -1003,6 +1622,7 @@ fn validate_ladder_stmts(stmts: &[Stmt], cand_x: &Expr, budget: &mut usize) -> b
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LadderOutcome<'a> {
     Fallthrough,
+    SwitchBreak,
     Hit,
     Miss(&'a str),
 }
@@ -1011,7 +1631,7 @@ fn eval_ladder_stmts<'a>(
     stmts: &'a [Stmt],
     cand_x: &Expr,
     hit_labels: &HashSet<&str>,
-    v: i64,
+    v: Option<i64>,
 ) -> Option<LadderOutcome<'a>> {
     for stmt in stmts {
         match stmt {
@@ -1022,6 +1642,7 @@ fn eval_ladder_stmts<'a>(
                     LadderOutcome::Miss(lbl.as_str())
                 });
             }
+            Stmt::Break(None) => return Some(LadderOutcome::SwitchBreak),
             Stmt::Block(b) => {
                 let out = eval_ladder_stmts(b, cand_x, hit_labels, v)?;
                 if out != LadderOutcome::Fallthrough {
@@ -1040,6 +1661,43 @@ fn eval_ladder_stmts<'a>(
                     let out = eval_ladder_stmts(b, cand_x, hit_labels, v)?;
                     if out != LadderOutcome::Fallthrough {
                         return Some(out);
+                    }
+                }
+            }
+            Stmt::Switch(disc, cases) if disc == cand_x => {
+                let mut match_idx: Option<usize> = None;
+                let mut default_idx: Option<usize> = None;
+                for (ci, c) in cases.iter().enumerate() {
+                    match c {
+                        jsast::SwitchCase::Default { .. } => {
+                            if default_idx.is_none() {
+                                default_idx = Some(ci);
+                            }
+                        }
+                        jsast::SwitchCase::Cases { .. } => {
+                            if let Some(iv) = v {
+                                for t in c.tests() {
+                                    if i64::from(exact_u8(t)?) == iv {
+                                        match_idx = Some(ci);
+                                        break;
+                                    }
+                                }
+                                if match_idx.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(start) = match_idx.or(default_idx) {
+                    for c in &cases[start..] {
+                        match eval_ladder_stmts(c.body(), cand_x, hit_labels, v)? {
+                            LadderOutcome::Fallthrough => {}
+                            LadderOutcome::SwitchBreak => break,
+                            out @ (LadderOutcome::Hit | LadderOutcome::Miss(_)) => {
+                                return Some(out);
+                            }
+                        }
                     }
                 }
             }
@@ -1084,6 +1742,7 @@ struct AsciiLutLowerer {
     label_stack: Vec<(String, Option<String>)>,
     written_log: Vec<String>,
     write_track_depth: usize,
+    loop_depth: usize,
 }
 
 impl AsciiLutLowerer {
@@ -1093,6 +1752,7 @@ impl AsciiLutLowerer {
             label_stack: Vec::new(),
             written_log: Vec::new(),
             write_track_depth: 0,
+            loop_depth: 0,
         }
     }
 
@@ -1195,19 +1855,24 @@ impl AsciiLutLowerer {
             Stmt::Block(b) => b.as_slice(),
             other => std::slice::from_ref(other),
         };
-        let first_cond = match inner_stmts.first()? {
-            Stmt::If(c, _, _) => c,
+        let cand_x = match inner_stmts.first()? {
+            Stmt::If(c, _, _) => extract_first_ladder_operand(c)?,
+            Stmt::Switch(disc, cases)
+                if is_pure_range_operand(disc)
+                    && cases
+                        .iter()
+                        .any(|c| c.tests().any(|t| exact_u8(t).is_some())) =>
+            {
+                disc.clone()
+            }
             _ => return None,
         };
-        let cand_x = extract_first_ladder_operand(first_cond)?;
-        if !env
-            .classify_expr(&cand_x)
-            .is_some_and(NumKind::is_exact_int32_or_u32)
-        {
+        let cand_kind = env.classify_expr(&cand_x)?;
+        if !cand_kind.is_int_or_nan_or_undef() {
             return None;
         }
         let mut budget = 64usize;
-        if !validate_ladder_stmts(inner_stmts, &cand_x, &mut budget) {
+        if !validate_ladder_stmts(inner_stmts, &cand_x, false, &mut budget) {
             return None;
         }
 
@@ -1226,17 +1891,20 @@ impl AsciiLutLowerer {
             }
         }
 
-        // Exact symbolic evaluation over `{-1} ∪ (0..=255) ∪ {256}` (complete for all i32/u32).
-        let eval_point = |v: i64| match eval_ladder_stmts(inner_stmts, &cand_x, &hit_labels, v)? {
-            LadderOutcome::Fallthrough | LadderOutcome::Hit => Some(None),
-            LadderOutcome::Miss(lbl) => Some(Some(self.canonical_label(lbl))),
-        };
-        let neg_miss = eval_point(-1)??;
-        let hi_miss = eval_point(256)??;
+        // Exact symbolic evaluation over `{-1} ∪ (0..=255) ∪ {256}` (plus `None` for NaN/undef).
+        let eval_point =
+            |v: Option<i64>| match eval_ladder_stmts(inner_stmts, &cand_x, &hit_labels, v)? {
+                LadderOutcome::Fallthrough | LadderOutcome::SwitchBreak | LadderOutcome::Hit => {
+                    Some(None)
+                }
+                LadderOutcome::Miss(lbl) => Some(Some(self.canonical_label(lbl))),
+            };
+        let neg_miss = eval_point(Some(-1))??;
+        let hi_miss = eval_point(Some(256))??;
         let mut hit_bytes: Vec<u8> = Vec::new();
         let mut miss_points: Vec<(i64, &str)> = vec![(-1, neg_miss)];
         for b in 0u8..=255u8 {
-            match eval_point(i64::from(b))? {
+            match eval_point(Some(i64::from(b)))? {
                 None => hit_bytes.push(b),
                 Some(lbl) => miss_points.push((i64::from(b), lbl)),
             }
@@ -1247,8 +1915,14 @@ impl AsciiLutLowerer {
             return None;
         }
 
-        let miss_test = build_u8_lut_test(cand_x.clone(), &hit_bytes, true);
+        let miss_test = build_u8_lut_test_for_kind(cand_x.clone(), &hit_bytes, true, cand_kind)?;
         if miss_points.iter().all(|&(_, l)| l == neg_miss) {
+            if !cand_kind.is_exact_int32_or_u32() {
+                let nan_miss = eval_point(None)??;
+                if nan_miss != neg_miss {
+                    return None;
+                }
+            }
             return Some(Stmt::If(
                 miss_test,
                 vec![Stmt::Break(Some(neg_miss.to_owned()))],
@@ -1256,8 +1930,8 @@ impl AsciiLutLowerer {
             ));
         }
 
-        // Check if misses partition cleanly at one threshold `x < split ? neg_miss : hi_miss`.
-        if neg_miss == hi_miss {
+        // Two-way split `x < split ? neg_miss : hi_miss` requires exact i32/u32 (no NaN/undef).
+        if !cand_kind.is_exact_int32_or_u32() || neg_miss == hi_miss {
             return None;
         }
         let first_hi_idx = miss_points.iter().position(|&(_, l)| l != neg_miss)?;
@@ -1387,7 +2061,9 @@ impl AsciiLutLowerer {
                 }
                 let saved_depth = self.write_track_depth;
                 let saved_len = self.written_log.len();
+                let saved_loop = self.loop_depth;
                 self.write_track_depth = 0;
+                self.loop_depth = 0;
                 let mut inner = NumEnv::default();
                 if let Expr::Arrow(_, body) = expr {
                     match body {
@@ -1397,6 +2073,7 @@ impl AsciiLutLowerer {
                 }
                 self.written_log.truncate(saved_len);
                 self.write_track_depth = saved_depth;
+                self.loop_depth = saved_loop;
             }
             _ => {}
         }
@@ -1530,7 +2207,11 @@ impl AsciiLutLowerer {
             self.maybe_compact_written_log(body_wmark);
         }
         self.maybe_compact_written_log(switch_wmark);
-        let rewritten = try_lower_ascii_switch_to_lut(disc, cases, env);
+        let rewritten = try_lower_ascii_switch_to_lut(disc, cases, env).or_else(|| {
+            (self.loop_depth > 0)
+                .then(|| try_lower_sparse_switch_bitmask(disc, cases, env))
+                .flatten()
+        });
         for w in &body_written {
             env.invalidate(w);
         }
@@ -1605,18 +2286,22 @@ impl AsciiLutLowerer {
                     self.invalidate_written_since(wmark, env);
                 }
                 Stmt::LoopForever(b) => {
-                    env.invalidate_written_stmts(b);
+                    env.invalidate_written_loop_stmts(b);
                     let mark = env.checkpoint();
+                    self.loop_depth += 1;
                     self.walk_stmts(b, env, None);
+                    self.loop_depth -= 1;
                     env.rollback(mark);
                 }
                 Stmt::While(cond, b) => {
                     env.invalidate_written_expr(cond);
-                    env.invalidate_written_stmts(b);
+                    env.invalidate_written_loop_stmts(b);
                     let mark = env.checkpoint();
                     self.walk_expr(cond, env);
                     env.apply_cond_facts(cond, true);
+                    self.loop_depth += 1;
                     self.walk_stmts(b, env, None);
+                    self.loop_depth -= 1;
                     env.rollback(mark);
                 }
                 Stmt::TryCatch {
@@ -1643,13 +2328,16 @@ impl AsciiLutLowerer {
                     }
                     let saved_depth = self.write_track_depth;
                     let saved_len = self.written_log.len();
+                    let saved_loop = self.loop_depth;
                     self.write_track_depth = 0;
+                    self.loop_depth = 0;
                     let mut inner = NumEnv::default();
                     if let Stmt::FunctionDecl { body, .. } = stmt {
                         self.walk_stmts(body, &mut inner, None);
                     }
                     self.written_log.truncate(saved_len);
                     self.write_track_depth = saved_depth;
+                    self.loop_depth = saved_loop;
                 }
                 _ => {}
             }
@@ -1770,7 +2458,17 @@ fn labeled_has_ascii_ladder_head(mut cur: &Stmt) -> bool {
         Stmt::Block(b) => b.first(),
         other => Some(other),
     };
-    matches!(first, Some(Stmt::If(c, _, _)) if has_first_ladder_operand(c))
+    matches!(
+        first,
+        Some(Stmt::If(c, _, _)) if has_first_ladder_operand(c)
+    ) || matches!(
+        first,
+        Some(Stmt::Switch(disc, cases))
+            if is_pure_range_operand(disc)
+                && cases
+                    .iter()
+                    .any(|c| c.tests().any(|t| exact_u8(t).is_some()))
+    )
 }
 
 /// Fast zero-allocation pre-scan that returns `false` only when no expression, `switch`, or
@@ -1778,6 +2476,7 @@ fn labeled_has_ascii_ladder_head(mut cur: &Stmt) -> bool {
 fn may_contain_ascii_lut(body: &[Stmt]) -> bool {
     struct PreScan {
         found: bool,
+        loop_depth: usize,
     }
 
     impl PreScan {
@@ -1840,18 +2539,64 @@ fn may_contain_ascii_lut(body: &[Stmt]) -> bool {
                     return;
                 }
                 Stmt::Switch(_, cases) => {
+                    let threshold = if self.loop_depth > 0 {
+                        MIN_SPARSE_SWITCH_CASES
+                    } else {
+                        MIN_LUT_DISTINCT_BYTES
+                    };
                     let mut u8_tests = 0usize;
                     for c in cases {
                         for t in c.tests() {
                             if exact_u8(t).is_some() {
                                 u8_tests += 1;
-                                if u8_tests >= MIN_LUT_DISTINCT_BYTES {
+                                if u8_tests >= threshold {
                                     self.found = true;
                                     return;
                                 }
                             }
                         }
                     }
+                }
+                Stmt::LoopForever(b) => {
+                    self.loop_depth += 1;
+                    for s in b {
+                        jsast::Visit::visit_stmt(self, s);
+                        if self.found {
+                            self.loop_depth -= 1;
+                            return;
+                        }
+                    }
+                    self.loop_depth -= 1;
+                    return;
+                }
+                Stmt::While(cond, b) => {
+                    jsast::Visit::visit_expr(self, cond);
+                    if self.found {
+                        return;
+                    }
+                    self.loop_depth += 1;
+                    for s in b {
+                        jsast::Visit::visit_stmt(self, s);
+                        if self.found {
+                            self.loop_depth -= 1;
+                            return;
+                        }
+                    }
+                    self.loop_depth -= 1;
+                    return;
+                }
+                Stmt::FunctionDecl { body, .. } => {
+                    let saved = self.loop_depth;
+                    self.loop_depth = 0;
+                    for s in body {
+                        jsast::Visit::visit_stmt(self, s);
+                        if self.found {
+                            self.loop_depth = saved;
+                            return;
+                        }
+                    }
+                    self.loop_depth = saved;
+                    return;
                 }
                 _ => {}
             }
@@ -1860,6 +2605,23 @@ fn may_contain_ascii_lut(body: &[Stmt]) -> bool {
 
         fn visit_expr(&mut self, expr: &Expr) {
             if self.found {
+                return;
+            }
+            if let Expr::Arrow(_, body) = expr {
+                let saved = self.loop_depth;
+                self.loop_depth = 0;
+                match body {
+                    ArrowBody::Expr(b) => jsast::Visit::visit_expr(self, b),
+                    ArrowBody::Block(stmts) => {
+                        for s in stmts {
+                            jsast::Visit::visit_stmt(self, s);
+                            if self.found {
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.loop_depth = saved;
                 return;
             }
             if let Expr::Binary(op @ (BinOp::And | BinOp::Or), l, r) = expr {
@@ -1874,7 +2636,10 @@ fn may_contain_ascii_lut(body: &[Stmt]) -> bool {
         }
     }
 
-    let mut scan = PreScan { found: false };
+    let mut scan = PreScan {
+        found: false,
+        loop_depth: 0,
+    };
     for stmt in body {
         jsast::Visit::visit_stmt(&mut scan, stmt);
         if scan.found {
@@ -2692,5 +3457,390 @@ mod tests {
             js.contains("r = b === 40") && !js.contains("Uint8Array"),
             "unknown-operand bitwise value could be BigInt and must not lower to LUT:\n{js}"
         );
+    }
+
+    #[test]
+    fn typed_array_and_slice_param_byte_switches_and_ladders_lower_soundly() {
+        let mk_six_switch = |disc: Expr| -> Stmt {
+            Stmt::Switch(
+                disc,
+                vec![
+                    jsast::SwitchCase::Cases {
+                        first: Expr::Num(9.0),
+                        rest: vec![
+                            Expr::Num(10.0),
+                            Expr::Num(13.0),
+                            Expr::Num(32.0),
+                            Expr::Num(34.0),
+                            Expr::Num(38.0),
+                        ],
+                        body: vec![
+                            jsast::assign_stmt(AssignTarget::ident("hit"), Expr::Bool(true)),
+                            Stmt::Break(None),
+                        ],
+                    },
+                    jsast::SwitchCase::Default {
+                        body: vec![jsast::assign_stmt(
+                            AssignTarget::ident("hit"),
+                            Expr::Bool(false),
+                        )],
+                    },
+                ],
+            )
+        };
+
+        // 1. Known `Uint8Array` load `ch = buf[i]` lowers `switch (ch)` with `+ch` (immune to
+        //    `Object.prototype.undefined = 1` under `--polluted-proto`) and lowers positive ranges,
+        //    while rejecting `(ch - 48 >>> 0) <= 9` on unrefined `NonNegI31OrUndef`!
+        let mut ta_body = vec![
+            Stmt::Let(
+                "buf".to_owned(),
+                Some(jsast::new(jsast::id("Uint8Array"), vec![jsast::id("raw")])),
+            ),
+            Stmt::Let(
+                "ch".to_owned(),
+                Some(jsast::index(
+                    jsast::id("buf"),
+                    jsast::binary(BinOp::BitOr, jsast::id("i"), Expr::Num(0.0)),
+                )),
+            ),
+            mk_six_switch(jsast::id("ch")),
+            jsast::assign_stmt(
+                AssignTarget::ident("pos_rng"),
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::Or,
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::Ge, jsast::id("ch"), Expr::Num(65.0)),
+                            jsast::binary(BinOp::Le, jsast::id("ch"), Expr::Num(90.0)),
+                        ),
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::Ge, jsast::id("ch"), Expr::Num(97.0)),
+                            jsast::binary(BinOp::Le, jsast::id("ch"), Expr::Num(122.0)),
+                        ),
+                    ),
+                    jsast::binary(BinOp::StrictEq, jsast::id("ch"), Expr::Num(95.0)),
+                ),
+            ),
+            // Unrefined `OrUndef` must NOT lower `(ch - 48 >>> 0) <= 9` (since `(undefined - 48) >>> 0 === 0`).
+            jsast::assign_stmt(
+                AssignTarget::ident("ushr_bad"),
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::Or,
+                        jsast::binary(
+                            BinOp::Le,
+                            jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Sub, jsast::id("ch"), Expr::Num(48.0)),
+                                Expr::Num(0.0),
+                            ),
+                            Expr::Num(9.0),
+                        ),
+                        jsast::binary(
+                            BinOp::Le,
+                            jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Sub, jsast::id("ch"), Expr::Num(65.0)),
+                                Expr::Num(0.0),
+                            ),
+                            Expr::Num(25.0),
+                        ),
+                    ),
+                    jsast::binary(BinOp::StrictEq, jsast::id("ch"), Expr::Num(95.0)),
+                ),
+            ),
+        ];
+        lower_dense_ascii_luts(&mut ta_body);
+        let ta_js = jsast::stmt_to_string(&jsast::function(
+            "f_ta",
+            vec!["raw".into(), "i".into()],
+            ta_body,
+        ));
+        assert!(
+            ta_js.contains("hit = new Uint8Array([") && ta_js.contains("[+ch] === 1"),
+            "TypedArray switch must lower to LUT indexed by +ch:\n{ta_js}"
+        );
+        assert!(
+            ta_js.contains("pos_rng = new Uint8Array(["),
+            "TypedArray positive 3-clause range chain must lower to LUT:\n{ta_js}"
+        );
+        assert!(
+            ta_js.contains("ushr_bad = ch - 48 >>> 0 <= 9"),
+            "unrefined OrUndef must NOT lower >>> 0 range chain:\n{ta_js}"
+        );
+
+        // 2. Slice parameter `a$buf[i]` lowers equality-only `switch` with `typeof ch === "number"`
+        //    guard (safe for strings/BigInts/polluted-proto), and rejects range chains!
+        let mut param_body = vec![
+            Stmt::Let(
+                "ch".to_owned(),
+                Some(jsast::index(jsast::id("a$buf"), jsast::id("i"))),
+            ),
+            mk_six_switch(jsast::id("ch")),
+            jsast::assign_stmt(
+                AssignTarget::ident("rng_no"),
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::Or,
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::Ge, jsast::id("ch"), Expr::Num(65.0)),
+                            jsast::binary(BinOp::Le, jsast::id("ch"), Expr::Num(90.0)),
+                        ),
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::Ge, jsast::id("ch"), Expr::Num(97.0)),
+                            jsast::binary(BinOp::Le, jsast::id("ch"), Expr::Num(122.0)),
+                        ),
+                    ),
+                    jsast::binary(BinOp::StrictEq, jsast::id("ch"), Expr::Num(95.0)),
+                ),
+            ),
+        ];
+        lower_dense_ascii_luts(&mut param_body);
+        let param_js = jsast::stmt_to_string(&jsast::function(
+            "f_param",
+            vec!["a$buf".into(), "i".into()],
+            param_body,
+        ));
+        assert!(
+            param_js.contains("hit = typeof ch === \"number\" && new Uint8Array(["),
+            "slice param equality switch must lower with typeof number guard:\n{param_js}"
+        );
+        assert!(
+            param_js.contains("rng_no = ch >= 65"),
+            "untracked slice param must NOT lower range chains (strings coerce in >=):\n{param_js}"
+        );
+
+        // 3. Labeled `(range || range || switch)` ASCII ladder folds into a single `Uint8Array` LUT!
+        let mut ladder_body = vec![
+            Stmt::Let(
+                "buf".to_owned(),
+                Some(jsast::new(jsast::id("Uint8Array"), vec![jsast::id("raw")])),
+            ),
+            Stmt::Let(
+                "ch".to_owned(),
+                Some(jsast::index(
+                    jsast::id("buf"),
+                    jsast::binary(BinOp::BitOr, jsast::id("i"), Expr::Num(0.0)),
+                )),
+            ),
+            Stmt::Labeled(
+                "miss".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    Stmt::Labeled(
+                        "hit".to_owned(),
+                        Box::new(Stmt::Block(vec![
+                            Stmt::If(
+                                jsast::binary(
+                                    BinOp::And,
+                                    jsast::binary(BinOp::Ge, jsast::id("ch"), Expr::Num(65.0)),
+                                    jsast::binary(BinOp::Le, jsast::id("ch"), Expr::Num(90.0)),
+                                ),
+                                vec![Stmt::Break(Some("hit".to_owned()))],
+                                None,
+                            ),
+                            Stmt::If(
+                                jsast::binary(
+                                    BinOp::And,
+                                    jsast::binary(BinOp::Ge, jsast::id("ch"), Expr::Num(97.0)),
+                                    jsast::binary(BinOp::Le, jsast::id("ch"), Expr::Num(122.0)),
+                                ),
+                                vec![Stmt::Break(Some("hit".to_owned()))],
+                                None,
+                            ),
+                            Stmt::Switch(
+                                jsast::id("ch"),
+                                vec![
+                                    jsast::SwitchCase::Cases {
+                                        first: Expr::Num(45.0),
+                                        rest: vec![Expr::Num(95.0)],
+                                        body: vec![Stmt::Break(Some("hit".to_owned()))],
+                                    },
+                                    jsast::SwitchCase::Default {
+                                        body: vec![Stmt::Break(Some("miss".to_owned()))],
+                                    },
+                                ],
+                            ),
+                        ])),
+                    ),
+                    Stmt::Return(Some(Expr::Bool(true))),
+                ])),
+            ),
+            Stmt::Return(Some(Expr::Bool(false))),
+        ];
+        lower_dense_ascii_luts(&mut ladder_body);
+        let ladder_js = jsast::stmt_to_string(&jsast::function(
+            "f_ladder",
+            vec!["raw".into(), "i".into()],
+            ladder_body,
+        ));
+        assert!(
+            ladder_js.contains("new Uint8Array([") && !ladder_js.contains("switch (ch)"),
+            "(range || range || switch) ladder on Uint8Array load must fold into LUT:\n{ladder_js}"
+        );
+    }
+
+    #[test]
+    fn sparse_small_span_switch_in_loop_emits_bitmask_fast_reject_and_matches_node() {
+        let mk_html_escape_switch = || -> Stmt {
+            Stmt::Switch(
+                jsast::id("ch"),
+                vec![
+                    jsast::SwitchCase::Cases {
+                        first: Expr::Num(34.0),
+                        rest: Vec::new(),
+                        body: vec![
+                            jsast::assign_stmt(AssignTarget::ident("out"), Expr::Num(1.0)),
+                            Stmt::Break(None),
+                        ],
+                    },
+                    jsast::SwitchCase::Cases {
+                        first: Expr::Num(38.0),
+                        rest: Vec::new(),
+                        body: vec![
+                            jsast::assign_stmt(AssignTarget::ident("out"), Expr::Num(2.0)),
+                            Stmt::Break(None),
+                        ],
+                    },
+                    jsast::SwitchCase::Cases {
+                        first: Expr::Num(39.0),
+                        rest: Vec::new(),
+                        body: vec![
+                            jsast::assign_stmt(AssignTarget::ident("out"), Expr::Num(3.0)),
+                            Stmt::Break(None),
+                        ],
+                    },
+                    jsast::SwitchCase::Cases {
+                        first: Expr::Num(60.0),
+                        rest: Vec::new(),
+                        body: vec![
+                            jsast::assign_stmt(AssignTarget::ident("out"), Expr::Num(4.0)),
+                            Stmt::Break(None),
+                        ],
+                    },
+                    jsast::SwitchCase::Cases {
+                        first: Expr::Num(62.0),
+                        rest: Vec::new(),
+                        body: vec![
+                            jsast::assign_stmt(AssignTarget::ident("out"), Expr::Num(5.0)),
+                            Stmt::Break(None),
+                        ],
+                    },
+                    jsast::SwitchCase::Default {
+                        body: vec![jsast::assign_stmt(
+                            AssignTarget::ident("out"),
+                            Expr::Num(0.0),
+                        )],
+                    },
+                ],
+            )
+        };
+
+        // 1. Inside a loop on exact NonNegI31 (`ch = x & 255`): emits `>>> 0` + bitmask guard.
+        let mut exact_body = vec![
+            Stmt::Let("out".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::While(
+                Expr::Bool(true),
+                vec![
+                    Stmt::Let(
+                        "ch".to_owned(),
+                        Some(jsast::binary(
+                            BinOp::BitAnd,
+                            jsast::id("x"),
+                            Expr::Num(255.0),
+                        )),
+                    ),
+                    mk_html_escape_switch(),
+                    Stmt::Break(None),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        lower_dense_ascii_luts(&mut exact_body);
+        let exact_js =
+            jsast::stmt_to_string(&jsast::function("esc_exact", vec!["x".into()], exact_body));
+        assert!(
+            exact_js.contains("> 28") && exact_js.contains(">>> ch - 34")
+                || exact_js.contains(">>> (ch - 34)"),
+            "exact NonNegI31 sparse switch must emit 32-bit bitmask guard:\n{exact_js}"
+        );
+
+        // 2. Inside a loop on slice param `ch = a$buf[i]`: emits typeof + `(ch | 0) !== ch` + bitmask.
+        let mut slice_body = vec![
+            Stmt::Let("out".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::While(
+                Expr::Bool(true),
+                vec![
+                    Stmt::Let(
+                        "ch".to_owned(),
+                        Some(jsast::index(jsast::id("a$buf"), jsast::id("i"))),
+                    ),
+                    mk_html_escape_switch(),
+                    Stmt::Break(None),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        lower_dense_ascii_luts(&mut slice_body);
+        let slice_js = jsast::stmt_to_string(&jsast::function(
+            "esc_slice",
+            vec!["a$buf".into(), "i".into()],
+            slice_body,
+        ));
+        assert!(
+            slice_js.contains("typeof ch !== \"number\"") && slice_js.contains("(ch | 0) !== ch"),
+            "slice param sparse switch must include typeof + i32 guard:\n{slice_js}"
+        );
+
+        // 3. Negative: outside a loop, sparse switch must NOT be wrapped.
+        let mut outside_body = vec![
+            Stmt::Let("out".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::Let(
+                "ch".to_owned(),
+                Some(jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::id("x"),
+                    Expr::Num(255.0),
+                )),
+            ),
+            mk_html_escape_switch(),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        lower_dense_ascii_luts(&mut outside_body);
+        let outside_js =
+            jsast::stmt_to_string(&jsast::function("esc_out", vec!["x".into()], outside_body));
+        assert!(
+            !outside_js.contains(">>>"),
+            "sparse switch outside loop must not emit bitmask wrapper:\n{outside_js}"
+        );
+
+        // 4. Exhaustive Node verification including floats, strings, BigInt, undefined, and polluted-proto!
+        let script = format!(
+            "Object.prototype.undefined = 1; Object.prototype.NaN = 1;\n\
+             {exact_js}\n{slice_js}\n\
+             const exp = (v) => v === 34 ? 1 : v === 38 ? 2 : v === 39 ? 3 : v === 60 ? 4 : v === 62 ? 5 : 0;\n\
+             for (let i = 0; i < 256; i++) {{\n\
+               if (esc_exact(i) !== exp(i)) throw new Error('exact mismatch at ' + i);\n\
+             }}\n\
+             const vals = [0, 33, 34, 35, 38, 39, 40, 60, 61, 62, 63, 255, -1, 256, 34.5, NaN, undefined, null, '34', 34n];\n\
+             for (let k = 0; k < vals.length; k++) {{\n\
+               if (esc_slice(vals, k) !== exp(vals[k])) throw new Error('slice mismatch at ' + k);\n\
+             }}\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 }

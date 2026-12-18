@@ -1249,7 +1249,7 @@ pub(super) fn extract_func_addr_free_ref_param_summaries(
         return Vec::new();
     }
     if matches!(
-        item.jir.body().and_then(|b| b.semantic()),
+        item.jir.semantic(),
         Some(BodySemantic::Standard(op)) if is_ever_intercepted_std_op(op)
     ) {
         return Vec::new();

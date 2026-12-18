@@ -32,6 +32,7 @@ use crate::analysis::reach::root_seeds;
 use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
+use crate::lower::js::value;
 use crate::plan::native_types::ReprOutcome;
 
 /// Whole-program decision for lossless JS-string UTF-16 container lowering.
@@ -1550,14 +1551,30 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
         Utf16StrPlan::default()
     };
 
+    let u16_world_ok = heap.ptr_world().map_or(
+        !heap.non_rc_raw_alloc_reachable && heap.world2_mode == World2Mode::Off,
+        |pw| pw.u16_component_is_pure_world1(),
+    );
     if !env_enabled()
         || !opts.is_optimized()
         || fat_str
         || !heap.native_vec_enabled
-        || heap.non_rc_raw_alloc_reachable
-        || heap.world2_mode != World2Mode::Off
+        || !u16_world_ok
     {
-        return reject("preconditions (env/opt/fat_str/native_vec/raw_alloc/world2)");
+        return reject("preconditions (env/opt/fat_str/native_vec/u16_world)");
+    }
+    if heap.has_disqualified_vecs() {
+        for name in live {
+            if let Some(interns) = table.get(name).and_then(|i| i.jir.interns()) {
+                for desc in interns.types.iter() {
+                    if is_u16_vec_ty(&interns.types, desc.id)
+                        && !heap.is_native_vec_ty(&interns.types, desc.id)
+                    {
+                        return reject("Vec<u16> disqualified from native_vec");
+                    }
+                }
+            }
+        }
     }
 
     // 1. Reject if any export/root signature exposes a `[u16]` container directly.
@@ -1858,10 +1875,26 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                             ) {
                                 has_utf16_str_win = true;
                             }
+                            let vec_call_native = if std_op.is_native_vec()
+                                || *std_op == StandardOperation::VecAsSlice
+                            {
+                                let vty = op
+                                    .result
+                                    .and_then(|r| func.ty(r))
+                                    .filter(|&t| crate::analysis::heap::is_global_vec_ty(types, t))
+                                    .or_else(|| {
+                                        args.first().and_then(|&a| func.ty(a)).map(|t| {
+                                            value::pointee_of(types, types.peeled(t)).unwrap_or(t)
+                                        })
+                                    });
+                                vty.map_or(heap.native_vec_enabled, |vt| {
+                                    heap.is_native_vec_ty(types, vt)
+                                })
+                            } else {
+                                false
+                            };
                             if is_utf16_str_intercepted_call(*std_op, args, op.result, func, types)
-                                || (heap.native_vec_enabled
-                                    && (std_op.is_native_vec()
-                                        || *std_op == StandardOperation::VecAsSlice))
+                                || vec_call_native
                                 || (heap.native_string_enabled && std_op.is_native_string())
                                 || (heap.has_typed_heap() && std_op.is_typed_heap())
                             {

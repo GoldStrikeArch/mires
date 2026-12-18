@@ -1,13 +1,14 @@
 //! Lattice definitions, SSA taint transfer policies, and op-level provenance sinks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 
 use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
+use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{BinaryOp, CastKind};
+use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, StandardOperation};
 use mires_object::jir::types::{AdtKind, FieldKey, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::dataflow::{solve_ssa_dataflow, DataflowState, ValueTransfer};
@@ -16,7 +17,8 @@ use crate::lower::js::value;
 
 use super::demand::{is_unbounded_one_sided_str_range, DemandTaint, StrOrigin};
 use super::summary::{
-    classify_exposed_addr_uses, ActiveFunc, AddrUseOutcome, FuncFacts, FuncSummary, SummaryTable,
+    classify_exposed_addr_uses, is_o1_non_materializing_byte_slice, ActiveFunc, AddrUseOutcome,
+    FuncFacts, FuncSummary, SummaryTable,
 };
 use super::{
     is_const_str_ref, is_owned_string, is_std_alignment_helper, is_string_or_ref_string,
@@ -115,6 +117,17 @@ fn is_str_bytes_carrier(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<
     }
     match value::kind(table, peeled) {
         Some(TypeKind::Adt { def, .. }) => std_crate_ids.contains(&def.crate_id),
+        Some(
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Foreign(_),
+        ) => false,
+        Some(TypeKind::Tuple(elems)) => !elems.is_empty(),
         _ => true,
     }
 }
@@ -1182,6 +1195,8 @@ pub(super) fn collect_summary_obs(
         out: FuncSummary::default(),
         solo_reason: None,
     };
+    let mut whole_ty_cache: BTreeMap<TypeId, bool> = BTreeMap::new();
+    let mut whole_str_params: Option<IndexVec<ValueId, WholeParamMask>> = None;
 
     // Collect observations and return summaries across reachable blocks.
     for &b_idx in facts.flow.reached_blocks() {
@@ -1199,7 +1214,20 @@ pub(super) fn collect_summary_obs(
                     } if is_const_str_ref(ty_table, *from)
                         && is_byte_slice_ref_or_ptr(ty_table, *to) =>
                     {
-                        sink.out.param_uses_str_bytes |= val_taint[v.0 as usize].param_mask();
+                        if !op
+                            .result
+                            .is_some_and(|res| is_o1_non_materializing_byte_slice(func, facts, res))
+                        {
+                            let wp = whole_str_params.get_or_insert_with(|| {
+                                propagate_whole_str_params(
+                                    af,
+                                    facts,
+                                    summaries,
+                                    &mut whole_ty_cache,
+                                )
+                            });
+                            sink.out.param_uses_str_bytes |= wp[*v].0;
+                        }
                     }
                     OpKind::Call {
                         callee: RCallee::Direct { link_name, .. },
@@ -1209,7 +1237,13 @@ pub(super) fn collect_summary_obs(
                         if let Some(csum) =
                             summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
                         {
-                            let ret_mask = csum.param_ret_str_bytes;
+                            let ret_mask = effective_param_ret_str_bytes(
+                                op,
+                                func,
+                                facts,
+                                ty_table,
+                                csum.param_ret_str_bytes,
+                            );
                             let use_mask = csum.param_uses_str_bytes;
                             if (ret_mask | use_mask) != 0 {
                                 for (i, &a) in args.iter().enumerate().take(64) {
@@ -1218,8 +1252,15 @@ pub(super) fn collect_summary_obs(
                                         || ((ret_mask & bit) != 0
                                             && is_const_str_ref(ty_table, func.values[a].ty))
                                     {
-                                        sink.out.param_uses_str_bytes |=
-                                            val_taint[a.0 as usize].param_mask();
+                                        let wp = whole_str_params.get_or_insert_with(|| {
+                                            propagate_whole_str_params(
+                                                af,
+                                                facts,
+                                                summaries,
+                                                &mut whole_ty_cache,
+                                            )
+                                        });
+                                        sink.out.param_uses_str_bytes |= wp[a].0;
                                     }
                                 }
                             }
@@ -1295,6 +1336,26 @@ pub(super) fn collect_summary_obs(
                     && !is_owned_string(ty_table, ret_ty)
                 {
                     sink.out.returns_str_raw = true;
+                }
+            }
+        }
+    }
+
+    if !collect_obs && !func.params().is_empty() {
+        let has_str_return = facts.flow.reached_blocks().iter().any(|&b_idx| {
+            matches!(
+                func.blocks[b_idx].term,
+                RTerm::Return(Some(ret_v))
+                    if ty_carries_whole_str(ty_table, func.values[ret_v].ty, &mut whole_ty_cache)
+            )
+        });
+        if has_str_return {
+            let wp = propagate_whole_str_params(af, facts, summaries, &mut whole_ty_cache);
+            for &b_idx in facts.flow.reached_blocks() {
+                if let RTerm::Return(Some(ret_v)) = func.blocks[b_idx].term {
+                    if ty_carries_whole_str(ty_table, func.values[ret_v].ty, &mut whole_ty_cache) {
+                        sink.out.param_ret_whole_str |= wp[ret_v].0;
+                    }
                 }
             }
         }
@@ -1383,7 +1444,12 @@ fn func_has_unbounded_subslice_to_bytes(
                         && is_const_str_ref(ty_table, *from)
                         && is_byte_slice_ref_or_ptr(ty_table, *to) =>
                     {
-                        return true;
+                        if !op
+                            .result
+                            .is_some_and(|res| is_o1_non_materializing_byte_slice(func, facts, res))
+                        {
+                            return true;
+                        }
                     }
                     OpKind::Call {
                         callee: RCallee::Direct { link_name, .. },
@@ -1393,7 +1459,13 @@ fn func_has_unbounded_subslice_to_bytes(
                         if let Some(csum) =
                             summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
                         {
-                            let ret_mask = csum.param_ret_str_bytes;
+                            let ret_mask = effective_param_ret_str_bytes(
+                                op,
+                                func,
+                                facts,
+                                ty_table,
+                                csum.param_ret_str_bytes,
+                            );
                             let use_mask = csum.param_uses_str_bytes;
                             if (ret_mask | use_mask) != 0 {
                                 for (i, &a) in args.iter().enumerate().take(64) {
@@ -1452,4 +1524,239 @@ fn func_has_unbounded_subslice_to_bytes(
         }
     }
     false
+}
+
+fn effective_param_ret_str_bytes(
+    op: &Op,
+    func: &Func,
+    facts: &FuncFacts,
+    ty_table: &TypeTable,
+    ret_mask: u64,
+) -> u64 {
+    if ret_mask == 0 {
+        return 0;
+    }
+    let is_o1 = op.result.is_some_and(|res| {
+        func.ty(res)
+            .is_some_and(|ty| is_byte_slice_ref_or_ptr(ty_table, ty))
+            && is_o1_non_materializing_byte_slice(func, facts, res)
+    });
+    if is_o1 {
+        0
+    } else {
+        ret_mask
+    }
+}
+
+fn is_subslicing_str_call_semantic(semantic: &CallSemantic) -> bool {
+    matches!(
+        semantic,
+        CallSemantic::Standard(
+            StandardOperation::StrIndex
+                | StandardOperation::StrGet
+                | StandardOperation::StrSliceUnchecked
+                | StandardOperation::StrTrim
+                | StandardOperation::StrTrimStart
+                | StandardOperation::StrTrimEnd
+                | StandardOperation::StrTrimAscii
+                | StandardOperation::StrTrimAsciiStart
+                | StandardOperation::StrTrimAsciiEnd
+                | StandardOperation::StrStripPrefix
+                | StandardOperation::StrStripSuffix
+                | StandardOperation::StrSplitOnce
+                | StandardOperation::StrRsplitOnce
+        )
+    )
+}
+
+fn ty_carries_whole_str(table: &TypeTable, ty: TypeId, cache: &mut BTreeMap<TypeId, bool>) -> bool {
+    let root = table.peeled(ty);
+    if let Some(&cached) = cache.get(&root) {
+        return cached;
+    }
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut found = false;
+    while let Some(cur) = stack.pop() {
+        let peeled = table.peeled(cur);
+        if let Some(&cached) = cache.get(&peeled) {
+            if cached {
+                found = true;
+                break;
+            }
+            continue;
+        }
+        if !seen.insert(peeled) {
+            continue;
+        }
+        let Some(desc) = table.get(peeled) else {
+            continue;
+        };
+        match &desc.kind {
+            TypeKind::Str | TypeKind::Dynamic { .. } | TypeKind::Opaque => {
+                found = true;
+                break;
+            }
+            TypeKind::Pattern(inner)
+            | TypeKind::Reference { pointee: inner, .. }
+            | TypeKind::RawPointer { pointee: inner, .. }
+            | TypeKind::Array { element: inner, .. }
+            | TypeKind::Slice(inner) => {
+                stack.push(*inner);
+            }
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Adt { args, kind, .. } => {
+                if !is_owned_string(table, peeled) {
+                    stack.extend(args.iter().copied());
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            stack.extend(fields.iter().map(|f| f.ty));
+                        }
+                        AdtKind::Enum { variants, .. } => {
+                            for v in variants {
+                                stack.extend(v.fields.iter().map(|f| f.ty));
+                            }
+                        }
+                        AdtKind::Opaque => {}
+                    }
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.upvars.iter().copied());
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+    cache.insert(root, found);
+    found
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WholeParamMask(u64);
+
+impl Lattice for WholeParamMask {
+    fn bottom() -> Self {
+        Self(0)
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let next = self.0 | other.0;
+        if next != self.0 {
+            self.0 = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct WholeParamTransfer<'a> {
+    interns: &'a Interns,
+    summaries: Option<&'a SummaryTable<'a>>,
+    ty_cache: &'a mut BTreeMap<TypeId, bool>,
+}
+
+impl ValueTransfer<WholeParamMask> for WholeParamTransfer<'_> {
+    fn seed(&mut self, func: &Func, state: &mut DataflowState<WholeParamMask>) {
+        let ty_table = &self.interns.types;
+        for (idx, &param) in func.params().iter().enumerate().take(64) {
+            if ty_carries_whole_str(ty_table, func.values[param].ty, self.ty_cache) {
+                state.join_val(param, &WholeParamMask(1u64 << idx));
+            }
+        }
+    }
+
+    fn transfer_op(
+        &mut self,
+        func: &Func,
+        _block_idx: RBlockId,
+        _op_idx: usize,
+        op: &Op,
+        res: ValueId,
+        state: &DataflowState<WholeParamMask>,
+    ) -> WholeParamMask {
+        let ty_table = &self.interns.types;
+        let res_ty = func.values[res].ty;
+        if !ty_carries_whole_str(ty_table, res_ty, self.ty_cache) {
+            return WholeParamMask(0);
+        }
+        match &op.kind {
+            OpKind::Copy(v)
+            | OpKind::Move(v)
+            | OpKind::Deref(v)
+            | OpKind::Field { base: v, .. } => *state.val(*v),
+            OpKind::CellLoad(c) => *state.cell(*c),
+            OpKind::BorrowView { root, path, .. }
+                if !path.iter().any(|p| matches!(p, Proj::Subslice { .. })) =>
+            {
+                *state.root(*root)
+            }
+            OpKind::Aggregate { fields, .. } => {
+                WholeParamMask(fields.iter().fold(0u64, |acc, &f| acc | state.val(f).0))
+            }
+            OpKind::Cast {
+                kind: CastKind::Subtype | CastKind::PointerCoercion,
+                v,
+                ..
+            } => *state.val(*v),
+            OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                args,
+                semantic,
+                ..
+            } if !is_subslicing_str_call_semantic(semantic) => {
+                let mut mask = 0u64;
+                if let Some(csum) = self
+                    .summaries
+                    .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
+                {
+                    let ret_mask = csum.param_ret_whole_str;
+                    if ret_mask != 0 {
+                        for (i, &a) in args.iter().enumerate().take(64) {
+                            if (ret_mask & (1u64 << i)) != 0 {
+                                mask |= state.val(a).0;
+                            }
+                        }
+                    }
+                }
+                WholeParamMask(mask)
+            }
+            _ => WholeParamMask(0),
+        }
+    }
+}
+
+fn propagate_whole_str_params(
+    af: &ActiveFunc<'_>,
+    facts: &FuncFacts,
+    summaries: Option<&SummaryTable<'_>>,
+    ty_cache: &mut BTreeMap<TypeId, bool>,
+) -> IndexVec<ValueId, WholeParamMask> {
+    let ty_table = &af.interns.types;
+    let has_str_param = af
+        .func
+        .params()
+        .iter()
+        .take(64)
+        .any(|&param| ty_carries_whole_str(ty_table, af.func.values[param].ty, ty_cache));
+    if !has_str_param {
+        return IndexVec::from_elem(WholeParamMask(0), af.func.values.len());
+    }
+    let mut transfer = WholeParamTransfer {
+        interns: af.interns,
+        summaries,
+        ty_cache,
+    };
+    solve_ssa_dataflow(af.func, &facts.flow, &mut transfer).into_values()
 }

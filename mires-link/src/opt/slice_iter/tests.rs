@@ -2673,3 +2673,252 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
     mires_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
         .expect("slice_iter cursor lowering must preserve observable JIR-R semantics");
 }
+
+#[test]
+fn scalarized_slice_any_parameterized_exit_lowers_and_rejects_tainted_exit_arg() {
+    let tbl = table();
+    let build_any = |leak_ptr_in_exit_arg: bool| -> Func {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: if leak_ptr_in_exit_arg { 402 } else { 401 },
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![REF_SLICE, U8],
+                result: if leak_ptr_in_exit_arg { RAW_U8 } else { BOOL },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, O);
+        let target = b.param(U8, O);
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            USIZE,
+            O,
+        );
+        let start_raw = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: slice,
+                from: REF_SLICE,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let end_raw = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: start_raw,
+                r: len,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let header = b.block();
+        let cur = b.block_param(header, RAW_U8, O);
+        let body = b.block();
+        let exit = b.block();
+        let res_param = b.block_param(exit, if leak_ptr_in_exit_arg { RAW_U8 } else { BOOL }, O);
+
+        b.terminate(
+            entry,
+            RTerm::Goto(BlockTarget::new(header, vec![start_raw])),
+        );
+
+        let at_end = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: cur,
+                r: end_raw,
+                ty: RAW_U8,
+            },
+            BOOL,
+            O,
+        );
+        let c_false = b.op(
+            header,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            BOOL,
+            O,
+        );
+        let exit_arg = if leak_ptr_in_exit_arg { cur } else { c_false };
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: at_end,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::new(exit, vec![exit_arg]),
+                }],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let one = constant(&mut b, body, 1);
+        let next_ptr = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: cur,
+                r: one,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            O,
+        );
+        let item_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(cur),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_U8,
+            O,
+        );
+        let byte = b.op(body, OpKind::Deref(item_ref), U8, O);
+        let matched = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: byte,
+                r: target,
+                ty: U8,
+            },
+            BOOL,
+            O,
+        );
+        let c_true = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            BOOL,
+            O,
+        );
+        let found_arg = if leak_ptr_in_exit_arg {
+            next_ptr
+        } else {
+            c_true
+        };
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: matched,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::new(exit, vec![found_arg]),
+                }],
+                default: BlockTarget::new(header, vec![next_ptr]),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(res_param)));
+        b.finish()
+    };
+
+    // 1. Positive: `Iter::any`-shaped parameterized exit lowers cleanly, verifies witness, and
+    //    preserves exact JIR-R semantics under `mires_interp::compare_funcs`!
+    let before = build_any(false);
+    before.verify(&tbl).expect("pre verify");
+    let mut after = before.clone();
+    let loops = run(&mut after, &tbl);
+    assert_eq!(
+        loops.len(),
+        1,
+        "Iter::any loop with parameterized exit_target must lower to SMI cursor"
+    );
+    let witnesses = vec![loops[0].to_witness()];
+    crate::opt::witness::check_all(&witnesses, &after, &tbl)
+        .expect("SliceCursorLoop witness verifies for parameterized exit");
+    crate::opt::dce::run(&mut after, &tbl);
+    after.verify(&tbl).expect("post verify");
+
+    let mut interns = crate::jir::interns::Interns::new();
+    for desc in tbl.iter() {
+        interns.intern_type(desc.clone());
+    }
+    const ARR_U8: TypeId = TypeId(99);
+    interns.intern_type(TypeDescriptor {
+        id: ARR_U8,
+        name: None,
+        kind: TypeKind::Array {
+            element: U8,
+            length: 4,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ARR_U8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let hook = |_: &mires_object::jir::semantic::DirectItemRef, _: Vec<mires_interp::Value>| {
+        Err(mires_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = mires_interp::Hooks::new(&hook);
+    let mk_case = |bytes: &'static [u8], tgt: u8| -> mires_interp::InputCase {
+        Box::new(move |heap| {
+            let fields = bytes
+                .iter()
+                .map(|&b| {
+                    mires_interp::Value::from_int(u128::from(b), mires_interp::IntWidth::W8, false)
+                })
+                .collect();
+            let id = heap.alloc(mires_interp::Value::Aggregate {
+                ty: ARR_U8,
+                variant: 0,
+                fields,
+            });
+            vec![
+                mires_interp::Value::Slice {
+                    buf: mires_interp::Location::root(id),
+                    off: 0,
+                    len: bytes.len() as u64,
+                },
+                mires_interp::Value::from_int(u128::from(tgt), mires_interp::IntWidth::W8, false),
+            ]
+        })
+    };
+    let cases = vec![
+        mk_case(&[], 42),
+        mk_case(&[1, 2, 3, 4], 3),
+        mk_case(&[1, 2, 3, 4], 9),
+        mk_case(&[42], 42),
+    ];
+    mires_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
+        .expect("Iter::any cursor lowering must preserve exact JIR-R semantics");
+
+    // 2. Negative: passing tainted cursor pointer in `exit_target.args` must refuse lowering!
+    let mut bad = build_any(true);
+    bad.verify(&tbl).expect("bad pre verify");
+    let bad_loops = run(&mut bad, &tbl);
+    assert!(
+        bad_loops.is_empty(),
+        "tainted cursor pointer in exit_target.args must fail closed"
+    );
+}

@@ -33,6 +33,7 @@ globalThis.__rt._w2_enable = (() => {
   let top = STACK_TOP;
   let dirtyTop = STACK_TOP;
   let sp = STACK_TOP;
+  let hasSlices = false;
   // 15 segregated O(1) bins (16..4096B) + bin 15 (>4096B); intrusive `next`/`size` in `i32`.
   const bins = new Int32Array(16);
   const handles = [undefined];
@@ -84,7 +85,7 @@ globalThis.__rt._w2_enable = (() => {
       }
     }
     let nextAb;
-    if (typeof ab.transfer === "function") {
+    if (!hasSlices && typeof ab.transfer === "function") {
       nextAb = ab.transfer(next);
     } else {
       nextAb = new ArrayBuffer(next);
@@ -400,6 +401,7 @@ globalThis.__rt._w2_enable = (() => {
   };
 
   const sliceRaw = (p, len, byte) => {
+    hasSlices = true;
     const off = p & W2_MASK;
     if (byte === -1) return { $b: i8, $o: off, $l: len };
     return { $b: u8, $o: off, $l: len };
