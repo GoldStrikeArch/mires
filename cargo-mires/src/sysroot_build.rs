@@ -250,10 +250,13 @@ fn compile_stdlib_crates(
     key: &Sha256Hex,
 ) -> Result<()> {
     let panic = req.panic_target.panic_mode();
-    let core_manifest = stdlib_dir.join("library/core/Cargo.toml");
-    let builtins_manifest =
-        stdlib_dir.join("library/compiler-builtins/compiler-builtins/Cargo.toml");
-    let alloc_manifest = stdlib_dir.join("library/alloc/Cargo.toml");
+    let library_dir = stdlib_dir.join("library");
+    let core_manifest = library_dir.join("core").join("Cargo.toml");
+    let builtins_manifest = library_dir
+        .join("compiler-builtins")
+        .join("compiler-builtins")
+        .join("Cargo.toml");
+    let alloc_manifest = library_dir.join("alloc").join("Cargo.toml");
 
     // Fetch dependencies while network is allowed (with warm cache this is a no-op).
     for manifest in [&core_manifest, &builtins_manifest, &alloc_manifest] {
@@ -282,7 +285,7 @@ fn compile_stdlib_crates(
     let stamp_path = stdlib_dir.join(".backend-stamp");
     let existing_stamp = fs::read_to_string(&stamp_path).unwrap_or_default();
     if existing_stamp.trim() != key.as_str() {
-        remove_if_exists(&stdlib_dir.join("library/target"))?;
+        remove_if_exists(&library_dir.join("target"))?;
     }
 
     let rustflags_vec = build_sysroot_rustflags(req, normalized_args);
@@ -351,14 +354,14 @@ fn compile_stdlib_crates(
 }
 
 fn abs_dylib_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
+    let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        // Avoid `fs::canonicalize` so Windows does not get a `\\?\` prefix inside `-Zcodegen-backend=`.
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
-    }
+    };
+    crate::util::strip_windows_verbatim_prefix(abs)
 }
 
 fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str) -> Vec<String> {
@@ -635,14 +638,14 @@ fn resolve_target_arg(sources_root: &Path, panic_target: PanicTarget<'_>) -> Res
         PanicTarget::Unwind { target_spec } => {
             let spec = target_spec
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| sources_root.join("targets/mires32-unwind.json"));
+                .unwrap_or_else(|| sources_root.join("targets").join("mires32-unwind.json"));
             if !spec.is_file() {
                 return Err(MiresError::Toolchain(format!(
                     "unwind target spec not found at `{}`",
                     spec.display()
                 )));
             }
-            let canonical = fs::canonicalize(&spec).unwrap_or(spec);
+            let canonical = crate::util::canonicalize_clean(&spec);
             Ok(canonical.to_string_lossy().into_owned())
         }
     }
@@ -669,7 +672,12 @@ fn locate_rust_src_library(channel: &str) -> Result<PathBuf> {
         ));
     }
     let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let library = sysroot.join("lib/rustlib/src/rust/library");
+    let library = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join("src")
+        .join("rust")
+        .join("library");
     if !library.join("core").is_dir() {
         return Err(MiresError::Toolchain(format!(
             "missing `rust-src` component for `{channel}` at `{}`; \

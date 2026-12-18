@@ -428,7 +428,7 @@ fn resolve_target(spec_path: &Path, panic: PanicMode) -> Result<TargetSpec> {
                     spec_path.display()
                 )));
             }
-            let canonical = fs::canonicalize(spec_path).unwrap_or_else(|_| spec_path.to_path_buf());
+            let canonical = crate::util::canonicalize_clean(spec_path);
             Ok(TargetSpec::Json {
                 spec_path: canonical,
                 name: panic.target_name().to_owned(),

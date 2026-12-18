@@ -1155,7 +1155,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
 
     let dylib_name = dylib_filename_for_host(&host);
     let mires_link_name = mires_link_filename_for_host(&host);
-    let target_spec_src = checkout_root.join("targets/mires32-unwind.json");
+    let target_spec_src = checkout_root.join("targets").join("mires32-unwind.json");
     if !target_spec_src.is_file() {
         return Err(MiresError::Toolchain(format!(
             "missing target spec `{}`",
@@ -1201,7 +1201,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
 
     if opts.include_cli {
         let cli_name = cargo_mires_filename_for_host(&host);
-        let release_cli = checkout_root.join("target/release").join(cli_name);
+        let release_cli = checkout_root.join("target").join("release").join(cli_name);
         let cli_src = if release_cli.is_file() {
             release_cli
         } else {
@@ -1502,7 +1502,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn canonical_or_owned(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::util::canonicalize_clean(path)
 }
 
 fn remove_path_recursive(path: &Path) -> Result<()> {

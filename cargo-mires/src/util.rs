@@ -237,6 +237,41 @@ pub(crate) fn collect_cargo_artifact_dirs(profile_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix_str(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return Some(rest.to_owned());
+    }
+    None
+}
+
+/// Strip Windows extended-length verbatim prefixes (`\\?\` / `\\?\UNC\`) produced by
+/// `fs::canonicalize` so paths remain compatible with Cargo workspace matching and `rustc` flags.
+#[must_use]
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = path.to_str().and_then(strip_windows_verbatim_prefix_str) {
+            return PathBuf::from(stripped);
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Canonicalize `path` when possible and strip any Windows `\\?\` verbatim prefix.
+#[must_use]
+pub fn canonicalize_clean(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +337,19 @@ mod tests {
 
         drop(base);
         assert!(!base_path.exists());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\D:\a\mires\mires\Cargo.toml").as_deref(),
+            Some(r"D:\a\mires\mires\Cargo.toml")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\server\share\mires").as_deref(),
+            Some(r"\\server\share\mires")
+        );
+        assert_eq!(strip_windows_verbatim_prefix_str(r"D:\a\mires\mires"), None);
+        assert_eq!(strip_windows_verbatim_prefix_str("/tmp/mires"), None);
     }
 }
