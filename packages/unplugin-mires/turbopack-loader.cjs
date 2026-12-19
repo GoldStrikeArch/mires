@@ -4,109 +4,905 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
+const SENTINEL_PREFIX_RE = /^\/\/\s*mires-turbopack-sentinel:(\{.*\})/;
+const REACT_CLIENT_IMPORT_SPECIFIERS = new Set([
+  "react",
+  "react/jsx-runtime",
+  "react/jsx-dev-runtime",
+  "react-dom/client",
+]);
+const PARTS_SPECIFIER_RE = /^\.\/(?:[^/]+\.)?parts\/.+\.(?:m?js)$/;
+const IGNORED_SCAN_DIRS = new Set(["target", "node_modules", ".git", ".next"]);
+
+const inMemoryBuildCache = new Map();
+
+function isExistingFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveFrom(baseDir, targetPath) {
+  return path.isAbsolute(targetPath)
+    ? path.normalize(targetPath)
+    : path.resolve(baseDir, targetPath);
+}
+
+function stripSourceMappingUrl(code) {
+  const trimmed = code.replace(/[\r\n]+$/, "");
+  const lastNewline = trimmed.lastIndexOf("\n");
+  const lastLine = lastNewline === -1 ? trimmed : trimmed.slice(lastNewline + 1);
+  if (/^\/\/[#@]\s*sourceMappingURL=.+$/.test(lastLine)) {
+    if (lastNewline === -1) {
+      return "";
+    }
+    return `${trimmed.slice(0, lastNewline).replace(/\r$/, "")}\n`;
+  }
+  return code;
+}
+
+function isReactServerImport(specifier) {
+  return (
+    specifier === "react-dom/server" ||
+    specifier.startsWith("react-dom/server/") ||
+    specifier.startsWith("react-dom/server.")
+  );
+}
+
+function stripLeadingCommentsAndWhitespace(code) {
+  let i = 0;
+  const len = code.length;
+  while (i < len) {
+    const ch = code[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\uFEFF") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && code[i + 1] === "/") {
+      i += 2;
+      while (i < len && code[i] !== "\n" && code[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && code[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(code[i] === "*" && code[i + 1] === "/")) {
+        i += 1;
+      }
+      i = i + 1 < len ? i + 2 : len;
+      continue;
+    }
+    break;
+  }
+  return code.slice(i);
+}
+
+function hasLeadingDirective(code, directive) {
+  const trimmed = stripLeadingCommentsAndWhitespace(code);
+  return trimmed.startsWith(`"${directive}"`) || trimmed.startsWith(`'${directive}'`);
+}
+
+function extractModuleImportSpecifiers(code) {
+  const specifiers = new Set();
+  if (typeof code !== "string" || code.length === 0) {
+    return specifiers;
+  }
+  const len = code.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  const skipTrivia = () => {
+    while (i < len) {
+      const ch = code[i];
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\uFEFF") {
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && i + 1 < len && code[i + 1] === "/") {
+        i += 2;
+        while (i < len && code[i] !== "\n" && code[i] !== "\r") {
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "/" && i + 1 < len && code[i + 1] === "*") {
+        i += 2;
+        while (i + 1 < len && !(code[i] === "*" && code[i + 1] === "/")) {
+          i += 1;
+        }
+        i = i + 1 < len ? i + 2 : len;
+        continue;
+      }
+      break;
+    }
+  };
+
+  const readStringLiteral = () => {
+    const quote = code[i];
+    if (quote !== '"' && quote !== "'") {
+      return null;
+    }
+    i += 1;
+    let out = "";
+    while (i < len) {
+      const ch = code[i];
+      if (ch === "\\") {
+        if (i + 1 < len) {
+          out += code[i + 1];
+          i += 2;
+          continue;
+        }
+        break;
+      }
+      if (ch === quote) {
+        i += 1;
+        return out;
+      }
+      if (ch === "\n" || ch === "\r") {
+        break;
+      }
+      out += ch;
+      i += 1;
+    }
+    return null;
+  };
+
+  const isIdentStart = (ch) => {
+    const c = ch.charCodeAt(0);
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  };
+
+  const isIdentPart = (ch) => {
+    const c = ch.charCodeAt(0);
+    return (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95 ||
+      c === 36
+    );
+  };
+
+  const skipTemplate = () => {
+    i += 1;
+    while (i < len) {
+      const ch = code[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        i += 1;
+        return;
+      }
+      if (ch === "$" && i + 1 < len && code[i + 1] === "{") {
+        i += 2;
+        let nested = 1;
+        while (i < len && nested > 0) {
+          const nc = code[i];
+          if (nc === '"' || nc === "'") {
+            readStringLiteral();
+            continue;
+          }
+          if (nc === "`") {
+            skipTemplate();
+            continue;
+          }
+          if (nc === "{") nested += 1;
+          else if (nc === "}") nested -= 1;
+          i += 1;
+        }
+        continue;
+      }
+      i += 1;
+    }
+  };
+
+  let prevNonTriviaChar = "";
+  while (i < len) {
+    skipTrivia();
+    if (i >= len) {
+      break;
+    }
+    const ch = code[i];
+    if (ch === '"' || ch === "'") {
+      readStringLiteral();
+      prevNonTriviaChar = '"';
+      continue;
+    }
+    if (ch === "`") {
+      skipTemplate();
+      prevNonTriviaChar = "`";
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      i += 1;
+      prevNonTriviaChar = ch;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      i += 1;
+      prevNonTriviaChar = ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+      prevNonTriviaChar = ch;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      prevNonTriviaChar = ch;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      i += 1;
+      prevNonTriviaChar = ch;
+      continue;
+    }
+    if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      i += 1;
+      prevNonTriviaChar = ch;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentPart(code[i])) {
+        i += 1;
+      }
+      const word = code.slice(start, i);
+      if (
+        braceDepth === 0 &&
+        parenDepth === 0 &&
+        bracketDepth === 0 &&
+        prevNonTriviaChar !== "." &&
+        (word === "import" || word === "export")
+      ) {
+        skipTrivia();
+        if (word === "import" && i < len && (code[i] === '"' || code[i] === "'")) {
+          const spec = readStringLiteral();
+          if (spec) specifiers.add(spec);
+          prevNonTriviaChar = '"';
+          continue;
+        }
+        if (word === "import" && i < len && (code[i] === "(" || code[i] === ".")) {
+          prevNonTriviaChar = "a";
+          continue;
+        }
+        let stmtBraces = 0;
+        let seenFrom = false;
+        while (i < len) {
+          skipTrivia();
+          if (i >= len) break;
+          const sc = code[i];
+          if (sc === ";" && stmtBraces === 0) {
+            i += 1;
+            prevNonTriviaChar = ";";
+            break;
+          }
+          if (sc === "{") {
+            stmtBraces += 1;
+            i += 1;
+            continue;
+          }
+          if (sc === "}") {
+            if (stmtBraces === 0) break;
+            stmtBraces -= 1;
+            i += 1;
+            continue;
+          }
+          if (sc === '"' || sc === "'") {
+            const lit = readStringLiteral();
+            if (seenFrom && stmtBraces === 0 && lit) {
+              specifiers.add(lit);
+              prevNonTriviaChar = '"';
+              break;
+            }
+            seenFrom = false;
+            continue;
+          }
+          if (isIdentStart(sc)) {
+            const ws = i;
+            i += 1;
+            while (i < len && isIdentPart(code[i])) i += 1;
+            const sw = code.slice(ws, i);
+            if (stmtBraces === 0 && sw === "from") {
+              seenFrom = true;
+              continue;
+            }
+            if (
+              word === "export" &&
+              stmtBraces === 0 &&
+              (sw === "function" ||
+                sw === "class" ||
+                sw === "const" ||
+                sw === "let" ||
+                sw === "var" ||
+                sw === "default" ||
+                sw === "async")
+            ) {
+              prevNonTriviaChar = "a";
+              break;
+            }
+            seenFrom = false;
+            continue;
+          }
+          if (sc === "(" || sc === "=") {
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      prevNonTriviaChar = "a";
+      continue;
+    }
+
+    prevNonTriviaChar = ch;
+    i += 1;
+  }
+
+  return specifiers;
+}
+
+function collectSpecifiersTransitive(code, modulePath, visited = new Set()) {
+  const direct = extractModuleImportSpecifiers(code);
+  const all = new Set(direct);
+  if (!modulePath) {
+    return all;
+  }
+  const baseDir = path.dirname(path.resolve(modulePath));
+  for (const spec of direct) {
+    if (!PARTS_SPECIFIER_RE.test(spec)) {
+      continue;
+    }
+    const baseName = path.basename(spec);
+    if (baseName === "runtime.mjs" || baseName === "runtime.js") {
+      continue;
+    }
+    const partPath = path.resolve(baseDir, spec);
+    if (visited.has(partPath) || !isExistingFile(partPath)) {
+      continue;
+    }
+    visited.add(partPath);
+    try {
+      const partCode = fs.readFileSync(partPath, "utf8");
+      for (const nested of collectSpecifiersTransitive(partCode, partPath, visited)) {
+        all.add(nested);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return all;
+}
+
+function shouldPrependUseClient(code, useClientMode, modulePath) {
+  if (!useClientMode || typeof code !== "string") {
+    return false;
+  }
+  if (hasLeadingDirective(code, "use client") || hasLeadingDirective(code, "use server")) {
+    return false;
+  }
+  if (useClientMode === true) {
+    return true;
+  }
+  if (useClientMode !== "auto") {
+    return false;
+  }
+  const specifiers = collectSpecifiersTransitive(code, modulePath);
+  for (const spec of specifiers) {
+    if (isReactServerImport(spec)) {
+      return false;
+    }
+  }
+  for (const spec of specifiers) {
+    if (REACT_CLIENT_IMPORT_SPECIFIERS.has(spec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectDirTrackedFiles(dirPath, outFiles, depth = 0) {
+  if (depth > 16) {
+    return;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") && entry.name !== ".cargo") {
+      continue;
+    }
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORED_SCAN_DIRS.has(entry.name)) {
+        collectDirTrackedFiles(full, outFiles, depth + 1);
+      }
+    } else if (entry.isFile()) {
+      if (
+        entry.name.endsWith(".rs") ||
+        entry.name === "Cargo.toml" ||
+        entry.name === "Cargo.lock"
+      ) {
+        outFiles.push(full);
+      }
+    }
+  }
+}
+
+function snapshotDepFiles(depFiles) {
+  const files = {};
+  const dirs = {};
+  if (!Array.isArray(depFiles)) {
+    return { files, dirs };
+  }
+  const recordFile = (filePath) => {
+    const resolved = path.resolve(filePath);
+    if (resolved in files) {
+      return;
+    }
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isFile()) {
+        files[resolved] = { mtimeMs: st.mtimeMs, size: st.size };
+      }
+    } catch {
+      files[resolved] = null;
+    }
+  };
+  for (const dep of depFiles) {
+    if (typeof dep !== "string" || dep.length === 0) {
+      continue;
+    }
+    const resolved = path.resolve(dep);
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isDirectory()) {
+        const tracked = [];
+        collectDirTrackedFiles(resolved, tracked);
+        dirs[resolved] = tracked;
+        for (const f of tracked) {
+          recordFile(f);
+        }
+      } else if (st.isFile()) {
+        files[resolved] = { mtimeMs: st.mtimeMs, size: st.size };
+      }
+    } catch {
+      files[resolved] = null;
+    }
+  }
+  return { files, dirs };
+}
+
+function hasDepSnapshotChanged(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") {
+    return true;
+  }
+  const files = snapshot.files || {};
+  const dirs = snapshot.dirs || {};
+
+  for (const [filePath, expected] of Object.entries(files)) {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) {
+        return true;
+      }
+      if (!expected || st.mtimeMs !== expected.mtimeMs || st.size !== expected.size) {
+        return true;
+      }
+    } catch {
+      if (expected !== null) {
+        return true;
+      }
+    }
+  }
+
+  for (const [dirPath, expectedEntries] of Object.entries(dirs)) {
+    const current = [];
+    collectDirTrackedFiles(dirPath, current);
+    if (!Array.isArray(expectedEntries) || current.length !== expectedEntries.length) {
+      return true;
+    }
+    for (let i = 0; i < current.length; i += 1) {
+      if (current[i] !== expectedEntries[i]) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function parseSentinelChunk(source) {
+  if (typeof source !== "string") {
+    return null;
+  }
+  const match = SENTINEL_PREFIX_RE.exec(source.trimStart());
+  if (!match) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(match[1]);
+    return parsed && typeof parsed.chunk === "string" && parsed.chunk.length > 0
+      ? parsed.chunk
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveTargetFromReport(report, chunkName) {
+  if (chunkName) {
+    const chunks = Array.isArray(report.chunks) ? report.chunks : [];
+    const found = chunks.find((c) => c && c.name === chunkName);
+    if (!found) {
+      throw new Error(`mires-turbopack-loader: unknown chunk "${chunkName}"`);
+    }
+    return {
+      targetPath: found.path,
+      sourceMapPath: found.source_map || `${found.path}.map`,
+    };
+  }
+  return {
+    targetPath: report.program,
+    sourceMapPath: report.source_map || `${report.program}.map`,
+  };
+}
+
+function buildLoaderCargoArgs(opts, crateDir, profile) {
+  const pkg = opts.package ?? opts.packageName;
+  const emitDts = opts.emitDts ?? opts.dts;
+  const args = ["build", "--message-format", "json", "--format", "esm"];
+
+  if (opts.manifestPath) {
+    args.push("--manifest-path", resolveFrom(crateDir, opts.manifestPath));
+  }
+  if (pkg) {
+    args.push("--package", pkg);
+  }
+  if (opts.outDir) {
+    args.push("--out-dir", resolveFrom(crateDir, opts.outDir));
+  } else if (typeof pkg === "string" && pkg.trim().length > 0) {
+    const pkgSegment = pkg.trim().replace(/[^A-Za-z0-9._-]+/g, "_");
+    const targetBase = opts.targetDir
+      ? resolveFrom(crateDir, opts.targetDir)
+      : path.join(crateDir, "target");
+    args.push("--out-dir", path.join(targetBase, "mires", pkgSegment));
+  }
+  if (profile) {
+    args.push("--profile", profile);
+  }
+  if (emitDts === false) {
+    args.push("--no-dts");
+  } else {
+    args.push("--dts");
+  }
+  if (opts.sourceMap === false) {
+    args.push("--no-source-map");
+  } else {
+    args.push("--source-map");
+  }
+  if (opts.runtime) {
+    args.push("--runtime", opts.runtime);
+  }
+  if (opts.shimModule) {
+    args.push("--shim-module", opts.shimModule);
+  }
+  if (opts.discoverChunks) {
+    args.push("--discover-chunks", opts.discoverChunks);
+  }
+  if (opts.sharedChunk) {
+    args.push("--shared-chunk", opts.sharedChunk);
+  }
+  if (opts.targetDir) {
+    args.push("--target-dir", resolveFrom(crateDir, opts.targetDir));
+  }
+  if (opts.miresRoot) {
+    args.push("--mires-root", resolveFrom(crateDir, opts.miresRoot));
+  }
+  if (opts.allFeatures === true) {
+    args.push("--all-features");
+  }
+  if (opts.noDefaultFeatures === true) {
+    args.push("--no-default-features");
+  }
+  if (typeof opts.features === "string" && opts.features.trim().length > 0) {
+    args.push("--features", opts.features.trim());
+  } else if (Array.isArray(opts.features)) {
+    for (const feat of opts.features) {
+      if (typeof feat === "string" && feat.trim().length > 0) {
+        args.push("--features", feat.trim());
+      }
+    }
+  }
+  const hasLib = opts.lib === true;
+  const hasBin = typeof opts.bin === "string" && opts.bin.trim().length > 0;
+  if (hasLib && hasBin) {
+    throw new Error("mires-turbopack-loader: cannot specify both `lib` and `bin`");
+  }
+  if (hasLib) {
+    args.push("--lib");
+  } else if (hasBin) {
+    args.push("--bin", opts.bin.trim());
+  }
+  if (Array.isArray(opts.chunks)) {
+    for (const chunk of opts.chunks) {
+      if (typeof chunk === "string" && chunk.trim().length > 0) {
+        args.push("--chunk", chunk.trim());
+      }
+    }
+  } else if (opts.chunks && typeof opts.chunks === "object") {
+    for (const [name, entry] of Object.entries(opts.chunks)) {
+      if (name.trim().length > 0 && typeof entry === "string" && entry.trim().length > 0) {
+        args.push("--chunk", `${name.trim()}:${entry.trim()}`);
+      }
+    }
+  }
+  if (typeof opts.reexport === "string" && opts.reexport.trim().length > 0) {
+    args.push("--reexport", opts.reexport.trim());
+  } else if (Array.isArray(opts.reexport)) {
+    for (const crateName of opts.reexport) {
+      if (typeof crateName === "string" && crateName.trim().length > 0) {
+        args.push("--reexport", crateName.trim());
+      }
+    }
+  }
+  if (typeof opts.panic === "string" && opts.panic.trim().length > 0) {
+    args.push("--panic", opts.panic.trim());
+  }
+  if (typeof opts.panicFmt === "string" && opts.panicFmt.trim().length > 0) {
+    args.push("--panic-fmt", opts.panicFmt.trim());
+  }
+  if (
+    opts.ecmaTarget !== undefined &&
+    opts.ecmaTarget !== null &&
+    String(opts.ecmaTarget).trim().length > 0
+  ) {
+    args.push("--ecma-target", String(opts.ecmaTarget).trim());
+  }
+  if (opts.devEsm === true) {
+    args.push("--dev-esm");
+  } else if (opts.devEsm === false) {
+    args.push("--no-dev-esm");
+  }
+  if (opts.boundaryChecks === true) {
+    args.push("--boundary-checks");
+  } else if (opts.boundaryChecks === false) {
+    args.push("--no-boundary-checks");
+  }
+  if (Array.isArray(opts.cfgs)) {
+    for (const cfg of opts.cfgs) {
+      args.push("--cfg", cfg);
+    }
+  }
+  if (Array.isArray(opts.extraArgs) && opts.extraArgs.length > 0) {
+    args.push(...opts.extraArgs);
+  }
+  return args;
+}
+
+function tryLoadFreshCachedReport(configKey, cacheFile, chunkName) {
+  const candidates = [];
+  const memEntry = inMemoryBuildCache.get(configKey);
+  if (memEntry) {
+    candidates.push(memEntry);
+  }
+  if (typeof cacheFile === "string" && cacheFile.length > 0 && isExistingFile(cacheFile)) {
+    try {
+      const diskEntry = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (diskEntry && typeof diskEntry === "object") {
+        candidates.push(diskEntry);
+      }
+    } catch {
+      // ignore corrupt cache file
+    }
+  }
+  for (const entry of candidates) {
+    if (
+      !entry ||
+      entry.configKey !== configKey ||
+      !entry.report ||
+      typeof entry.report.program !== "string"
+    ) {
+      continue;
+    }
+    try {
+      const { targetPath } = resolveTargetFromReport(entry.report, chunkName);
+      if (!isExistingFile(targetPath)) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    if (!hasDepSnapshotChanged(entry.depSnapshot)) {
+      inMemoryBuildCache.set(configKey, entry);
+      return entry.report;
+    }
+  }
+  return null;
+}
+
+function saveCachedReport(configKey, cacheFile, report) {
+  const entry = {
+    configKey,
+    report,
+    depSnapshot: snapshotDepFiles(report.dep_files),
+  };
+  inMemoryBuildCache.set(configKey, entry);
+  if (typeof cacheFile === "string" && cacheFile.length > 0) {
+    try {
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+      fs.writeFileSync(cacheFile, JSON.stringify(entry), "utf8");
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
 /**
  * Webpack / Next.js Turbopack loader for `.mires-entry` sentinel files.
  *
- * Recompiles the configured Rust crate via `cargo-mires build --message-format=json`,
- * registers every Rust source & manifest dependency with `this.addDependency(...)` so
- * Turbopack watches `.rs` / `Cargo.toml` edits automatically, and returns the compiled ESM
- * (optionally prefixed with `"use client";` for React Client Components).
+ * Reuses fresh build cache output written by `getMiresTurbopackConfig` (avoiding startup
+ * double-builds and duplicate multi-chunk rebuilds), recompiles via `cargo-mires build
+ * --message-format=json` whenever tracked Rust inputs change, registers every Rust source &
+ * manifest dependency via `this.addDependency(...)` / `this.addContextDependency(...)`, applies
+ * per-chunk `"use client"` tagging, and preserves Rust source maps via `this.callback(...)`.
  */
-module.exports = function miresTurbopackLoader() {
+module.exports = function miresTurbopackLoader(source) {
   const opts = typeof this.getOptions === "function" ? this.getOptions() : {};
   const crateDir = opts.crateDir ? path.resolve(opts.crateDir) : process.cwd();
   const profile =
     opts.profile ?? (process.env.NODE_ENV === "production" ? "release-speed" : "dev");
-  const chunkName = typeof opts.chunk === "string" && opts.chunk.length > 0 ? opts.chunk : null;
+  const chunkName =
+    (typeof opts.chunk === "string" && opts.chunk.length > 0 ? opts.chunk : null) ??
+    parseSentinelChunk(source);
   const useClient = opts.useClient ?? "auto";
+  const args = buildLoaderCargoArgs(opts, crateDir, profile);
+  const configKey =
+    typeof opts.configKey === "string" && opts.configKey.length > 0
+      ? opts.configKey
+      : JSON.stringify({ crateDir, profile, args });
 
-  const args = ["build", "--message-format", "json", "--format", "esm", "--profile", profile];
-  if (opts.packageName) args.push("--package", opts.packageName);
-  if (opts.outDir) args.push("--out-dir", opts.outDir);
-  if (opts.targetDir) args.push("--target-dir", opts.targetDir);
-  if (opts.miresRoot) args.push("--mires-root", opts.miresRoot);
-  if (opts.dts === false) args.push("--no-dts");
-  else args.push("--dts");
-  if (opts.sourceMap === false) args.push("--no-source-map");
-  else args.push("--source-map");
-  if (Array.isArray(opts.extraArgs)) args.push(...opts.extraArgs);
+  let report = tryLoadFreshCachedReport(configKey, opts.cacheFile, chunkName);
 
-  let command = opts.cargoMiresBin || "cargo-mires";
-  let invokedArgs = args;
-  let res = spawnSync(command, invokedArgs, {
-    cwd: crateDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  if (res.error && res.error.code === "ENOENT" && !opts.cargoMiresBin) {
-    command = "cargo";
-    invokedArgs = ["mires", ...args];
-    res = spawnSync(command, invokedArgs, {
+  if (!report) {
+    let command = "cargo-mires";
+    let invokedArgs = args;
+    let allowCargoFallback = true;
+
+    if (Array.isArray(opts.cargoMiresBin) && opts.cargoMiresBin.length > 0) {
+      command = opts.cargoMiresBin[0];
+      invokedArgs = [...opts.cargoMiresBin.slice(1), ...args];
+      allowCargoFallback = false;
+    } else if (typeof opts.cargoMiresBin === "string" && opts.cargoMiresBin.trim().length > 0) {
+      command = opts.cargoMiresBin.trim();
+      allowCargoFallback = command === "cargo-mires";
+    }
+
+    const spawnEnv =
+      opts.env && typeof opts.env === "object" ? { ...process.env, ...opts.env } : process.env;
+
+    let res = spawnSync(command, invokedArgs, {
       cwd: crateDir,
+      env: spawnEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
-  }
-  if (res.error) {
-    throw new Error(
-      `mires-turbopack-loader: Mires toolchain (\`cargo-mires\`) not found (${res.error.message}). ` +
-        "Install with `cargo binstall cargo-mires && cargo mires setup`."
-    );
-  }
-  if (res.status !== 0) {
-    const detail = (res.stderr || res.stdout || "").trim();
-    throw new Error(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
-  }
+    if (res.error && res.error.code === "ENOENT" && allowCargoFallback) {
+      command = "cargo";
+      invokedArgs = ["mires", ...args];
+      res = spawnSync(command, invokedArgs, {
+        cwd: crateDir,
+        env: spawnEnv,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    }
+    if (res.error) {
+      throw new Error(
+        `mires-turbopack-loader: Mires toolchain (\`cargo-mires\`) not found (${res.error.message}). ` +
+          "Install with `cargo binstall cargo-mires && cargo mires setup`."
+      );
+    }
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || "").trim();
+      throw new Error(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
+    }
 
-  let report = null;
-  const trimmed = (res.stdout || "").trim();
-  try {
-    report = JSON.parse(trimmed);
-  } catch {
-    for (const line of trimmed.split(/\r?\n/).reverse()) {
-      if (line.trim().startsWith("{")) {
-        try {
-          report = JSON.parse(line.trim());
-          break;
-        } catch {
-          // keep scanning
+    const trimmed = (res.stdout || "").trim();
+    try {
+      report = JSON.parse(trimmed);
+    } catch {
+      for (const line of trimmed.split(/\r?\n/).reverse()) {
+        if (line.trim().startsWith("{")) {
+          try {
+            report = JSON.parse(line.trim());
+            break;
+          } catch {
+            // keep scanning
+          }
         }
       }
     }
-  }
-  if (!report || typeof report.program !== "string") {
-    throw new Error("mires-turbopack-loader: cargo-mires returned malformed JSON build report");
+    if (!report || typeof report.program !== "string") {
+      throw new Error("mires-turbopack-loader: cargo-mires returned malformed JSON build report");
+    }
+
+    saveCachedReport(configKey, opts.cacheFile, report);
   }
 
-  if (Array.isArray(report.dep_files) && typeof this.addDependency === "function") {
+  if (Array.isArray(report.dep_files)) {
     for (const dep of report.dep_files) {
-      if (typeof dep === "string" && dep.length > 0) {
-        this.addDependency(path.resolve(dep));
+      if (typeof dep !== "string" || dep.length === 0) {
+        continue;
+      }
+      const absDep = path.resolve(dep);
+      let isDir = false;
+      try {
+        isDir = fs.statSync(absDep).isDirectory();
+      } catch {
+        // ignore missing dep in mocked setups
+      }
+      if (isDir && typeof this.addContextDependency === "function") {
+        this.addContextDependency(absDep);
+      } else if (typeof this.addDependency === "function") {
+        this.addDependency(absDep);
       }
     }
   }
 
-  let targetPath = report.program;
-  if (chunkName && Array.isArray(report.chunks)) {
-    const found = report.chunks.find((c) => c && c.name === chunkName);
-    if (!found) {
-      throw new Error(`mires-turbopack-loader: unknown chunk "${chunkName}"`);
+  const { targetPath, sourceMapPath } = resolveTargetFromReport(report, chunkName);
+  const rawCode = fs.readFileSync(targetPath, "utf8");
+  let code = rawCode;
+  let map = null;
+
+  if (opts.sourceMap === false) {
+    code = stripSourceMappingUrl(rawCode);
+  } else if (sourceMapPath && isExistingFile(sourceMapPath)) {
+    const rawMap = fs.readFileSync(sourceMapPath, "utf8");
+    try {
+      map = JSON.parse(rawMap);
+    } catch (err) {
+      throw new Error(
+        `mires-turbopack-loader: failed to parse source map "${sourceMapPath}": ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
     }
-    targetPath = found.path;
+    code = stripSourceMappingUrl(rawCode);
   }
 
-  let code = fs.readFileSync(targetPath, "utf8");
-  const extImports = Array.isArray(report.external_imports) ? report.external_imports : [];
-  const wantsClient =
-    useClient === true ||
-    (useClient === "auto" &&
-      (extImports.includes("react") ||
-        extImports.includes("react/jsx-runtime") ||
-        extImports.includes("react/jsx-dev-runtime")));
-  if (wantsClient && !code.startsWith('"use client"') && !code.startsWith("'use client'")) {
+  if (shouldPrependUseClient(code, useClient, targetPath)) {
     code = `"use client";\n${code}`;
+    if (map && typeof map.mappings === "string") {
+      map = { ...map, mappings: `;${map.mappings}` };
+    }
+  }
+
+  if (typeof this.callback === "function") {
+    this.callback(null, code, map ?? undefined);
+    return undefined;
   }
   return code;
 };

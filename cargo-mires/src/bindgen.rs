@@ -2,16 +2,96 @@
 //! declarations from a TypeScript `.d.ts` file, package directory, or bare npm package specifier.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 
-use mires_bindgen::{generate_from_file, resolve_entry_point, BindgenOptions};
+use mires_bindgen::{
+    generate_from_file, resolve_entry_point, resolve_entry_point_from, BindgenOptions,
+};
 
 use crate::cli::{BindgenCliOptions, BindgenTarget};
 use crate::error::{io_err, MiresError, Result};
+use crate::metadata;
 
-/// Execute `cargo mires bindgen <INPUT> [OPTIONS]`.
+/// Execute `cargo mires bindgen <INPUT> [OPTIONS]` or `cargo mires bindgen --sync`.
 pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
-    let entry = resolve_entry_point(&opts.input)
-        .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
+    if opts.sync {
+        return run_bindgen_sync(opts);
+    }
+    run_bindgen_single(opts, None)
+}
+
+fn run_bindgen_sync(opts: &BindgenCliOptions) -> Result<()> {
+    let (manifest_dir, entries) =
+        metadata::load_bindgen_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())?;
+    if entries.is_empty() {
+        return Err(MiresError::Config(
+            "no `[package.metadata.mires.bindgen]` entries found in `Cargo.toml`; declare entries such as:\n\n[package.metadata.mires.bindgen.\"src/bindings/chart.rs\"]\npackage = \"chart.js\""
+                .to_owned(),
+        ));
+    }
+
+    let mut count = 0usize;
+    for (rel_out, entry) in entries {
+        let out_path = join_manifest_relative(&manifest_dir, &rel_out);
+        let target = if entry.global {
+            BindgenTarget::Global
+        } else if let Some(module) = entry.module {
+            BindgenTarget::Module(module)
+        } else {
+            BindgenTarget::Auto
+        };
+        let entry_opts = BindgenCliOptions {
+            input: entry.package,
+            output: Some(out_path),
+            target,
+            include: if !entry.include.is_empty() {
+                entry.include
+            } else {
+                opts.include.clone()
+            },
+            use_mires_web: entry.use_mires_web || opts.use_mires_web,
+            use_mires_react: entry.react || opts.use_mires_react,
+            no_header: entry.no_header || opts.no_header,
+            no_follow: entry.no_follow || opts.no_follow,
+            strict: entry.strict || opts.strict,
+            check: opts.check,
+            sync: false,
+            manifest_path: opts.manifest_path.clone(),
+            package: opts.package.clone(),
+            ts_resolve: opts.ts_resolve.or(entry.ts_resolve),
+        };
+        run_bindgen_single(&entry_opts, Some(&manifest_dir))?;
+        count += 1;
+    }
+
+    if opts.check {
+        eprintln!("bindgen --sync --check: all {count} declared binding file(s) are up to date");
+    } else {
+        eprintln!("bindgen --sync: regenerated {count} declared binding file(s)");
+    }
+    Ok(())
+}
+
+fn join_manifest_relative(manifest_dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let mut out = manifest_dir.to_path_buf();
+    for segment in raw.split(['/', '\\']) {
+        if !segment.is_empty() && segment != "." {
+            out.push(segment);
+        }
+    }
+    out
+}
+
+fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> Result<()> {
+    let entry = match resolve_cwd {
+        Some(dir) => resolve_entry_point_from(&opts.input, dir),
+        None => resolve_entry_point(&opts.input),
+    }
+    .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
 
     let module = match &opts.target {
         BindgenTarget::Global => None,
@@ -35,6 +115,7 @@ pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
             emit_header: !opts.no_header,
             source_name,
             follow_imports: !opts.no_follow,
+            ts_resolve: opts.ts_resolve.unwrap_or(true),
         },
     )
     .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
@@ -205,6 +286,65 @@ mod tests {
             .expect_err("strict fails on missing include")
             .to_string();
         assert!(err.contains("--strict failed"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bindgen_sync_generates_and_checks_declared_entries() {
+        let dir = temp_dir("sync");
+        let src_dir = dir.join("src");
+        let types_dir = dir.join("types");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&types_dir).expect("mkdir types");
+        fs::write(src_dir.join("lib.rs"), "").expect("write lib.rs");
+        fs::write(
+            types_dir.join("demo.d.ts"),
+            "export declare function greet(name: string): string;\n",
+        )
+        .expect("write dts");
+        let manifest = dir.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"[package]
+name = "sync-demo"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.mires.bindgen."src/bindings/demo.rs"]
+package = "types/demo.d.ts"
+module = "demo"
+strict = true
+"#,
+        )
+        .expect("write Cargo.toml");
+
+        let sync_opts = BindgenCliOptions {
+            sync: true,
+            manifest_path: Some(manifest),
+            ..BindgenCliOptions::default()
+        };
+        run_bindgen(&sync_opts).expect("bindgen --sync succeeds");
+
+        let generated = src_dir.join("bindings").join("demo.rs");
+        assert!(generated.is_file(), "expected {}", generated.display());
+        let text = fs::read_to_string(&generated).expect("read generated");
+        assert!(text.contains("module = \"demo\";"), "{text}");
+        assert!(text.contains("pub fn greet("), "{text}");
+
+        // `--sync --check` succeeds when fresh.
+        let check_opts = BindgenCliOptions {
+            check: true,
+            ..sync_opts
+        };
+        run_bindgen(&check_opts).expect("bindgen --sync --check succeeds when up to date");
+
+        // `--sync --check` fails on drift.
+        fs::write(&generated, "// drifted\n").expect("drift");
+        let err = run_bindgen(&check_opts)
+            .expect_err("sync --check should catch drift")
+            .to_string();
+        assert!(err.contains("out of date"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -9,12 +9,14 @@ use mires_object::jir::types::{
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::classify::{
-    has_export_schema, is_str_ref_ty, is_string_key_ty, is_tuple_fields, raw_vec_layout,
+    has_export_schema, is_str_ref_ty, is_string_key_ty, is_tuple_fields, is_u8_ty, raw_vec_layout,
     string_vec_field, variant_wire_name, BoxInfo, Dir, MapEntriesInfo, MarshalPlan,
     MiresJsHashMapInfo, MiresJsHashSetInfo, OptionInfo, ResultInfo, SetEntriesInfo, StdHashMapInfo,
     StdHashSetInfo,
 };
-use super::helpers::{and_all, is_proto_of, or_all, typeof_is, MarshalEmitter};
+use super::helpers::{
+    and_all, is_proto_of, is_uint8_array_expr, or_all, typeof_is, MarshalEmitter,
+};
 use super::rt_call;
 use crate::lower::bstr::ByteStrExpr;
 use crate::lower::js::value;
@@ -270,18 +272,30 @@ impl MarshalEmitter<'_, '_> {
             return jsast::call(jsast::arrow(vec![v_name], body), vec![expr]);
         }
 
+        let emit_u8_typed_array = !self.is_json_codec() && is_u8_ty(self.cx.table, elem_ty);
         self.iife_block("v", expr, |this, v_id| {
             let n_name = this.fresh("n");
             let n_id = jsast::id(n_name.clone());
             let (len_expr, ptr_expr) = this.vec_len_and_ptr(&v_id, vec_ty, native);
+            let empty_out = if emit_u8_typed_array {
+                jsast::new(jsast::id("Uint8Array"), vec![jsast::num(0)])
+            } else {
+                jsast::array(Vec::new())
+            };
             let mut stmts = vec![
                 jsast::const_(n_name, len_expr),
                 jsast::if_(
                     jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
-                    vec![jsast::ret(jsast::array(Vec::new()))],
+                    vec![jsast::ret(empty_out)],
                 ),
             ];
             let (buf_expr, off_expr) = this.emit_vec_buf_expr(&mut stmts, v_id, ptr_expr);
+            if emit_u8_typed_array {
+                let sliced =
+                    this.slice_u8_array(buf_expr, off_expr, n_id, native && ta_kind.is_some());
+                stmts.push(jsast::ret(sliced));
+                return stmts;
+            }
             if !elem_needs {
                 let sliced = this.slice_identity_array(
                     buf_expr,
@@ -317,6 +331,63 @@ impl MarshalEmitter<'_, '_> {
                     jsast::const_(e_name, jsast::index(b_id, idx_expr)),
                     jsast::assign_stmt(jsast::AssignTarget::index(out_id.clone(), i_id), converted),
                 ]
+            });
+            stmts.push(jsast::ret(out_id));
+            stmts
+        })
+    }
+
+    fn slice_u8_array(
+        &mut self,
+        buf_expr: Expr,
+        off_expr: Option<Expr>,
+        len_expr: Expr,
+        known_u8_typed_array: bool,
+    ) -> Expr {
+        if known_u8_typed_array && off_expr.is_none() {
+            return jsast::method_call(buf_expr, "slice", vec![jsast::num(0), len_expr]);
+        }
+        self.iife_block("b", buf_expr, |this, b_id| {
+            let mut stmts = Vec::new();
+            let len_name = this.fresh("len");
+            let len_id = jsast::id(len_name.clone());
+            stmts.push(jsast::const_(len_name, len_expr));
+            let off_id = off_expr.map(|off| {
+                let off_name = this.fresh("off");
+                stmts.push(jsast::const_(off_name.clone(), off));
+                jsast::id(off_name)
+            });
+            let (start, end) = match &off_id {
+                Some(off) => (
+                    off.clone(),
+                    jsast::binary(BinOp::Add, off.clone(), len_id.clone()),
+                ),
+                None => (jsast::num(0), len_id.clone()),
+            };
+            let ta_slice = jsast::method_call(b_id.clone(), "slice", vec![start, end]);
+            if known_u8_typed_array {
+                stmts.push(jsast::ret(ta_slice));
+                return stmts;
+            }
+            stmts.push(jsast::if_(
+                is_uint8_array_expr(b_id.clone()),
+                vec![jsast::ret(ta_slice)],
+            ));
+            let out_name = this.fresh("out");
+            let out_id = jsast::id(out_name.clone());
+            stmts.push(jsast::const_(
+                out_name,
+                jsast::new(jsast::id("Uint8Array"), vec![len_id.clone()]),
+            ));
+            this.emit_index_loop(&mut stmts, jsast::num(0), len_id, |_, i_id| {
+                let src_idx = match &off_id {
+                    Some(off) => jsast::binary(BinOp::Add, off.clone(), i_id.clone()),
+                    None => i_id.clone(),
+                };
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::index(out_id.clone(), i_id),
+                    jsast::index(b_id, src_idx),
+                )]
             });
             stmts.push(jsast::ret(out_id));
             stmts
@@ -862,18 +933,29 @@ impl MarshalEmitter<'_, '_> {
             );
         }
 
+        let emit_u8_typed_array = !self.is_json_codec() && is_u8_ty(self.cx.table, elem_ty);
         self.iife_block("sl", expr, |this, s_id| {
             let n_name = this.fresh("n");
             let n_id = jsast::id(n_name.clone());
+            let empty_out = if emit_u8_typed_array {
+                jsast::new(jsast::id("Uint8Array"), vec![jsast::num(0)])
+            } else {
+                jsast::array(Vec::new())
+            };
             let mut stmts = vec![
                 jsast::const_(n_name, ptr::slot_len(s_id.clone())),
                 jsast::if_(
                     jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
-                    vec![jsast::ret(jsast::array(Vec::new()))],
+                    vec![jsast::ret(empty_out)],
                 ),
             ];
             let buf_expr = ptr::slot_buf(s_id.clone());
             let off_expr = Some(ptr::slot_off(s_id));
+            if emit_u8_typed_array {
+                let sliced = this.slice_u8_array(buf_expr, off_expr, n_id, false);
+                stmts.push(jsast::ret(sliced));
+                return stmts;
+            }
             if !elem_needs {
                 let sliced = this.slice_identity_array(buf_expr, off_expr, n_id, false);
                 stmts.push(jsast::ret(sliced));
@@ -911,19 +993,17 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn struct_rust_to_js(&mut self, expr: Expr, ty: TypeId, fields: &[FieldDescriptor]) -> Expr {
-        if self.is_json_codec() {
-            if fields.is_empty() {
-                return jsast::null();
-            }
-            if is_tuple_fields(self.cx, ty, 0, fields) {
-                return self.tuple_fields_codec_rust_to_js(
-                    expr,
-                    ty,
-                    0,
-                    fields,
-                    |this, idx, f, src| this.struct_field_read_expr(ty, idx, f, src),
-                );
-            }
+        if fields.is_empty() {
+            return if self.is_json_codec() {
+                jsast::null()
+            } else {
+                jsast::undefined()
+            };
+        }
+        if is_tuple_fields(self.cx, ty, 0, fields) {
+            return self.tuple_fields_codec_rust_to_js(expr, ty, 0, fields, |this, idx, f, src| {
+                this.struct_field_read_expr(ty, idx, f, src)
+            });
         }
         self.struct_named_rust_to_js(expr, ty, fields)
     }

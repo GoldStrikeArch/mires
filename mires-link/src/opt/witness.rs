@@ -20,8 +20,8 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, CellId, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
-    StandardOperation, TypeId, UnaryOp,
+    BinaryOp, Body, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
+    StandardOperation, TypeId, UnaryOp, VtableMethod,
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
@@ -240,6 +240,7 @@ pub enum WitnessFailure {
     LoopVersioned(&'static str),
     HashCapacityCheck(&'static str),
     InvokePrune(String),
+    VtablePicGuard(String),
 }
 
 impl fmt::Display for WitnessFailure {
@@ -271,6 +272,7 @@ impl fmt::Display for WitnessFailure {
             Self::LoopVersioned(msg) => write!(f, "LoopVersioned: {msg}"),
             Self::HashCapacityCheck(msg) => write!(f, "HashCapacityCheckElided: {msg}"),
             Self::InvokePrune(msg) => f.write_str(msg),
+            Self::VtablePicGuard(msg) => write!(f, "VtablePicGuard: {msg}"),
         }
     }
 }
@@ -348,6 +350,13 @@ pub enum Witness {
         block: RBlockId,
         cap: ValueId,
         cap_hi: u128,
+    },
+    /// A guarded or closed-world devirtualization arm dispatches `vtable`'s `slot` (`0` for
+    /// `drop_in_place`, `>= 3` for trait method slots) directly to `target` (`None` = no-op drop).
+    VtablePicGuard {
+        vtable: JsName,
+        slot: u32,
+        target: Option<JsName>,
     },
 }
 
@@ -633,6 +642,9 @@ impl Witness {
             Self::HashCapacityCheckElided { block, cap, cap_hi } => {
                 check_hash_capacity_check_elided(cx, arena_facts, *block, *cap, *cap_hi)
             }
+            Self::VtablePicGuard { .. } => Err(WitnessFailure::VtablePicGuard(
+                "VtablePicGuard requires item-table verification".to_owned(),
+            )),
         }
     }
 }
@@ -5214,6 +5226,112 @@ pub(crate) fn check_invoke_pruning<F: std::borrow::Borrow<Func> + Sync>(
     check_invoke_pruning_with_program(&program, pre_func, interns, pruned_sites)
 }
 
+/// Verifies a single [`Witness::VtablePicGuard`] claim directly against `items`'s `Body::Vtable`.
+pub fn check_vtable_pic_guard(
+    vtable: &JsName,
+    slot: u32,
+    target: Option<&JsName>,
+    items: &BTreeMap<JsName, LinkItem>,
+) -> Result<(), WitnessFailure> {
+    let Some(item) = items.get(vtable) else {
+        return Err(WitnessFailure::VtablePicGuard(format!(
+            "vtable `{vtable}` is missing from item table"
+        )));
+    };
+    let (Some(Body::Vtable(vb)), Some(vt_interns)) = (item.jir.body(), item.jir.interns()) else {
+        return Err(WitnessFailure::VtablePicGuard(format!(
+            "vtable `{vtable}` has no decoded Body::Vtable"
+        )));
+    };
+    if slot == 0 {
+        match (&vb.drop_in_place, target) {
+            (None, None) => Ok(()),
+            (Some(drop_ref), Some(expected)) => {
+                let actual = vt_interns.str(drop_ref.link_name);
+                if actual == Some(expected.as_str()) {
+                    Ok(())
+                } else {
+                    Err(WitnessFailure::VtablePicGuard(format!(
+                        "vtable `{vtable}` drop_in_place is {:?}, not `{expected}`",
+                        actual
+                    )))
+                }
+            }
+            (None, Some(expected)) => Err(WitnessFailure::VtablePicGuard(format!(
+                "vtable `{vtable}` has no drop_in_place, cannot target `{expected}`"
+            ))),
+            (Some(drop_ref), None) => Err(WitnessFailure::VtablePicGuard(format!(
+                "vtable `{vtable}` has non-empty drop_in_place {:?}, cannot claim no-op drop",
+                vt_interns.str(drop_ref.link_name)
+            ))),
+        }
+    } else if slot >= 3 {
+        let Some(expected) = target else {
+            return Err(WitnessFailure::VtablePicGuard(format!(
+                "vtable `{vtable}` method slot {slot} cannot target None"
+            )));
+        };
+        let Some(VtableMethod::Method(method)) = vb.method_at_slot(slot) else {
+            return Err(WitnessFailure::VtablePicGuard(format!(
+                "vtable `{vtable}` slot {slot} is not a concrete VtableMethod::Method"
+            )));
+        };
+        let actual = vt_interns.str(method.link_name);
+        if actual == Some(expected.as_str()) {
+            Ok(())
+        } else {
+            Err(WitnessFailure::VtablePicGuard(format!(
+                "vtable `{vtable}` slot {slot} resolves to {:?}, not `{expected}`",
+                actual
+            )))
+        }
+    } else {
+        Err(WitnessFailure::VtablePicGuard(format!(
+            "vtable `{vtable}` slot {slot} is not a dispatchable slot"
+        )))
+    }
+}
+
+/// Verifies a batch of [`Witness::VtablePicGuard`] claims against `items`.
+pub fn check_vtable_pic_witnesses(
+    witnesses: &[Witness],
+    items: &BTreeMap<JsName, LinkItem>,
+) -> Result<(), RecordedWitnessError> {
+    if current_witness_fault().is_some_and(|f| f.general) {
+        if let Some(first) = witnesses.first() {
+            return Err(RecordedWitnessError {
+                witness: Box::new(first.clone()),
+                cause: WitnessFailure::VtablePicGuard("injected general witness fault".to_owned()),
+            });
+        }
+    }
+    for witness in witnesses {
+        match witness {
+            Witness::VtablePicGuard {
+                vtable,
+                slot,
+                target,
+            } => {
+                check_vtable_pic_guard(vtable, *slot, target.as_ref(), items).map_err(|cause| {
+                    RecordedWitnessError {
+                        witness: Box::new(witness.clone()),
+                        cause,
+                    }
+                })?
+            }
+            other => {
+                return Err(RecordedWitnessError {
+                    witness: Box::new(other.clone()),
+                    cause: WitnessFailure::VtablePicGuard(
+                        "unexpected non-VtablePicGuard witness in devirtualize batch".to_owned(),
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -6478,5 +6596,168 @@ mod tests {
         )
         .expect_err("throwing sysroot helper op must fail invoke witness check");
         assert!(matches!(err, WitnessFailure::InvokePrune(_)));
+    }
+
+    #[test]
+    fn vtable_pic_guard_witness_accepts_valid_entries_and_rejects_corrupted_targets() {
+        use std::sync::Arc;
+
+        use mires_object::item::{ItemKind, JsName};
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::origin::OriginTable;
+        use mires_object::jir::semantic::{Body, DirectItemRef, VtableBody, VtableMethod};
+        use mires_object::jir::summary::ItemSummary;
+
+        use crate::item::{ItemMap, LinkItem, LinkJir, Linkage};
+
+        let make_item =
+            |name: &str, drop_fn: Option<&str>, methods: &[Option<&str>]| -> (JsName, LinkItem) {
+                let mut interns = Interns::new();
+                let drop_in_place = drop_fn.map(|d| DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 10,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: interns.intern_str(d),
+                });
+                let vmethods: Vec<VtableMethod> = methods
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| match m {
+                        Some(sym) => VtableMethod::Method(DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 20 + i as u64,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: interns.intern_str(sym),
+                        }),
+                        None => VtableMethod::Vacant,
+                    })
+                    .collect();
+                let body = Body::Vtable(VtableBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 1,
+                        },
+                        instantiation: 0,
+                    },
+                    concrete: I32,
+                    trait_ref: Some(DefinitionId {
+                        crate_id: 2,
+                        local_hash: 99,
+                    }),
+                    drop_in_place,
+                    size: 4,
+                    align: std::num::NonZeroU64::new(4).expect("non-zero"),
+                    methods: vmethods,
+                });
+                let js_name = JsName::new(name.to_owned());
+                let jir = LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(js_name.clone(), Some(body.item()))
+                        .with_kind(ItemKind::Vtable),
+                    body,
+                    OriginTable::empty(StrId(0)),
+                    Arc::new(interns),
+                );
+                let item = LinkItem {
+                    name: js_name.clone(),
+                    kind: ItemKind::Vtable,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: String::new(),
+                    crate_name: String::new(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir,
+                };
+                (js_name, item)
+            };
+
+        let mut items = BTreeMap::new();
+        let (vt_drop, item_drop) = make_item("vt_with_drop", Some("drop_a"), &[Some("fn_a")]);
+        let (vt_noop, item_noop) = make_item("vt_noop_drop", None, &[Some("fn_b"), None]);
+        items.insert(vt_drop.clone(), item_drop);
+        items.insert(vt_noop.clone(), item_noop);
+
+        // Positive: method slot 3, non-empty drop slot 0, and no-op drop slot 0 all pass.
+        let valid_batch = [
+            Witness::VtablePicGuard {
+                vtable: vt_drop.clone(),
+                slot: 3,
+                target: Some(JsName::from("fn_a")),
+            },
+            Witness::VtablePicGuard {
+                vtable: vt_drop.clone(),
+                slot: 0,
+                target: Some(JsName::from("drop_a")),
+            },
+            Witness::VtablePicGuard {
+                vtable: vt_noop.clone(),
+                slot: 0,
+                target: None,
+            },
+            Witness::VtablePicGuard {
+                vtable: vt_noop.clone(),
+                slot: 3,
+                target: Some(JsName::from("fn_b")),
+            },
+        ];
+        check_vtable_pic_witnesses(&valid_batch, &items)
+            .expect("valid VtablePicGuard batch must pass");
+
+        // Negative 1: corrupted method target name.
+        assert!(matches!(
+            check_vtable_pic_guard(&vt_drop, 3, Some(&JsName::from("fn_wrong")), &items),
+            Err(WitnessFailure::VtablePicGuard(_))
+        ));
+        // Negative 2: corrupted drop target name.
+        assert!(matches!(
+            check_vtable_pic_guard(&vt_drop, 0, Some(&JsName::from("drop_wrong")), &items),
+            Err(WitnessFailure::VtablePicGuard(_))
+        ));
+        // Negative 3: claiming no-op drop when vtable has a real drop_in_place.
+        assert!(matches!(
+            check_vtable_pic_guard(&vt_drop, 0, None, &items),
+            Err(WitnessFailure::VtablePicGuard(_))
+        ));
+        // Negative 4: claiming a drop fn when vtable has no drop_in_place.
+        assert!(matches!(
+            check_vtable_pic_guard(&vt_noop, 0, Some(&JsName::from("drop_a")), &items),
+            Err(WitnessFailure::VtablePicGuard(_))
+        ));
+        // Negative 5: invalid header slots (1, 2), absent method slot (4), and out-of-bounds (9).
+        for bad_slot in [1u32, 2, 4, 9] {
+            assert!(matches!(
+                check_vtable_pic_guard(&vt_noop, bad_slot, Some(&JsName::from("fn_b")), &items),
+                Err(WitnessFailure::VtablePicGuard(_))
+            ));
+        }
+        // Negative 6: missing vtable item.
+        assert!(matches!(
+            check_vtable_pic_guard(
+                &JsName::from("vt_missing"),
+                3,
+                Some(&JsName::from("fn_a")),
+                &items
+            ),
+            Err(WitnessFailure::VtablePicGuard(_))
+        ));
+        // Negative 7: general fault injection forces rollback even on a valid batch.
+        let _fault = ScopedWitnessFault::new("all");
+        let err = check_vtable_pic_witnesses(&valid_batch, &items)
+            .expect_err("general witness fault injection must reject valid VtablePicGuard batch");
+        assert!(matches!(err.cause, WitnessFailure::VtablePicGuard(_)));
     }
 }

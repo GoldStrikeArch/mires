@@ -1,6 +1,15 @@
 import type { MiresBundlerOptions } from "./core.mjs";
 
-export type { MiresBundlerOptions } from "./core.mjs";
+export type {
+  MiresBuildProfile,
+  MiresBundlerOptions,
+  MiresDiscoverChunksMode,
+  MiresEcmaTarget,
+  MiresPanicFmt,
+  MiresPanicMode,
+  MiresRuntimeMode,
+  MiresUseClientMode,
+} from "./core.mjs";
 
 export interface MiresEsbuildOnResolveArgs {
   readonly path: string;
@@ -27,6 +36,7 @@ export interface MiresEsbuildBuild {
     readonly absWorkingDir?: string;
   };
   onStart(callback: () => void | Promise<void>): void;
+  onDispose?(callback: () => void | Promise<void>): void;
   onResolve(
     options: { filter: RegExp; namespace?: string },
     callback: (

@@ -30,6 +30,14 @@ pub trait MapKey: sealed::Sealed {
 
     /// One snapshotted key, as the class it compares in.
     fn class_of(snapshot: &Self::Snapshot) -> &Self::Class;
+
+    /// Reconstructs an owned key from its snapshotted host representation.
+    fn from_snapshot(_snapshot: Self::Snapshot) -> Self
+    where
+        Self: Sized,
+    {
+        unreachable!("implemented for all sized MapKey types")
+    }
 }
 
 /// The integers, `bool` and `char`: each compares as itself and snapshots as itself.
@@ -47,6 +55,10 @@ macro_rules! value_keys {
                 }
 
                 fn class_of(snapshot: &$ty) -> &$ty {
+                    snapshot
+                }
+
+                fn from_snapshot(snapshot: $ty) -> $ty {
                     snapshot
                 }
             }
@@ -84,6 +96,10 @@ impl MapKey for &str {
     fn class_of<'a>(snapshot: &'a &'static str) -> &'a str {
         snapshot
     }
+
+    fn from_snapshot(snapshot: &'static str) -> Self {
+        snapshot
+    }
 }
 
 impl sealed::Sealed for String {}
@@ -102,6 +118,10 @@ impl MapKey for String {
 
     fn class_of<'a>(snapshot: &'a &'static str) -> &'a str {
         snapshot
+    }
+
+    fn from_snapshot(snapshot: &'static str) -> Self {
+        String::from(snapshot)
     }
 }
 

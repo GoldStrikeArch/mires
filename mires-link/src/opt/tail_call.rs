@@ -1720,6 +1720,7 @@ fn collect_p0_derived_values(func: &Func, interns: &Interns, p0: ValueId) -> BTr
                     | OpKind::Field { base: v, .. }
                     | OpKind::Discriminant(v)
                     | OpKind::Unary { v, .. }
+                    | OpKind::VtableEq { fat: v, .. }
                     | OpKind::Cast { v, .. } => derived.contains(v),
                     OpKind::Binary { l, r, .. } => derived.contains(l) && derived.contains(r),
                     OpKind::BorrowView {
@@ -1923,6 +1924,7 @@ fn classify_box_post_drop_subgraph(
                 | OpKind::Deref(_)
                 | OpKind::Binary { .. }
                 | OpKind::Unary { .. }
+                | OpKind::VtableEq { .. }
                 | OpKind::Cast { .. }
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. }
@@ -3044,6 +3046,9 @@ fn remap_drop_wrapper_into_interns(func: &Func, src: &Interns, dst: &mut Interns
                     match &mut plain.kind {
                         OpKind::Const(tree) => {
                             remap_const_tree(tree, src, dst, &mut needed_types)?;
+                        }
+                        OpKind::VtableEq { vtable, .. } => {
+                            *vtable = dst.intern_str(src.str(*vtable)?);
                         }
                         OpKind::Aggregate { ty, .. }
                         | OpKind::Binary { ty, .. }

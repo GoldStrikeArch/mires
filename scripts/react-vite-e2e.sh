@@ -2153,7 +2153,7 @@ mod mock_ui;
 
 use mires::prelude::*;
 use mires_react::prelude::*;
-use mock_ui::{DefaultChip, Dialog, DialogTrigger, MuiButton};
+use mock_ui::{ButtonVariant, DefaultChip, Dialog, DialogTrigger, MuiButton};
 
 #[js_export(rename_all = "camelCase")]
 pub struct OneShotPayload {
@@ -2334,7 +2334,7 @@ pub fn InteropLab(
             </button>
 
             <MuiButton
-                variant="contained"
+                variant={ButtonVariant::Contained}
                 aria_label="Submit Form"
                 style={Style::new().gap("6px")}
                 on_click={on_mui_click}

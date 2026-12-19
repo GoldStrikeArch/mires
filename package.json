@@ -3,6 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
+    "perf": "bash scripts/runtime-perf.sh",
+    "test:perf": "node --test experiments/library-matrix/perf/*.test.mjs experiments/library-matrix/stress/measurements.test.mjs",
     "test:runtime": "node --test scripts/native-values.test.mjs scripts/host-future-driver.test.mjs scripts/runtime-*.test.mjs",
     "build": "bash scripts/build.sh --locked",
     "test:cleanup": "bash scripts/cleanup-smoke.sh",

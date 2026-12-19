@@ -1,5 +1,7 @@
 //! [`HashSet`], and iterating one.
 
+use alloc::vec::Vec;
+use core::fmt;
 use core::iter::{ExactSizeIterator, FusedIterator};
 use core::marker::PhantomData;
 
@@ -90,6 +92,53 @@ impl<T: MapKey> Default for HashSet<T> {
     }
 }
 
+impl<T: MapKey> Clone for HashSet<T> {
+    fn clone(&self) -> Self {
+        let cloned = Self::new();
+        for item in self.iter() {
+            raw::map_set(cloned.raw, item, true);
+        }
+        cloned
+    }
+}
+
+impl<T> fmt::Debug for HashSet<T>
+where
+    T: MapKey,
+    T::Class: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl<T: MapKey> PartialEq for HashSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        self.iter().all(|item| other.contains(item))
+    }
+}
+
+impl<T: MapKey> Eq for HashSet<T> {}
+
+impl<T: MapKey> core::iter::Extend<T> for HashSet<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            let _ = self.insert(item);
+        }
+    }
+}
+
+impl<T: MapKey> core::iter::FromIterator<T> for HashSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut set = Self::new();
+        set.extend(iter);
+        set
+    }
+}
+
 impl<'a, T: MapKey> IntoIterator for &'a HashSet<T> {
     type Item = &'a T::Class;
     type IntoIter = SetIter<'a, T>;
@@ -98,6 +147,44 @@ impl<'a, T: MapKey> IntoIterator for &'a HashSet<T> {
         self.iter()
     }
 }
+
+impl<T: MapKey> IntoIterator for HashSet<T> {
+    type Item = T;
+    type IntoIter = SetIntoIter<T>;
+
+    fn into_iter(self) -> SetIntoIter<T> {
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: Every key inserted into `self.raw` snapshots as `T::Snapshot`.
+        let keys = unsafe { raw::map_keys::<T::Snapshot>(self.raw) };
+        let items: Vec<T> = keys.iter().map(|&k| T::from_snapshot(k)).collect();
+        SetIntoIter {
+            inner: items.into_iter(),
+        }
+    }
+}
+
+/// An owning iterator over the elements of a [`HashSet`].
+pub struct SetIntoIter<T> {
+    inner: alloc::vec::IntoIter<T>,
+}
+
+impl<T> Iterator for SetIntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> ExactSizeIterator for SetIntoIter<T> {}
+impl<T> FusedIterator for SetIntoIter<T> {}
 
 /// Every value of a [`HashSet`], over a snapshot of them.
 ///

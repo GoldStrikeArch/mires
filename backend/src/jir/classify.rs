@@ -2490,6 +2490,60 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
     BoundaryKind::None
 }
 
+/// Returns a short diagnostic reason when `ty` is an unsupported std/core/alloc interior-mutability,
+/// shared-ownership, synchronization, or raw-pointer type that must fail closed at a `#[js_export]`
+/// value boundary instead of having its private fields walked into plain JS objects.
+pub(crate) fn unsupported_export_boundary_reason<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Option<&'static str> {
+    match ty.kind() {
+        ty::RawPtr(..) => Some("raw pointer"),
+        ty::Adt(def, _) => {
+            if def.is_union() {
+                return Some("union");
+            }
+            let did = def.did();
+            if let Some(known) = classify_known_type(tcx, did) {
+                return match known {
+                    KnownType::Rc => Some("Rc"),
+                    KnownType::Arc => Some("Arc"),
+                    KnownType::RefCell => Some("RefCell"),
+                    KnownType::RefCellRef => Some("Ref"),
+                    KnownType::RefCellRefMut => Some("RefMut"),
+                    KnownType::Mutex => Some("Mutex"),
+                    KnownType::MutexGuard => Some("MutexGuard"),
+                    KnownType::RwLock => Some("RwLock"),
+                    KnownType::RwLockReadGuard => Some("RwLockReadGuard"),
+                    KnownType::RwLockWriteGuard => Some("RwLockWriteGuard"),
+                    _ => None,
+                };
+            }
+            if tcx.lang_items().unsafe_cell_type() == Some(did) {
+                return Some("UnsafeCell");
+            }
+            let crate_sym = tcx.crate_name(did.krate);
+            if matches!(crate_sym.as_str(), "core" | "alloc" | "std" | "mires_std") {
+                let item_sym = tcx.item_name(did);
+                match item_sym.as_str() {
+                    "Cell" => return Some("Cell"),
+                    "UnsafeCell" => return Some("UnsafeCell"),
+                    "SyncUnsafeCell" => return Some("SyncUnsafeCell"),
+                    "NonNull" => return Some("NonNull"),
+                    "Unique" => return Some("Unique"),
+                    "Weak" => return Some("Weak"),
+                    "OnceCell" | "LazyCell" | "OnceLock" | "LazyLock" => {
+                        return Some("interior-mutability cell");
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Cached variant of [`classify_boundary`] that runs inherent-impl / `__MIRES_TS_TYPE` evaluation
 /// at most once per `DefId`.
 pub(crate) fn classify_boundary_cached(

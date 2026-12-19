@@ -47,7 +47,7 @@ pub use hooks::{
 };
 pub use primitives::{suspense, ErrorBoundary, IntoErrorFallback, Suspense};
 pub use server::{render_to_static_markup, render_to_string, SsrHtml};
-pub use style::{IntoStyle, Style};
+pub use style::{Classes, IntoClassPart, IntoStyle, Style};
 
 #[cfg(test)]
 extern crate self as mires_react;
@@ -908,5 +908,108 @@ mod tests {
         }
 
         let _keep: fn(JsValue, &str, NodeRef<Element>) -> Element = check_ergonomic_surface;
+    }
+
+    #[test]
+    fn alpha_dx_generics_mixins_class_alias_match_interpolation_and_classes_typecheck() {
+        #[derive(Clone)]
+        struct Item {
+            id: i32,
+            label: String,
+        }
+
+        enum LoadState {
+            Loading,
+            Empty,
+            Ready(Vec<Item>),
+        }
+
+        #[component]
+        fn GenericList<T: Clone + 'static>(
+            items: Vec<T>,
+            render_item: Callback<T>,
+            empty_label: Option<String>,
+        ) -> Element {
+            let count = items.len();
+            let _ = render_item;
+            rsx! {
+                <div class={classes!("list", count == 0 => "list-empty")}>
+                    <span>"Total items: {count}"</span>
+                    if count == 0 {
+                        <p>{empty_label.unwrap_or_default()}</p>
+                    }
+                </div>
+            }
+        }
+
+        #[component]
+        fn ConstBadge<const N: usize>(title: String) -> Element {
+            rsx! { <span>"{title} ({N})"</span> }
+        }
+
+        crate::extern_components! {
+            module = "@radix-ui/react-dialog";
+
+            #[props(html = "button")]
+            pub fn DialogTrigger(as_child: Option<bool>, children: Option<ReactNode>);
+
+            #[props(svg)]
+            pub fn LucideIcon(size: Option<NumOrStr>);
+
+            pub fn DataTable<T: Clone>(
+                rows: Vec<T>,
+                class_name: Option<String>,
+                on_row_click: Option<Callback<T>>,
+            );
+        }
+
+        fn check_all(state: LoadState, active: bool, on_pick: Callback<Item>) -> Element {
+            let cls = classes!("btn", active.then_some("btn-active"), active => "ring");
+            let on_click_cb: Callback<MouseEvent> = Callback::noop();
+            rsx! {
+                <section>
+                    <DialogTrigger
+                        class={cls}
+                        disabled={!active}
+                        aria-label="Open dialog"
+                        data-testid="open-btn"
+                        aria_expanded={active}
+                        on_click={on_click_cb}
+                    >
+                        <LucideIcon size={16} stroke="currentColor" class="icon" />
+                        "Open {{dialog}}"
+                    </DialogTrigger>
+                    <ConstBadge::<3> title="Beta" />
+                    match state {
+                        LoadState::Loading => <span>"Loading..."</span>,
+                        LoadState::Empty => {
+                            <p>"Nothing to show"</p>
+                        }
+                        LoadState::Ready(items) => {
+                            <GenericList items={items.clone()} render_item={on_pick} empty_label="None" />
+                            <GenericList::<Item> items={items.clone()} render_item={on_pick} />
+                            <DataTable::<Item>
+                                rows={items}
+                                class="w-full"
+                                on_row_click={on_pick}
+                                data-table="main"
+                            />
+                        }
+                    }
+                </section>
+            }
+        }
+
+        let _keep: fn(LoadState, bool, Callback<Item>) -> Element = check_all;
+        let _sample_items = vec![Item {
+            id: 1,
+            label: String::from("Alpha"),
+        }];
+        let _ = (_sample_items[0].id, &_sample_items[0].label);
+        let _states = [
+            LoadState::Loading,
+            LoadState::Empty,
+            LoadState::Ready(_sample_items),
+        ];
     }
 }

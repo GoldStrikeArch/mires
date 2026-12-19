@@ -561,14 +561,15 @@ await runCase("unwind_rust_panic", "unwinding", () => {
 // ---------------------------------------------------------------------------
 await runCase("small_ints_parity", "marshaling", () => {
   const inputs = [
-    { vI8: -128, vU8: 0, vI16: -32768, vU16: 0, vI32: -2147483648, vU32: 0, ch: 0 },
-    { vI8: 127, vU8: 255, vI16: 32767, vU16: 65535, vI32: 2147483647, vU32: 4294967295, ch: 0x1f680 },
-    { vI8: -1, vU8: 128, vI16: -1, vU16: 32768, vI32: -1, vU32: 0x80000000, ch: 0x042f },
+    { vI8: -128, vU8: 0, vI16: -32768, vU16: 0, vI32: -2147483648, vU32: 0, ch: "\0" },
+    { vI8: 127, vU8: 255, vI16: 32767, vU16: 65535, vI32: 2147483647, vU32: 4294967295, ch: "🚀" },
+    { vI8: -1, vU8: 128, vI16: -1, vU16: 32768, vI32: -1, vU32: 0x80000000, ch: "Я" },
   ];
   parityDigest.small_ints = inputs.map((inp) => {
     const [echo, digest] = core.smallIntsParity(inp);
+    assert.equal(typeof echo.ch, "string", "char must marshal as a 1-char JS string");
     return {
-      ch: echo.ch,
+      ch: echo.ch.codePointAt(0),
       digest,
       vI16: echo.vI16,
       vI32: echo.vI32,
@@ -699,19 +700,23 @@ await runCase("bytes_and_uint8array_parity", "marshaling", () => {
   dstU8[0] = 123;
   assert.equal(srcU8[0], 0);
 
+  assert.ok(bEmpty instanceof Uint8Array, "Vec<u8> must marshal as Uint8Array");
+  assert.ok(bSmall instanceof Uint8Array, "Vec<u8> must marshal as Uint8Array");
+  assert.ok(bLarge instanceof Uint8Array, "Vec<u8> must marshal as Uint8Array");
+
   parityDigest.bytes_collections = {
     emptyHash: bEmptyHash,
     emptyLen: bEmptyLen,
     emptyOutLen: bEmpty.length,
     largeHash: bLargeHash,
-    largeHead: bLarge.slice(0, 8),
+    largeHead: Array.from(bLarge.slice(0, 8)),
     largeLen: bLargeLen,
-    largeTail: bLarge.slice(2040),
+    largeTail: Array.from(bLarge.slice(2040)),
     sliceHash,
     sliceLen,
     smallHash: bSmallHash,
     smallLen: bSmallLen,
-    smallOut: bSmall,
+    smallOut: Array.from(bSmall),
   };
   runtimeDigest.bytes_mutation_isolation = {
     vecAcceptsUint8ArrayAndArray: true,

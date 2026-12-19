@@ -199,6 +199,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
             byte_views: res.byte_views,
             heap: res.heap,
             host_str_mode: res.host_str_mode,
+            react_report: res.react_report,
         },
         needs_box_sym_non_enum,
     )
@@ -633,18 +634,106 @@ fn install_bigint_support_items<'a>(
     added
 }
 
+/// Formats a user-facing `file:line:col` location from `item`'s JIR [`OriginTable`], checking
+/// the item's root span first and falling back to the first statement/origin source fact.
+fn item_source_location(item: &LinkItem) -> Option<String> {
+    let origins = item.jir.origins()?;
+    let interns = item.jir.interns()?;
+    let fact_id = origins
+        .root
+        .or_else(|| origins.origins.iter().find_map(|origin| origin.source))?;
+    let fact = interns.source_fact(fact_id)?;
+    let file = interns.str(fact.file)?;
+    if file.is_empty() {
+        return None;
+    }
+    Some(format!("{file}:{}:{}", fact.line, fact.col + 1))
+}
+
+/// Walks `table` iteratively (BFS from exported roots) to find a shortest caller chain reaching
+/// `target`, returning displayable paths ordered from immediate caller back to the root.
+fn reachability_chain_from_table(
+    table: &BTreeMap<JsName, LinkItem>,
+    target: &JsName,
+) -> Vec<String> {
+    let mut parents: BTreeMap<&JsName, &JsName> = BTreeMap::new();
+    let mut visited: BTreeSet<&JsName> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<&JsName> = std::collections::VecDeque::new();
+
+    for (name, item) in table {
+        if item.linkage.is_root() && visited.insert(name) {
+            queue.push_back(name);
+        }
+    }
+
+    let mut found = visited.contains(target);
+    while !found {
+        let Some(current) = queue.pop_front() else {
+            break;
+        };
+        let Some(item) = table.get(current) else {
+            continue;
+        };
+        for dep in &item.refs {
+            let Some((dep_key, _)) = table.get_key_value(dep) else {
+                continue;
+            };
+            if visited.insert(dep_key) {
+                parents.insert(dep_key, current);
+                if dep_key == target {
+                    found = true;
+                    break;
+                }
+                queue.push_back(dep_key);
+            }
+        }
+    }
+
+    if !found {
+        return Vec::new();
+    }
+    let mut chain = Vec::new();
+    let mut cursor = target;
+    while let Some(&caller) = parents.get(cursor) {
+        let label = table
+            .get(caller)
+            .filter(|item| !item.debug_path.is_empty())
+            .map(|item| item.debug_path.clone())
+            .unwrap_or_else(|| caller.as_str().to_owned());
+        chain.push(label);
+        cursor = caller;
+    }
+    chain
+}
+
 fn emit_lowering_declined_diag(
     dcx: &Sink,
     name: &JsName,
     decline: Option<&Decline>,
-    debug_path: Option<&str>,
+    item: Option<&LinkItem>,
+    table: Option<&BTreeMap<JsName, LinkItem>>,
 ) {
-    let mut diag = dcx.struct_err(format!(
-        "mires: JIR lowering of `{}` failed ({decline:?})",
-        name.as_str(),
-    ));
+    let debug_path = item
+        .map(|it| it.debug_path.as_str())
+        .filter(|path| !path.is_empty());
+    let display_name = debug_path.unwrap_or_else(|| name.as_str());
+    let headline = match decline {
+        Some(reason) => format!("mires: cannot lower `{display_name}` to JavaScript: {reason}"),
+        None => format!("mires: cannot lower `{display_name}` to JavaScript"),
+    };
+    let mut diag = dcx.struct_err(headline);
+    if let Some(loc) = item.and_then(item_source_location) {
+        diag.note(format!("at {loc}"));
+    }
     if let Some(path) = debug_path {
-        diag.note(format!("in `{path}`"));
+        if path != name.as_str() {
+            diag.note(format!("symbol `{}`", name.as_str()));
+        }
+    }
+    if let Some(table) = table {
+        for caller in reachability_chain_from_table(table, name) {
+            diag.note(format!("required by `{caller}`"));
+        }
     }
     diag.emit();
 }
@@ -2431,7 +2520,8 @@ fn lower_thin_lto_batch(
                         dcx,
                         &prepared.name,
                         Some(&decline),
-                        Some(&item.debug_path),
+                        table.get(&prepared.name),
+                        Some(&*table),
                     );
                     if is_miss_offered || is_abi_clone {
                         declined_items.insert(prepared.name.clone());
@@ -2460,7 +2550,8 @@ fn lower_thin_lto_batch(
                         dcx,
                         &prepared.name,
                         Some(&decline),
-                        Some(&item.debug_path),
+                        table.get(&prepared.name),
+                        Some(&*table),
                     );
                     if is_miss_offered || is_abi_clone {
                         declined_items.insert(prepared.name.clone());
@@ -2621,6 +2712,7 @@ pub(super) fn run_partitioned_baseline_with_cgu(
         byte_views: snapshot.byte_views,
         heap: snapshot.heap,
         host_str_mode: super::report::LaneHostStrMode::Off,
+        react_report: None,
     }
 }
 
@@ -3302,7 +3394,8 @@ fn lower_partition_miss_batch(
                     dcx,
                     &prepared.name,
                     Some(&decline),
-                    Some(&item.debug_path),
+                    table.get(&prepared.name),
+                    Some(&*table),
                 );
                 if is_miss_offered {
                     declined_items.insert(prepared.name.clone());
@@ -3322,7 +3415,8 @@ fn lower_partition_miss_batch(
                     dcx,
                     &prepared.name,
                     Some(&decline),
-                    Some(&item.debug_path),
+                    table.get(&prepared.name),
+                    Some(&*table),
                 );
                 if is_miss_offered {
                     declined_items.insert(prepared.name.clone());
@@ -3453,34 +3547,53 @@ impl HeapSnapshot {
 /// Monotone [`HeapPlan`] assumptions relied upon by [`crate::opt::prune_drops::run`].
 ///
 /// If a post-repr heap refresh revokes any assumption from `true` to `false` (for example
-/// downgrading `typed_heap_enabled` from `Unregistered` to `BlkRegistered` or `Off`), any drop
-/// glues emptied pre-O under the stronger assumption must be rolled back so `_blk`-registered
-/// allocations never skip deallocation/poisoning.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// downgrading `typed_heap_mode` from `Unregistered` to `BlkRegistered` or `Off`, or newly
+/// disqualifying a `Vec<T, Global>` type), any drop glues emptied pre-O under the stronger
+/// assumption must be rolled back so `_blk`-registered or non-native allocations never skip
+/// deallocation/poisoning.
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct PruneDropsAssumptions {
     nstr: bool,
     nvec: bool,
+    all_vecs_disqualified: bool,
+    disqualified_vecs: BTreeSet<mires_object::jir::TypeId>,
     typed_dealloc_noop: bool,
     typed_dealloc_raw_noop: bool,
 }
 
 impl PruneDropsAssumptions {
     fn from_heap(heap: &HeapPlan) -> Self {
+        let unregistered_typed =
+            heap.is_unregistered_typed_heap() && !heap.has_vec_from_raw_disqualified();
+        let (all_vecs_disqualified, disqualified_vecs) = match heap.ext() {
+            Some(ext) => {
+                let mut disq = ext.vec_internally_accessed_types.clone();
+                disq.extend(ext.vec_from_raw_disqualified_types.iter().copied());
+                (
+                    ext.all_vecs_internally_accessed || ext.all_vecs_from_raw_disqualified,
+                    disq,
+                )
+            }
+            None => (false, BTreeSet::new()),
+        };
         Self {
             nstr: heap.native_string_enabled,
-            nvec: heap.native_vec_enabled
-                && !heap.non_rc_raw_alloc_reachable
-                && !heap.has_disqualified_vecs(),
-            typed_dealloc_noop: heap.typed_heap_enabled
-                && !heap.non_rc_raw_alloc_reachable
-                && !heap.has_vec_from_raw_disqualified(),
-            typed_dealloc_raw_noop: heap.typed_heap_enabled && !heap.raw_alloc_reachable,
+            nvec: heap.native_vec_enabled,
+            all_vecs_disqualified,
+            disqualified_vecs,
+            typed_dealloc_noop: unregistered_typed,
+            typed_dealloc_raw_noop: unregistered_typed && !heap.raw_alloc_reachable,
         }
     }
 
-    const fn downgraded_by(self, later: Self) -> bool {
+    fn downgraded_by(&self, later: &Self) -> bool {
+        let vec_set_downgraded = self.nvec
+            && !self.all_vecs_disqualified
+            && (later.all_vecs_disqualified
+                || !later.disqualified_vecs.is_subset(&self.disqualified_vecs));
         (self.nstr && !later.nstr)
             || (self.nvec && !later.nvec)
+            || vec_set_downgraded
             || (self.typed_dealloc_noop && !later.typed_dealloc_noop)
             || (self.typed_dealloc_raw_noop && !later.typed_dealloc_raw_noop)
     }
@@ -3867,6 +3980,7 @@ struct StageB1 {
     repr: ReprState,
     fat_str_opt: FatStrOptCtx,
     fat_region: InstalledFatRegion,
+    react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
 }
 
 /// Post-Phase-C projection of [`StageB1`], retaining only the metadata needed by Stages 6–7 so
@@ -3880,6 +3994,7 @@ struct StageB1Committed {
     committed_iter_types: BTreeSet<mires_object::jir::TypeId>,
     fat_str_opt: FatStrOptCtx,
     fat_region: InstalledFatRegion,
+    react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
 }
 
 impl StageB1 {
@@ -3897,6 +4012,7 @@ impl StageB1 {
             committed_iter_types,
             fat_str_opt: self.fat_str_opt,
             fat_region: self.fat_region,
+            react_report: self.react_report,
         }
     }
 }
@@ -4225,6 +4341,7 @@ impl<'a> PhaseABuilt<'a> {
                     repr: ReprState::Skipped(ReprOutcome::default()),
                     fat_str_opt: FatStrOptCtx::default(),
                     fat_region: InstalledFatRegion::default(),
+                    react_report: None,
                 },
                 funcs: self.funcs,
             };
@@ -4355,11 +4472,10 @@ impl<'a> PhaseABuilt<'a> {
             let (effects, o_range_asserts, o_range_comparisons) = if passes.o_group() {
                 if allow_pre_o_prune_drops {
                     let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                        let prune_heap = self.core.indexes.heap().for_prune_drops();
                         crate::opt::prune_drops::run_with_extra_noops_and_rcfree(
                             self.core.table,
                             &mut self.funcs,
-                            prune_heap.as_ref(),
+                            self.core.indexes.heap(),
                             &repr.outcome().noop_drop_glues,
                             &repr.outcome().committed_rcfree_types,
                         )
@@ -4499,7 +4615,7 @@ impl<'a> PhaseABuilt<'a> {
             }
             let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
             if had_pre_o_pruned_drops
-                && (pre_prune_assumptions.downgraded_by(post_repr_assumptions)
+                && (pre_prune_assumptions.downgraded_by(&post_repr_assumptions)
                     || !pre_noop_drop_glues.is_subset(&repr.outcome().noop_drop_glues)
                     || !pre_committed_rcfree.is_subset(&repr.outcome().committed_rcfree_types))
             {
@@ -4554,14 +4670,25 @@ impl<'a> PhaseABuilt<'a> {
         let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
         let passes = PassConfig::from_opts(self.core.opts);
         if passes.o_group() {
+            let noop_dyn_drops = if self.core.opts.is_optimized() {
+                crate::opt::devirtualize::WorldClosure::analyze(
+                    self.core.table,
+                    &self.funcs,
+                    &self.core.live,
+                )
+                .noop_dyn_drop_traits(self.core.table)
+            } else {
+                BTreeSet::new()
+            };
             let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
             let post_pruned_drops = crate::profile::time("lane.B1.post_prune_drops", || {
-                let prune_heap = self.core.indexes.heap().for_prune_drops();
-                crate::opt::prune_drops::run_with_extra_noops(
+                crate::opt::prune_drops::run_with_extra_noops_rcfree_and_dyn_noops(
                     self.core.table,
                     &mut self.funcs,
-                    prune_heap.as_ref(),
+                    self.core.indexes.heap(),
                     &repr.outcome().noop_drop_glues,
+                    &repr.outcome().committed_rcfree_types,
+                    &noop_dyn_drops,
                 )
             });
             if !post_pruned_drops.is_empty() {
@@ -4585,9 +4712,10 @@ impl<'a> PhaseABuilt<'a> {
         // Whole-program React SSA memoization (custom-hook `c(N)` memoization + verified
         // event-only `Callback` stabilization): runs after post-repr `o_group` + `prune_drops`,
         // before `plan_abi_phase_b2`.
+        let mut react_report = None;
         if self.core.opts.is_optimized() {
             let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
-            let memo_touched = crate::profile::time("lane.B1.react_memo", || {
+            let memo_out = crate::profile::time("lane.B1.react_memo", || {
                 crate::opt::react_memo::run(
                     self.core.table,
                     &mut self.funcs,
@@ -4597,9 +4725,10 @@ impl<'a> PhaseABuilt<'a> {
                 )
             });
             self.funcs.extend(excluded);
-            if !memo_touched.is_empty() {
+            react_report = memo_out.report;
+            if !memo_out.touched.is_empty() {
                 effects.mark_stale();
-                repr.outcome_mut().touched.extend(memo_touched);
+                repr.outcome_mut().touched.extend(memo_out.touched);
             }
         }
 
@@ -4662,7 +4791,7 @@ impl<'a> PhaseABuilt<'a> {
                 );
                 debug_assert!(
                     !post_repr_assumptions
-                        .downgraded_by(PruneDropsAssumptions::from_heap(self.core.indexes.heap())),
+                        .downgraded_by(&PruneDropsAssumptions::from_heap(self.core.indexes.heap())),
                     "invariant: fmt_kernel must not downgrade heap drop-pruning assumptions"
                 );
                 repr.outcome_mut().touched.extend(fmt_touched);
@@ -4764,6 +4893,7 @@ impl<'a> PhaseABuilt<'a> {
                 repr,
                 fat_str_opt,
                 fat_region,
+                react_report,
             },
             funcs: self.funcs,
         }
@@ -5959,9 +6089,8 @@ impl LaneCore<'_> {
                 self.dcx,
                 &outcome.name,
                 outcome.decline(),
-                self.table
-                    .get(&outcome.name)
-                    .map(|item| item.debug_path.as_str()),
+                self.table.get(&outcome.name),
+                Some(&*self.table),
             );
         }
 
@@ -6036,6 +6165,7 @@ impl LaneCore<'_> {
             byte_views: self.indexes.heap_state.byte_views,
             heap,
             host_str_mode,
+            react_report: stage_b1.react_report,
         }
     }
 }
@@ -7116,13 +7246,54 @@ struct LowerAllCx<'a> {
     vtable_pics: Option<&'a crate::lower::js::unsize::VtablePicIndex>,
 }
 
-/// Builds a deterministic 1..=4 target guarded polymorphic inline cache index from live decoded
-/// `ItemKind::Vtable` items.
-fn build_vtable_pic_index(
+/// Extracts `(param_count, peeled_non_receiver_arg_tys, peeled_non_zst_ret_ty)` from a vtable
+/// method's JIR `Signature`, unpacking `"rust-call"` spread tuples when present.
+fn unpack_vtable_pic_method_sig(
+    sig: &mires_object::jir::semantic::Signature,
+    types: &crate::jir::types::TypeTable,
+) -> Option<(
+    usize,
+    Vec<crate::jir::types::TypeId>,
+    Option<crate::jir::types::TypeId>,
+)> {
+    if sig.abi.caller_location || sig.arguments.is_empty() {
+        return None;
+    }
+    let mut arg_tys = Vec::new();
+    for (idx, &arg_ty) in sig.arguments.iter().enumerate().skip(1) {
+        let is_spread = sig
+            .abi
+            .spread
+            .is_some_and(|sp| sp.local.0 as usize == idx + 1);
+        if is_spread {
+            let sp = sig.abi.spread.expect("checked is_some_and");
+            let peeled = types.peeled(arg_ty);
+            let mires_object::jir::types::TypeKind::Tuple(elems) = &types.get(peeled)?.kind else {
+                return None;
+            };
+            if elems.len() != usize::from(sp.arity) {
+                return None;
+            }
+            for &elem in elems {
+                arg_tys.push(types.peeled(elem));
+            }
+        } else {
+            arg_tys.push(types.peeled(arg_ty));
+        }
+    }
+    let ret_ty = (!types.is_zst(sig.result)).then(|| types.peeled(sig.result));
+    Some((1 + arg_tys.len(), arg_tys, ret_ty))
+}
+
+/// Builds a deterministic signature-tagged guarded polymorphic inline cache index from live
+/// decoded `ItemKind::Vtable` items.
+pub(crate) fn build_vtable_pic_index(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
 ) -> crate::lower::js::unsize::VtablePicIndex {
-    use crate::lower::js::unsize::{VtablePicEntry, VtablePicIndex, MAX_VIRTUAL_PIC_TARGETS};
+    use crate::lower::js::unsize::{
+        VtablePicEntry, VtablePicIndex, VtablePicMethod, MAX_VIRTUAL_PIC_CANDIDATES,
+    };
     use mires_object::jir::semantic::{DefinitionId, VtableMethod};
 
     let mut pics: VtablePicIndex = BTreeMap::new();
@@ -7147,7 +7318,7 @@ fn build_vtable_pic_index(
             continue;
         }
         let entry = pics.entry(principal).or_default();
-        if entry.len() >= MAX_VIRTUAL_PIC_TARGETS {
+        if entry.len() >= MAX_VIRTUAL_PIC_CANDIDATES {
             pics.remove(&principal);
             disqualified.insert(principal);
             continue;
@@ -7158,13 +7329,34 @@ fn build_vtable_pic_index(
                 let Some(fn_name) = interns.str(direct_ref.link_name) else {
                     continue;
                 };
-                if live.contains(fn_name)
-                    && table
-                        .get(fn_name)
-                        .is_some_and(|f| f.kind == ItemKind::Fn && f.zombies.is_empty())
-                {
-                    methods.insert(3u32 + idx as u32, fn_name.to_owned());
+                if !live.contains(fn_name) {
+                    continue;
                 }
+                let Some(fn_item) = table
+                    .get(fn_name)
+                    .filter(|f| f.kind == ItemKind::Fn && f.zombies.is_empty())
+                else {
+                    continue;
+                };
+                let (Some(fn_sig), Some(fn_interns)) =
+                    (fn_item.jir.fn_signature(), fn_item.jir.interns())
+                else {
+                    continue;
+                };
+                let Some((param_count, arg_tys, ret_ty)) =
+                    unpack_vtable_pic_method_sig(fn_sig, &fn_interns.types)
+                else {
+                    continue;
+                };
+                methods.insert(
+                    3u32 + idx as u32,
+                    VtablePicMethod {
+                        name: fn_name.to_owned(),
+                        param_count,
+                        arg_tys,
+                        ret_ty,
+                    },
+                );
             }
         }
         entry.push(VtablePicEntry {
@@ -7398,34 +7590,6 @@ fn lower_one_item(
     .expect("pre-filtered item has JIR inputs");
     if let Some(heap) = heap_override {
         input.heap = Some(heap);
-    }
-    let disqualified_vec_drop_heap;
-    if let Some(h) = input.heap {
-        if h.has_disqualified_vecs() {
-            if let Some(mires_object::jir::semantic::BodySemantic::DropGlue { ty, .. }) =
-                input.body.semantic()
-            {
-                if crate::analysis::heap::is_direct_global_vec_ty(input.table, ty) {
-                    let elem_needs_drop =
-                        crate::analysis::heap::global_vec_elem_ty(input.table, ty).is_some_and(
-                            |e| {
-                                crate::analysis::heap::ty_effectively_needs_drop(
-                                    input.table,
-                                    e,
-                                    h.native_string_enabled,
-                                    false,
-                                )
-                            },
-                        );
-                    if !h.is_native_vec_ty(input.table, ty) || elem_needs_drop {
-                        let mut cloned = h.clone();
-                        cloned.native_vec_enabled = false;
-                        disqualified_vec_drop_heap = cloned;
-                        input.heap = Some(&disqualified_vec_drop_heap);
-                    }
-                }
-            }
-        }
     }
     input.str_repr = str_repr;
     input.vtables = lcx.fat_region.vtables_for(is_fat, lcx.ctx.vtables);
@@ -10322,16 +10486,37 @@ mod phase_state_tests {
         let a_rc_raw = PruneDropsAssumptions::from_heap(&rc_raw_only);
         let a_no_nstr = PruneDropsAssumptions::from_heap(&no_nstr);
 
-        assert!(a_unreg.downgraded_by(a_blk));
-        assert!(a_unreg.downgraded_by(a_off));
-        assert!(a_unreg.downgraded_by(a_rc_raw));
-        assert!(a_unreg.downgraded_by(a_no_nstr));
-        assert!(a_blk.downgraded_by(a_off));
+        assert!(a_unreg.downgraded_by(&a_blk));
+        assert!(a_unreg.downgraded_by(&a_off));
+        assert!(a_unreg.downgraded_by(&a_rc_raw));
+        assert!(a_unreg.downgraded_by(&a_no_nstr));
+        assert!(a_blk.downgraded_by(&a_off));
 
-        assert!(!a_unreg.downgraded_by(a_unreg));
-        assert!(!a_off.downgraded_by(a_blk));
-        assert!(!a_blk.downgraded_by(a_unreg));
-        assert!(!a_off.downgraded_by(a_unreg));
+        assert!(!a_unreg.downgraded_by(&a_unreg));
+        assert!(!a_off.downgraded_by(&a_blk));
+        assert!(!a_blk.downgraded_by(&a_unreg));
+        assert!(!a_off.downgraded_by(&a_unreg));
+
+        // Newly disqualifying a `Vec` TypeId post-O must count as a downgrade, while retaining or
+        // shrinking the disqualified set must not.
+        let mut one_disq = unreg.clone();
+        let mut ext1 = crate::analysis::heap::HeapPlanExt::default();
+        ext1.vec_internally_accessed_types
+            .insert(mires_object::jir::TypeId(101));
+        one_disq.set_ext(ext1);
+        let mut two_disq = unreg;
+        let mut ext2 = crate::analysis::heap::HeapPlanExt::default();
+        ext2.vec_internally_accessed_types
+            .insert(mires_object::jir::TypeId(101));
+        ext2.vec_internally_accessed_types
+            .insert(mires_object::jir::TypeId(102));
+        two_disq.set_ext(ext2);
+        let a_one_disq = PruneDropsAssumptions::from_heap(&one_disq);
+        let a_two_disq = PruneDropsAssumptions::from_heap(&two_disq);
+        assert!(a_unreg.downgraded_by(&a_one_disq));
+        assert!(a_one_disq.downgraded_by(&a_two_disq));
+        assert!(!a_two_disq.downgraded_by(&a_one_disq));
+        assert!(!a_one_disq.downgraded_by(&a_one_disq));
     }
 
     #[test]

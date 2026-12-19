@@ -54,11 +54,23 @@ impl MarshalRecorder {
 
     /// Records every marshaled parameter and return type of `sig` for cycle detection and reuse
     /// counting (Pass 1).
+    #[cfg(test)]
     pub fn record_signature(&mut self, cx: &BoundaryCx<'_>, sig: &Signature) {
+        self.record_signature_with_checks(cx, sig, self.boundary_checks);
+    }
+
+    /// Like [`Self::record_signature`], overriding `boundary_checks` for this export (used by
+    /// `#[js_export(unchecked)]`).
+    pub fn record_signature_with_checks(
+        &mut self,
+        cx: &BoundaryCx<'_>,
+        sig: &Signature,
+        boundary_checks: bool,
+    ) {
         if sig.abi.spread.is_some() {
             return;
         }
-        let in_mode = ConvertMode::export_in(self.boundary_checks);
+        let in_mode = ConvertMode::export_in(boundary_checks);
         for &arg_ty in &sig.arguments {
             self.record_type(cx, arg_ty, in_mode);
         }
@@ -146,6 +158,7 @@ impl MarshalRecorder {
             reserved: self.reserved,
             next_in: 0,
             next_out: 0,
+            #[cfg(test)]
             boundary_checks: self.boundary_checks,
         }
     }
@@ -164,11 +177,13 @@ pub struct FinalizedMarshalPool {
     reserved: BTreeSet<String>,
     next_in: usize,
     next_out: usize,
+    #[cfg(test)]
     boundary_checks: bool,
 }
 
 impl FinalizedMarshalPool {
     /// Whether dev-mode JS→Rust runtime boundary checks are enabled for this pool.
+    #[cfg(test)]
     #[inline]
     pub const fn boundary_checks(&self) -> bool {
         self.boundary_checks
@@ -191,6 +206,7 @@ impl FinalizedMarshalPool {
     /// Builds a thin external JavaScript wrapper declaration `function <export_name>(...)`,
     /// attaching real Rust parameter names to dev-mode boundary `TypeError` messages
     /// (`"<fn>(<param>): ..."`).
+    #[cfg(test)]
     pub fn build_export_wrapper_named(
         &mut self,
         cx: &BoundaryCx<'_>,
@@ -208,6 +224,34 @@ impl FinalizedMarshalPool {
             param_names,
             loc_arg,
             self,
+        )
+    }
+
+    /// Like [`Self::build_export_wrapper_named`], overriding `boundary_checks` for this export
+    /// (used by `#[js_export(unchecked)]`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors build_export_wrapper_named with per-export boundary_checks override"
+    )]
+    pub fn build_export_wrapper_named_with_checks(
+        &mut self,
+        cx: &BoundaryCx<'_>,
+        export_name: &str,
+        inner_name: &str,
+        sig: &Signature,
+        param_names: Option<&[String]>,
+        loc_arg: Option<(String, Expr)>,
+        boundary_checks: bool,
+    ) -> Option<Stmt> {
+        super::build_export_wrapper_in_pool_with_checks(
+            cx,
+            export_name,
+            inner_name,
+            sig,
+            param_names,
+            loc_arg,
+            self,
+            boundary_checks,
         )
     }
 

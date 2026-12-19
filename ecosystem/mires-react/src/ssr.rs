@@ -152,10 +152,10 @@ fn html_escape_fn() -> JsValue {
 /// React 19 `renderToString`.
 #[inline]
 #[must_use]
-fn escape_html_js(val: JsValue) -> JsValue {
+fn escape_html_js(val: JsValue) -> JsString {
     #[cfg(mires)]
     {
-        js_fn_call1(html_escape_fn(), JsValue::undefined(), val)
+        js_fn_call1(html_escape_fn(), JsValue::undefined(), val).read()
     }
     #[cfg(not(mires))]
     {
@@ -164,10 +164,10 @@ fn escape_html_js(val: JsValue) -> JsValue {
     }
 }
 
-/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) into a JS string value.
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) into a JS string.
 #[inline(never)]
 #[must_use]
-pub fn escape_html_str(text: &str) -> JsValue {
+pub fn escape_html_str(text: &str) -> JsString {
     #[cfg(mires)]
     {
         escape_html_js(JsValue::erase(text))
@@ -583,28 +583,28 @@ impl SsrChild for bool {
 impl SsrChild for &str {
     #[inline(always)]
     fn into_ssr_html(self) -> SsrHtml {
-        SsrHtml(escape_html_str(self))
+        SsrHtml(escape_html_str(self).as_value())
     }
 }
 
 impl SsrChild for String {
     #[inline(always)]
     fn into_ssr_html(self) -> SsrHtml {
-        SsrHtml(escape_html_str(self.as_str()))
+        SsrHtml(escape_html_str(self.as_str()).as_value())
     }
 }
 
 impl SsrChild for &String {
     #[inline(always)]
     fn into_ssr_html(self) -> SsrHtml {
-        SsrHtml(escape_html_str(self.as_str()))
+        SsrHtml(escape_html_str(self.as_str()).as_value())
     }
 }
 
 impl SsrChild for JsString {
     #[inline(always)]
     fn into_ssr_html(self) -> SsrHtml {
-        SsrHtml(escape_html_js(self.as_value()))
+        SsrHtml(escape_html_js(self.as_value()).as_value())
     }
 }
 
@@ -622,7 +622,7 @@ impl SsrChild for NumOrStr {
         if v.is_number() {
             SsrHtml(JsValue::erase("") + v)
         } else {
-            SsrHtml(escape_html_js(v))
+            SsrHtml(escape_html_js(v).as_value())
         }
     }
 }
@@ -788,7 +788,7 @@ impl SsrAttrVal for bool {
 impl SsrAttrVal for &str {
     #[inline(always)]
     fn render_ssr_normal(self, prefix: &str) -> SsrHtml {
-        SsrHtml(JsValue::erase(prefix) + escape_html_str(self) + JsValue::erase("\""))
+        SsrHtml(JsValue::erase(prefix) + escape_html_str(self).as_value() + JsValue::erase("\""))
     }
 
     #[inline(always)]
@@ -843,7 +843,11 @@ impl SsrAttrVal for &String {
 impl SsrAttrVal for JsString {
     #[inline(always)]
     fn render_ssr_normal(self, prefix: &str) -> SsrHtml {
-        SsrHtml(JsValue::erase(prefix) + escape_html_js(self.as_value()) + JsValue::erase("\""))
+        SsrHtml(
+            JsValue::erase(prefix)
+                + escape_html_js(self.as_value()).as_value()
+                + JsValue::erase("\""),
+        )
     }
 
     #[inline(always)]
@@ -927,7 +931,7 @@ impl SsrAttrVal for JsValue {
         } else if self.is_number() {
             SsrHtml(JsValue::erase(prefix) + self + JsValue::erase("\""))
         } else if self.is_string() {
-            SsrHtml(JsValue::erase(prefix) + escape_html_js(self) + JsValue::erase("\""))
+            SsrHtml(JsValue::erase(prefix) + escape_html_js(self).as_value() + JsValue::erase("\""))
         } else {
             bailout_to_react_ssr()
         }

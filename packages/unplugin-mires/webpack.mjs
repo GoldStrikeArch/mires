@@ -1,12 +1,59 @@
-import { createMiresBuildSession } from "./core.mjs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { createMiresBuildSession, stripQuery } from "./core.mjs";
 
 const PLUGIN_NAME = "MiresWebpackPlugin";
+const SESSIONS_REGISTRY_KEY = Symbol.for("unplugin-mires.webpackSessions");
+const WEBPACK_LOADER_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "webpack-loader.cjs"
+);
+
+let nextSessionSeq = 1;
+const sessionIdsBySession = new WeakMap();
+const sessionRefCounts = new Map();
+
+function getSessionRegistry() {
+  if (!(globalThis[SESSIONS_REGISTRY_KEY] instanceof Map)) {
+    globalThis[SESSIONS_REGISTRY_KEY] = new Map();
+  }
+  return globalThis[SESSIONS_REGISTRY_KEY];
+}
+
+function retainWebpackSession(session) {
+  let id = sessionIdsBySession.get(session);
+  if (!id) {
+    id = `mires-wp-${nextSessionSeq}`;
+    nextSessionSeq += 1;
+    sessionIdsBySession.set(session, id);
+  }
+  const registry = getSessionRegistry();
+  registry.set(id, session);
+  sessionRefCounts.set(id, (sessionRefCounts.get(id) ?? 0) + 1);
+  return id;
+}
+
+function releaseWebpackSession(id, session) {
+  const prev = sessionRefCounts.get(id) ?? 0;
+  if (prev <= 1) {
+    sessionRefCounts.delete(id);
+    const registry = getSessionRegistry();
+    registry.delete(id);
+    session.stopDevDaemon();
+  } else {
+    sessionRefCounts.set(id, prev - 1);
+  }
+}
+
+export { WEBPACK_LOADER_PATH };
 
 /**
  * Webpack 5 plugin that compiles a Mires Rust crate via `cargo mires build --message-format=json`,
- * rewrites `virtual:mires` and `virtual:mires/<chunk>` imports to emitted `.mjs` files on disk,
- * auto-generates `mires-env.d.ts`, and registers every Rust source file in `dep_files` with
- * Webpack's file/context dependency tracker for watch mode.
+ * rewrites `virtual:mires`, `virtual:mires/<chunk>`, and crate-local relative imports, routes
+ * emitted Mires artifacts through `session.loadModule()` (applying per-chunk `"use client"` and
+ * source map handling), auto-generates `mires-env.d.ts`, and registers every Rust source file in
+ * `dep_files` with Webpack's file/context dependency tracker for watch mode.
  */
 export class MiresWebpackPlugin {
   constructor(options = {}, sharedSession = null) {
@@ -22,6 +69,15 @@ export class MiresWebpackPlugin {
 
   apply(compiler) {
     const session = this.session;
+    const sessionId = retainWebpackSession(session);
+    let released = false;
+    const releaseOnce = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      releaseWebpackSession(sessionId, session);
+    };
 
     if (!this.options.projectRoot && typeof compiler?.context === "string" && compiler.context.length > 0) {
       session.setProjectRoot(compiler.context);
@@ -65,13 +121,34 @@ export class MiresWebpackPlugin {
 
     if (compiler?.hooks?.beforeCompile?.tapPromise) {
       compiler.hooks.beforeCompile.tapPromise(PLUGIN_NAME, async () => {
+        if (
+          this.options.daemon !== false &&
+          (this.options.daemon === true || compiler?.watchMode === true)
+        ) {
+          session.startDevDaemon();
+        }
         await session.ensureBuilt();
       });
     }
 
     if (compiler?.hooks?.watchRun?.tapPromise) {
       compiler.hooks.watchRun.tapPromise(PLUGIN_NAME, async (comp) => {
+        if (this.options.daemon !== false) {
+          session.startDevDaemon();
+        }
         await rebuildIfNeeded(comp);
+      });
+    }
+
+    if (compiler?.hooks?.watchClose?.tap) {
+      compiler.hooks.watchClose.tap(PLUGIN_NAME, () => {
+        releaseOnce();
+      });
+    }
+
+    if (compiler?.hooks?.shutdown?.tap) {
+      compiler.hooks.shutdown.tap(PLUGIN_NAME, () => {
+        releaseOnce();
       });
     }
 
@@ -95,22 +172,62 @@ export class MiresWebpackPlugin {
 
     if (compiler?.hooks?.normalModuleFactory?.tap) {
       compiler.hooks.normalModuleFactory.tap(PLUGIN_NAME, (nmf) => {
-        if (!nmf?.hooks?.beforeResolve?.tapPromise) {
-          return;
-        }
-        nmf.hooks.beforeResolve.tapPromise(PLUGIN_NAME, async (resolveData) => {
-          const request = resolveData?.request;
-          if (typeof request !== "string" || request.length === 0) {
-            return;
-          }
-          if (request === session.virtualId || request.startsWith(session.virtualChunkPrefix)) {
-            await session.ensureBuilt();
-            const target = session.resolveVirtualOnly(request);
-            if (target) {
-              resolveData.request = target;
+        if (nmf?.hooks?.beforeResolve?.tapPromise) {
+          nmf.hooks.beforeResolve.tapPromise(PLUGIN_NAME, async (resolveData) => {
+            const request = resolveData?.request;
+            if (typeof request !== "string" || request.length === 0) {
+              return;
             }
-          }
-        });
+            if (request === session.virtualId || request.startsWith(session.virtualChunkPrefix)) {
+              await session.ensureBuilt();
+              const target = session.resolveVirtualOnly(request);
+              if (target) {
+                resolveData.request = target;
+              }
+              return;
+            }
+            if (request.startsWith("./") || request.startsWith("../")) {
+              const issuer = resolveData?.contextInfo?.issuer;
+              if (typeof issuer === "string" && issuer.length > 0) {
+                const localTarget = session.resolveRelativeLocalAsset(request, issuer);
+                if (localTarget) {
+                  resolveData.request = localTarget;
+                }
+              }
+            }
+          });
+        }
+
+        if (nmf?.hooks?.afterResolve?.tap) {
+          nmf.hooks.afterResolve.tap(PLUGIN_NAME, (resolveData) => {
+            const createData = resolveData?.createData;
+            const resource = createData?.resource;
+            if (typeof resource !== "string" || resource.length === 0) {
+              return;
+            }
+            const cleanResource = path.resolve(stripQuery(resource));
+            if (!session.getEmittedFiles().has(cleanResource)) {
+              return;
+            }
+            if (!Array.isArray(createData.loaders)) {
+              createData.loaders = [];
+            }
+            const alreadyAttached = createData.loaders.some(
+              (entry) =>
+                entry &&
+                typeof entry === "object" &&
+                entry.loader === WEBPACK_LOADER_PATH
+            );
+            if (!alreadyAttached) {
+              // Webpack runs loaders right-to-left, so pushing to the end runs our loader FIRST
+              // before SWC/Babel/Next.js flight loaders inspect `"use client"` and source maps.
+              createData.loaders.push({
+                loader: WEBPACK_LOADER_PATH,
+                options: { sessionId },
+              });
+            }
+          });
+        }
       });
     }
   }

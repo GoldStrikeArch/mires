@@ -34,16 +34,20 @@ cargo install --path cargo-mires --locked
 
 </details>
 
-Verify your setup and spin up a fresh project:
+Verify your setup and add Mires to an existing project or spin up a fresh one:
 
 ```sh
 cargo mires doctor
+
+# Existing Rust crate or React + Vite app (incremental adoption)
+cargo mires add --react --vite --dry-run   # preview Cargo.toml, package.json & vite.config.* edits
+cargo mires add --react --vite             # apply atomically, then `npm install && cargo mires types`
 
 # New Rust library -> typed ES module + npm package
 cargo mires new my-lib
 cd my-lib && cargo test && cargo mires test --diff && cargo mires build --release --npm
 
-# New Rust + React 19 + TypeScript + Vite app (with Fast Refresh HMR)
+# New Rust + React 19 + TypeScript + Vite app (client-only by default; pass `--ssr` for SSR chunk demo)
 cargo mires new my-app --template vite-react
 cd my-app && npm install && npm run dev
 ```
@@ -85,7 +89,7 @@ pub fn greet(name: &str) -> Result<Greeting, String> {
     Ok(Greeting { length: message.chars().count(), message })
 }
 
-#[js_export(name = "mapNames")]
+#[js_export]
 pub fn map_names(names: Vec<String>, format_name: JsCallback<(String,), String>) -> Vec<String> {
     names.into_iter().map(|n| format_name.call((n,))).collect()
 }
@@ -99,7 +103,7 @@ cargo mires test --diff           # compiles tests to JS in Node and checks pari
 cargo mires build --release --npm # emits target/mires/<crate>.mjs, .d.mts, README.md, package.json
 ```
 
-`--npm` writes a ready-to-publish ES module package in `target/mires/` (no Wasm bootstrap, `exports` with `types`/`import`/`default`, `@throws {Error}` JSDoc for `Result`, and `peerDependencies` inferred from external npm imports, overrideable via `[package.metadata.mires.npm]`).
+`--npm` writes a ready-to-publish ES module package in `target/mires/` (no Wasm bootstrap, source maps on by default with redacted paths unless `--no-source-map` is passed, `exports` with `types`/`import`/`default`, `@throws {Error}` JSDoc for `Result`, and `peerDependencies` inferred from local `package.json` / external npm imports, overrideable via `[package.metadata.mires.npm]`). Runtime boundary input validation stays enabled by default in both dev and release builds (`#[js_export(unchecked)]` or `--no-boundary-checks` opts out).
 
 ### 2. Use Rust React 19 Components inside an Existing React App
 
@@ -196,7 +200,7 @@ Because `mires` emits plain ES modules with zero async initialization, you can r
    ```sh
    cargo mires new my-parser
    ```
-2. **Match the original JS API shape** using `#[js_export(name = "...")]` (camelCase names, plain structs/enums, `Vec`/`HashMap`/`Result`, and `JsCallback` for JS hooks):
+2. **Match the original JS API shape** with `#[js_export]` (camelCase by default, plain structs/enums, `Vec<u8>`/`&[u8]` → `Uint8Array`, `HashMap`/`Result`, and `JsCallback` for JS hooks; use `name = "..."` or `rename_all = "none"` to override):
    ```rust
    use mires::prelude::*;
 
@@ -206,7 +210,7 @@ Because `mires` emits plain ES modules with zero async initialization, you can r
        pub line_count: usize,
    }
 
-   #[js_export(name = "parseDocument")]
+   #[js_export]
    pub fn parse_document(input: &str) -> Result<ParseResult, String> {
        if input.is_empty() {
            return Err("empty document".to_owned());
@@ -264,10 +268,10 @@ mod client_assets {
 
 ## JavaScript & Ecosystem Crates
 
-- **`mires`** — typed host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, boundary-marshaled `JsCallback` and zero-copy `JsFn`, `Future` ↔ `Promise` interop, `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `js_bindings!`, and inline `js!{}`.
-- **`mires-react`** — React 19 `#[component]`, `rsx!`, `extern_components!`, hooks (`use_state`, `use_memo`, `use_ref`, `use_effect`, `use_layout_effect`, `use_callback`, `use_reducer`, `use_transition`, `use_deferred_value`, `use_sync_external_store`, `use_context`, `use_promise`), `JsContext`, `NodeRef<T>`, `Suspense`, `ErrorBoundary`, `create_portal`, typed `Style`, and compiled SSR (`render_to_string`).
-- **`mires-web`** — typed Web & DOM API bindings (`Document`, `Window`, `HtmlElement`, `fetch`, timers, events).
-- **`mires-bindgen`** (`cargo mires bindgen`) — generates `js_bindings!`, `#[js_interface]`, and (`--react`) `mires_react::extern_components!` directly from TypeScript `.d.ts` files or npm packages (with `--strict` / `--check` drift checks).
+- **`mires`** — typed host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`, `JsUint8ClampedArray`, `JsFloat32Array`, `JsFloat64Array`, `JsInt32Array`, `JsUint32Array`, `JsUint16Array`, `JsArrayBuffer`, `JsDataView`), host-backed `HashMap`/`HashSet` over JS `Map`/`Set`, boundary-marshaled `JsCallback` and zero-copy `JsFn`, `Future` ↔ `Promise` interop, `#[js_export]`, `#[js_opaque]`, `#[js_interface]`, `js_bindings!`, and inline `js!{}`.
+- **`mires-react`** — React 19 `#[component]` (including generic internal components and opt-in `#[component(export, island)]` / `features = ["direct-dom"]` Direct-DOM islands), `rsx!` (inline `match`, string interpolation, `classes!`), `extern_components!` (generics, `#[props(html/svg)]` mixins, `data-*`/`aria-*`), hooks (`use_state`, `use_memo`, `use_ref`, `use_effect`, `use_layout_effect`, `use_callback`, `use_reducer`, `use_transition`, `use_deferred_value`, `use_sync_external_store`, `use_context`, `use_promise`), `JsContext`, `NodeRef<T>`, `Suspense`, `ErrorBoundary`, `create_portal`, typed `Style`, and compiled SSR (`render_to_string`).
+- **`mires-web`** — typed Web & DOM API bindings (`Document`, `Window`, `HtmlElement`, `SvgElement`, zero-derive `MarshalPool` `fetch`/`Storage`/`History` JSON helpers, `AbortController`, `URL`/`URLSearchParams`, `WebSocket`, `Blob`/`File`/`FormData`, `ResizeObserver`/`IntersectionObserver`/`MutationObserver`, `Navigator`/`Clipboard`, Canvas 2D, RAII timers & events; `mires_web::prelude` exports `DomElement`/`DomMouseEvent`/`DomKeyboardEvent` so it coexists cleanly with `mires_react::prelude`).
+- **`mires-bindgen`** (`cargo mires bindgen`, `cargo mires bindgen --sync`) — generates `js_bindings!`, `#[js_interface]`, and (`--react`) `mires_react::extern_components!` directly from TypeScript `.d.ts` files or npm packages using the TypeScript Compiler API when available (with pure-Rust fallback, `--strict` / `--check` drift checks, and `[package.metadata.mires.bindgen]` declarative sync).
 - **`unplugin-mires`** ([`packages/unplugin-mires/`](packages/unplugin-mires/)) — zero-dependency bundler plugins for **Vite** (with React Fast Refresh HMR + daemon rebuilds), **Rollup**, **esbuild**, **Webpack 5**, **Next.js** (`withMires` + live Turbopack `getMiresTurbopackConfig`), and **Bun** (`Bun.build` + `Bun.plugin`), all sharing virtual modules (`virtual:mires`, `virtual:mires/<chunk>`), auto-generated `mires-env.d.ts`, Rust source map composition, and Rust dependency tracking. (`vite-plugin-mires` is also published as a thin Vite compatibility alias.)
 
 See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `js_bindings!` descriptor, and byte-buffer copy contracts.
@@ -416,6 +420,10 @@ target/release/cargo-mires sysroot --profile dev --panic unwind --panic-fmt full
 ```
 
 Sysroots are cached under `build/sysroots/` and keyed by backend producer hash, panic mode/target, and Rust opt-level, so switching link-time profiles or flags reuses the cached sysroot automatically.
+
+### Runtime performance checks
+
+After root setup, run `npm ci --prefix experiments/library-matrix --ignore-scripts` once. Use `npm run test:perf` for harness tests, `npm run perf` for the smaller local comparison, or `npm run perf -- --full` for the [CI suite](experiments/library-matrix/README.md#runtime-regression-gate). The timing runs build both the pinned reference and your working tree. Allow extra time for the first build.
 
 ## Supported Rust and known boundaries
 

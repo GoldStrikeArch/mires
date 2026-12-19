@@ -62,7 +62,9 @@ pub(crate) use chunks::is_chunked;
 pub(crate) use emit::is_namer_name;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
 
-use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig};
+#[cfg(test)]
+use chunks::write_chunks;
+use chunks::{reach_primary_entry, write_chunks_with_reported, LinkTarget, ResolvedLinkConfig};
 use classes::ExportWireName;
 #[cfg(test)]
 use dedup_items::dedup;
@@ -865,6 +867,7 @@ struct FinalizedProgram<'a> {
     lane_run: compile::LaneRun,
     layout: Vec<FinalizedStep>,
     stubs: Vec<LinkItem>,
+    primary_reported_zombies: BTreeSet<JsName>,
     precomputed_box_sym: Option<crate::runtime_emit::BoxSymMode>,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
@@ -1356,9 +1359,7 @@ impl<'a> LoweredProgram<'a> {
                     item.jir.fn_signature(),
                     item.jir.interns(),
                 ) {
-                    if !has_js_export_candidate
-                        && fn_semantic == crate::jir::semantic::BodySemantic::JsExport
-                    {
+                    if !has_js_export_candidate && fn_semantic.is_js_export() {
                         has_js_export_candidate = true;
                     }
                     if !has_bstr_facade_candidate {
@@ -1519,76 +1520,115 @@ impl<'a> LoweredProgram<'a> {
         if self.config.opts.needs_lane_telemetry() {
             self.lane_run.retain_reachable(&self.reachable);
         }
-        // When a large fraction of `table` is reachable (typical on whole-program builds), scan
-        // the already-sorted `BTreeMap` once to obtain sorted live `&LinkItem`s, zombie presence,
-        // and the O(1) live membership set — avoiding 3 separate full `BTreeMap::get` passes and
-        // an `O(N log N)` name sort across `zombies`, `stubs`, and `layout`.
-        let dense_live = if self.reachable.len() * 4 >= self.table.len() {
-            let live_set: HashSet<&str> = self.reachable.iter().map(JsName::as_str).collect();
-            if live_set.len() == self.reachable.len() {
-                let mut sorted_live: Vec<&LinkItem> = Vec::with_capacity(self.reachable.len());
-                let mut has_zombies = false;
-                for (name, item) in &self.table {
-                    if live_set.contains(name.as_str()) {
-                        if !item.zombies.is_empty() {
-                            has_zombies = true;
-                        }
-                        sorted_live.push(item);
-                    }
-                }
-                Some((sorted_live, live_set, has_zombies))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // With chunks the same zombie would otherwise be reported twice, once here and once for
-        // the chunk that reaches it. The per-chunk report is the more useful of the two: its chain
-        // names the entry point that pulled the item in.
-        if !self.config.is_split() {
-            let _prof = crate::profile::scope("link.finalize.zombies");
-            let has_zombies = match &dense_live {
-                Some((_, _, has)) => *has,
-                None => self.reachable.iter().any(|name| {
-                    self.table
-                        .get(name)
-                        .is_some_and(|item| !item.zombies.is_empty())
-                }),
-            };
-            if has_zombies {
-                let parents = materialize_parents(&self.reachable, &self.parent_idx);
+        report_wasm_bindgen_imports(dcx, &self.table, &self.reachable, &self.parent_idx);
+        let mut primary_reported_zombies = BTreeSet::new();
+        let (stubs, layout) = if let Some(split) = self.config.target.as_split() {
+            // In split mode, the primary entry module holds ONLY unchunked entry points and their
+            // dependencies so chunk-only exports and exclusive external imports (e.g.
+            // `react-dom/server` in an `ssr` chunk) never leak into the primary entry.
+            let (primary_reachable, primary_parent_idx) =
+                reach_primary_entry(&self.table, &self.config.opts, &split);
+            if primary_reachable.iter().any(|name| {
+                self.table
+                    .get(name)
+                    .is_some_and(|item| !item.zombies.is_empty())
+            }) {
+                let parents = materialize_parents(&primary_reachable, &primary_parent_idx);
                 report_zombies(
                     dcx,
                     &self.table,
-                    &self.reachable,
+                    &primary_reachable,
                     &parents,
                     None,
-                    &mut BTreeSet::new(),
+                    &mut primary_reported_zombies,
                 );
             }
-        }
-        let stubs = crate::profile::time("link.finalize.stubs", || match &dense_live {
-            Some((sorted_live, live_set, _)) => {
-                stub_missing_checked_with_live(dcx, &self.table, sorted_live, live_set)
+            let stubs = crate::profile::time("link.finalize.stubs", || {
+                stub_missing_checked(dcx, &self.table, &primary_reachable)
+            });
+            let placed = crate::profile::time("link.finalize.layout", || {
+                layout(&self.table, &primary_reachable)
+            });
+            let layout = crate::profile::time("link.finalize.statics", || {
+                statics::initialize_all(dcx, placed)
+                    .into_iter()
+                    .map(|step| match step {
+                        InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
+                        InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
+                    })
+                    .collect()
+            });
+            (stubs, layout)
+        } else {
+            // When a large fraction of `table` is reachable (typical on whole-program builds), scan
+            // the already-sorted `BTreeMap` once to obtain sorted live `&LinkItem`s, zombie presence,
+            // and the O(1) live membership set — avoiding 3 separate full `BTreeMap::get` passes and
+            // an `O(N log N)` name sort across `zombies`, `stubs`, and `layout`.
+            let dense_live = if self.reachable.len() * 4 >= self.table.len() {
+                let live_set: HashSet<&str> = self.reachable.iter().map(JsName::as_str).collect();
+                if live_set.len() == self.reachable.len() {
+                    let mut sorted_live: Vec<&LinkItem> = Vec::with_capacity(self.reachable.len());
+                    let mut has_zombies = false;
+                    for (name, item) in &self.table {
+                        if live_set.contains(name.as_str()) {
+                            if !item.zombies.is_empty() {
+                                has_zombies = true;
+                            }
+                            sorted_live.push(item);
+                        }
+                    }
+                    Some((sorted_live, live_set, has_zombies))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            {
+                let _prof = crate::profile::scope("link.finalize.zombies");
+                let has_zombies = match &dense_live {
+                    Some((_, _, has)) => *has,
+                    None => self.reachable.iter().any(|name| {
+                        self.table
+                            .get(name)
+                            .is_some_and(|item| !item.zombies.is_empty())
+                    }),
+                };
+                if has_zombies {
+                    let parents = materialize_parents(&self.reachable, &self.parent_idx);
+                    report_zombies(
+                        dcx,
+                        &self.table,
+                        &self.reachable,
+                        &parents,
+                        None,
+                        &mut BTreeSet::new(),
+                    );
+                }
             }
-            None => stub_missing_checked(dcx, &self.table, &self.reachable),
-        });
-        let placed = crate::profile::time("link.finalize.layout", || match &dense_live {
-            Some((sorted_live, _, _)) => layout_sorted_items(sorted_live),
-            None => layout(&self.table, &self.reachable),
-        });
-        let layout = crate::profile::time("link.finalize.statics", || {
-            statics::initialize_all(dcx, placed)
-                .into_iter()
-                .map(|step| match step {
-                    InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
-                    InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
-                })
-                .collect()
-        });
-        drop(dense_live);
+            let stubs = crate::profile::time("link.finalize.stubs", || match &dense_live {
+                Some((sorted_live, live_set, _)) => {
+                    stub_missing_checked_with_live(dcx, &self.table, sorted_live, live_set)
+                }
+                None => stub_missing_checked(dcx, &self.table, &self.reachable),
+            });
+            let placed = crate::profile::time("link.finalize.layout", || match &dense_live {
+                Some((sorted_live, _, _)) => layout_sorted_items(sorted_live),
+                None => layout(&self.table, &self.reachable),
+            });
+            let layout = crate::profile::time("link.finalize.statics", || {
+                statics::initialize_all(dcx, placed)
+                    .into_iter()
+                    .map(|step| match step {
+                        InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
+                        InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
+                    })
+                    .collect()
+            });
+            drop(dense_live);
+            (stubs, layout)
+        };
         FinalizedProgram {
             table: self.table,
             cgu_map: self.cgu_map,
@@ -1601,6 +1641,7 @@ impl<'a> LoweredProgram<'a> {
             lane_run: self.lane_run,
             layout,
             stubs,
+            primary_reported_zombies,
             precomputed_box_sym,
             pruned_dropped_items: self.pruned_dropped_items,
             pruned_dropped_bytes: self.pruned_dropped_bytes,
@@ -2022,13 +2063,16 @@ impl FinalizedProgram<'_> {
                 label,
                 self.config.output(),
                 self.config.is_split(),
+                self.lane_run.react_report(),
             )
         });
+
+        drop(unit);
 
         write_reports_and_sidecars(dcx, label, &self, printed.first());
 
         if let Some(split) = self.config.target.as_split() {
-            write_chunks(
+            write_chunks_with_reported(
                 dcx,
                 &self.config.opts,
                 sources,
@@ -2036,6 +2080,7 @@ impl FinalizedProgram<'_> {
                 &split,
                 &mut deployment,
                 wide_byte_views,
+                &mut self.primary_reported_zombies,
             );
         }
 
@@ -2045,7 +2090,6 @@ impl FinalizedProgram<'_> {
             });
         }
 
-        drop(unit);
         let text = printed
             .pop()
             .map(|program| program.text)
@@ -2184,6 +2228,26 @@ fn write_reports_and_sidecars(
             dcx.err(format!("error writing `{dump_path}`: {err}"));
         }
     }
+
+    if let Ok(mode) = std::env::var("MIRES_REACT_REPORT") {
+        let mode = mode.trim();
+        if mode == "1" || mode.eq_ignore_ascii_case("table") {
+            if let Some(react) = program_state.lane_run.react_report() {
+                eprint!("{}", react.format_table());
+            } else {
+                eprintln!("React optimization report: none (no React components optimized)");
+            }
+        } else if mode.eq_ignore_ascii_case("json") {
+            match program_state
+                .lane_run
+                .react_report()
+                .and_then(|react| react.to_json_pretty())
+            {
+                Some(json) => eprintln!("{json}"),
+                None => eprintln!("null"),
+            }
+        }
+    }
 }
 
 pub(super) fn collect_jir_link_dependencies(jir: &crate::item::LinkJir) -> Vec<JsName> {
@@ -2202,6 +2266,7 @@ pub(super) fn collect_jir_link_dependencies(jir: &crate::item::LinkJir) -> Vec<J
             if matches!(
                 fn_body.semantic,
                 crate::jir::semantic::BodySemantic::JsExport
+                    | crate::jir::semantic::BodySemantic::JsExportUnchecked
                     | crate::jir::semantic::BodySemantic::JsExportOut
                     | crate::jir::semantic::BodySemantic::JsMarshalToJs
                     | crate::jir::semantic::BodySemantic::JsMarshalFromJs
@@ -2471,6 +2536,84 @@ fn reach_from(
     let (seen, parent_idx) = reach_from_indexed(table, roots);
     let parents = materialize_parents(&seen, &parent_idx);
     (seen, parents)
+}
+
+/// Returns whether a reachable item is (or directly references) a `wasm-bindgen` external host
+/// import (`wbg`, `__wbindgen_*`, or `__wbg_*`).
+fn is_wasm_bindgen_import_item(item: &LinkItem) -> bool {
+    if item.kind == ItemKind::Import {
+        let src = item.debug_path.as_str();
+        let js = item.js.as_str();
+        if matches!(
+            src,
+            "wbg" | "__wbindgen_placeholder__" | "__wbindgen_externref_xform__"
+        ) || js.contains("\"wbg\"")
+            || js.contains("'wbg'")
+            || js.contains("__wbindgen_")
+            || js.contains("__wbg_")
+        {
+            return true;
+        }
+    }
+    let name = item.name.as_str();
+    name.starts_with("__wbindgen_") || name.starts_with("__wbg_")
+}
+
+/// Detects reachable `wasm-bindgen` external imports (`wbg` / `__wbindgen_*` / `__wbg_*`) and
+/// emits a crisp, actionable diagnostic telling the user which Cargo features to switch instead
+/// of letting broken WebAssembly host imports slip into the emitted JS bundle.
+fn report_wasm_bindgen_imports(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    parent_idx: &[u32],
+) {
+    let mut hits: Vec<(&JsName, &LinkItem, usize)> = Vec::new();
+    for (idx, name) in reachable.iter().enumerate() {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if is_wasm_bindgen_import_item(item) {
+            hits.push((name, item, idx));
+        }
+    }
+    if hits.is_empty() {
+        return;
+    }
+    let (first_name, first_item, first_idx) = hits[0];
+    let mut diag = dcx.struct_err(format!(
+        "detected `wasm-bindgen` external import (`{}`): mires compiles Rust directly to \
+         JavaScript without WebAssembly, so `wasm-bindgen` imports cannot be linked",
+        if first_item.debug_path.is_empty() {
+            first_name.as_str()
+        } else {
+            first_item.debug_path.as_str()
+        }
+    ));
+    if hits.len() > 1 {
+        diag.note(format!(
+            "found {} reachable `wasm-bindgen` import(s) in total",
+            hits.len()
+        ));
+    }
+    diag.note(
+        "disable `wasm-bindgen` / `js` features in Cargo.toml: e.g. use `uuid` with \
+         `features = [\"v4\", \"rng-getrandom\"]` instead of `\"js\"`, disable `\"js\"` on \
+         `getrandom`, and use `chrono` with `default-features = false`",
+    );
+    let mut cursor = first_idx;
+    while parent_idx.get(cursor).copied().unwrap_or(NO_PARENT) != NO_PARENT {
+        let p = parent_idx[cursor] as usize;
+        let caller_name = &reachable[p];
+        let caller_label = table
+            .get(caller_name)
+            .filter(|item| !item.debug_path.is_empty())
+            .map(|item| item.debug_path.as_str())
+            .unwrap_or_else(|| caller_name.as_str());
+        diag.note(format!("required by `{caller_label}`"));
+        cursor = p;
+    }
+    diag.emit();
 }
 
 /// Reports every zombie the program can reach, with the chain of items that reach it.
@@ -4358,6 +4501,7 @@ assert.strictEqual(get_drops(), 2);
             syntax_ceiling: "latest".to_owned(),
             entries: BTreeMap::new(),
             artifacts: BTreeMap::new(),
+            react: None,
         };
         write_chunks(
             &dcx,
@@ -4444,6 +4588,7 @@ assert.strictEqual(get_drops(), 2);
             syntax_ceiling: "latest".to_owned(),
             entries: BTreeMap::new(),
             artifacts: BTreeMap::new(),
+            react: None,
         };
         write_chunks(
             &dcx,
@@ -4777,13 +4922,19 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(run(&manifest), 0);
         let program = fs::read_to_string(&out_js).expect("read linked program");
         assert!(program.contains("render_button"), "{program}");
-        assert!(program.contains("mount_panel"), "{program}");
+        assert!(
+            !program.contains("mount_panel"),
+            "chunk-only export must not leak into primary entry:\n{program}"
+        );
         assert!(!program.contains("secret_export"), "{program}");
         assert!(!program.contains("core_export"), "{program}");
+        let panel_path = dir.join("panel.mjs");
         assert!(
-            dir.join("panel.mjs").exists(),
+            panel_path.exists(),
             "preserved chunk metadata on re-exported rlib item must emit panel.mjs"
         );
+        let panel = fs::read_to_string(&panel_path).expect("read panel chunk");
+        assert!(panel.contains("mount_panel"), "{panel}");
 
         // 2. Unit test `process_rlib_linkage` demoted-js-export tracking: skips `core`, records
         //    `other_dep`, and preserves `my_ui` when listed.
@@ -5214,6 +5365,210 @@ assert.strictEqual(get_drops(), 2);
                 .redecode_origins_from_object()
                 .is_ok(),
             "OriginPolicy::All must retain compressed S5 bytes for retry"
+        );
+    }
+
+    #[test]
+    fn split_chunks_do_not_leak_chunk_exports_or_exclusive_imports_into_primary_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "mires-link-no-chunk-leak-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_items = |attr_chunk: bool| -> Vec<LinkItem> {
+            let mut react_imp = duplicate(
+                "react_imp",
+                "import * as React from \"react\";\n",
+                Some(10),
+                Some(10),
+            );
+            react_imp.kind = ItemKind::Import;
+            react_imp.linkage = Linkage::internal();
+
+            let mut ssr_imp = duplicate(
+                "ssr_imp",
+                "import { renderToString } from \"react-dom/server\";\n",
+                Some(11),
+                Some(11),
+            );
+            ssr_imp.kind = ItemKind::Import;
+            ssr_imp.linkage = Linkage::internal();
+
+            let mut shared_helper = duplicate(
+                "shared_helper",
+                "function shared_helper() { return 42; }\n",
+                Some(12),
+                Some(12),
+            );
+            shared_helper.linkage = Linkage::internal();
+
+            let mut client_app = duplicate(
+                "client_app",
+                "function client_app() { return React && shared_helper(); }\n",
+                Some(13),
+                Some(13),
+            );
+            client_app.refs.insert(JsName::new("react_imp".to_owned()));
+            client_app
+                .refs
+                .insert(JsName::new("shared_helper".to_owned()));
+            client_app.linkage = Linkage::exported("client_app".into());
+
+            let mut render_ssr = duplicate(
+                "render_ssr",
+                "function render_ssr() { return renderToString(shared_helper()); }\n",
+                Some(14),
+                Some(14),
+            );
+            render_ssr.refs.insert(JsName::new("ssr_imp".to_owned()));
+            render_ssr
+                .refs
+                .insert(JsName::new("shared_helper".to_owned()));
+            render_ssr.linkage = if attr_chunk {
+                Linkage::exported("render_ssr".into()).with_chunk("ssr".to_owned())
+            } else {
+                Linkage::exported("render_ssr".into())
+            };
+
+            vec![react_imp, ssr_imp, shared_helper, client_app, render_ssr]
+        };
+
+        // 1. Attribute-discovered `#[js_export(chunk = "ssr")]` alongside unchunked `client_app`.
+        let out_attr = dir.join("attr").join("index.mjs");
+        fs::create_dir_all(out_attr.parent().unwrap()).unwrap();
+        let attr_opts = Opts {
+            module: EsmConfig {
+                discover_chunks: DiscoverChunks::Auto,
+                chunk_ext: crate::opts::ChunkExt::Mjs,
+                ..EsmConfig::default()
+            },
+            runtime: RuntimeDelivery::None,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let primary_attr = resolve(
+            &dcx,
+            &attr_opts,
+            &BTreeMap::new(),
+            make_items(true),
+            "app",
+            Some(&out_attr),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(primary_attr.contains("client_app"), "{primary_attr}");
+        assert!(primary_attr.contains("\"react\""), "{primary_attr}");
+        assert!(
+            !primary_attr.contains("render_ssr"),
+            "chunk-only export must not leak into primary entry:\n{primary_attr}"
+        );
+        assert!(
+            !primary_attr.contains("react-dom/server"),
+            "chunk-only import must not leak into primary entry:\n{primary_attr}"
+        );
+        let ssr_chunk = fs::read_to_string(dir.join("attr").join("ssr.mjs")).expect("ssr.mjs");
+        assert!(ssr_chunk.contains("render_ssr"), "{ssr_chunk}");
+        assert!(ssr_chunk.contains("react-dom/server"), "{ssr_chunk}");
+        assert!(!ssr_chunk.contains("client_app"), "{ssr_chunk}");
+
+        // 2. Explicit `js-chunk=ssr:render_ssr` alongside unchunked `client_app`.
+        let out_cli = dir.join("cli").join("index.mjs");
+        fs::create_dir_all(out_cli.parent().unwrap()).unwrap();
+        let cli_opts = Opts {
+            module: EsmConfig {
+                chunks: vec![("ssr".to_owned(), "render_ssr".to_owned())],
+                discover_chunks: DiscoverChunks::Off,
+                chunk_ext: crate::opts::ChunkExt::Mjs,
+                ..EsmConfig::default()
+            },
+            runtime: RuntimeDelivery::None,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let primary_cli = resolve(
+            &dcx,
+            &cli_opts,
+            &BTreeMap::new(),
+            make_items(false),
+            "app",
+            Some(&out_cli),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(primary_cli.contains("client_app"), "{primary_cli}");
+        assert!(!primary_cli.contains("render_ssr"), "{primary_cli}");
+        assert!(!primary_cli.contains("react-dom/server"), "{primary_cli}");
+        let ssr_cli = fs::read_to_string(dir.join("cli").join("ssr.mjs")).expect("cli ssr.mjs");
+        assert!(ssr_cli.contains("render_ssr"), "{ssr_cli}");
+        assert!(ssr_cli.contains("react-dom/server"), "{ssr_cli}");
+
+        // 3. All exports chunked: primary entry leaks neither export nor external import.
+        let out_all = dir.join("all").join("index.mjs");
+        fs::create_dir_all(out_all.parent().unwrap()).unwrap();
+        let mut all_chunked = make_items(true);
+        all_chunked.retain(|item| item.name.as_str() != "client_app");
+        let dcx = Sink::new();
+        let primary_all = resolve(
+            &dcx,
+            &attr_opts,
+            &BTreeMap::new(),
+            all_chunked,
+            "app",
+            Some(&out_all),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(!primary_all.contains("render_ssr"), "{primary_all}");
+        assert!(!primary_all.contains("react-dom/server"), "{primary_all}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_wasm_bindgen_external_imports_and_reports_error() {
+        let mut wbg_imp = duplicate(
+            "__wbindgen_describe",
+            "import { __wbindgen_describe } from \"wbg\";\n",
+            Some(90),
+            Some(90),
+        );
+        wbg_imp.kind = ItemKind::Import;
+        wbg_imp.linkage = Linkage::internal();
+        wbg_imp.debug_path = "wbg".to_owned();
+
+        let mut uuid_helper = duplicate(
+            "uuid_v4_js",
+            "function uuid_v4_js() { return __wbindgen_describe(); }\n",
+            Some(91),
+            Some(91),
+        );
+        uuid_helper
+            .refs
+            .insert(JsName::new("__wbindgen_describe".to_owned()));
+        uuid_helper.linkage = Linkage::exported("uuid_v4_js".into());
+
+        let dcx = Sink::new();
+        let opts = Opts {
+            runtime: RuntimeDelivery::None,
+            ..Opts::default()
+        };
+        let _ = resolve(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            vec![wbg_imp, uuid_helper],
+            "wbg_app",
+            None,
+            None,
+        );
+        assert!(
+            dcx.errors() >= 1,
+            "wasm-bindgen `wbg` external import must fail the link with actionable advice"
         );
     }
 }

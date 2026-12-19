@@ -28,7 +28,7 @@ pub fn run_func(
     let mut heap = Heap::new();
     let tracked: Vec<Value> = args
         .iter()
-        .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. }))
+        .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. } | Value::Dyn { .. }))
         .cloned()
         .collect();
     let (ret, trace) = {
@@ -416,6 +416,9 @@ impl<'a> ReprInterpreter<'a> {
             }
             OpKind::Deref(ptr) => {
                 let pointer = self.read(*ptr)?;
+                if let Value::Dyn { data, .. } = pointer {
+                    return self.define_result(op, Value::Ptr(data));
+                }
                 let place = Heap::place_of(&pointer)?;
                 let value = self.heap.read_place(&place)?;
                 if matches!(value, Value::Undef) {
@@ -458,6 +461,11 @@ impl<'a> ReprInterpreter<'a> {
                 Err(Trap::Unsupported("spill register"))
             }
             OpKind::NativeMap(_) => Err(Trap::Unsupported("native map op")),
+            OpKind::VtableEq { fat, vtable } => {
+                let fat_val = self.read(*fat)?;
+                let value = eval::vtable_eq(&fat_val, *vtable)?;
+                self.define_result(op, value)
+            }
         }
     }
 

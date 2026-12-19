@@ -17,10 +17,12 @@ use crate::analysis::byte_views::reachable_blocks;
 use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
+use crate::lower::js::value;
 
 use super::graph::{
-    classify_raw_alloc_call, field_node_for_type, is_direct_ptr_or_ref,
-    ty_is_linear_storable_pointee, ty_may_carry_ptr, PtrSkipContext, RawAllocOpKind,
+    classify_raw_alloc_call, const_tree_is_pure_scalar, field_node_for_type, is_direct_ptr_or_ref,
+    single_ptr_field_tuple, ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee,
+    ty_is_thin_raw_ptr, ty_may_carry_ptr, PtrSkipContext, RawAllocOpKind,
 };
 use super::{ComponentSummary, PtrNode, PtrWorldKind, PtrWorldPlan};
 
@@ -84,6 +86,16 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                 detail: format!(
                     "component {} is World1Managed but may_be_raw_alloc is true",
                     cid.0
+                ),
+            });
+        }
+        if cs.scalar_only_raw_alloc && (!cs.may_be_raw_alloc || cs.world.is_world2_linear()) {
+            return Err(PtrWorldVerifyError {
+                item: None,
+                function: None,
+                detail: format!(
+                    "component {} has invalid scalar_only_raw_alloc={:?}",
+                    cid.0, cs
                 ),
             });
         }
@@ -161,7 +173,11 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                         let vs = fn_world.summary_of(*v);
                         cell_store_join
                             .entry(*cell)
-                            .and_modify(|s| *s = s.join(vs))
+                            .and_modify(|s| {
+                                let raw_u8 = s.scalar_only_raw_alloc || vs.scalar_only_raw_alloc;
+                                *s = s.join(vs);
+                                s.scalar_only_raw_alloc = raw_u8;
+                            })
                             .or_insert(vs);
                     }
                 }
@@ -174,6 +190,23 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
             }
             for (op_idx, op) in block.all_ops().enumerate() {
                 match &op.kind {
+                    OpKind::Const(tree) => {
+                        if let Some(res) = op.result {
+                            if func
+                                .ty(res)
+                                .is_some_and(|t| ty_may_carry_ptr(table, t, &mut memo))
+                                && !const_tree_is_pure_scalar(tree)
+                                && fn_world.summary_of(res).world.is_world2_linear()
+                            {
+                                return Err(PtrWorldVerifyError {
+                                    item: Some(func.item),
+                                    function: Some(name.as_str().to_owned()),
+                                    detail: "non-scalar pointer Const classified as World2Linear"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    }
                     OpKind::Copy(src) | OpKind::Move(src) => {
                         if let Some(res) = op.result {
                             if func
@@ -211,10 +244,37 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                         );
                         if is_raw_ptr_agg {
                             if let (Some(&first), Some(res)) = (fields.first(), op.result) {
+                                let rs = fn_world.summary_of(res);
+                                check_edge(fn_world.summary_of(first), rs, "RawPointer Aggregate")?;
+                                if let Some(rty) = func.ty(res) {
+                                    if rs.world.is_world2_linear()
+                                        && !ty_is_thin_raw_ptr(table, rty)
+                                    {
+                                        return Err(err(
+                                            "World2Linear fat RawPointer Aggregate".to_owned()
+                                        ));
+                                    }
+                                    if rs.scalar_only_raw_alloc {
+                                        if let Some(pt) = value::pointee_of(table, rty) {
+                                            if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                                                return Err(err(format!(
+                                                    "scalar_only_raw_alloc RawPointer Aggregate with non-numeric pointee {pt:?}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ptr_field) =
+                            single_ptr_field_tuple(table, peeled, &mut memo)
+                        {
+                            if let (Some(&fv), Some(res)) =
+                                (fields.get(ptr_field as usize), op.result)
+                            {
                                 check_edge(
-                                    fn_world.summary_of(first),
+                                    fn_world.summary_of(fv),
                                     fn_world.summary_of(res),
-                                    "RawPointer Aggregate",
+                                    "single-ptr Tuple Aggregate",
                                 )?;
                             }
                         } else {
@@ -256,7 +316,13 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                             .is_some_and(|t| ty_may_carry_ptr(table, t, &mut memo))
                         {
                             if let Some(bty) = func.ty(*base) {
-                                if let Some(fnode) =
+                                if single_ptr_field_tuple(table, bty, &mut memo) == Some(*field) {
+                                    check_edge(
+                                        fn_world.summary_of(*v),
+                                        fn_world.summary_of(*base),
+                                        "single-ptr Tuple SetField",
+                                    )?;
+                                } else if let Some(fnode) =
                                     field_node_for_type(table, bty, *variant, *field)
                                 {
                                     if let Some(fs) = plan.node_summary(&fnode) {
@@ -277,7 +343,14 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                                 .is_some_and(|t| ty_may_carry_ptr(table, t, &mut memo))
                             {
                                 if let Some(bty) = func.ty(*base) {
-                                    if let Some(fnode) =
+                                    if single_ptr_field_tuple(table, bty, &mut memo) == Some(*field)
+                                    {
+                                        check_edge(
+                                            fn_world.summary_of(*base),
+                                            fn_world.summary_of(res),
+                                            "single-ptr Tuple Field",
+                                        )?;
+                                    } else if let Some(fnode) =
                                         field_node_for_type(table, bty, *variant, *field)
                                     {
                                         if let Some(fs) = plan.node_summary(&fnode) {
@@ -307,6 +380,12 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                                         "BorrowView on deref classified as World2Linear".to_owned(),
                                     ));
                                 }
+                                if path.len() > 1 && rs.scalar_only_raw_alloc {
+                                    return Err(err(
+                                        "scalar_only_raw_alloc Borrow/RawView with nested field/index projection"
+                                            .to_owned(),
+                                    ));
+                                }
                             } else if rs.world.is_world2_linear() {
                                 return Err(err(
                                     "stack Borrow/RawView source classified as World2Linear"
@@ -323,17 +402,42 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                             if rs.world.is_world2_linear() {
                                 return Err(err("SliceView classified as World2Linear".to_owned()));
                             }
+                            if rs.scalar_only_raw_alloc {
+                                if let Some(pt) =
+                                    func.ty(res).and_then(|t| value::pointee_of(table, t))
+                                {
+                                    if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                                        return Err(err(format!(
+                                            "scalar_only_raw_alloc SliceView with non-numeric pointee {pt:?}"
+                                        )));
+                                    }
+                                }
+                            }
                         }
                     }
                     OpKind::Deref(ptr) => {
                         let ps = fn_world.summary_of(*ptr);
                         if let Some(res) = op.result {
                             if let Some(rty) = func.ty(res) {
-                                if ps.world.is_world2_linear()
-                                    && !ty_is_linear_storable_pointee(table, rty)
+                                if ps.world.is_world2_linear() {
+                                    if !ty_is_linear_storable_pointee(table, rty) {
+                                        return Err(err(format!(
+                                            "World2Linear deref of non-linear pointee {rty:?}"
+                                        )));
+                                    }
+                                    if ty_is_thin_raw_ptr(table, rty)
+                                        && !fn_world.summary_of(res).world.is_world2_linear()
+                                    {
+                                        return Err(err(format!(
+                                            "World2Linear deref loaded non-World2Linear thin pointer {rty:?}"
+                                        )));
+                                    }
+                                }
+                                if ps.scalar_only_raw_alloc
+                                    && !ty_is_numeric_raw_u8_pointee(table, rty)
                                 {
                                     return Err(err(format!(
-                                        "World2Linear deref of non-linear pointee {rty:?}"
+                                        "scalar_only_raw_alloc deref of non-numeric pointee {rty:?}"
                                     )));
                                 }
                             }
@@ -342,11 +446,24 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                     OpKind::StoreThrough { ptr, v } => {
                         let ps = fn_world.summary_of(*ptr);
                         if let Some(vty) = func.ty(*v) {
-                            if ps.world.is_world2_linear()
-                                && !ty_is_linear_storable_pointee(table, vty)
+                            if ps.world.is_world2_linear() {
+                                if !ty_is_linear_storable_pointee(table, vty) {
+                                    return Err(err(format!(
+                                        "World2Linear store of non-linear pointee {vty:?}"
+                                    )));
+                                }
+                                if ty_is_thin_raw_ptr(table, vty)
+                                    && !fn_world.summary_of(*v).world.is_world2_linear()
+                                {
+                                    return Err(err(format!(
+                                        "World2Linear store of non-World2Linear thin pointer {vty:?}"
+                                    )));
+                                }
+                            }
+                            if ps.scalar_only_raw_alloc && !ty_is_numeric_raw_u8_pointee(table, vty)
                             {
                                 return Err(err(format!(
-                                    "World2Linear store of non-linear pointee {vty:?}"
+                                    "scalar_only_raw_alloc store of non-numeric pointee {vty:?}"
                                 )));
                             }
                         }
@@ -357,11 +474,6 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                         ..
                     } => {
                         let ls = fn_world.summary_of(*l);
-                        if ls.world.is_world2_linear() {
-                            return Err(err(
-                                "BinaryOp::Offset classified as World2Linear".to_owned()
-                            ));
-                        }
                         if let Some(res) = op.result {
                             check_edge(ls, fn_world.summary_of(res), "BinaryOp::Offset")?;
                         }
@@ -382,10 +494,25 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                                 | CastKind::PointerCoercion
                                 | CastKind::Subtype
                                 | CastKind::DynUpcast { .. }
+                                | CastKind::Transmute
                                     if is_direct_ptr_or_ref(table, *from)
                                         && is_direct_ptr_or_ref(table, *to) =>
                                 {
                                     check_edge(fn_world.summary_of(*v), rs, "ptr Cast")?;
+                                    if rs.scalar_only_raw_alloc {
+                                        if let (Some(fpt), Some(tpt)) = (
+                                            value::pointee_of(table, *from),
+                                            value::pointee_of(table, *to),
+                                        ) {
+                                            if !ty_is_numeric_raw_u8_pointee(table, fpt)
+                                                || !ty_is_numeric_raw_u8_pointee(table, tpt)
+                                            {
+                                                return Err(err(format!(
+                                                    "scalar_only_raw_alloc ptr cast between non-numeric pointees {fpt:?} -> {tpt:?}"
+                                                )));
+                                            }
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -402,7 +529,9 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                         ) {
                             continue;
                         }
-                        if let Some(alloc_kind) = classify_raw_alloc_call(callee, interns, items) {
+                        if let Some(alloc_kind) =
+                            classify_raw_alloc_call(callee, interns, args.len())
+                        {
                             match alloc_kind {
                                 RawAllocOpKind::Alloc | RawAllocOpKind::AllocZeroed => {
                                     if let Some(res) = op.result {
@@ -445,11 +574,19 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                         }
                         if matches!(semantic, CallSemantic::RawParts) {
                             if let (Some(&a0), Some(res)) = (args.first(), op.result) {
-                                check_edge(
-                                    fn_world.summary_of(a0),
-                                    fn_world.summary_of(res),
-                                    "RawParts",
-                                )?;
+                                let rs = fn_world.summary_of(res);
+                                check_edge(fn_world.summary_of(a0), rs, "RawParts")?;
+                                if rs.scalar_only_raw_alloc {
+                                    if let Some(pt) =
+                                        func.ty(res).and_then(|t| value::pointee_of(table, t))
+                                    {
+                                        if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                                            return Err(err(format!(
+                                                "scalar_only_raw_alloc RawParts with non-numeric pointee {pt:?}"
+                                            )));
+                                        }
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -518,6 +655,125 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
                                     }
                                 }
                             }
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. } => {
+                        let iname = interns.str(*name).unwrap_or("");
+                        match iname {
+                            "offset" | "arith_offset" | "ptr_mask" => {
+                                if let (Some(&p), Some(res)) = (args.first(), op.result) {
+                                    check_edge(
+                                        fn_world.summary_of(p),
+                                        fn_world.summary_of(res),
+                                        iname,
+                                    )?;
+                                }
+                            }
+                            "read_via_copy" => {
+                                if let (Some(&ptr), Some(res)) = (args.first(), op.result) {
+                                    let ps = fn_world.summary_of(ptr);
+                                    if let Some(rty) = func.ty(res) {
+                                        if ps.world.is_world2_linear() {
+                                            if !ty_is_linear_storable_pointee(table, rty) {
+                                                return Err(err(format!(
+                                                    "World2Linear read_via_copy of non-linear pointee {rty:?}"
+                                                )));
+                                            }
+                                            if ty_is_thin_raw_ptr(table, rty)
+                                                && !fn_world
+                                                    .summary_of(res)
+                                                    .world
+                                                    .is_world2_linear()
+                                            {
+                                                return Err(err(format!(
+                                                    "World2Linear read_via_copy loaded non-World2Linear thin pointer {rty:?}"
+                                                )));
+                                            }
+                                        }
+                                        if ps.scalar_only_raw_alloc
+                                            && !ty_is_numeric_raw_u8_pointee(table, rty)
+                                        {
+                                            return Err(err(format!(
+                                                "scalar_only_raw_alloc read_via_copy of non-numeric pointee {rty:?}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            "write_via_move" => {
+                                if let (Some(&ptr), Some(&val)) = (args.first(), args.get(1)) {
+                                    let ps = fn_world.summary_of(ptr);
+                                    if let Some(vty) = func.ty(val) {
+                                        if ps.world.is_world2_linear() {
+                                            if !ty_is_linear_storable_pointee(table, vty) {
+                                                return Err(err(format!(
+                                                    "World2Linear write_via_move of non-linear pointee {vty:?}"
+                                                )));
+                                            }
+                                            if ty_is_thin_raw_ptr(table, vty)
+                                                && !fn_world
+                                                    .summary_of(val)
+                                                    .world
+                                                    .is_world2_linear()
+                                            {
+                                                return Err(err(format!(
+                                                    "World2Linear write_via_move stored non-World2Linear thin pointer {vty:?}"
+                                                )));
+                                            }
+                                        }
+                                        if ps.scalar_only_raw_alloc
+                                            && !ty_is_numeric_raw_u8_pointee(table, vty)
+                                        {
+                                            return Err(err(format!(
+                                                "scalar_only_raw_alloc write_via_move of non-numeric pointee {vty:?}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            "typed_swap_nonoverlapping" => {
+                                if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
+                                    let ss = fn_world.summary_of(src);
+                                    let ds = fn_world.summary_of(dst);
+                                    check_edge(ss, ds, "typed_swap_nonoverlapping")?;
+                                    check_edge(ds, ss, "typed_swap_nonoverlapping")?;
+                                    if ss.world.is_world2_linear() || ds.world.is_world2_linear() {
+                                        return Err(err(
+                                            "World2Linear pointer passed to typed_swap_nonoverlapping"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                    if ss.scalar_only_raw_alloc || ds.scalar_only_raw_alloc {
+                                        if let Some(pt) =
+                                            func.ty(src).and_then(|t| value::pointee_of(table, t))
+                                        {
+                                            if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                                                return Err(err(format!(
+                                                    "scalar_only_raw_alloc typed_swap_nonoverlapping of non-numeric pointee {pt:?}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "aggregate_raw_ptr" => {
+                                if let (Some(&data), Some(res)) = (args.first(), op.result) {
+                                    let rs = fn_world.summary_of(res);
+                                    check_edge(fn_world.summary_of(data), rs, "aggregate_raw_ptr")?;
+                                    if rs.scalar_only_raw_alloc {
+                                        if let Some(pt) =
+                                            func.ty(res).and_then(|t| value::pointee_of(table, t))
+                                        {
+                                            if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                                                return Err(err(format!(
+                                                    "scalar_only_raw_alloc aggregate_raw_ptr with non-numeric pointee {pt:?}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}

@@ -296,7 +296,7 @@ pub fn scaffold_project(opts: &ScaffoldCliOptions) -> Result<ScaffoldReport> {
 
     let files = match opts.template {
         ScaffoldTemplate::Lib => build_lib_files(&package_name, &deps),
-        ScaffoldTemplate::ViteReact => build_vite_react_files(&package_name, &deps),
+        ScaffoldTemplate::ViteReact => build_vite_react_files(&package_name, &deps, opts.ssr),
         ScaffoldTemplate::Fullstack => build_fullstack_files(&package_name, &deps),
         ScaffoldTemplate::Nextjs => build_nextjs_files(&package_name, &deps),
         ScaffoldTemplate::Esbuild => build_esbuild_files(&package_name, &deps),
@@ -363,6 +363,9 @@ mires = {mires}
 format = "esm"
 dts = true
 npm = true
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires
         ),
@@ -451,7 +454,15 @@ node -e 'import("./target/mires/{crate_ident}.mjs").then(m => console.log(m.gree
     files
 }
 
-fn build_vite_react_files(pkg: &str, deps: &DependencySpecs) -> BTreeMap<PathBuf, String> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline template literals for the vite-react scaffold files"
+)]
+fn build_vite_react_files(
+    pkg: &str,
+    deps: &DependencySpecs,
+    include_ssr: bool,
+) -> BTreeMap<PathBuf, String> {
     let mut files = BTreeMap::new();
 
     files.insert(
@@ -474,6 +485,9 @@ mires-web = {mires_web}
 format = "esm"
 dts = true
 source-map = true
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires,
             mires_react = deps.mires_react,
@@ -481,55 +495,8 @@ source-map = true
         ),
     );
 
-    files.insert(
-        rel_path(&["src", "lib.rs"]),
-        r#"#![forbid(unsafe_code)]
-
-use mires::prelude::*;
-use mires_react::prelude::*;
-
-pub fn click_summary(count: i32) -> String {
-    if count == 1 {
-        "Clicked 1 time".to_owned()
-    } else {
-        format!("Clicked {count} times")
-    }
-}
-
-#[component(export)]
-pub fn GreetingCard(
-    title: String,
-    subtitle: Option<String>,
-    on_select: Callback<String>,
-    children: ReactNode,
-) -> Element {
-    let (count, set_count) = use_state(|| 0_i32);
-    let selected_title = title.clone();
-    let card_style = Style::new()
-        .set("padding", "1.25rem")
-        .set("borderRadius", "12px")
-        .set("border", "1px solid #d0d7de")
-        .set("maxWidth", "440px");
-
-    rsx! {
-        <section class="greeting-card" style={card_style}>
-            <h2>{&title}</h2>
-            if let Some(sub) = subtitle {
-                <p class="subtitle">{sub}</p>
-            }
-            <div class="card-body">{children}</div>
-            <div class="card-actions">
-                <button type="button" on_click={move |_| set_count.update(|n| *n + 1)}>
-                    {click_summary(count.get())}
-                </button>
-                <button type="button" on_click={move |_| on_select.emit(selected_title.clone())}>
-                    "Notify host"
-                </button>
-            </div>
-        </section>
-    }
-}
-
+    let ssr_block = if include_ssr {
+        r#"
 #[js_export(name = "renderGreetingHtml", chunk = "ssr")]
 pub fn render_greeting_html(title: &str) -> String {
     render_to_string(rsx! {
@@ -542,20 +509,74 @@ pub fn render_greeting_html(title: &str) -> String {
         </GreetingCard>
     })
 }
+"#
+    } else {
+        ""
+    };
 
+    files.insert(
+        rel_path(&["src", "lib.rs"]),
+        format!(
+            r#"#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+use mires_react::prelude::*;
+
+pub fn click_summary(count: i32) -> String {{
+    if count == 1 {{
+        "Clicked 1 time".to_owned()
+    }} else {{
+        format!("Clicked {{count}} times")
+    }}
+}}
+
+#[component(export)]
+pub fn GreetingCard(
+    title: String,
+    subtitle: Option<String>,
+    on_select: Callback<String>,
+    children: ReactNode,
+) -> Element {{
+    let (count, set_count) = use_state(|| 0_i32);
+    let selected_title = title.clone();
+    let card_style = Style::new()
+        .set("padding", "1.25rem")
+        .set("borderRadius", "12px")
+        .set("border", "1px solid #d0d7de")
+        .set("maxWidth", "440px");
+
+    rsx! {{
+        <section class="greeting-card" style={{card_style}}>
+            <h2>{{&title}}</h2>
+            if let Some(sub) = subtitle {{
+                <p class="subtitle">{{sub}}</p>
+            }}
+            <div class="card-body">{{children}}</div>
+            <div class="card-actions">
+                <button type="button" on_click={{move |_| set_count.update(|n| *n + 1)}}>
+                    {{click_summary(count.get())}}
+                </button>
+                <button type="button" on_click={{move |_| on_select.emit(selected_title.clone())}}>
+                    "Notify host"
+                </button>
+            </div>
+        </section>
+    }}
+}}
+{ssr_block}
 #[cfg(test)]
-mod tests {
+mod tests {{
     use super::*;
 
     #[test]
-    fn formats_click_summary() {
+    fn formats_click_summary() {{
         assert_eq!(click_summary(0), "Clicked 0 times");
         assert_eq!(click_summary(1), "Clicked 1 time");
         assert_eq!(click_summary(4), "Clicked 4 times");
-    }
-}
+    }}
+}}
 "#
-        .to_owned(),
+        ),
     );
 
     let pkg_json_name = json_escape_str(pkg);
@@ -712,7 +733,7 @@ createRoot(rootEl).render(
         format!(
             r#"# `{pkg}`
 
-React 19 + TypeScript + Vite application with Rust components compiled by Mires (`vite-plugin-mires` auto-generates `src/mires-env.d.ts` for `"virtual:mires"`).
+React 19 + TypeScript + Vite application with Rust components compiled by Mires (`unplugin-mires/vite` auto-generates `src/mires-env.d.ts` for `"virtual:mires"`).
 
 ## Commands
 
@@ -734,6 +755,10 @@ npm run build
     files
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline template literals for the fullstack workspace scaffold files"
+)]
 fn build_fullstack_files(pkg: &str, deps: &DependencySpecs) -> BTreeMap<PathBuf, String> {
     let mut files = BTreeMap::new();
 
@@ -748,13 +773,18 @@ members = ["shared", "client", "server"]
 
     files.insert(
         rel_path(&["shared", "Cargo.toml"]),
-        r#"[package]
+        format!(
+            r#"[package]
 name = "shared"
 version = "0.1.0"
 edition = "2021"
 publish = false
+description = "Shared domain types and logic for {pkg}"
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#
-        .to_owned(),
+        ),
     );
 
     files.insert(
@@ -817,6 +847,7 @@ name = "client"
 version = "0.1.0"
 edition = "2021"
 publish = false
+description = "Browser ES module client for {pkg}"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -829,6 +860,9 @@ mires = {mires}
 format = "esm"
 runtime = "inline"
 dts = true
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires
         ),
@@ -841,38 +875,10 @@ dts = true
 use mires::prelude::*;
 use shared::{summarize, validate_title, Task};
 
-#[js_export]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JsTask {
-    pub id: u32,
-    pub title: String,
-    pub done: bool,
-}
-
-impl From<Task> for JsTask {
-    fn from(task: Task) -> Self {
-        Self {
-            id: task.id,
-            title: task.title,
-            done: task.done,
-        }
-    }
-}
-
-impl From<JsTask> for Task {
-    fn from(task: JsTask) -> Self {
-        Self {
-            id: task.id,
-            title: task.title,
-            done: task.done,
-        }
-    }
-}
-
 #[js_export(name = "createTask")]
-pub fn create_task(id: u32, raw_title: &str) -> Result<JsTask, String> {
+pub fn create_task(id: u32, raw_title: &str) -> Result<Task, String> {
     let title = validate_title(raw_title)?;
-    Ok(JsTask {
+    Ok(Task {
         id,
         title,
         done: false,
@@ -880,9 +886,8 @@ pub fn create_task(id: u32, raw_title: &str) -> Result<JsTask, String> {
 }
 
 #[js_export(name = "summarizeTasks")]
-pub fn summarize_tasks(tasks: Vec<JsTask>) -> String {
-    let domain: Vec<Task> = tasks.into_iter().map(Task::from).collect();
-    summarize(&domain)
+pub fn summarize_tasks(tasks: Vec<Task>) -> String {
+    summarize(&tasks)
 }
 
 #[cfg(test)]
@@ -890,7 +895,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creates_and_summarizes_js_tasks() {
+    fn creates_and_summarizes_tasks() {
         let mut first = create_task(1, "Write Rust").unwrap();
         first.done = true;
         let second = create_task(2, "Run in JS").unwrap();
@@ -909,12 +914,16 @@ name = "server"
 version = "0.1.0"
 edition = "2021"
 publish = false
+description = "Native Rust HTTP server for {pkg}"
 
 [dependencies]
 shared = {{ path = "../shared" }}
 
 [build-dependencies]
 mires-build = {mires_build}
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires_build = deps.mires_build
         ),
@@ -922,30 +931,16 @@ mires-build = {mires_build}
 
     files.insert(
         rel_path(&["server", "build.rs"]),
-        r#"//! Compiles `../client` to a JavaScript ES module whenever `cargo-mires` is installed.
+        r#"//! Compiles `../client` to a JavaScript ES module and generates `$OUT_DIR/client_assets.rs`
+//! whenever `cargo-mires` is installed.
 //!
 //! Set `MIRES_SKIP_BUILD=1` to skip JS compilation during pure native host checks.
 
-use std::env;
-use std::path::PathBuf;
-
 fn main() {
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    match mires_build::Crate::new("../client")
-        .out_dir(out_dir.join("client"))
+    let _ = mires_build::Crate::new("../client")
+        .emit_rust_module("client_assets.rs")
         .build_if_available()
-        .expect("mires-build failed compiling ../client")
-    {
-        Some(artifacts) => {
-            println!(
-                "cargo:rustc-env=MIRES_CLIENT_BUNDLE={}",
-                artifacts.program.display()
-            );
-        }
-        None => {
-            println!("cargo:rustc-env=MIRES_CLIENT_BUNDLE=");
-        }
-    }
+        .expect("mires-build failed compiling ../client");
 }
 "#
         .to_owned(),
@@ -956,21 +951,20 @@ fn main() {
         format!(
             r#"#![forbid(unsafe_code)]
 
+use std::env;
+use std::io::{{BufRead, BufReader, Write}};
+use std::net::{{TcpListener, TcpStream}};
+
 use shared::{{summarize, Task}};
 
-const CLIENT_BUNDLE_PATH: &str = env!("MIRES_CLIENT_BUNDLE");
-
-fn render_status_line(tasks: &[Task]) -> String {{
-    let summary = summarize(tasks);
-    if CLIENT_BUNDLE_PATH.is_empty() {{
-        format!("{pkg}: {{summary}} (client bundle skipped or cargo-mires not installed)")
-    }} else {{
-        format!("{pkg}: {{summary}} (client bundle: {{CLIENT_BUNDLE_PATH}})")
-    }}
+mod client_assets {{
+    include!(concat!(env!("OUT_DIR"), "/client_assets.rs"));
 }}
 
-fn main() {{
-    let tasks = vec![
+const DEFAULT_ADDR: &str = "127.0.0.1:3000";
+
+fn seed_tasks() -> Vec<Task> {{
+    vec![
         Task {{
             id: 1,
             title: "Share types between Rust server and JS client".to_owned(),
@@ -978,11 +972,118 @@ fn main() {{
         }},
         Task {{
             id: 2,
-            title: "Deploy bundle".to_owned(),
+            title: "Serve compiled client.mjs from Rust".to_owned(),
             done: false,
         }},
-    ];
-    println!("{{}}", render_status_line(&tasks));
+    ]
+}}
+
+fn render_index_html(tasks: &[Task]) -> String {{
+    let summary = summarize(tasks);
+    let entry_name = client_assets::ENTRY_NAME;
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+  <head>\n\
+    <meta charset=\"utf-8\" />\n\
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n\
+    <title>{pkg} — Fullstack Mires</title>\n\
+  </head>\n\
+  <body style=\"font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem;\">\n\
+    <h1>{pkg}</h1>\n\
+    <p>Server summary (Rust): <strong>{{summary}}</strong></p>\n\
+    <p id=\"client-status\">Loading compiled Rust ES module ({{entry_name}})...</p>\n\
+    <script type=\"module\">\n\
+      import {{{{ createTask, summarizeTasks }}}} from \"/{{entry_name}}\";\n\
+      const tasks = [\n\
+        createTask(1, \"Shared Rust domain types\"),\n\
+        createTask(2, \"Zero-serde JS interop\"),\n\
+      ];\n\
+      tasks[0].done = true;\n\
+      document.getElementById(\"client-status\").textContent =\n\
+        \"Client summary (Rust -> JS): \" + summarizeTasks(tasks);\n\
+    </script>\n\
+  </body>\n\
+</html>\n"
+    )
+}}
+
+fn route_request(path: &str, tasks: &[Task]) -> (&'static str, &'static str, Vec<u8>) {{
+    let clean = path.split('?').next().unwrap_or(path);
+    let entry_route = format!("/{{}}", client_assets::ENTRY_NAME);
+    if clean == "/" || clean == "/index.html" {{
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            render_index_html(tasks).into_bytes(),
+        )
+    }} else if clean == entry_route || clean == "/client.mjs" {{
+        (
+            "200 OK",
+            "text/javascript; charset=utf-8",
+            client_assets::ENTRY_JS.as_bytes().to_vec(),
+        )
+    }} else if let Some((_, bytes)) = client_assets::FILES
+        .iter()
+        .find(|(name, _)| clean.trim_start_matches('/') == *name)
+    {{
+        let content_type = if clean.ends_with(".map") || clean.ends_with(".json") {{
+            "application/json; charset=utf-8"
+        }} else {{
+            "text/javascript; charset=utf-8"
+        }};
+        ("200 OK", content_type, (*bytes).to_vec())
+    }} else if clean == "/health" {{
+        ("200 OK", "text/plain; charset=utf-8", b"ok\n".to_vec())
+    }} else {{
+        (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"Not Found\n".to_vec(),
+        )
+    }}
+}}
+
+fn handle_connection(mut stream: TcpStream, tasks: &[Task]) {{
+    let mut reader = BufReader::new(&stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {{
+        return;
+    }}
+    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let (status, content_type, body) = route_request(path, tasks);
+    let header = format!(
+        "HTTP/1.1 {{status}}\r\nContent-Type: {{content_type}}\r\nContent-Length: {{}}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&body);
+    let _ = stream.flush();
+}}
+
+fn main() {{
+    let tasks = seed_tasks();
+    if env::args().any(|arg| arg == "--check") {{
+        println!(
+            "{pkg}: {{}} (embedded {{}} — {{}} bytes)",
+            summarize(&tasks),
+            client_assets::ENTRY_NAME,
+            client_assets::ENTRY_JS.len()
+        );
+        return;
+    }}
+
+    let addr = env::var("BIND_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|err| {{
+        panic!("failed to bind HTTP server on {{addr}}: {{err}}");
+    }});
+    println!(
+        "{pkg} listening on http://{{addr}} (serving / and /{{}})",
+        client_assets::ENTRY_NAME
+    );
+    for stream in listener.incoming().flatten() {{
+        handle_connection(stream, &tasks);
+    }}
 }}
 
 #[cfg(test)]
@@ -990,13 +1091,23 @@ mod tests {{
     use super::*;
 
     #[test]
-    fn renders_shared_summary() {{
-        let line = render_status_line(&[Task {{
-            id: 1,
-            title: "Check".to_owned(),
-            done: true,
-        }}]);
-        assert!(line.contains("1/1 completed"));
+    fn renders_html_and_serves_embedded_client_module() {{
+        let tasks = seed_tasks();
+        let (status, ct, body) = route_request("/", &tasks);
+        assert_eq!(status, "200 OK");
+        assert!(ct.contains("text/html"));
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("{pkg}"));
+        assert!(html.contains("1/2 completed"));
+        assert!(html.contains(client_assets::ENTRY_NAME));
+
+        let (js_status, js_ct, js_body) = route_request("/client.mjs", &tasks);
+        assert_eq!(js_status, "200 OK");
+        assert!(js_ct.contains("text/javascript"));
+        assert_eq!(js_body, client_assets::ENTRY_JS.as_bytes());
+
+        let (miss_status, _, _) = route_request("/does-not-exist", &tasks);
+        assert_eq!(miss_status, "404 Not Found");
     }}
 }}
 "#
@@ -1010,7 +1121,7 @@ mod tests {{
         format!(
             r#"# `{pkg}`
 
-Fullstack Rust workspace sharing domain logic (`shared`) between a native Rust `server` and a Mires-compiled JS `client`.
+Fullstack Rust workspace sharing domain types (`shared::Task`) directly between a native Rust HTTP `server` and a Mires-compiled JS `client` — with zero wrapper structs or serialization boilerplate.
 
 ## Commands
 
@@ -1021,7 +1132,10 @@ cargo test
 # Build the JS client bundle directly
 cargo mires build -p client --release
 
-# Run the native server (automatically builds `client` via mires-build in server/build.rs)
+# Verify server + embedded client bundle without starting the HTTP listener
+cargo run -p server -- --check
+
+# Start the zero-dependency Rust HTTP server on http://127.0.0.1:3000
 cargo run -p server
 ```
 "#
@@ -1053,6 +1167,10 @@ mires-web = {mires_web}
 [package.metadata.mires]
 format = "esm"
 dts = true
+use-client = true
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires,
             mires_react = deps.mires_react,
@@ -1136,7 +1254,9 @@ mod tests {
   "type": "module",
   "scripts": {{
     "dev": "next dev --webpack",
+    "dev:turbo": "next dev --turbopack",
     "build": "next build --webpack",
+    "build:turbo": "next build --turbopack",
     "start": "next start",
     "typecheck": "cargo mires types && tsc --noEmit"
   }},
@@ -1157,21 +1277,24 @@ mod tests {
         ),
     );
 
-    let next_extra = deps.js_plugin_extra_options("    ");
+    let next_extra = deps.js_plugin_extra_options("  ");
     files.insert(
         rel_path(&["next.config.mjs"]),
         format!(
-            r#"import {{ withMires }} from "unplugin-mires/next";
+            r#"import {{ getMiresTurbopackConfig, withMires }} from "unplugin-mires/next";
 
-// For Next.js Turbopack builds, you can also import `getMiresTurbopackAliases`
-// from "unplugin-mires/next" and pass it to `turbopack.resolveAlias`.
+const miresOptions = {{
+  crateDir: ".",{next_extra}
+}};
+
+// Works with both Webpack (`npm run dev` / `npm run build`) and
+// Turbopack (`npm run dev:turbo` / `npm run build:turbo`).
 export default withMires(
   {{
     reactStrictMode: true,
+    ...(process.env.TURBOPACK ? {{ turbopack: getMiresTurbopackConfig(miresOptions) }} : {{}}),
   }},
-  {{
-    crateDir: ".",{next_extra}
-  }}
+  miresOptions
 );
 "#
         ),
@@ -1269,12 +1392,15 @@ Next.js App Router + React 19 application powered by Rust components compiled to
 # Run native Rust unit tests
 cargo test
 
-# Install JS dependencies and start Next.js dev server
+# Install JS dependencies and start Next.js dev server (Webpack or Turbopack)
 npm install
 npm run dev
+# Or with Turbopack:
+# npm run dev:turbo
 
-# Build for production
+# Build for production (Webpack or Turbopack)
 npm run build
+# npm run build:turbo
 ```
 "#
         ),
@@ -1303,6 +1429,9 @@ mires = {mires}
 [package.metadata.mires]
 format = "esm"
 dts = true
+
+[lints.rust]
+unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires
         ),
@@ -1554,6 +1683,7 @@ mod tests {
                 name: None,
                 template,
                 mires_path: Some(fake_root.clone()),
+                ssr: false,
                 force: false,
             })
             .unwrap();
@@ -1581,13 +1711,62 @@ mod tests {
                 let vite_cfg = fs::read_to_string(dest.join("vite.config.ts")).unwrap();
                 assert!(vite_cfg.contains("unplugin-mires/vite"));
                 assert!(vite_cfg.contains("miresRoot:"));
+                let readme = fs::read_to_string(dest.join("README.md")).unwrap();
+                assert!(readme.contains("unplugin-mires/vite"));
+                assert!(!readme.contains("vite-plugin-mires"));
                 let lib_rs = fs::read_to_string(dest.join("src").join("lib.rs")).unwrap();
-                assert!(lib_rs.contains("chunk = \"ssr\""));
+                assert!(
+                    !lib_rs.contains("renderGreetingHtml") && !lib_rs.contains("render_to_string"),
+                    "default client-only vite-react starter must omit SSR export to keep react-dom/server out of browser bundles"
+                );
                 let vite_env = fs::read_to_string(dest.join("src").join("vite-env.d.ts")).unwrap();
                 assert!(
                     !vite_env.contains("declare module \"virtual:mires\""),
                     "unplugin-mires/vite auto-generates virtual:mires shim"
                 );
+            }
+
+            if template == ScaffoldTemplate::Fullstack {
+                let client_lib =
+                    fs::read_to_string(dest.join("client").join("src").join("lib.rs")).unwrap();
+                assert!(!client_lib.contains("JsTask"));
+                assert!(client_lib.contains("Result<Task, String>"));
+                assert!(client_lib.contains("tasks: Vec<Task>"));
+
+                let server_build =
+                    fs::read_to_string(dest.join("server").join("build.rs")).unwrap();
+                assert!(server_build.contains(".emit_rust_module(\"client_assets.rs\")"));
+                assert!(!server_build.contains(".out_dir("));
+
+                let server_main =
+                    fs::read_to_string(dest.join("server").join("src").join("main.rs")).unwrap();
+                assert!(server_main.contains("TcpListener"));
+                assert!(server_main.contains("client_assets.rs"));
+                assert!(server_main.contains("--check"));
+                assert!(server_main.contains(&format!("sample-{}", template.as_str())));
+
+                for member in ["shared", "client", "server"] {
+                    let member_toml =
+                        fs::read_to_string(dest.join(member).join("Cargo.toml")).unwrap();
+                    assert!(
+                        member_toml.contains("check-cfg = ['cfg(mires)']"),
+                        "fullstack {member}/Cargo.toml missing check-cfg"
+                    );
+                }
+            } else {
+                let root_toml = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+                assert!(
+                    root_toml.contains("check-cfg = ['cfg(mires)']"),
+                    "template {template} Cargo.toml missing check-cfg"
+                );
+            }
+
+            if template == ScaffoldTemplate::Nextjs {
+                let next_cfg = fs::read_to_string(dest.join("next.config.mjs")).unwrap();
+                assert!(next_cfg.contains("getMiresTurbopackConfig"));
+                let next_readme = fs::read_to_string(dest.join("README.md")).unwrap();
+                assert!(next_readme.contains("Turbopack"));
+                assert!(next_readme.contains("Webpack"));
             }
 
             if matches!(
@@ -1607,6 +1786,23 @@ mod tests {
             let _ = fs::remove_dir_all(dest.parent().unwrap());
         }
 
+        // Opt-in `--ssr` adds the `renderGreetingHtml` SSR chunk export to `vite-react`.
+        let ssr_dest = temp_dir("vite-ssr").join("sample-vite-ssr");
+        scaffold_project(&ScaffoldCliOptions {
+            mode: ScaffoldMode::New,
+            path: ssr_dest.clone(),
+            name: None,
+            template: ScaffoldTemplate::ViteReact,
+            mires_path: Some(fake_root.clone()),
+            ssr: true,
+            force: false,
+        })
+        .unwrap();
+        let ssr_lib = fs::read_to_string(ssr_dest.join("src").join("lib.rs")).unwrap();
+        assert!(ssr_lib.contains("renderGreetingHtml"));
+        assert!(ssr_lib.contains("chunk = \"ssr\""));
+        let _ = fs::remove_dir_all(ssr_dest.parent().unwrap());
+
         let _ = fs::remove_dir_all(&fake_root);
     }
 
@@ -1622,6 +1818,7 @@ mod tests {
             name: None,
             template: ScaffoldTemplate::Lib,
             mires_path: None,
+            ssr: false,
             force: false,
         };
         assert!(scaffold_project(&opts).is_err());
@@ -1650,6 +1847,7 @@ mod tests {
             name: Some("custom-name".to_owned()),
             template: ScaffoldTemplate::Lib,
             mires_path: None,
+            ssr: false,
             force: false,
         })
         .unwrap();
@@ -1671,6 +1869,7 @@ mod tests {
             name: Some("custom-name".to_owned()),
             template: ScaffoldTemplate::Lib,
             mires_path: None,
+            ssr: false,
             force: true,
         })
         .unwrap();

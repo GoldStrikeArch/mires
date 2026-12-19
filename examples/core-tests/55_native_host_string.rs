@@ -22,7 +22,7 @@ js_bindings! {
     fn log_value(label: &str, value: JsValue);
 }
 
-#[js_export]
+#[js_export(name = "native_host_string")]
 pub fn native_host_string() -> usize {
     let mut value = String::new();
     value.push_str("hello");
@@ -30,12 +30,12 @@ pub fn native_host_string() -> usize {
     value.len()
 }
 
-#[js_export]
+#[js_export(name = "mixed_host_value")]
 pub fn mixed_host_value() -> usize {
     let value = String::new();
     log_value("mixed", JsValue::erase(true));
     value.len()
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {}

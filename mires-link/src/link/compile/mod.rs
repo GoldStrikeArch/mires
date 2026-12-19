@@ -44,6 +44,8 @@ mod report;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use driver::build_vtable_pic_index;
 pub(crate) use driver::fold_unused_custom_panic_hook_in_funcs_for;
 pub(crate) use driver::refs_of;
 #[cfg(test)]

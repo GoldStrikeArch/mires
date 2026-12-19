@@ -30,7 +30,7 @@ use crate::analysis::effects::{
     classify_pure_js_string_op, is_js_string_ty, PureJsStringOp, Purity as EffectsPurity,
     Summaries as EffectsSummaries,
 };
-use crate::jir::interns::Interns;
+use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
     BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef,
     ValueId,
@@ -142,6 +142,7 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let entry_params = func.params();
     let mut bin_ops = 0u8;
     let mut un_ops = 0u8;
+    let mut vtable_eq_ops = 0u8;
     let mut cast_ops = 0u8;
     let mut place_loads = 0u8;
     let mut discr_ops = 0u8;
@@ -210,6 +211,12 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                     }
                     un_ops += 1;
                     if un_ops >= 2 {
+                        return true;
+                    }
+                }
+                OpKind::VtableEq { .. } if op.result.is_some() => {
+                    vtable_eq_ops = vtable_eq_ops.saturating_add(1);
+                    if vtable_eq_ops >= 2 || switches >= 1 || asserts >= 1 {
                         return true;
                     }
                 }
@@ -866,6 +873,11 @@ enum ExprKey {
     },
     NativeMapSlotIsHit {
         slot: ValueId,
+        res_ty: TypeId,
+    },
+    VtableEq {
+        fat: ValueId,
+        vtable: StrId,
         res_ty: TypeId,
     },
 }
@@ -1685,7 +1697,8 @@ impl GvnState<'_> {
             OpKind::Const(_)
             | OpKind::Move(_)
             | OpKind::Aggregate { .. }
-            | OpKind::Unary { .. } => {}
+            | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. } => {}
             // Indirect/cloned `Copy`/`Repeat` reads through a JS object/array reference that may
             // alias a previously loaded `Cell` or `&mut` place; preserve pending stores only for
             // direct scalar copies.
@@ -2243,6 +2256,7 @@ impl GvnState<'_> {
             OpKind::Copy(_)
             | OpKind::Binary { .. }
             | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. }
             | OpKind::Cast { .. }
             | OpKind::Field { .. }
             | OpKind::Discriminant(_) => true,
@@ -2309,6 +2323,14 @@ impl GvnState<'_> {
             OpKind::Binary { .. } => self.gvn_binary(func, res, res_def.ty, &op.kind),
             OpKind::Unary { op: un, v, ty } => {
                 self.gvn_unary(func, res, res_def, *un, *v, *ty);
+            }
+            OpKind::VtableEq { fat, vtable } => {
+                let key = ExprKey::VtableEq {
+                    fat: self.key_val(func, *fat),
+                    vtable: *vtable,
+                    res_ty: res_def.ty,
+                };
+                self.record_or_subst_expr(key, res);
             }
             OpKind::Cast { .. } => self.gvn_cast(func, res, res_def, &op.kind),
             OpKind::Field {
@@ -3114,6 +3136,7 @@ pub(super) fn may_mutate_memory(
         | OpKind::Deref(_)
         | OpKind::Binary { .. }
         | OpKind::Unary { .. }
+        | OpKind::VtableEq { .. }
         | OpKind::Cast { .. }
         | OpKind::Assert { .. }
         | OpKind::SpillRead(_) => false,

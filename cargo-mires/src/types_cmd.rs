@@ -26,24 +26,7 @@ pub struct ChunkDts<'a> {
 
 /// Run `cargo mires types`: compile declarations and write `mires-env.d.ts` (unless `--no-shim`).
 pub fn run(opts: &TypesCliOptions) -> Result<()> {
-    let build_opts = BuildCliOptions {
-        package: opts.package.clone(),
-        manifest_path: opts.manifest_path.clone(),
-        profile: opts.profile,
-        dts: Some(true),
-        source_map: Some(false),
-        npm: Some(false),
-        out_dir: opts.out_dir.clone(),
-        target_dir: opts.target_dir.clone(),
-        mires_root: opts.mires_root.clone(),
-        features: opts.features.clone(),
-        all_features: opts.all_features,
-        no_default_features: opts.no_default_features,
-        cfgs: opts.cfgs.clone(),
-        reexport: opts.reexport.clone(),
-        verbose: opts.verbose,
-        ..BuildCliOptions::default()
-    };
+    let build_opts = build_options_from_types(opts);
 
     let artifacts = build::build_artifacts_for_types(&build_opts)?;
 
@@ -118,6 +101,28 @@ pub fn run(opts: &TypesCliOptions) -> Result<()> {
         .map_err(|err| io_err(format!("failed to write `{}`", shim_path.display()), err))?;
     println!("Wrote {}", shim_path.display());
     Ok(())
+}
+
+fn build_options_from_types(opts: &TypesCliOptions) -> BuildCliOptions {
+    BuildCliOptions {
+        package: opts.package.clone(),
+        manifest_path: opts.manifest_path.clone(),
+        target_selection: opts.target_selection.clone(),
+        profile: opts.profile,
+        dts: Some(true),
+        source_map: Some(false),
+        npm: Some(false),
+        out_dir: opts.out_dir.clone(),
+        target_dir: opts.target_dir.clone(),
+        mires_root: opts.mires_root.clone(),
+        features: opts.features.clone(),
+        all_features: opts.all_features,
+        no_default_features: opts.no_default_features,
+        cfgs: opts.cfgs.clone(),
+        reexport: opts.reexport.clone(),
+        verbose: opts.verbose,
+        ..BuildCliOptions::default()
+    }
 }
 
 fn normalize_virtual_id(raw: &str) -> Result<String> {
@@ -386,5 +391,22 @@ mod tests {
         assert!(!rendered.contains("export declare function"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn types_build_options_forwards_target_selection() {
+        use crate::cli::TargetSelection;
+        let opts = TypesCliOptions {
+            target_selection: TargetSelection::Bin("app".to_owned()),
+            ..TypesCliOptions::default()
+        };
+        let build_opts = build_options_from_types(&opts);
+        assert_eq!(
+            build_opts.target_selection,
+            TargetSelection::Bin("app".to_owned())
+        );
+        assert_eq!(build_opts.dts, Some(true));
+        assert_eq!(build_opts.source_map, Some(false));
+        assert_eq!(build_opts.npm, Some(false));
     }
 }

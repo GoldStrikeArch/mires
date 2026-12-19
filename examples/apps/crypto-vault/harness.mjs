@@ -17,7 +17,7 @@ assert.equal(report.largestSecretBytes, 4096);
 assert.equal(report.tamperChecksPassed, 5);
 assert.equal(report.zeroizeVerified, true);
 assert.match(report.masterSha256, /^[0-9a-f]{64}$/);
-assert.ok(Array.isArray(report.sampleEnvelope) && report.sampleEnvelope.length > 128);
+assert.ok(report.sampleEnvelope instanceof Uint8Array && report.sampleEnvelope.length > 128);
 
 if (process.env.EXPECTED_DIGEST) {
   assert.equal(

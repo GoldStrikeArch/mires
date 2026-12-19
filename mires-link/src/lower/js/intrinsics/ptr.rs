@@ -232,19 +232,26 @@ impl Intrinsic<'_, '_> {
             "offset" | "arith_offset" => match self.pointee_of(0)? {
                 None => self.not_a_pointer(name),
                 Some(pointee) => {
+                    let ptr_val = self.args.first().copied();
                     let (pointer, count) = (self.arg(0)?, self.arg(1)?);
                     Outcome::Value(if name == "arith_offset" {
-                        self.cx.ptr_wrapping_add(pointee, pointer, count)
+                        self.cx
+                            .ptr_wrapping_add_val(pointee, pointer, ptr_val, count)
                     } else {
-                        self.cx.ptr_add(pointee, pointer, count)
+                        self.cx.ptr_add_val(pointee, pointer, ptr_val, count)
                     })
                 }
             },
             "ptr_offset_from" | "ptr_offset_from_unsigned" => match self.pointee_of(0)? {
                 None => self.not_a_pointer(name),
                 Some(pointee) => {
+                    let lhs_val = self.args.first().copied();
+                    let rhs_val = self.args.get(1).copied();
                     let (lhs, rhs) = (self.arg(0)?, self.arg(1)?);
-                    Outcome::Value(self.cx.ptr_offset_from(pointee, lhs, rhs))
+                    Outcome::Value(
+                        self.cx
+                            .ptr_offset_from_val(pointee, lhs, rhs, lhs_val, rhs_val),
+                    )
                 }
             },
             "ptr_mask" => match self.pointee_of(0)? {
@@ -257,12 +264,13 @@ impl Intrinsic<'_, '_> {
                         .and_then(|d| d.layout.size())
                         .unwrap_or(1);
                     let mask_const = self.constant_u32(1);
+                    let ptr_val = self.args.first().copied();
                     let ptr = self.arg(0)?;
                     if mask_const == Some(u32::MAX) {
                         Outcome::Value(ptr)
                     } else {
                         let mask = self.arg(1)?;
-                        Outcome::Value(self.lower_ptr_mask(ptr, mask, mask_const, stride))
+                        Outcome::Value(self.lower_ptr_mask(ptr, ptr_val, mask, mask_const, stride))
                     }
                 }
             },
@@ -276,10 +284,23 @@ impl Intrinsic<'_, '_> {
     fn lower_ptr_mask(
         &mut self,
         ptr: Expr,
+        ptr_val: Option<ValueId>,
         mask: Expr,
         mask_const: Option<u32>,
         stride: u64,
     ) -> Expr {
+        if self
+            .cx
+            .ptr_summary_of_val_or_expr(ptr_val, &ptr)
+            .world
+            .is_world2_linear()
+        {
+            return jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::BitAnd, ptr, mask),
+                jsast::num(0),
+            );
+        }
         if !self.cx.opts.is_optimized() {
             return shim_call(
                 ShimHelper::PtrMask,
@@ -419,38 +440,41 @@ impl Intrinsic<'_, '_> {
             return Ok(None);
         }
         let pointee = self.type_at(0)?;
+        let ptr_val = self.args.first().copied();
         let ptr_arg = self.arg(0)?;
         let pointer = self.temp(ptr_arg);
 
         if read_modify_write {
-            let read = self.cx.deref_read(pointee, pointer.clone());
+            let read = self.cx.deref_read_val(pointee, pointer.clone(), ptr_val);
             let old = self.temp(read);
             let updated = match self.atomic_update(name, pointee, old.clone())? {
                 Ok(updated) => updated,
                 Err(outcome) => return Ok(Some(outcome)),
             };
-            let write = self.cx.deref_write(pointee, pointer, updated)?;
+            let write = self
+                .cx
+                .deref_write_val(pointee, pointer, ptr_val, updated)?;
             self.prelude.extend(write);
             return Ok(Some(Outcome::Value(old)));
         }
 
         Ok(Some(match name {
-            "load" => Outcome::Value(self.cx.deref_read(pointee, pointer)),
+            "load" => Outcome::Value(self.cx.deref_read_val(pointee, pointer, ptr_val)),
             "store" => {
                 let val = self.arg(1)?;
-                Outcome::Done(self.cx.deref_write(pointee, pointer, val)?)
+                Outcome::Done(self.cx.deref_write_val(pointee, pointer, ptr_val, val)?)
             }
             "xchg" => {
-                let read = self.cx.deref_read(pointee, pointer.clone());
+                let read = self.cx.deref_read_val(pointee, pointer.clone(), ptr_val);
                 let old = self.temp(read);
                 let val = self.arg(1)?;
-                let write = self.cx.deref_write(pointee, pointer, val)?;
+                let write = self.cx.deref_write_val(pointee, pointer, ptr_val, val)?;
                 self.prelude.extend(write);
                 Outcome::Value(old)
             }
             // Returns `(old, succeeded)`, which is a two element JS array.
             _ => {
-                let read = self.cx.deref_read(pointee, pointer.clone());
+                let read = self.cx.deref_read_val(pointee, pointer.clone(), ptr_val);
                 let old = self.temp(read);
                 let expected = self.arg(1)?;
                 let matched = if value::is_raw(self.cx.table, pointee) {
@@ -468,7 +492,9 @@ impl Intrinsic<'_, '_> {
                 };
                 let matched = self.temp(matched);
                 let new_val = self.arg(2)?;
-                let write = self.cx.deref_write(pointee, pointer, new_val)?;
+                let write = self
+                    .cx
+                    .deref_write_val(pointee, pointer, ptr_val, new_val)?;
                 self.prelude.push(jsast::if_(matched.clone(), write));
                 Outcome::Value(jsast::array(vec![old, matched]))
             }

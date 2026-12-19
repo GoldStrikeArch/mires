@@ -35,7 +35,7 @@ impl Drop for Guard<'_> {
     }
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     for length in 0..=17_u32 {
         let mut bytes: Rc<[u8]> = (0..length).map(|n| n as u8).collect::<Vec<_>>().into();

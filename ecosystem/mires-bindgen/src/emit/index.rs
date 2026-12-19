@@ -175,7 +175,8 @@ impl IndexedProgram {
             program: &self,
             sink: EmitSink {
                 warnings: self.warnings.clone(),
-                uses_uint8_array: false,
+                used_mires_imports: BTreeSet::new(),
+                used_tuple_arities: BTreeSet::new(),
                 referenced_types: BTreeSet::new(),
                 degraded_types: 0,
             },

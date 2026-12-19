@@ -212,7 +212,7 @@ pub fn EcosystemShowcase(source: JsValue, cell: JsValue) -> Element {
             <MotionPresence mode="wait">
                 <Dialog
                     open={open.get()}
-                    activation_mode={ActivationMode::Automatic.as_str()}
+                    activation_mode={ActivationMode::Automatic}
                     on_open_change={Callback::new(move |next: bool| set_open.set(next))}
                 >
                     <HeadlessTitle>"Release Notes"</HeadlessTitle>
@@ -224,8 +224,8 @@ pub fn EcosystemShowcase(source: JsValue, cell: JsValue) -> Element {
                         "Confirm"
                         <ArrowRight color="white" />
                     </MuiButton>
-                    <FlexRender cell={cell} />
-                    <Subscribe source={source}>
+                    <FlexRender::<JsValue, JsValue> cell={cell} />
+                    <Subscribe::<JsValue, JsValue> source={source}>
                         <span>"Subscribed"</span>
                     </Subscribe>
                 </Dialog>
@@ -393,6 +393,208 @@ EOF
 	: >"$showcase_dir/node_modules/vite/client.d.ts"
 	"$root/node_modules/.bin/tsc" -p "$showcase_dir/tsconfig.json"
 	echo "SHOWCASE_STRICT_TSX_OK"
+fi
+
+react_nm="$root/oracle/react-memo/node_modules"
+if [ -d "$react_nm/react" ] && [ -d "$react_nm/happy-dom" ] && [ -d "$react_nm/esbuild" ]; then
+	echo "==> Verifying real React 19 third-party hook runtime parity (dev + release) & prop validation"
+	hook_crate="$tmp/hook-runtime"
+	mkdir -p "$hook_crate/src" "$hook_crate/node_modules/mini-query"
+	cat >"$hook_crate/node_modules/mini-query/package.json" <<'EOF'
+{"name":"mini-query","version":"1.0.0","type":"module","exports":{".":"./index.mjs"}}
+EOF
+	cat >"$hook_crate/node_modules/mini-query/index.mjs" <<'EOF'
+import { createContext, createElement, useContext, useEffect, useState } from "react";
+const QueryCtx = createContext(null);
+export function QueryClientProvider({ client, children }) {
+  return createElement(QueryCtx.Provider, { value: client }, children);
+}
+export function useQuery(opts) {
+  const client = useContext(QueryCtx);
+  if (!client) throw new Error("missing QueryClientProvider");
+  const key = opts.queryKey;
+  const [state, setState] = useState({ isLoading: true, data: null });
+  useEffect(() => {
+    let active = true;
+    Promise.resolve(client.fetch(key)).then((data) => {
+      if (active) setState({ isLoading: false, data });
+    });
+    return () => { active = false; };
+  }, [client, key]);
+  return state;
+}
+EOF
+	cat >"$hook_crate/Cargo.toml" <<EOF
+[workspace]
+
+[package]
+name = "hook-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+EOF
+	cp "$root/Cargo.lock" "$hook_crate/Cargo.lock"
+	cat >"$hook_crate/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+use mires_react::prelude::*;
+
+#[js_interface(rename_all = "camelCase")]
+pub struct QueryOpts {
+    pub query_key: JsString,
+}
+
+#[js_interface(rename_all = "camelCase")]
+pub struct QueryResult {
+    pub is_loading: bool,
+    pub data: Option<JsString>,
+}
+
+js_bindings! {
+    module = "mini-query";
+
+    #[js(call = "useQuery")]
+    fn use_query(opts: QueryOpts) -> QueryResult;
+}
+
+#[component(export)]
+pub fn QueryCard(user_id: String, limit: u32) -> Element {
+    let opts = QueryOpts::builder()
+        .query_key(JsString::from(format!("user:{user_id}:{limit}")))
+        .build();
+    let res = use_query(opts);
+    let text = if res.is_loading() {
+        "Loading...".to_owned()
+    } else {
+        res.data().map(|s| s.to_rust_string()).unwrap_or_else(|| "empty".to_owned())
+    };
+    rsx! {
+        <div data-testid="query-card">{text}</div>
+    }
+}
+EOF
+	"$cargo_mires" build --manifest-path "$hook_crate/Cargo.toml" --profile dev --out-dir "$tmp/hook-dev" --target-dir "$tmp/target" --mires-root "$root"
+	"$cargo_mires" build --manifest-path "$hook_crate/Cargo.toml" --release --out-dir "$tmp/hook-rel" --target-dir "$tmp/target" --mires-root "$root"
+
+	HOOK_CRATE="$hook_crate" HOOK_DEV="$tmp/hook-dev/hook_runtime.mjs" HOOK_REL="$tmp/hook-rel/hook_runtime.mjs" REACT_NM="$react_nm" TMP_DIR="$tmp" \
+		node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const reactNm = process.env.REACT_NM;
+const require = createRequire(path.join(reactNm, "esbuild", "package.json"));
+const { build } = require("esbuild");
+const { GlobalRegistrator } = await import(
+  pathToFileURL(path.join(reactNm, "@happy-dom/global-registrator/lib/index.js")).href
+);
+GlobalRegistrator.register();
+
+for (const [label, mjsPath] of [["dev", process.env.HOOK_DEV], ["release", process.env.HOOK_REL]]) {
+  const entry = path.join(process.env.TMP_DIR, `hook-entry-${label}.mjs`);
+  const outfile = path.join(process.env.TMP_DIR, `hook-bundle-${label}.mjs`);
+  fs.writeFileSync(
+    entry,
+    [
+      `export * from ${JSON.stringify(mjsPath)};`,
+      'export { createElement } from "react";',
+      'export { createRoot } from "react-dom/client";',
+      'export { flushSync } from "react-dom";',
+      'export { QueryClientProvider, useQuery } from "mini-query";',
+      "",
+    ].join("\n"),
+  );
+  await build({
+    entryPoints: [entry],
+    outfile,
+    bundle: true,
+    format: "esm",
+    platform: "browser",
+    nodePaths: [path.join(process.env.HOOK_CRATE, "node_modules"), reactNm],
+    logLevel: "warning",
+  });
+
+  const mod = await import(pathToFileURL(outfile).href);
+  const { createElement, createRoot, flushSync, QueryClientProvider, useQuery, QueryCard } = mod;
+
+  // JS control component using the exact same third-party hook & provider.
+  function JsQueryCard({ userId, limit }) {
+    const res = useQuery({ queryKey: `user:${userId}:${limit}` });
+    return createElement("div", { "data-testid": "query-card" }, res.isLoading ? "Loading..." : res.data);
+  }
+
+  let resolveFetch;
+  const makeClient = () => ({
+    fetch(key) {
+      return new Promise((resolve) => {
+        resolveFetch = () => resolve(`Resolved(${key})`);
+      });
+    },
+  });
+
+  const runComponent = async (Comp) => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = makeClient();
+    flushSync(() => {
+      root.render(createElement(QueryClientProvider, { client }, createElement(Comp, { userId: "ada", limit: 5 })));
+    });
+    const initial = container.textContent;
+    resolveFetch();
+    await new Promise((r) => setTimeout(r, 20));
+    const settled = container.textContent;
+    flushSync(() => root.unmount());
+    container.remove();
+    return { initial, settled };
+  };
+
+  const jsOut = await runComponent(JsQueryCard);
+  const rsOut = await runComponent(QueryCard);
+  assert.deepEqual(rsOut, jsOut, `${label}: Rust QueryCard must match JS control`);
+  assert.equal(rsOut.initial, "Loading...", `${label}: initial loading state`);
+  assert.equal(rsOut.settled, "Resolved(user:ada:5)", `${label}: settled query data`);
+
+  // Verify #[component(export)] validates props in BOTH dev and release!
+  assert.throws(() => QueryCard(null), TypeError, `${label}: null props must throw TypeError`);
+  let badPropErr = null;
+  const errContainer = document.createElement("div");
+  document.body.appendChild(errContainer);
+  const errRoot = createRoot(errContainer, {
+    onUncaughtError(err) {
+      badPropErr = err;
+    },
+  });
+  try {
+    flushSync(() => {
+      errRoot.render(
+        createElement(
+          QueryClientProvider,
+          { client: makeClient() },
+          createElement(QueryCard, { userId: "ada", limit: "not-a-u32" })
+        )
+      );
+    });
+  } catch (err) {
+    badPropErr = badPropErr ?? err;
+  }
+  errContainer.remove();
+  assert.ok(
+    badPropErr instanceof TypeError,
+    `${label}: wrong u32 prop type must throw TypeError, got: ${badPropErr}`
+  );
+}
+console.log("THIRD_PARTY_HOOK_RUNTIME_AND_PROP_VALIDATION_OK");
+EOF
 fi
 
 if [ -n "$live_npm_dir" ]; then

@@ -11,11 +11,10 @@ use crate::ast::{
 use super::ident::{is_rust_non_raw_keyword, is_rust_raw_keyword};
 
 pub(super) fn is_utility_name(name: &str) -> bool {
-    matches!(name, "Partial" | "Required" | "Readonly" | "Pick" | "Omit")
-}
-
-pub(super) fn is_utility_type_ref(ty: &TsType) -> bool {
-    matches!(unwrap_parens(ty), TsType::Reference(r) if r.path.len() == 1 && is_utility_name(&r.path[0]))
+    matches!(
+        name,
+        "Partial" | "Required" | "Readonly" | "Pick" | "Omit" | "DistributiveOmit"
+    )
 }
 
 /// Returns `true` for the TS autocomplete idiom `string & {}` (or `string & Record<never, never>`).
@@ -154,7 +153,13 @@ pub(super) fn build_type_param_subst(
         if let Some(arg) = type_args.get(idx) {
             subst.insert(tp.name.clone(), arg.clone());
         } else if let Some(def) = &tp.default {
-            subst.insert(tp.name.clone(), def.clone());
+            // Substitute earlier type params into chained defaults (e.g. `<TQueryFnData, TError = Error, TData = TQueryFnData>`).
+            let resolved = if subst.is_empty() {
+                def.clone()
+            } else {
+                substitute_type(def, &subst)
+            };
+            subst.insert(tp.name.clone(), resolved);
         } else {
             return None;
         }
@@ -217,9 +222,10 @@ pub(super) fn substitute_type(ty: &TsType, subst: &BTreeMap<String, TsType>) -> 
         TsType::Parenthesized(inner) => {
             TsType::Parenthesized(Box::new(substitute_type(inner, subst)))
         }
-        TsType::Tuple(elems) => {
-            TsType::Tuple(elems.iter().map(|e| substitute_type(e, subst)).collect())
-        }
+        TsType::Tuple { elems, has_rest } => TsType::Tuple {
+            elems: elems.iter().map(|e| substitute_type(e, subst)).collect(),
+            has_rest: *has_rest,
+        },
         TsType::Union(elems) => {
             TsType::Union(elems.iter().map(|e| substitute_type(e, subst)).collect())
         }
@@ -691,6 +697,122 @@ pub(super) fn strip_nullish(ty: &TsType) -> TsType {
         }
         other => other.clone(),
     }
+}
+
+/// Merges member lists from discriminated/tagged object union arms into a single flattened member
+/// list: properties required in every arm stay required, properties missing or `never` in some
+/// arms become optional, and distinct arm types combine as unions.
+pub(super) fn merge_union_object_members(
+    arms: &[Vec<TsInterfaceMember>],
+) -> Vec<TsInterfaceMember> {
+    if arms.is_empty() {
+        return Vec::new();
+    }
+    if arms.len() == 1 {
+        return arms[0].clone();
+    }
+
+    struct Acc {
+        doc: Option<String>,
+        types: Vec<TsType>,
+        required_count: usize,
+        all_readonly: bool,
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+    let total_arms = arms.len();
+
+    for arm in arms {
+        let mut seen_in_arm = BTreeSet::new();
+        for member in arm {
+            let (doc, name, ty, optional, readonly) = match member {
+                TsInterfaceMember::Property {
+                    doc,
+                    name,
+                    ty,
+                    optional,
+                    readonly,
+                } => (doc.clone(), name.clone(), ty.clone(), *optional, *readonly),
+                TsInterfaceMember::Method {
+                    doc,
+                    name,
+                    type_params,
+                    params,
+                    return_type,
+                    optional,
+                } => (
+                    doc.clone(),
+                    name.clone(),
+                    TsType::Function {
+                        type_params: type_params.clone(),
+                        params: params.clone(),
+                        return_type: Box::new(
+                            return_type
+                                .clone()
+                                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                        ),
+                    },
+                    *optional,
+                    false,
+                ),
+                _ => continue,
+            };
+            if !seen_in_arm.insert(name.clone()) {
+                continue;
+            }
+            let stripped = strip_undefined(&ty);
+            let is_never = matches!(
+                unwrap_parens(&stripped),
+                TsType::Primitive(TsPrimitive::Never | TsPrimitive::Undefined)
+            );
+            let entry = map.entry(name.clone()).or_insert_with(|| {
+                order.push(name);
+                Acc {
+                    doc: None,
+                    types: Vec::new(),
+                    required_count: 0,
+                    all_readonly: true,
+                }
+            });
+            if entry.doc.is_none() && doc.is_some() {
+                entry.doc = doc;
+            }
+            if !readonly {
+                entry.all_readonly = false;
+            }
+            if !is_never {
+                entry.types.push(ty);
+                if !optional {
+                    entry.required_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for name in order {
+        let Some(acc) = map.remove(&name) else {
+            continue;
+        };
+        if acc.types.is_empty() {
+            continue;
+        }
+        let ty = if acc.types.len() == 1 {
+            acc.types.into_iter().next().expect("checked len == 1")
+        } else {
+            TsType::Union(acc.types)
+        };
+        let optional = acc.required_count < total_arms;
+        out.push(TsInterfaceMember::Property {
+            doc: acc.doc,
+            name,
+            ty,
+            optional,
+            readonly: acc.all_readonly,
+        });
+    }
+    out
 }
 
 pub(super) fn merge_interface_into_interface(target: &mut TsInterface, extra: &TsInterface) {

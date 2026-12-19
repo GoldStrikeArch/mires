@@ -24,7 +24,7 @@ fn async_fn_emits_typed_promise_and_out_section() {
         "{expanded}"
     );
     assert!(
-        expanded.contains(r#"unsafe (export_name = "fetch_count")"#),
+        expanded.contains(r#"unsafe (export_name = "fetchCount")"#),
         "{expanded}"
     );
     assert!(
@@ -216,10 +216,10 @@ fn impl_export_emits_drop_ctor_methods_static_and_skips_private() {
         "{expanded}"
     );
 
-    // Static fallible constructor `from_checked`.
+    // Static fallible constructor `from_checked` (camelCase by default).
     assert!(
         expanded.contains(
-            r#"unsafe (export_name = "__mires_cls$JsCounter$__static_ctor$from_checked")"#
+            r#"unsafe (export_name = "__mires_cls$JsCounter$__static_ctor$fromChecked")"#
         ),
         "{expanded}"
     );
@@ -256,9 +256,9 @@ fn impl_export_emits_drop_ctor_methods_static_and_skips_private() {
         "{expanded}"
     );
 
-    // Consuming `self` method.
+    // Consuming `self` method (camelCase by default).
     assert!(
-        expanded.contains(r#"unsafe (export_name = "__mires_cls$JsCounter$__take$into_inner")"#),
+        expanded.contains(r#"unsafe (export_name = "__mires_cls$JsCounter$__take$intoInner")"#),
         "{expanded}"
     );
     assert!(
@@ -375,11 +375,6 @@ fn impl_export_rejects_invalid_forms() {
             "borrowed receiver cannot safely cross an `.await` while JavaScript may call `.free()`",
         ),
         (
-            "",
-            "impl Foo { pub async fn new() -> Self { todo!() } }",
-            "`async` constructor `new`",
-        ),
-        (
             r#"chunk = "island""#,
             "pub struct Foo;",
             "`chunk` is not supported on `#[js_export]` structs",
@@ -390,9 +385,9 @@ fn impl_export_rejects_invalid_forms() {
             "`rename_all` on a `struct` requires named fields",
         ),
         (
-            r#"rename_all = "camelCase""#,
-            "pub enum Kind { A, B }",
-            "`rename_all` on an `enum` requires at least one struct variant with named fields",
+            "raw, unchecked",
+            "pub fn f() {}",
+            "`#[js_export(unchecked)]` cannot be combined with `raw`",
         ),
         (
             "",
@@ -1793,4 +1788,192 @@ fn unified_export_schema_rejects_invalid_variant_and_field_forms() {
             "expected `{expected}` for `#[js_export({attr})]` on `{item}`, got `{err}`"
         );
     }
+}
+
+#[test]
+fn camel_case_default_and_rename_all_none_opt_out_across_items() {
+    // Free sync function defaults to camelCase; `rename_all = "none"` preserves snake_case; `raw` preserves snake_case.
+    let fn_default = expand_str("", "pub fn get_user_name() -> String { String::new() }").unwrap();
+    assert!(
+        fn_default.contains(r#"unsafe (export_name = "getUserName")"#),
+        "{fn_default}"
+    );
+    let fn_none = expand_str(
+        r#"rename_all = "none""#,
+        "pub fn get_user_name() -> String { String::new() }",
+    )
+    .unwrap();
+    assert!(
+        fn_none.contains(r#"unsafe (export_name = "get_user_name")"#),
+        "{fn_none}"
+    );
+    let fn_raw = expand_str("raw", "pub fn get_user_name() -> i32 { 1 }").unwrap();
+    assert!(
+        fn_raw.contains(r#"unsafe (export_name = "get_user_name")"#),
+        "{fn_raw}"
+    );
+
+    // Struct fields default to camelCase; `rename_all = "none"` opts out; tuple structs do not error.
+    let s_default = expand_str("", "pub struct User { pub first_name: String }").unwrap();
+    let s_schema = extract_schema_const(&s_default).expect("camelCase schema emitted");
+    assert_eq!(
+        s_schema.field_js_name(None, "first_name"),
+        Some("firstName")
+    );
+    let s_none = expand_str(
+        r#"rename_all = "none""#,
+        "pub struct User { pub first_name: String }",
+    )
+    .unwrap();
+    assert_eq!(extract_schema_const(&s_none), None);
+    let s_tuple = expand_str("", "pub struct Pt(pub i32, pub i32);").unwrap();
+    assert_eq!(extract_schema_const(&s_tuple), None);
+
+    // Enum: `#[js_export(rename_all = "...")]` renames variant names; struct-variant fields default to camelCase
+    // and honor variant-level `#[js(rename_all = "none")]`.
+    let e = expand_str(
+        r#"rename_all = "kebab-case""#,
+        r#"
+        pub enum Action {
+            SignIn { user_name: String },
+            #[js(rename_all = "none")]
+            RawEvent { raw_payload: String },
+        }
+        "#,
+    )
+    .unwrap();
+    let e_schema = extract_schema_const(&e).expect("enum schema emitted");
+    assert_eq!(e_schema.variant_js_name("SignIn"), Some("sign-in"));
+    assert_eq!(e_schema.variant_js_name("RawEvent"), Some("raw-event"));
+    assert_eq!(
+        e_schema.field_js_name(Some("SignIn"), "user_name"),
+        Some("userName")
+    );
+    assert_eq!(
+        e_schema.field_js_name(Some("RawEvent"), "raw_payload"),
+        None
+    );
+}
+
+#[test]
+fn multiple_impl_blocks_emit_distinct_drop_symbols_and_async_ctors_return_host_box() {
+    use mires_marker_abi::export::parse_class_export;
+
+    let impl_a = expand_str(
+        "",
+        r#"
+        impl Client {
+            pub fn new() -> Self { Self }
+            pub fn try_open(url: &str) -> Option<Self> { let _ = url; None }
+        }
+        "#,
+    )
+    .unwrap();
+    let impl_b = expand_str(
+        "",
+        r#"
+        impl Client {
+            pub async fn create(url: &str) -> Self { let _ = url; Self }
+            pub async fn new(url: &str) -> Result<Self, JsError> { let _ = url; Ok(Self) }
+            pub async fn find_opt(id: u32) -> Option<Self> { let _ = id; None }
+        }
+        "#,
+    )
+    .unwrap();
+
+    // impl_a has sync `new` -> canonical `__drop`; impl_b has no sync `new` -> suffixed `__drop$<hash>`.
+    assert!(
+        impl_a.contains(r#"unsafe (export_name = "__mires_cls$Client$__drop")"#),
+        "{impl_a}"
+    );
+    assert!(
+        !impl_b.contains(r#"unsafe (export_name = "__mires_cls$Client$__drop")"#),
+        "second impl block must not collide on canonical __drop:\n{impl_b}"
+    );
+    let drop_prefix = r#"unsafe (export_name = "__mires_cls$Client$__drop$"#;
+    let start = impl_b
+        .find(drop_prefix)
+        .expect("suffixed drop symbol present")
+        + r#"unsafe (export_name = ""#.len();
+    let end = start + impl_b[start..].find('"').unwrap();
+    let drop_sym = &impl_b[start..end];
+    assert_eq!(
+        parse_class_export(drop_sym),
+        Some(("Client", ClassExportOp::Drop))
+    );
+
+    // Option<Self> sync factory maps into Option<HostBox<Client>> via StaticOptCtor.
+    assert!(
+        impl_a.contains(r#"unsafe (export_name = "__mires_cls$Client$__static_opt_ctor$tryOpen")"#),
+        "{impl_a}"
+    );
+    assert!(
+        impl_a.contains("-> Option < :: mires :: __export :: HostBox < Client > >"),
+        "{impl_a}"
+    );
+
+    // Async static constructors (`create`, `new`, `find_opt`) box into HostBox<Client> inside TypedPromise.
+    assert!(
+        impl_b.contains(r#"unsafe (export_name = "__mires_cls$Client$__async_ctor$create")"#),
+        "{impl_b}"
+    );
+    assert!(
+        impl_b.contains("-> :: mires :: __export :: TypedPromise < :: mires :: __export :: HostBox < Client > >"),
+        "{impl_b}"
+    );
+    assert!(
+        impl_b.contains(r#"unsafe (export_name = "__mires_cls$Client$__async_ctor$new")"#),
+        "{impl_b}"
+    );
+    assert!(
+        impl_b.contains("-> :: mires :: __export :: TypedPromise < Result < :: mires :: __export :: HostBox < Client > , JsError > >"),
+        "{impl_b}"
+    );
+    assert!(
+        impl_b.contains(r#"unsafe (export_name = "__mires_cls$Client$__async_opt_ctor$findOpt")"#),
+        "{impl_b}"
+    );
+    assert!(
+        impl_b.contains("-> :: mires :: __export :: TypedPromise < Option < :: mires :: __export :: HostBox < Client > > >"),
+        "{impl_b}"
+    );
+}
+
+#[test]
+fn async_fn_promotes_borrowed_slices_and_refs_and_supports_unchecked() {
+    let expanded = expand_str(
+        "unchecked",
+        "pub async fn hash_bytes(data: &[u8], cfg: &Config) -> u32 { let _ = (data, cfg); 0 }",
+    )
+    .unwrap();
+    assert!(
+        expanded.contains(r#"unsafe (export_name = "hashBytes")"#),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains(r#"unsafe (link_section = "mires.export.unchecked.v1")"#),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains("data : :: mires :: __export :: Vec < u8 >"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("data . as_slice ()"), "{expanded}");
+    assert!(expanded.contains("cfg : Config"), "{expanded}");
+    assert!(expanded.contains("& cfg"), "{expanded}");
+
+    let impl_unchecked = expand_str(
+        "",
+        r#"
+        impl Fast {
+            #[js_export(unchecked)]
+            pub fn hot_path(&self, x: i32) -> i32 { x }
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(
+        impl_unchecked.contains(r#"unsafe (link_section = "mires.export.unchecked.v1")"#),
+        "{impl_unchecked}"
+    );
 }

@@ -491,7 +491,7 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
     assert_eq!(run.declined_count(), 1);
     assert_eq!(
         run.render(),
-        "{\"schema\":18,\"lane\":\"jir\",\"declined_count\":1,\
+        "{\"schema\":19,\"lane\":\"jir\",\"declined_count\":1,\
          \"passes\":{\"applied\":{\"sroa\":1,\"ast_dce\":2,\"inline\":1,\"devirt\":0}},\
          \"summaries\":{\"items\":0,\"validated\":0,\"top\":0},\
          \"inline\":{\"applied\":0,\"cross_object_applied\":0,\"declined\":{},\"declined_budget\":0,\"bytes_before\":0,\"bytes_after\":0},\
@@ -501,7 +501,7 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
          \"witnesses\":{\"recorded\":0,\"failed\":0},\
          \"plan_retries\":0,\
          \"abi\":{\"applied\":true,\"registers\":0},\
-         \"repr\":null,\"items\":[\
+         \"repr\":null,\"react\":null,\"items\":[\
          {\"name\":\"a$h1\",\"class\":[\"scalar-leaf\"],\"lane\":\"jir\",\"decline\":null,\
          \"refs_equal\":true,\"bytes_jir\":36,\"bytes_min\":28,\
          \"slice_iter\":{\"would_lower\":2,\"final_emitted\":2},\

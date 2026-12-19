@@ -734,10 +734,21 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
             "_unwrap_view",
             "_alloc_byte_proxy",
             "_w2_enable",
+            "_w2_u8",
+            "_w2_i8",
+            "_w2_i16",
+            "_w2_u16",
+            "_w2_i32",
+            "_w2_u32",
+            "_w2_f32",
+            "_w2_f64",
+            "_w2_dv",
+            "_w2_live",
             "w2_alloc",
             "w2_alloc_zeroed",
             "w2_realloc",
             "w2_dealloc",
+            "w2_check_live",
             "w2_halloc",
             "w2_sp_push",
         ] {
@@ -746,7 +757,23 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
                 "plain Vec/Box helper set unexpectedly pulled `{forbidden}`: {closure:?}"
             );
         }
-        for w2_trigger in ["w2_alloc", "w2_alloc_zeroed", "w2_load_i32", "w2_sp_push"] {
+        for w2_trigger in [
+            "w2_alloc",
+            "w2_alloc_zeroed",
+            "w2_load_i32",
+            "w2_sp_push",
+            "w2_check_live",
+            "_w2_u8",
+            "_w2_i8",
+            "_w2_i16",
+            "_w2_u16",
+            "_w2_i32",
+            "_w2_u32",
+            "_w2_f32",
+            "_w2_f64",
+            "_w2_dv",
+            "_w2_live",
+        ] {
             let direct: BTreeSet<String> = [w2_trigger.to_owned()].into_iter().collect();
             let trigger_closure = helper_closure(&direct);
             assert!(

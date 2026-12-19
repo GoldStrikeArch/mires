@@ -1,6 +1,8 @@
 //! [`HashMap`], and iterating one.
 
+use alloc::vec::Vec;
 use core::cell::Cell;
+use core::fmt;
 use core::iter::{ExactSizeIterator, FusedIterator};
 use core::marker::PhantomData;
 
@@ -268,7 +270,322 @@ impl<K: MapKey, V> HashMap<K, V> {
             marker: PhantomData,
         }
     }
+
+    /// Every entry with mutable access to each value, in the host's insertion order.
+    #[inline(never)]
+    #[must_use]
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: Every key in `self.raw` snapshots as `K::Snapshot`, and the returned slice
+        // borrows from `&mut self`.
+        let keys = unsafe { raw::map_keys::<K::Snapshot>(self.raw) };
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: Every value in `self.raw` is a distinct `MapEntry<V>`, and `&mut self` grants
+        // exclusive access to all entries for the lifetime of `IterMut`.
+        let vals = unsafe { raw::map_values::<MapEntry<V>>(self.raw) };
+        IterMut {
+            keys,
+            vals,
+            index: 0,
+            marker: PhantomData,
+        }
+    }
+
+    /// Every key in the map, in the host's insertion order.
+    #[inline(never)]
+    #[must_use]
+    pub fn keys(&self) -> Keys<'_, K, V> {
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: Every key in `self.raw` snapshots as `K::Snapshot`, and the returned slice
+        // borrows from `&self`.
+        let keys = unsafe { raw::map_keys::<K::Snapshot>(self.raw) };
+        Keys {
+            keys,
+            index: 0,
+            marker: PhantomData,
+        }
+    }
+
+    /// Every value in the map, in the host's insertion order.
+    #[inline(never)]
+    #[must_use]
+    pub fn values(&self) -> Values<'_, K, V> {
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: Every value in `self.raw` is a `MapEntry<V>`, and `&self` prevents mutation
+        // while `Values` is alive.
+        let vals = unsafe { raw::map_values::<MapEntry<V>>(self.raw) };
+        Values {
+            vals,
+            index: 0,
+            marker: PhantomData,
+        }
+    }
+
+    /// Mutable access to every value in the map, in the host's insertion order.
+    #[inline(never)]
+    #[must_use]
+    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: Every value in `self.raw` is a distinct `MapEntry<V>`, and `&mut self` grants
+        // exclusive access to all entries for the lifetime of `ValuesMut`.
+        let vals = unsafe { raw::map_values::<MapEntry<V>>(self.raw) };
+        ValuesMut {
+            vals,
+            index: 0,
+            marker: PhantomData,
+        }
+    }
+
+    /// Gets the given key's corresponding entry in the map for in-place manipulation.
+    #[must_use]
+    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
+        if self.contains_key(key.as_class()) {
+            Entry::Occupied(OccupiedEntry { map: self, key })
+        } else {
+            Entry::Vacant(VacantEntry { map: self, key })
+        }
+    }
 }
+
+/// A view into a single entry in a [`HashMap`], which may either be vacant or occupied.
+pub enum Entry<'a, K: MapKey, V> {
+    /// An occupied entry.
+    Occupied(OccupiedEntry<'a, K, V>),
+    /// A vacant entry.
+    Vacant(VacantEntry<'a, K, V>),
+}
+
+impl<K: MapKey + fmt::Debug, V: fmt::Debug> fmt::Debug for Entry<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Occupied(entry) => f.debug_tuple("Entry::Occupied").field(entry).finish(),
+            Self::Vacant(entry) => f.debug_tuple("Entry::Vacant").field(entry).finish(),
+        }
+    }
+}
+
+impl<'a, K: MapKey, V> Entry<'a, K, V> {
+    /// Ensures a value is in the entry by inserting `default` if empty, and returns a mutable
+    /// reference to the value in the entry.
+    pub fn or_insert(self, default: V) -> &'a mut V {
+        match self {
+            Self::Occupied(entry) => entry.into_mut(),
+            Self::Vacant(entry) => entry.insert(default),
+        }
+    }
+
+    /// Ensures a value is in the entry by inserting the result of `default` if empty, and returns
+    /// a mutable reference to the value in the entry.
+    pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+        match self {
+            Self::Occupied(entry) => entry.into_mut(),
+            Self::Vacant(entry) => entry.insert(default()),
+        }
+    }
+
+    /// Ensures a value is in the entry by inserting the result of `default(key)` if empty, and
+    /// returns a mutable reference to the value in the entry.
+    pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, default: F) -> &'a mut V {
+        match self {
+            Self::Occupied(entry) => entry.into_mut(),
+            Self::Vacant(entry) => {
+                let value = default(entry.key());
+                entry.insert(value)
+            }
+        }
+    }
+
+    /// Returns a reference to this entry's key.
+    #[must_use]
+    pub fn key(&self) -> &K {
+        match self {
+            Self::Occupied(entry) => entry.key(),
+            Self::Vacant(entry) => entry.key(),
+        }
+    }
+
+    /// Provides in-place mutable access to an occupied entry before any potential inserts.
+    #[must_use]
+    pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Self {
+        if let Self::Occupied(ref mut entry) = self {
+            f(entry.get_mut());
+        }
+        self
+    }
+
+    /// Ensures a value is in the entry by inserting `V::default()` if empty.
+    pub fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        self.or_insert_with(Default::default)
+    }
+}
+
+/// A view into an occupied entry in a [`HashMap`].
+pub struct OccupiedEntry<'a, K: MapKey, V> {
+    map: &'a mut HashMap<K, V>,
+    key: K,
+}
+
+impl<K: MapKey + fmt::Debug, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OccupiedEntry")
+            .field("key", &self.key)
+            .field("value", self.get())
+            .finish()
+    }
+}
+
+impl<'a, K: MapKey, V> OccupiedEntry<'a, K, V> {
+    /// Gets a reference to the key in the entry.
+    #[must_use]
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// Gets a reference to the value in the entry.
+    #[must_use]
+    pub fn get(&self) -> &V {
+        self.map
+            .get(self.key.as_class())
+            .expect("invariant: occupied HashMap entry exists")
+    }
+
+    /// Gets a mutable reference to the value in the entry.
+    #[must_use]
+    pub fn get_mut(&mut self) -> &mut V {
+        self.map
+            .get_mut(self.key.as_class())
+            .expect("invariant: occupied HashMap entry exists")
+    }
+
+    /// Converts the entry into a mutable reference to its value tied to the map's lifetime.
+    #[must_use]
+    pub fn into_mut(self) -> &'a mut V {
+        self.map
+            .get_mut(self.key.as_class())
+            .expect("invariant: occupied HashMap entry exists")
+    }
+
+    /// Sets the value of the entry, returning the previous value.
+    pub fn insert(&mut self, value: V) -> V {
+        core::mem::replace(self.get_mut(), value)
+    }
+
+    /// Removes the entry from the map and returns its value.
+    pub fn remove(self) -> V {
+        self.map
+            .remove(self.key.as_class())
+            .expect("invariant: occupied HashMap entry exists")
+    }
+
+    /// Removes the entry from the map and returns its `(key, value)` pair.
+    pub fn remove_entry(self) -> (K, V) {
+        let value = self
+            .map
+            .remove(self.key.as_class())
+            .expect("invariant: occupied HashMap entry exists");
+        (self.key, value)
+    }
+}
+
+/// A view into a vacant entry in a [`HashMap`].
+pub struct VacantEntry<'a, K: MapKey, V> {
+    map: &'a mut HashMap<K, V>,
+    key: K,
+}
+
+impl<K: MapKey + fmt::Debug, V> fmt::Debug for VacantEntry<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VacantEntry")
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl<'a, K: MapKey, V> VacantEntry<'a, K, V> {
+    /// Gets a reference to the key that would be used when inserting a value.
+    #[must_use]
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// Takes ownership of the key.
+    #[must_use]
+    pub fn into_key(self) -> K {
+        self.key
+    }
+
+    /// Inserts `value` into the map under this entry's key and returns a mutable reference to it.
+    pub fn insert(self, value: V) -> &'a mut V {
+        let class = self.key.as_class();
+        raw::map_set(
+            self.map.raw,
+            class,
+            MapEntry {
+                value: Cell::new(Some(value)),
+            },
+        );
+        self.map
+            .get_mut(self.key.as_class())
+            .expect("invariant: just-inserted HashMap entry exists")
+    }
+}
+
+impl<K: MapKey, V: Clone> Clone for HashMap<K, V> {
+    fn clone(&self) -> Self {
+        let cloned = Self::new();
+        for (k, v) in self.iter() {
+            raw::map_set(
+                cloned.raw,
+                k,
+                MapEntry {
+                    value: Cell::new(Some(v.clone())),
+                },
+            );
+        }
+        cloned
+    }
+}
+
+impl<K, V> fmt::Debug for HashMap<K, V>
+where
+    K: MapKey,
+    K::Class: fmt::Debug,
+    V: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K: MapKey, V: PartialEq> PartialEq for HashMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        self.iter()
+            .all(|(k, v)| other.get(k).is_some_and(|other_v| v == other_v))
+    }
+}
+
+impl<K: MapKey, V: Eq> Eq for HashMap<K, V> {}
 
 impl<K: MapKey, V> Default for HashMap<K, V> {
     fn default() -> HashMap<K, V> {
@@ -300,6 +617,216 @@ impl<'a, K: MapKey, V> IntoIterator for &'a HashMap<K, V> {
         self.iter()
     }
 }
+
+impl<'a, K: MapKey, V> IntoIterator for &'a mut HashMap<K, V> {
+    type Item = (&'a K::Class, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+
+    fn into_iter(self) -> IterMut<'a, K, V> {
+        self.iter_mut()
+    }
+}
+
+impl<K: MapKey, V> IntoIterator for HashMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = IntoIter<K, V>;
+
+    fn into_iter(self) -> IntoIter<K, V> {
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: `self` is owned exclusively and every key snapshots as `K::Snapshot`.
+        let keys = unsafe { raw::map_keys::<K::Snapshot>(self.raw) };
+        #[expect(
+            unsafe_code,
+            reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+        )]
+        // SAFETY: `self` is owned exclusively and every value is a distinct `MapEntry<V>`.
+        let vals = unsafe { raw::map_values::<MapEntry<V>>(self.raw) };
+        let len = keys.len().min(vals.len());
+        let mut entries = Vec::with_capacity(len);
+        for i in 0..len {
+            if let Some(value) = vals[i].value.take() {
+                entries.push((K::from_snapshot(keys[i]), value));
+            }
+        }
+        // All `MapEntry::value` cells are now `None`, so dropping `self` is a no-op with no
+        // double-drop even if a previous step unwound.
+        IntoIter {
+            inner: entries.into_iter(),
+        }
+    }
+}
+
+/// An owning iterator over the `(K, V)` entries of a [`HashMap`].
+pub struct IntoIter<K, V> {
+    inner: alloc::vec::IntoIter<(K, V)>,
+}
+
+impl<K, V> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
+impl<K, V> FusedIterator for IntoIter<K, V> {}
+
+/// Mutable iterator over the entries of a [`HashMap`].
+pub struct IterMut<'a, K: MapKey, V> {
+    keys: &'a [K::Snapshot],
+    vals: &'a [&'a MapEntry<V>],
+    index: usize,
+    marker: PhantomData<&'a mut HashMap<K, V>>,
+}
+
+impl<'a, K: MapKey, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K::Class, &'a mut V);
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<(&'a K::Class, &'a mut V)> {
+        let len = self.keys.len().min(self.vals.len());
+        while self.index < len {
+            let i = self.index;
+            self.index = i + 1;
+            #[expect(
+                unsafe_code,
+                reason = "yields non-aliasing &mut V from distinct MapEntry cells under &mut HashMap"
+            )]
+            // SAFETY: `IterMut<'a, K, V>` exclusively borrows the `HashMap` for `'a`, JS `Map`
+            // keys are unique so `self.vals` contains distinct `MapEntry<V>` instances, and
+            // `self.index` advances monotonically so each entry is yielded at most once.
+            let value = unsafe { (*self.vals[i].value.as_ptr()).as_mut() };
+            if let Some(value) = value {
+                return Some((K::class_of(&self.keys[i]), value));
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self
+            .keys
+            .len()
+            .min(self.vals.len())
+            .saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
+}
+
+impl<K: MapKey, V> ExactSizeIterator for IterMut<'_, K, V> {}
+impl<K: MapKey, V> FusedIterator for IterMut<'_, K, V> {}
+
+/// Iterator over the keys of a [`HashMap`].
+pub struct Keys<'a, K: MapKey, V> {
+    keys: &'a [K::Snapshot],
+    index: usize,
+    marker: PhantomData<&'a (K, V)>,
+}
+
+impl<'a, K: MapKey, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K::Class;
+
+    fn next(&mut self) -> Option<&'a K::Class> {
+        if self.index < self.keys.len() {
+            let i = self.index;
+            self.index = i + 1;
+            return Some(K::class_of(&self.keys[i]));
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.keys.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl<K: MapKey, V> ExactSizeIterator for Keys<'_, K, V> {}
+impl<K: MapKey, V> FusedIterator for Keys<'_, K, V> {}
+
+/// Iterator over the values of a [`HashMap`].
+pub struct Values<'a, K: MapKey, V> {
+    vals: &'a [&'a MapEntry<V>],
+    index: usize,
+    marker: PhantomData<&'a (K, V)>,
+}
+
+impl<'a, K: MapKey, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+
+    fn next(&mut self) -> Option<&'a V> {
+        while self.index < self.vals.len() {
+            let i = self.index;
+            self.index = i + 1;
+            #[expect(
+                unsafe_code,
+                reason = "reads MapEntry Cell under shared &HashMap borrow held by Values"
+            )]
+            // SAFETY: `Values<'a, K, V>` holds a shared borrow of the `HashMap` for `'a`, and
+            // `MapEntry::value` is only mutated when `&mut HashMap` is held.
+            let value = unsafe { (*self.vals[i].value.as_ptr()).as_ref() };
+            if let Some(value) = value {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.vals.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl<K: MapKey, V> ExactSizeIterator for Values<'_, K, V> {}
+impl<K: MapKey, V> FusedIterator for Values<'_, K, V> {}
+
+/// Mutable iterator over the values of a [`HashMap`].
+pub struct ValuesMut<'a, K: MapKey, V> {
+    vals: &'a [&'a MapEntry<V>],
+    index: usize,
+    marker: PhantomData<&'a mut HashMap<K, V>>,
+}
+
+impl<'a, K: MapKey, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    fn next(&mut self) -> Option<&'a mut V> {
+        while self.index < self.vals.len() {
+            let i = self.index;
+            self.index = i + 1;
+            #[expect(
+                unsafe_code,
+                reason = "yields non-aliasing &mut V from distinct MapEntry cells under &mut HashMap"
+            )]
+            // SAFETY: `ValuesMut<'a, K, V>` exclusively borrows the `HashMap` for `'a`, JS `Map`
+            // keys are unique so `self.vals` contains distinct `MapEntry<V>` instances, and
+            // `self.index` advances monotonically so each entry is yielded at most once.
+            let value = unsafe { (*self.vals[i].value.as_ptr()).as_mut() };
+            if let Some(value) = value {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.vals.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl<K: MapKey, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
+impl<K: MapKey, V> FusedIterator for ValuesMut<'_, K, V> {}
 
 /// Every entry of a [`HashMap`], over a snapshot of its keys and stored entries.
 ///
@@ -461,5 +988,63 @@ mod tests {
         }));
         assert!(res.is_err());
         assert_eq!(*log.borrow(), alloc::vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn map_keys_values_and_iter_mut_are_exact_size_and_mutate_in_place() {
+        let keys = [1u32, 2, 3];
+        let e0 = MapEntry {
+            value: Cell::new(Some(10u32)),
+        };
+        let e1 = MapEntry {
+            value: Cell::new(Some(20u32)),
+        };
+        let e2 = MapEntry {
+            value: Cell::new(Some(30u32)),
+        };
+        let vals = [&e0, &e1, &e2];
+
+        let collected_keys: Vec<u32> = Keys::<u32, u32> {
+            keys: &keys,
+            index: 0,
+            marker: PhantomData,
+        }
+        .copied()
+        .collect();
+        assert_eq!(collected_keys, alloc::vec![1, 2, 3]);
+
+        let collected_vals: Vec<u32> = Values::<u32, u32> {
+            vals: &vals,
+            index: 0,
+            marker: PhantomData,
+        }
+        .copied()
+        .collect();
+        assert_eq!(collected_vals, alloc::vec![10, 20, 30]);
+
+        let mut iter_mut = IterMut::<u32, u32> {
+            keys: &keys,
+            vals: &vals,
+            index: 0,
+            marker: PhantomData,
+        };
+        assert_eq!(iter_mut.len(), 3);
+        for (&k, v) in &mut iter_mut {
+            *v += k;
+        }
+        assert_eq!(iter_mut.len(), 0);
+        assert_eq!(iter_mut.next(), None);
+
+        let mut values_mut = ValuesMut::<u32, u32> {
+            vals: &vals,
+            index: 0,
+            marker: PhantomData,
+        };
+        for v in &mut values_mut {
+            *v *= 2;
+        }
+        assert_eq!(e0.value.take(), Some(22));
+        assert_eq!(e1.value.take(), Some(44));
+        assert_eq!(e2.value.take(), Some(66));
     }
 }

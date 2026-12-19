@@ -205,6 +205,37 @@ pub fn style_val<S: IntoStyle>(value: S) -> mires::JsValue {
     value.into_style()
 }
 
+pub use crate::element::IntoTextPart;
+pub use crate::style::Classes;
+
+/// Wraps a static text segment for `rsx!` string interpolation.
+#[inline(always)]
+#[must_use]
+pub fn text_static(s: &str) -> mires::JsValue {
+    mires::JsValue::erase(s)
+}
+
+/// Converts a borrowed interpolated expression into a JS string for `rsx!` text literals.
+#[inline(always)]
+#[must_use]
+pub fn text_part_js<T: IntoTextPart + ?Sized>(value: &T) -> mires::JsValue {
+    value.to_text_js()
+}
+
+/// Converts a borrowed interpolated expression into an escaped SSR fragment for `rsx!` text literals.
+#[inline(always)]
+#[must_use]
+pub fn text_part_ssr<T: IntoTextPart + ?Sized>(value: &T) -> SsrHtml {
+    value.to_text_ssr()
+}
+
+/// Concatenates two JS string text segments for `rsx!` text interpolation.
+#[inline(always)]
+#[must_use]
+pub fn text_add(a: mires::JsValue, b: mires::JsValue) -> mires::JsValue {
+    a + b
+}
+
 /// Assigns a typed style value onto `props` under `"style"`.
 #[inline(always)]
 pub fn props_set_style<S: IntoStyle>(props: &mires::JsObject, value: S) {
@@ -266,12 +297,24 @@ impl<T> Clone for RawExportProps<T> {
 
 impl<T> Copy for RawExportProps<T> {}
 
-/// Validates fail-closed that `raw` is a JS object (throwing a standard `TypeError` otherwise).
+#[cfg(mires)]
+mires::js_bindings! {
+    #[js(call = "Array.isArray", global)]
+    fn js_is_array(value: mires::JsValue) -> bool;
+
+    #[js(new = "TypeError", global)]
+    fn js_new_type_error(msg: &str) -> mires::JsValue;
+}
+
+/// Validates fail-closed that `raw` is a non-null, non-array JS object (throwing a standard
+/// `TypeError` otherwise).
 #[inline(always)]
 pub fn assert_props_object(raw: mires::JsValue) {
     #[cfg(mires)]
     {
-        let _: mires::JsObject = mires::marshal_from_js_unchecked(raw);
+        if !raw.is_object() || raw.is_null() || js_is_array(raw) {
+            mires::throw_value(js_new_type_error("React component props must be an object"));
+        }
     }
     #[cfg(not(mires))]
     {
@@ -687,9 +730,17 @@ pub fn unpack_rust_props<P: 'static, R>(raw: mires::JsValue, mut f: impl FnMut(&
 
 /// Attaches `displayName` and registers a React component function with React Fast Refresh when
 /// a Fast Refresh hook is present on `globalThis`.
+///
+/// `_dom_eligible` is a compile-time linker marker (`true` for default auto components, `false`
+/// for `#[component(render = "react")]` opt-outs).
 #[must_use]
 #[inline(never)]
-fn register_component_raw(func: mires::JsValue, name: &str, refresh_id: &str) -> mires::JsValue {
+fn register_component_raw(
+    func: mires::JsValue,
+    name: &str,
+    refresh_id: &str,
+    _dom_eligible: bool,
+) -> mires::JsValue {
     mires::js!(
         r#"((fn, name, id) => {
   fn.displayName = name;
@@ -709,7 +760,28 @@ pub fn register_component<P>(
     name: &str,
     refresh_id: &str,
 ) -> Component<P> {
-    Component::<P>::from_value(register_component_raw(func.as_value(), name, refresh_id))
+    Component::<P>::from_value(register_component_raw(
+        func.as_value(),
+        name,
+        refresh_id,
+        true,
+    ))
+}
+
+/// Like [`register_component`], opting the component out of Direct-DOM child reconciliation
+/// (`#[component(render = "react")]`) while keeping full linker SSA memoization.
+#[must_use]
+pub fn register_component_react<P>(
+    func: mires::JsFn<(mires::JsValue,), Element>,
+    name: &str,
+    refresh_id: &str,
+) -> Component<P> {
+    Component::<P>::from_value(register_component_raw(
+        func.as_value(),
+        name,
+        refresh_id,
+        false,
+    ))
 }
 
 /// Like [`register_component`], also registering the compiled direct-to-HTML SSR renderer in
@@ -722,6 +794,20 @@ pub fn register_component_with_ssr<P>(
     refresh_id: &str,
 ) -> Component<P> {
     let comp = register_component(func, name, refresh_id);
+    crate::ssr::register_ssr_renderer(comp.as_value(), ssr_func.as_value());
+    comp
+}
+
+/// Like [`register_component_with_ssr`], opting the component out of Direct-DOM child
+/// reconciliation (`#[component(render = "react")]`).
+#[must_use]
+pub fn register_component_react_with_ssr<P>(
+    func: mires::JsFn<(mires::JsValue,), Element>,
+    ssr_func: mires::JsFn<(mires::JsValue,), mires::JsValue>,
+    name: &str,
+    refresh_id: &str,
+) -> Component<P> {
+    let comp = register_component_react(func, name, refresh_id);
     crate::ssr::register_ssr_renderer(comp.as_value(), ssr_func.as_value());
     comp
 }

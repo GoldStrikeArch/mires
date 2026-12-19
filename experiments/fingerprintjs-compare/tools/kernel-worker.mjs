@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { kernelInputs, kernelSource } from './kernel-inputs.mjs'
 import { pathToFileURL } from 'node:url'
 import { runCell } from '../../library-matrix/tools/lib/protocol.mjs'
 import { fileRecord } from '../../fingerprintjs-rust/tools/common.mjs'
@@ -7,17 +8,13 @@ const [oracle, candidate, port, sampleCount, batchMs] = process.argv.slice(2)
 function adapter(path, instance) {
   const url = pathToFileURL(path)
   url.searchParams.set('instance', instance)
-  const code = `import { murmurX64Hash128 as hash } from ${JSON.stringify(url.href)}
-    export function run(input) { return hash(input.text, input.seed) }`
+  const code = kernelSource(url.href)
   return 'data:text/javascript;base64,' + Buffer.from(code).toString('base64')
 }
 
 const referenceUrl = adapter(oracle, 'js')
 const records = {}
-for (const [name, text] of Object.entries({
-  ascii: 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(64),
-  unicode: '😀Zażółć中𝌆—browser-fingerprint—'.repeat(48),
-})) {
+for (const [name, text] of Object.entries(kernelInputs)) {
   const cell = await runCell({
     library: 'fingerprintjs', port, case: name, design: 'triplet', input: { text, seed: 17 },
     output: { form: 'string', async: false }, referenceUrl,

@@ -381,13 +381,22 @@ mod tests {
         assert_eq!(o1.secret_preview, "token-alpha-999");
         assert_eq!(o2.secret_preview, "token-alpha-999");
 
-        let rng = verify_csprng_entropy().expect("csprng check");
-        assert!(rng.getrandom_distinct);
-        assert!(rng.mires_random_distinct);
-        assert_eq!(rng.large_chunk_len, 70_000);
-        assert!(rng.large_head_nonzero > 60_000);
-        assert!(rng.large_tail_nonzero > 4_000);
-        assert!(rng.uuids_distinct);
+        #[cfg(mires)]
+        {
+            let rng = verify_csprng_entropy().expect("csprng check");
+            assert!(rng.getrandom_distinct);
+            assert!(rng.mires_random_distinct);
+            assert_eq!(rng.large_chunk_len, 70_000);
+            assert!(rng.large_head_nonzero > 60_000);
+            assert!(rng.large_tail_nonzero > 4_000);
+            assert!(rng.uuids_distinct);
+        }
+        #[cfg(not(mires))]
+        {
+            // On native host targets, `mires::random::fill_bytes` intentionally fails closed
+            // rather than falling back to non-cryptographic entropy.
+            assert!(verify_csprng_entropy().is_err());
+        }
     }
 
     #[test]

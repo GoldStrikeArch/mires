@@ -1,33 +1,45 @@
 import miresBunPlugin from "./bun.mjs";
 import {
+  buildCargoMiresArgs,
   createMiresBuildSession,
   DEFAULT_DTS_SHIM_FILENAME,
   DEFAULT_VIRTUAL_ID,
+  defaultDtsShimFilename,
   DTS_SHIM_HEADER,
   renderVirtualDtsShim,
+  resolveMiresLinkBinary,
   runCargoMiresBuild,
   runCargoMiresBuildSync,
+  shouldPrependUseClient,
 } from "./core.mjs";
 import miresEsbuildPlugin from "./esbuild.mjs";
-import withMires, { createWithMires, getMiresTurbopackAliases } from "./next.mjs";
+import withMires, {
+  createWithMires,
+  getMiresTurbopackAliases,
+  getMiresTurbopackConfig,
+} from "./next.mjs";
 import {
   extractMiresComponentFactories,
   extractReactComponentExports,
   wrapWithReactRefresh,
 } from "./react-refresh.mjs";
 import miresRollupPlugin from "./rollup.mjs";
-import miresVitePlugin from "./vite.mjs";
+import miresVitePlugin, { extractErrorLocation } from "./vite.mjs";
 import miresWebpackPlugin, { MiresWebpackPlugin } from "./webpack.mjs";
 
 export {
+  buildCargoMiresArgs,
   createMiresBuildSession,
   createWithMires,
   DEFAULT_DTS_SHIM_FILENAME,
   DEFAULT_VIRTUAL_ID,
+  defaultDtsShimFilename,
   DTS_SHIM_HEADER,
+  extractErrorLocation,
   extractMiresComponentFactories,
   extractReactComponentExports,
   getMiresTurbopackAliases,
+  getMiresTurbopackConfig,
   miresBunPlugin,
   miresEsbuildPlugin,
   miresRollupPlugin,
@@ -35,8 +47,10 @@ export {
   miresWebpackPlugin,
   MiresWebpackPlugin,
   renderVirtualDtsShim,
+  resolveMiresLinkBinary,
   runCargoMiresBuild,
   runCargoMiresBuildSync,
+  shouldPrependUseClient,
   withMires,
   wrapWithReactRefresh,
 };

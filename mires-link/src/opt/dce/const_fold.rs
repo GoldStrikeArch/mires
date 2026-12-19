@@ -255,6 +255,7 @@ fn collect_const_val_taints_and_scalars(
                 | OpKind::Deref(_)
                 | OpKind::Binary { .. }
                 | OpKind::Unary { .. }
+                | OpKind::VtableEq { .. }
                 | OpKind::Assert { .. }
                 | OpKind::CellAlloc(_)
                 | OpKind::CellLoad(_)
@@ -2948,8 +2949,10 @@ pub(super) fn collapse_exhaustive_enum_switches(func: &mut Func, table: &TypeTab
         if case_discrs != inhabited_discrs {
             continue;
         }
-        // Choose which arm to promote to `default`, preferring cold/empty arms so the hot arm
-        // stays as the explicit `case` (giving crisp `if (hot) { ... } else { cold }` for N == 2).
+        // Choose which arm to promote to `default`: if any target appears >= 2 times across
+        // `cases`, promote the highest-frequency target so all duplicate arms collapse into
+        // `default`; otherwise prefer cold/empty arms so the hot arm stays as the explicit `case`
+        // (giving crisp `if (hot) { ... } else { cold }` for N == 2).
         let arm_cold_rank = |target_blk: RBlockId| -> u8 {
             let b = &func.blocks[target_blk];
             if b.plain_ops.is_empty() && matches!(b.term, RTerm::Unreachable | RTerm::Throw(_)) {
@@ -2969,12 +2972,31 @@ pub(super) fn collapse_exhaustive_enum_switches(func: &mut Func, table: &TypeTab
                 0
             }
         };
+        let target_freq = |idx: usize| -> usize {
+            cases
+                .iter()
+                .filter(|c| c.target == cases[idx].target)
+                .count()
+        };
+        let max_freq = (0..cases.len()).map(target_freq).max().unwrap_or(1);
         let mut best_idx = cases.len() - 1;
-        let mut best_rank = arm_cold_rank(cases[best_idx].target.block);
+        let mut best_key = (
+            if max_freq >= 2 {
+                target_freq(best_idx)
+            } else {
+                1
+            },
+            arm_cold_rank(cases[best_idx].target.block),
+            best_idx,
+        );
         for (i, case) in cases.iter().enumerate() {
-            let rank = arm_cold_rank(case.target.block);
-            if rank > best_rank || (rank == best_rank && i > best_idx) {
-                best_rank = rank;
+            let key = (
+                if max_freq >= 2 { target_freq(i) } else { 1 },
+                arm_cold_rank(case.target.block),
+                i,
+            );
+            if key > best_key {
+                best_key = key;
                 best_idx = i;
             }
         }
@@ -2985,9 +3007,16 @@ pub(super) fn collapse_exhaustive_enum_switches(func: &mut Func, table: &TypeTab
         return CfgMutation::Unchanged;
     }
     for (bid, promote_idx) in rewrites {
-        if let RTerm::Switch { cases, default, .. } = &mut func.blocks[bid].term {
+        let goto_target = if let RTerm::Switch { cases, default, .. } = &mut func.blocks[bid].term {
             let promoted = cases.remove(promote_idx);
             *default = promoted.target;
+            cases.retain(|c| c.target != *default);
+            cases.is_empty().then(|| default.clone())
+        } else {
+            None
+        };
+        if let Some(target) = goto_target {
+            func.blocks[bid].term = RTerm::Goto(target);
         }
     }
     CfgMutation::CfgChanged
@@ -3046,7 +3075,7 @@ fn static_discriminant(table: &TypeTable, ty: TypeId) -> Option<i128> {
 }
 
 /// Uninhabited check helper.
-fn uninhabited(table: &TypeTable, ty: TypeId) -> bool {
+pub(super) fn uninhabited(table: &TypeTable, ty: TypeId) -> bool {
     crate::lower::js::value::is_uninhabited(table, ty)
 }
 

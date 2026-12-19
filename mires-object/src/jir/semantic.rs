@@ -403,9 +403,26 @@ pub enum BodySemantic {
     /// (`RawVec::drop`, `vec::into_iter::{IntoIter, DropGuard}::drop`, etc.), established from
     /// rustc's `LangItem::Drop` + `alloc` crate/module identity rather than symbol substrings.
     StdContainerDrop,
+    /// A function exported with `#[js_export(unchecked)]`
+    /// (`link_section = "mires.export.unchecked.v1"`), marshaled across the JS↔Rust boundary
+    /// without emitting runtime JS input type-validation guards.
+    JsExportUnchecked,
 }
 
 impl BodySemantic {
+    /// Whether this body is a marshaled `#[js_export]` function (checked or unchecked).
+    #[inline]
+    #[must_use]
+    pub const fn is_js_export(self) -> bool {
+        matches!(self, Self::JsExport | Self::JsExportUnchecked)
+    }
+
+    /// Whether this body is an explicitly unchecked `#[js_export(unchecked)]` function.
+    #[inline]
+    #[must_use]
+    pub const fn is_js_export_unchecked(self) -> bool {
+        matches!(self, Self::JsExportUnchecked)
+    }
     /// Constructs an ordinary [`Self::DropGlue`] for `ty`.
     #[inline]
     #[must_use]

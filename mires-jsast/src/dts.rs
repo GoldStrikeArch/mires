@@ -38,6 +38,12 @@ impl ExportStyle {
 enum StaticMemberKind {
     /// Static constructor (`__static_ctor$<method>`): return type is always the enclosing class.
     Ctor,
+    /// Static constructor returning `Option<Self>`: `ClassName | undefined`.
+    OptCtor,
+    /// Async static constructor returning `Self` / `Result<Self, E>`: `Promise<ClassName>`.
+    AsyncCtor,
+    /// Async static constructor returning `Option<Self>`: `Promise<ClassName | undefined>`.
+    AsyncOptCtor,
     /// Plain static method (`__static$<method>`): return type comes from its [`Dts`] signature.
     Method,
 }
@@ -115,6 +121,7 @@ fn classify_export<'a>(
 #[derive(Default)]
 struct ClassDts<'a> {
     style: ExportStyle,
+    docs: Vec<&'a str>,
     ctor: Option<MemberSig<'a>>,
     getters: Vec<NamedMember<'a>>,
     setters: Vec<NamedMember<'a>>,
@@ -126,7 +133,16 @@ struct ClassDts<'a> {
 impl<'a> ClassDts<'a> {
     fn add_member(&mut self, op: ClassExportOp<'a>, sig: Option<MemberSig<'a>>) {
         match op {
-            ClassExportOp::Drop => self.has_drop = true,
+            ClassExportOp::Drop => {
+                self.has_drop = true;
+                if self.docs.is_empty() {
+                    if let Some(sig) = sig {
+                        if sig.dts.docs.iter().any(|l| !l.trim().is_empty()) {
+                            self.docs = sig.dts.docs.iter().map(String::as_str).collect();
+                        }
+                    }
+                }
+            }
             ClassExportOp::Ctor => {
                 if let Some(sig) = sig {
                     self.ctor = Some(sig);
@@ -143,6 +159,33 @@ impl<'a> ClassDts<'a> {
                         name,
                         sig,
                         kind: StaticMemberKind::Ctor,
+                    });
+                }
+            }
+            ClassExportOp::StaticOptCtor(name) => {
+                if let Some(sig) = sig {
+                    self.static_members.push(StaticMember {
+                        name,
+                        sig,
+                        kind: StaticMemberKind::OptCtor,
+                    });
+                }
+            }
+            ClassExportOp::AsyncStaticCtor(name) => {
+                if let Some(sig) = sig {
+                    self.static_members.push(StaticMember {
+                        name,
+                        sig,
+                        kind: StaticMemberKind::AsyncCtor,
+                    });
+                }
+            }
+            ClassExportOp::AsyncStaticOptCtor(name) => {
+                if let Some(sig) = sig {
+                    self.static_members.push(StaticMember {
+                        name,
+                        sig,
+                        kind: StaticMemberKind::AsyncOptCtor,
                     });
                 }
             }
@@ -276,8 +319,53 @@ fn is_ts_ident_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
+/// Splits an optional leading `/** ... */\n` JSDoc block embedded in a [`DtsTypeDecl::body`]
+/// from the TypeScript RHS type expression.
+fn split_leading_jsdoc(body: &str) -> (Option<&str>, &str) {
+    if !body.starts_with("/**") {
+        return (None, body);
+    }
+    let Some(end) = body.find("*/") else {
+        return (None, body);
+    };
+    let after_end = end + 2;
+    let Some(rest) = body.get(after_end..) else {
+        return (None, body);
+    };
+    if let Some(after_nl) = rest.strip_prefix('\n') {
+        (Some(&body[..after_end]), after_nl)
+    } else if let Some(after_crlf) = rest.strip_prefix("\r\n") {
+        (Some(&body[..after_end]), after_crlf)
+    } else {
+        (None, body)
+    }
+}
+
+fn push_doc_lines(out: &mut String, indent: &str, docs: &[&str]) {
+    if !docs.iter().any(|line| !line.trim().is_empty()) {
+        return;
+    }
+    out.push_str(&format!("{indent}/**\n"));
+    for raw_line in docs {
+        if raw_line.is_empty() {
+            out.push_str(&format!("{indent} *\n"));
+        } else {
+            for line in raw_line.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    out.push_str(&format!("{indent} *\n"));
+                } else {
+                    let safe = trimmed.replace("*/", "*\\/");
+                    out.push_str(&format!("{indent} * {safe}\n"));
+                }
+            }
+        }
+    }
+    out.push_str(&format!("{indent} */\n"));
+}
+
 /// Rewrites TypeScript type references according to `renames`, preserving string literals,
-/// object property keys, and member segments (such as `JSX.Element`).
+/// JSDoc/block comments, object property keys, and member segments (such as `JSX.Element`).
 fn rename_ts_type_idents(ty: &str, renames: &BTreeMap<String, String>) -> String {
     if renames.is_empty() {
         return ty.to_owned();
@@ -288,6 +376,19 @@ fn rename_ts_type_idents(ty: &str, renames: &BTreeMap<String, String>) -> String
     let mut last_non_ws: Option<u8> = None;
     while i < bytes.len() {
         let byte = bytes[i];
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&ty[start..i]);
+            continue;
+        }
         if byte == b'"' {
             let start = i;
             i += 1;
@@ -360,16 +461,38 @@ fn is_class_drop_export(item: &mires_object::item::LinkItem) -> bool {
     matches!(parse_class_export(name), Some((_, ClassExportOp::Drop)))
 }
 
+fn alloc_class_collision_name(reserved: &mut BTreeSet<String>, base: &str) -> String {
+    let data_candidate = format!("{base}Data");
+    if reserved.insert(data_candidate.clone()) {
+        return data_candidate;
+    }
+    alloc_disambiguated(reserved, base)
+}
+
 /// Collects and deduplicates named types across all exported items in one module, disambiguating
-/// any short-name collisions whose definitions differ (`Item`, `Item_2`, ...).
+/// any short-name collisions whose definitions differ (`Item`, `Item_2`, ...) as well as any
+/// collision with an `export declare class Foo` in the same module (`FooData` / `Foo_2`).
 fn collect_module_types(items: &[&mires_object::item::LinkItem]) -> CollectedTypes {
     let mut types: BTreeMap<String, DtsTypeDecl> = BTreeMap::new();
     let mut type_imports: BTreeSet<String> = BTreeSet::new();
     let mut by_bare: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut reserved: BTreeSet<String> = BTreeSet::new();
+    let mut class_names: BTreeSet<String> = BTreeSet::new();
 
     for item in items {
-        if !item.linkage.is_exported() || is_class_drop_export(item) {
+        if !item.linkage.is_exported() {
+            continue;
+        }
+        let export_name = item
+            .linkage
+            .fixed_name_str()
+            .unwrap_or_else(|| item.name.as_str());
+        if let Some((raw_class_name, _)) = parse_class_export(export_name) {
+            let (class_name, _) = split_default_export(raw_class_name);
+            class_names.insert(class_name.to_owned());
+            reserved.insert(class_name.to_owned());
+        }
+        if is_class_drop_export(item) {
             continue;
         }
         let Some(dts) = &item.dts else { continue };
@@ -401,25 +524,28 @@ fn collect_module_types(items: &[&mires_object::item::LinkItem]) -> CollectedTyp
                 if allocated.contains(bare.as_str()) {
                     continue;
                 }
-                let Some(existing_list) = by_bare.get(bare.as_str()) else {
+                let (_, decl_rhs) = split_leading_jsdoc(&decl.body);
+                let collides_with_class = class_names.contains(bare.as_str());
+                let existing_list = by_bare.get(bare.as_str());
+                if !collides_with_class && existing_list.is_none() {
                     continue;
-                };
-                let rewritten = rename_ts_type_idents(&decl.body, &item_renames);
-                let matched = existing_list
-                    .iter()
-                    .find_map(|(existing_name, existing_body)| {
+                }
+                let rewritten = rename_ts_type_idents(decl_rhs, &item_renames);
+                let matched = existing_list.and_then(|list| {
+                    list.iter().find_map(|(existing_name, existing_body)| {
                         if *existing_body == rewritten {
                             return Some(existing_name.clone());
                         }
                         if existing_name != bare {
                             let mut probe = item_renames.clone();
                             probe.insert(bare.clone(), existing_name.clone());
-                            if rename_ts_type_idents(&decl.body, &probe) == *existing_body {
+                            if rename_ts_type_idents(decl_rhs, &probe) == *existing_body {
                                 return Some(existing_name.clone());
                             }
                         }
                         None
-                    });
+                    })
+                });
                 match matched {
                     Some(existing_name) => {
                         if existing_name == *bare {
@@ -432,7 +558,11 @@ fn collect_module_types(items: &[&mires_object::item::LinkItem]) -> CollectedTyp
                         }
                     }
                     None => {
-                        let fresh = alloc_disambiguated(&mut reserved, bare);
+                        let fresh = if collides_with_class {
+                            alloc_class_collision_name(&mut reserved, bare)
+                        } else {
+                            alloc_disambiguated(&mut reserved, bare)
+                        };
                         allocated.insert(bare.clone());
                         item_renames.insert(bare.clone(), fresh);
                         changed = true;
@@ -450,11 +580,18 @@ fn collect_module_types(items: &[&mires_object::item::LinkItem]) -> CollectedTyp
                 .cloned()
                 .unwrap_or_else(|| bare.clone());
             let final_body = rename_ts_type_idents(&decl.body, &item_renames);
+            let (_, final_rhs) = split_leading_jsdoc(&final_body);
+            let final_rhs_owned = final_rhs.to_owned();
             types
                 .entry(final_name.clone())
                 .and_modify(|existing| {
                     if decl.exported {
                         existing.exported = true;
+                    }
+                    if split_leading_jsdoc(&existing.body).0.is_none()
+                        && split_leading_jsdoc(&final_body).0.is_some()
+                    {
+                        existing.body = final_body.clone();
                     }
                 })
                 .or_insert_with(|| DtsTypeDecl {
@@ -463,7 +600,7 @@ fn collect_module_types(items: &[&mires_object::item::LinkItem]) -> CollectedTyp
                 });
             let list = by_bare.entry(bare.clone()).or_default();
             if !list.iter().any(|(name, _)| *name == final_name) {
-                list.push((final_name, final_body));
+                list.push((final_name, final_rhs_owned));
             }
         }
 
@@ -501,10 +638,15 @@ pub fn module_dts(label: &str, items: &[&mires_object::item::LinkItem]) -> Strin
     if !types.is_empty() {
         out.push('\n');
         for (name, decl) in &types {
+            let (jsdoc, rhs) = split_leading_jsdoc(&decl.body);
+            if let Some(doc) = jsdoc {
+                out.push_str(doc);
+                out.push('\n');
+            }
             if decl.exported {
-                out.push_str(&format!("export type {name} = {};\n", decl.body));
+                out.push_str(&format!("export type {name} = {rhs};\n"));
             } else {
-                out.push_str(&format!("type {name} = {};\n", decl.body));
+                out.push_str(&format!("type {name} = {rhs};\n"));
             }
         }
     }
@@ -556,6 +698,7 @@ pub fn module_dts(label: &str, items: &[&mires_object::item::LinkItem]) -> Strin
 
     for (class_name, cls) in classes {
         out.push('\n');
+        push_doc_lines(&mut out, "", &cls.docs);
         let decl_prefix = match cls.style {
             ExportStyle::Default => "export default class",
             ExportStyle::Named => "export declare class",
@@ -601,6 +744,9 @@ pub fn module_dts(label: &str, items: &[&mires_object::item::LinkItem]) -> Strin
             let params = format_params(&member.sig.dts.params, member.sig.renames);
             let ret = match member.kind {
                 StaticMemberKind::Ctor => class_name.to_owned(),
+                StaticMemberKind::OptCtor => format!("{class_name} | undefined"),
+                StaticMemberKind::AsyncCtor => format!("Promise<{class_name}>"),
+                StaticMemberKind::AsyncOptCtor => format!("Promise<{class_name} | undefined>"),
                 StaticMemberKind::Method => {
                     rename_ts_type_idents(&member.sig.dts.ret, member.sig.renames)
                 }
@@ -1807,6 +1953,101 @@ export declare class Counter extends __MiresDisposableBase {
                 "export declare function make_num_list(props: ListProps<number>): HostBox<number>;\n"
             ),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn disambiguates_type_alias_colliding_with_class_and_emits_type_and_class_docs() {
+        use mires_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
+
+        let make_link_item = |name: &str, dts: Dts| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: Default::default(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(JsName::new(name.to_owned())),
+            debug_path: name.to_owned(),
+            crate_name: "demo".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: Some(dts),
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        let drop_item = make_link_item(
+            "__mires_cls$Counter$__drop",
+            Dts {
+                params: Vec::new(),
+                ret: "void".to_owned(),
+                types: BTreeMap::new(),
+                type_imports: BTreeSet::new(),
+                rust: String::new(),
+                throws: None,
+                docs: vec![
+                    "A stateful counter class.".to_owned(),
+                    String::new(),
+                    "Supports deterministic cleanup.".to_owned(),
+                ],
+            },
+        );
+
+        let ctor_item = make_link_item(
+            "__mires_cls$Counter$__new",
+            Dts {
+                params: vec![param("start", "number")],
+                ret: "void".to_owned(),
+                types: BTreeMap::new(),
+                type_imports: BTreeSet::new(),
+                rust: "fn(i32) -> HostBox<Counter>".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            },
+        );
+
+        let mut snap_types = BTreeMap::new();
+        snap_types.insert(
+            "Counter".to_owned(),
+            DtsTypeDecl {
+                exported: true,
+                body: "/** Plain counter snapshot. */\n{\n  /** Current value (see Counter). */\n  value: number;\n}".to_owned(),
+            },
+        );
+        let snap_fn = make_link_item(
+            "snapshot",
+            Dts {
+                params: Vec::new(),
+                ret: "Counter".to_owned(),
+                types: snap_types,
+                type_imports: BTreeSet::new(),
+                rust: "fn() -> Counter".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            },
+        );
+
+        let rendered = module_dts("demo", &[&drop_item, &ctor_item, &snap_fn]);
+        assert!(
+            rendered.contains("/** Plain counter snapshot. */\nexport type CounterData = {"),
+            "colliding plain type must disambiguate to CounterData with leading JSDoc:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("export type Counter ="),
+            "must not emit duplicate `export type Counter` beside `export declare class Counter`:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("/** Current value (see Counter). */"),
+            "JSDoc comments must not have identifiers rewritten:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("export declare function snapshot(): CounterData;"),
+            "function return type must follow disambiguated alias:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("/**\n * A stateful counter class.\n *\n * Supports deterministic cleanup.\n */\nexport declare class Counter extends __MiresDisposableBase {"),
+            "class JSDoc must be emitted above `export declare class`:\n{rendered}"
         );
     }
 }

@@ -71,7 +71,9 @@ pub fn commutes(a: Purity, b: Purity) -> bool {
 /// lowers to. Errs towards `Effect`.
 pub fn op_purity(kind: &OpKind) -> Purity {
     match kind {
-        OpKind::Const(_) | OpKind::Move(_) | OpKind::Aggregate { .. } => Purity::Const,
+        OpKind::Const(_) | OpKind::Move(_) | OpKind::Aggregate { .. } | OpKind::VtableEq { .. } => {
+            Purity::Const
+        }
         // `Object.assign({}, v)` / a structural clone reads memory something else may write.
         OpKind::Copy(_) => Purity::Read,
         // `new Array(n).fill(v)`: a fresh array and nothing else.

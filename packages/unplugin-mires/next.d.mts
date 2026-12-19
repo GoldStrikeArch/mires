@@ -1,6 +1,26 @@
 import type { MiresBundlerOptions } from "./core.mjs";
 
-export type { MiresBundlerOptions } from "./core.mjs";
+export type {
+  MiresBuildProfile,
+  MiresBundlerOptions,
+  MiresDiscoverChunksMode,
+  MiresEcmaTarget,
+  MiresPanicFmt,
+  MiresPanicMode,
+  MiresRuntimeMode,
+  MiresUseClientMode,
+} from "./core.mjs";
+
+/**
+ * Next.js / Turbopack Mires plugin options. Extends {@link MiresBundlerOptions} with legacy
+ * `packageName` / `dts` option aliases accepted by earlier Turbopack configs.
+ */
+export interface MiresNextBundlerOptions extends MiresBundlerOptions {
+  /** @deprecated Use `package` instead. */
+  packageName?: string;
+  /** @deprecated Use `emitDts` instead. */
+  dts?: boolean;
+}
 
 export interface MiresNextWebpackContext {
   readonly dir?: string;
@@ -27,7 +47,7 @@ export interface MiresNextConfig {
  */
 export function withMires<T extends MiresNextConfig = MiresNextConfig>(
   nextConfig?: T,
-  miresOptions?: MiresBundlerOptions
+  miresOptions?: MiresNextBundlerOptions
 ): T & {
   webpack: (
     config: MiresNextWebpackConfig,
@@ -39,7 +59,7 @@ export function withMires<T extends MiresNextConfig = MiresNextConfig>(
  * Curried helper for composing Mires with other Next.js plugins.
  */
 export function createWithMires(
-  miresOptions?: MiresBundlerOptions
+  miresOptions?: MiresNextBundlerOptions
 ): <T extends MiresNextConfig = MiresNextConfig>(
   nextConfig?: T
 ) => T & {
@@ -54,14 +74,15 @@ export function createWithMires(
  * for Next.js `turbopack.resolveAlias`.
  */
 export function getMiresTurbopackAliases(
-  miresOptions?: MiresBundlerOptions
+  miresOptions?: MiresNextBundlerOptions
 ): Record<string, string>;
 
 /**
  * Returns a Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`) backed by
- * `turbopack-loader.cjs` with live Rust source dependency tracking.
+ * `turbopack-loader.cjs` with live Rust source dependency tracking for both `virtual:mires`
+ * and `virtual:mires/<chunk>` without double-building on startup.
  */
-export function getMiresTurbopackConfig(miresOptions?: MiresBundlerOptions): {
+export function getMiresTurbopackConfig(miresOptions?: MiresNextBundlerOptions): {
   resolveAlias: Record<string, string>;
   rules: Record<string, unknown>;
 };

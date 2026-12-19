@@ -452,7 +452,7 @@ pub struct Opts {
     /// Where the link step writes the autopsy of the items two objects defined differently.
     pub jir_dump_conflicts: Option<String>,
     /// Whether `#[js_export]` JS→Rust boundary wrappers emit runtime type-validation checks.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub boundary_checks: bool,
     /// Dependency crate names (normalized `-` -> `_`) whose `.rlib` `#[js_export]` items should
     /// be preserved as program exports instead of demoted.
@@ -481,7 +481,7 @@ impl Default for Opts {
             cache_dir: None,
             flat_abi: true,
             jir_dump_conflicts: None,
-            boundary_checks: false,
+            boundary_checks: true,
             reexport_crates: Vec::new(),
             profile: None,
         }
@@ -652,7 +652,7 @@ impl Default for RawOpts {
             flat_abi: true,
             weight_alloc: DEFAULT_WEIGHT_ALLOC,
             jir_dump_conflicts: None,
-            boundary_checks: false,
+            boundary_checks: true,
             reexport_crates: Vec::new(),
             profile: None,
         }
@@ -1095,6 +1095,11 @@ mod tests {
         assert!(!opts.use_dev_modules());
         assert!(!opts.needs_lane_telemetry());
         assert_eq!(opts.jir_dump_conflicts, None);
+        assert!(opts.boundary_checks);
+        assert!(Opts::for_profile(Profile::Dev).boundary_checks);
+        assert!(Opts::for_profile(Profile::ReleaseFast).boundary_checks);
+        assert!(Opts::for_profile(Profile::ReleaseSize).boundary_checks);
+        assert!(!opts_of("js-boundary-checks=off").boundary_checks);
         assert_eq!(opts.profile, None);
     }
 

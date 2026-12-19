@@ -115,7 +115,7 @@ impl Drop for TryCapture {
     }
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     let zero = callback(|| JsValue::erase("zero"));
     report(

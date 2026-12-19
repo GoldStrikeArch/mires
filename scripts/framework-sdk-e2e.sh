@@ -112,7 +112,7 @@ pub struct CounterProps {
 }
 
 /// Cross-crate enum with `camelCase` + explicit `rename` on struct-variant fields.
-#[js_export(rename_all = "camelCase")]
+#[js_export]
 pub enum UiAction {
     Reset,
     SetValue {
@@ -530,12 +530,15 @@ const widgetDts = fs.readFileSync(widgetChunk.dts, "utf8");
 assert.ok(widgetDts.includes("export declare class Widget extends __MiresDisposableBase"), widgetDts);
 assert.ok(widgetDts.includes("bumpValue(delta: number): number;"), widgetDts);
 
+const searchDts = fs.readFileSync(searchChunk.dts, "utf8");
+assert.ok(counterDts.includes("HTMLElement"), "explicit #[js_opaque(ts = \"HTMLElement\")] missing:\n" + counterDts);
+assert.ok(searchDts.includes("unique symbol"), "branded #[js_opaque] unique symbol missing:\n" + searchDts);
+assert.ok(counterDts.includes("export type BadgeData ="), "short type name BadgeData missing:\n" + counterDts);
+assert.ok(!counterDts.includes("SharedBadgeData"), "legacy full-path SharedBadgeData leaked:\n" + counterDts);
+assert.ok(counterDts.includes("Mounts the counter island"), "JSDoc from /// missing:\n" + counterDts);
+
 const islandsDts = fs.readFileSync(islandsBuild.dts, "utf8");
-assert.ok(islandsDts.includes("HTMLElement"), "explicit #[js_opaque(ts = \"HTMLElement\")] missing:\n" + islandsDts);
-assert.ok(islandsDts.includes("unique symbol"), "branded #[js_opaque] unique symbol missing:\n" + islandsDts);
-assert.ok(islandsDts.includes("export type BadgeData ="), "short type name BadgeData missing:\n" + islandsDts);
-assert.ok(!islandsDts.includes("SharedBadgeData"), "legacy full-path SharedBadgeData leaked:\n" + islandsDts);
-assert.ok(islandsDts.includes("Mounts the counter island"), "JSDoc from /// missing:\n" + islandsDts);
+assert.ok(!islandsDts.includes("mountCounter"), "chunk-only export must not leak into primary islands.d.mts:\n" + islandsDts);
 
 // Execute store-lib (JsFn return & array/Option parenthesization, camelCase class, skip, async methods, Symbol.dispose)
 const storeBuild = JSON.parse(process.env.STORE_JSON);

@@ -7,17 +7,17 @@
 use mires::js_export;
 use shared::{FilterOptions, TaskItem, TaskSummary};
 
-#[js_export(name = "filterTasks")]
+#[js_export]
 pub fn filter_tasks(tasks: Vec<TaskItem>, options: Option<FilterOptions>) -> Vec<TaskItem> {
     shared::filter_tasks(&tasks, options.as_ref())
 }
 
-#[js_export(name = "summarizeTasks")]
+#[js_export]
 pub fn summarize_tasks(tasks: Vec<TaskItem>) -> TaskSummary {
     shared::summarize_tasks(&tasks)
 }
 
-#[js_export(name = "validateTitle")]
+#[js_export]
 pub fn validate_title(title: &str) -> Result<String, String> {
     shared::validate_title(title)
 }

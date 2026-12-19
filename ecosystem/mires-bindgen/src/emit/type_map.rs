@@ -11,14 +11,14 @@ use super::ident::{sanitize_snake_ident, sanitize_type_ident};
 use super::index::IndexedProgram;
 use super::render::EmitSink;
 use super::rust_type::{
-    map_mires_react_event_handler, map_mires_react_type, map_mires_web_type, RustPrimitive,
-    RustType, TypePos,
+    map_mires_react_event_handler, map_mires_react_type, map_mires_web_type, MiresBuiltin,
+    RustPrimitive, RustType, TypePos,
 };
 use super::scope::{ScopeId, SymbolShape};
 use super::ts_ops::{
     build_type_param_subst, extract_object_interface_parts, extract_string_literal_union,
     flatten_union, insert_or_override_member, instantiate_type_alias,
-    is_string_branded_intersection, is_utility_name, is_utility_type_ref, strip_nullish,
+    is_string_branded_intersection, is_utility_name, merge_union_object_members, strip_nullish,
     strip_undefined, substitute_iface_member, substitute_type, substitute_type_ref, unwrap_parens,
 };
 
@@ -147,7 +147,64 @@ impl IndexedProgram {
                 };
                 RustType::JsArray(Box::new(inner))
             }
-            TsType::Tuple(_) => RustType::JsArray(Box::new(RustType::js_value())),
+            TsType::Tuple { elems, has_rest } => {
+                if elems.is_empty()
+                    || *has_rest
+                    || matches!(pos, TypePos::FnArg | TypePos::FnReturn)
+                {
+                    return RustType::JsArray(Box::new(RustType::js_value()));
+                }
+                let mapped_elems: Vec<RustType> = elems
+                    .iter()
+                    .map(|elem| {
+                        let mapped = self.map_type_ctx(elem, TypePos::GenericArg, next_ctx, None);
+                        if mapped.is_unit() || mapped.is_option() {
+                            RustType::js_value()
+                        } else {
+                            mapped
+                        }
+                    })
+                    .collect();
+                if let Some(first) = mapped_elems.first() {
+                    if !matches!(first, RustType::Mires(MiresBuiltin::JsValue))
+                        && mapped_elems.iter().all(|e| e == first)
+                    {
+                        let inner =
+                            self.map_type_ctx(&elems[0], TypePos::GenericArg, next_ctx, sink);
+                        return RustType::JsArray(Box::new(inner));
+                    }
+                }
+                if (2..=4).contains(&elems.len())
+                    && mapped_elems
+                        .iter()
+                        .any(|e| !matches!(e, RustType::Mires(MiresBuiltin::JsValue)))
+                {
+                    let args: Vec<RustType> = elems
+                        .iter()
+                        .map(|elem| {
+                            let mapped = self.map_type_ctx(
+                                elem,
+                                TypePos::GenericArg,
+                                next_ctx,
+                                sink.as_deref_mut(),
+                            );
+                            if mapped.is_unit() || mapped.is_option() {
+                                RustType::js_value()
+                            } else {
+                                mapped
+                            }
+                        })
+                        .collect();
+                    if let Some(sink) = sink {
+                        sink.used_tuple_arities.insert(elems.len());
+                    }
+                    return RustType::Named {
+                        path: format!("JsTuple{}", elems.len()),
+                        args,
+                    };
+                }
+                RustType::JsArray(Box::new(RustType::js_value()))
+            }
             TsType::Object(_) => RustType::js_object(),
             TsType::This => match ctx.self_name {
                 Some(_) => RustType::SelfTy,
@@ -374,6 +431,10 @@ impl IndexedProgram {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "type reference mapper dispatches across builtins, TypedArrays, React/Web handles, and scoped symbols"
+    )]
     fn map_type_ref(
         &self,
         type_ref: &TsTypeRef,
@@ -392,11 +453,24 @@ impl IndexedProgram {
 
             // Built-in JS/TS generic & utility types.
             match name.as_str() {
-                "Uint8Array" => {
+                "Uint8Array" | "Uint8ClampedArray" | "Uint16Array" | "Int32Array"
+                | "Uint32Array" | "Float32Array" | "Float64Array" | "ArrayBuffer" | "DataView" => {
+                    let builtin = match name.as_str() {
+                        "Uint8Array" => MiresBuiltin::JsUint8Array,
+                        "Uint8ClampedArray" => MiresBuiltin::JsUint8ClampedArray,
+                        "Uint16Array" => MiresBuiltin::JsUint16Array,
+                        "Int32Array" => MiresBuiltin::JsInt32Array,
+                        "Uint32Array" => MiresBuiltin::JsUint32Array,
+                        "Float32Array" => MiresBuiltin::JsFloat32Array,
+                        "Float64Array" => MiresBuiltin::JsFloat64Array,
+                        "ArrayBuffer" => MiresBuiltin::JsArrayBuffer,
+                        "DataView" => MiresBuiltin::JsDataView,
+                        _ => unreachable!(),
+                    };
                     if let Some(sink) = sink {
-                        sink.uses_uint8_array = true;
+                        sink.used_mires_imports.insert(builtin);
                     }
-                    return RustType::js_uint8_array();
+                    return RustType::Mires(builtin);
                 }
                 "Array" | "ReadonlyArray" => {
                     if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
@@ -458,18 +532,10 @@ impl IndexedProgram {
                 | "ReadonlySet"
                 | "WeakMap"
                 | "WeakSet"
-                | "ArrayBuffer"
                 | "SharedArrayBuffer"
                 | "ArrayBufferView"
-                | "DataView"
                 | "Int8Array"
-                | "Uint8ClampedArray"
                 | "Int16Array"
-                | "Uint16Array"
-                | "Int32Array"
-                | "Uint32Array"
-                | "Float32Array"
-                | "Float64Array"
                 | "BigInt64Array"
                 | "BigUint64Array"
                 | "Iterable"
@@ -510,6 +576,30 @@ impl IndexedProgram {
             // Local declared type in the current namespace or top-level scope.
             if let Some(sym) = self.lookup_visible_symbol(ctx.scope_id, name) {
                 if let Some(is_nullable) = sym.shape.string_union_nullable() {
+                    if pos == TypePos::ReactProp {
+                        if let Some(sink) = sink.as_deref_mut() {
+                            let owner_scope = match ctx.scope_id {
+                                ScopeId::Namespace(ns)
+                                    if self
+                                        .ns_symbols
+                                        .contains_key(&(ns.to_owned(), name.clone())) =>
+                                {
+                                    Some(ns.to_owned())
+                                }
+                                _ => None,
+                            };
+                            sink.referenced_types.insert((owner_scope, name.clone()));
+                        }
+                        let base = RustType::Named {
+                            path: sym.rust_name.clone(),
+                            args: Vec::new(),
+                        };
+                        return if is_nullable {
+                            base.option_wrap()
+                        } else {
+                            base
+                        };
+                    }
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
                 if pos == TypePos::ReactProp {
@@ -580,6 +670,27 @@ impl IndexedProgram {
             let item_key = type_ref.path[split..].join(".");
             if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key.clone())) {
                 if let Some(is_nullable) = sym.shape.string_union_nullable() {
+                    if pos == TypePos::ReactProp {
+                        if let Some(sink) = sink.as_deref_mut() {
+                            sink.referenced_types
+                                .insert((Some(ns_key.clone()), item_key));
+                        }
+                        let mod_name = self
+                            .ns_mod_names
+                            .get(&ns_key)
+                            .cloned()
+                            .unwrap_or_else(|| sanitize_snake_ident(&ns_key.replace('.', "_")));
+                        let qualified = format!("{mod_name}::{}", sym.rust_name);
+                        let base = RustType::Named {
+                            path: qualified,
+                            args: Vec::new(),
+                        };
+                        return if is_nullable {
+                            base.option_wrap()
+                        } else {
+                            base
+                        };
+                    }
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
                 if matches!(pos, TypePos::Field | TypePos::ReactProp) {
@@ -764,6 +875,77 @@ impl IndexedProgram {
             }
             _ => None,
         }
+    }
+
+    /// Resolves a parameter type that directly references a named string-literal union enum
+    /// (`Mode` or `Mode | null | undefined`) into `(rust_path, owner_scope, ts_name, is_nullable)`.
+    pub(super) fn lookup_string_union_enum_param(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+    ) -> Option<(String, Option<String>, String, bool)> {
+        let (target_ty, union_nullish) = match unwrap_parens(ty) {
+            TsType::Union(members) => {
+                let mut flat = Vec::new();
+                flatten_union(members, &mut flat);
+                let mut nullish = false;
+                let mut non_null = Vec::new();
+                for m in flat {
+                    match unwrap_parens(m) {
+                        TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
+                            nullish = true;
+                        }
+                        other => non_null.push(other),
+                    }
+                }
+                if non_null.len() != 1 {
+                    return None;
+                }
+                (non_null[0], nullish)
+            }
+            other => (other, false),
+        };
+        let TsType::Reference(r) = unwrap_parens(target_ty) else {
+            return None;
+        };
+        if !r.type_args.is_empty() {
+            return None;
+        }
+        if r.path.len() == 1 {
+            let name = &r.path[0];
+            let sym = self.lookup_visible_symbol(scope_id, name)?;
+            let sym_null = sym.shape.string_union_nullable()?;
+            let owner_scope = match scope_id {
+                ScopeId::Namespace(ns)
+                    if self.ns_symbols.contains_key(&(ns.to_owned(), name.clone())) =>
+                {
+                    Some(ns.to_owned())
+                }
+                _ => None,
+            };
+            return Some((
+                sym.rust_name.clone(),
+                owner_scope,
+                name.clone(),
+                sym_null || union_nullish,
+            ));
+        }
+        for split in 1..r.path.len() {
+            let ns_key = r.path[..split].join(".");
+            let item_key = r.path[split..].join(".");
+            if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key.clone())) {
+                if let Some(sym_null) = sym.shape.string_union_nullable() {
+                    let mod_name = self
+                        .ns_mod_names
+                        .get(&ns_key)
+                        .cloned()
+                        .unwrap_or_else(|| sanitize_snake_ident(&ns_key.replace('.', "_")));
+                    let qualified = format!("{mod_name}::{}", sym.rust_name);
+                    return Some((qualified, Some(ns_key), item_key, sym_null || union_nullish));
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn map_string_union_enum_ref(is_nullable: bool, pos: TypePos) -> RustType {
@@ -1049,10 +1231,17 @@ impl IndexedProgram {
                 _ => None,
             },
             TsType::Intersection(parts) => {
-                // Only trigger utility intersection expansion when at least one branch is a
-                // utility type (`Omit<I, 'k'> & { k: number }`, `Base & Partial<Extra>`).
-                let has_utility = parts.iter().any(is_utility_type_ref);
-                if !has_utility {
+                // Trigger utility/flattened intersection expansion when at least one branch is not a
+                // plain object literal or directly extendable local interface/object alias (e.g.
+                // `OmitKeyof<Base, 'x'> & { extra: bool }`, `Base & Partial<Extra>`, or `A & B`
+                // pure reference intersections).
+                let has_object = parts
+                    .iter()
+                    .any(|p| matches!(unwrap_parens(p), TsType::Object(_)));
+                let has_non_extendable = parts
+                    .iter()
+                    .any(|p| !self.is_plain_extendable_part(p, scope_id));
+                if has_object && !has_non_extendable {
                     return None;
                 }
                 let mut combined = Vec::new();
@@ -1060,27 +1249,69 @@ impl IndexedProgram {
                 for part in parts {
                     let part_members = self.resolve_interface_members(part, scope_id, visited)?;
                     for m in part_members {
-                        let key = match &m {
-                            TsInterfaceMember::Property { name, .. }
-                            | TsInterfaceMember::Method { name, .. } => Some(name.clone()),
-                            _ => None,
-                        };
-                        if let Some(k) = key {
-                            if let Some(&prev) = seen_idx.get(&k) {
-                                // Later intersection members refine earlier ones (e.g. `Omit<A, 'x'> & { x: T }`).
-                                combined[prev] = m;
-                            } else {
-                                seen_idx.insert(k, combined.len());
-                                combined.push(m);
-                            }
-                        } else {
-                            combined.push(m);
-                        }
+                        insert_or_override_member(&mut combined, &mut seen_idx, m);
                     }
                 }
-                Some(combined)
+                (!combined.is_empty()).then_some(combined)
+            }
+            TsType::Union(arms) => {
+                // Expand discriminated/tagged unions of object/interface types (e.g. TanStack
+                // `UseQueryResult = SuccessResult | ErrorResult`) into a single flattened interface
+                // instead of degrading the entire union alias to `JsValue`.
+                let mut flat = Vec::new();
+                flatten_union(arms, &mut flat);
+                let mut resolved_arms: Vec<Vec<TsInterfaceMember>> = Vec::new();
+                for arm in flat {
+                    if matches!(
+                        unwrap_parens(arm),
+                        TsType::Primitive(
+                            TsPrimitive::Null | TsPrimitive::Undefined | TsPrimitive::Never
+                        )
+                    ) {
+                        continue;
+                    }
+                    let members = self.resolve_interface_members(arm, scope_id, visited)?;
+                    if members.is_empty() {
+                        return None;
+                    }
+                    resolved_arms.push(members);
+                }
+                if resolved_arms.len() >= 2 {
+                    Some(merge_union_object_members(&resolved_arms))
+                } else {
+                    None
+                }
+            }
+            TsType::Mapped { .. } => {
+                let evaluated = self.eval_ts_type(ty, scope_id, visited, 16)?;
+                if let TsType::Object(members) = unwrap_parens(&evaluated) {
+                    (!members.is_empty()).then(|| members.clone())
+                } else {
+                    None
+                }
             }
             _ => None,
+        }
+    }
+
+    fn is_plain_extendable_part(&self, part: &TsType, scope_id: ScopeId<'_>) -> bool {
+        match unwrap_parens(part) {
+            TsType::Object(_) => true,
+            TsType::Reference(r) => {
+                if r.path.len() == 1 && is_utility_name(&r.path[0]) {
+                    return false;
+                }
+                let (_, iface_opt, alias_opt) = self.lookup_interface_or_alias(scope_id, &r.path);
+                if iface_opt.is_some() {
+                    return true;
+                }
+                if let Some(alias) = alias_opt {
+                    return matches!(unwrap_parens(&alias.ty), TsType::Object(_));
+                }
+                // Unknown reference (could be a class or external type); don't force flattening.
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1092,6 +1323,8 @@ impl IndexedProgram {
     ) -> Option<Vec<TsInterfaceMember>> {
         match unwrap_parens(ty) {
             TsType::Object(members) => Some(members.clone()),
+            TsType::Mapped { .. } => self.expand_utility_type_members(ty, scope_id, visited),
+            TsType::Union(_) => self.expand_utility_type_members(ty, scope_id, visited),
             TsType::Reference(r) => {
                 if r.path.len() == 1 && is_utility_name(&r.path[0]) {
                     return self.expand_utility_type_members(ty, scope_id, visited);
@@ -1105,7 +1338,12 @@ impl IndexedProgram {
                     self.flatten_interface_with_args(&iface, &r.type_args, scope_id, visited)
                 } else if let Some(alias) = alias_opt {
                     let instantiated = instantiate_type_alias(&alias, &r.type_args)?;
-                    if let Some((bases, own)) = extract_object_interface_parts(&instantiated) {
+                    if let Some(m) =
+                        self.expand_utility_type_members(&instantiated, scope_id, visited)
+                    {
+                        Some(m)
+                    } else if let Some((bases, own)) = extract_object_interface_parts(&instantiated)
+                    {
                         let synth = TsInterface {
                             doc: alias.doc.clone(),
                             name: alias.name.clone(),
@@ -1447,19 +1685,35 @@ impl IndexedProgram {
                 optional,
             } => {
                 let keys = self.extract_string_literal_keys(constraint, scope_id, visited)?;
+                let source_optional: BTreeMap<String, bool> =
+                    if matches!(optional, MappedOptional::Preserve) {
+                        self.extract_mapped_source_optionality(constraint, scope_id, visited)
+                    } else {
+                        BTreeMap::new()
+                    };
                 let mut members = Vec::with_capacity(keys.len());
                 for k in keys {
                     let mut subst = BTreeMap::new();
                     subst.insert(param.clone(), TsType::Literal(TsLiteral::String(k.clone())));
                     let inst = substitute_type(value, &subst);
-                    let evaluated = self
+                    let mut evaluated = self
                         .eval_ts_type(&inst, scope_id, visited, depth - 1)
                         .unwrap_or(inst);
+                    let prop_optional = match optional {
+                        MappedOptional::Add => true,
+                        MappedOptional::Remove => {
+                            evaluated = strip_undefined(&evaluated);
+                            false
+                        }
+                        MappedOptional::Preserve => {
+                            source_optional.get(&k).copied().unwrap_or(false)
+                        }
+                    };
                     members.push(TsInterfaceMember::Property {
                         doc: None,
                         name: k,
                         ty: evaluated,
-                        optional: matches!(optional, MappedOptional::Add),
+                        optional: prop_optional,
                         readonly: false,
                     });
                 }
@@ -1722,7 +1976,7 @@ impl IndexedProgram {
                     | TsType::Literal(TsLiteral::Number(_) | TsLiteral::Boolean(_))
                     | TsType::Object(_)
                     | TsType::Array(_)
-                    | TsType::Tuple(_)
+                    | TsType::Tuple { .. }
                     | TsType::Function { .. } => Some(false),
                     _ => None,
                 };
@@ -1745,7 +1999,7 @@ impl IndexedProgram {
                     | TsType::TemplateLiteral
                     | TsType::Object(_)
                     | TsType::Array(_)
-                    | TsType::Tuple(_)
+                    | TsType::Tuple { .. }
                     | TsType::Function { .. } => Some(false),
                     _ => None,
                 };
@@ -1768,7 +2022,7 @@ impl IndexedProgram {
                     | TsType::TemplateLiteral
                     | TsType::Object(_)
                     | TsType::Array(_)
-                    | TsType::Tuple(_)
+                    | TsType::Tuple { .. }
                     | TsType::Function { .. } => Some(false),
                     _ => None,
                 };
@@ -1789,7 +2043,7 @@ impl IndexedProgram {
                     )
                     | TsType::Object(_)
                     | TsType::Array(_)
-                    | TsType::Tuple(_)
+                    | TsType::Tuple { .. }
                     | TsType::Function { .. } => Some(false),
                     _ => None,
                 };
@@ -1812,7 +2066,7 @@ impl IndexedProgram {
                     | TsType::Primitive(_)
                     | TsType::Literal(_)
                     | TsType::Array(_)
-                    | TsType::Tuple(_) => Some(false),
+                    | TsType::Tuple { .. } => Some(false),
                     _ => None,
                 };
             }
@@ -1844,6 +2098,32 @@ impl IndexedProgram {
             _ => {}
         }
         None
+    }
+
+    fn extract_mapped_source_optionality(
+        &self,
+        constraint: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+    ) -> BTreeMap<String, bool> {
+        let mut out = BTreeMap::new();
+        let source = match unwrap_parens(constraint) {
+            TsType::KeyOf(inner) => inner.as_ref(),
+            _ => return out,
+        };
+        let members = self
+            .resolve_interface_members(source, scope_id, visited)
+            .unwrap_or_else(|| self.resolve_react_props_members(source, scope_id, visited));
+        for m in members {
+            match m {
+                TsInterfaceMember::Property { name, optional, .. }
+                | TsInterfaceMember::Method { name, optional, .. } => {
+                    out.insert(name, optional);
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }
 

@@ -6,8 +6,16 @@ use std::fmt;
 /// Default `link_section` emitted by `#[js_export]` to request automatic JS↔Rust boundary marshaling.
 pub const EXPORT_MARSHAL_SECTION: &str = "mires.export.v1";
 
+/// `link_section` emitted by `#[js_export(unchecked)]` to request JS↔Rust marshaling without
+/// runtime input boundary validation checks.
+pub const EXPORT_UNCHECKED_SECTION: &str = "mires.export.unchecked.v1";
+
 /// Prefix for marshaled `#[js_export]` items that also declare an automatic code-split chunk.
 pub const EXPORT_CHUNK_PREFIX: &str = "mires.export.v1.chunk.";
+
+/// Prefix for `#[js_export(unchecked, chunk = "...")]` items that opt out of boundary checks
+/// while declaring an automatic code-split chunk.
+pub const EXPORT_UNCHECKED_CHUNK_PREFIX: &str = "mires.export.unchecked.v1.chunk.";
 
 /// Prefix for raw (`#[js_export(raw)]`) items that declare an automatic code-split chunk.
 pub const RAW_CHUNK_PREFIX: &str = "mires.chunk.v1.";
@@ -131,6 +139,13 @@ pub enum ClassExportOp<'a> {
     ConsumingMethod(&'a str),
     /// Static method returning a new class instance (`__static_ctor$<method>`).
     StaticCtor(&'a str),
+    /// Static method returning an optional new class instance (`__static_opt_ctor$<method>`).
+    StaticOptCtor(&'a str),
+    /// Async static method returning a `Promise` of a new class instance (`__async_ctor$<method>`).
+    AsyncStaticCtor(&'a str),
+    /// Async static method returning a `Promise` of an optional new class instance
+    /// (`__async_opt_ctor$<method>`).
+    AsyncStaticOptCtor(&'a str),
     /// Plain static method (`__static$<method>`).
     StaticMethod(&'a str),
     /// Instance property getter (`__get$<prop>`).
@@ -169,13 +184,40 @@ impl std::error::Error for ExportSymbolError {}
 
 fn needs_method_escape(method: &str) -> bool {
     method == "__drop"
+        || method.starts_with("__drop$")
         || method == "new"
         || method.starts_with("__take$")
         || method.starts_with("__static_ctor$")
+        || method.starts_with("__static_opt_ctor$")
+        || method.starts_with("__async_ctor$")
+        || method.starts_with("__async_opt_ctor$")
         || method.starts_with("__static$")
         || method.starts_with("__get$")
         || method.starts_with("__set$")
         || method.starts_with("__m$")
+}
+
+/// Encodes a disambiguated class destructor symbol (`__mires_cls$<ClassName>$__drop$<suffix>`)
+/// so multiple `#[js_export] impl Foo` blocks in the same crate never collide on `export_name`.
+///
+/// # Errors
+///
+/// Returns [`ExportSymbolError`] if `class_name` is invalid or `suffix` is empty.
+pub fn try_encode_class_drop_with_suffix(
+    class_name: &str,
+    suffix: &str,
+) -> Result<String, ExportSymbolError> {
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(ExportSymbolError::EmptyMemberName);
+    }
+    let mut base = try_encode_class_export(class_name, ClassExportOp::Drop)?;
+    base.push('$');
+    base.push_str(suffix);
+    Ok(base)
 }
 
 /// Encodes a `(class_name, op)` pair into a synthesized export symbol name without panicking.
@@ -232,6 +274,27 @@ pub fn try_encode_class_export(
                 return Err(ExportSymbolError::EmptyMemberName);
             }
             out.push_str("__static_ctor$");
+            out.push_str(method);
+        }
+        ClassExportOp::StaticOptCtor(method) => {
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
+            out.push_str("__static_opt_ctor$");
+            out.push_str(method);
+        }
+        ClassExportOp::AsyncStaticCtor(method) => {
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
+            out.push_str("__async_ctor$");
+            out.push_str(method);
+        }
+        ClassExportOp::AsyncStaticOptCtor(method) => {
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
+            out.push_str("__async_opt_ctor$");
             out.push_str(method);
         }
         ClassExportOp::StaticMethod(method) => {
@@ -295,6 +358,15 @@ pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
     }
     let kind = if op == "__drop" {
         ClassExportOp::Drop
+    } else if let Some(suffix) = op.strip_prefix("__drop$") {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        ClassExportOp::Drop
     } else if op == "new" {
         ClassExportOp::Ctor
     } else if let Some(method) = op.strip_prefix("__take$") {
@@ -307,6 +379,21 @@ pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
             return None;
         }
         ClassExportOp::StaticCtor(method)
+    } else if let Some(method) = op.strip_prefix("__static_opt_ctor$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::StaticOptCtor(method)
+    } else if let Some(method) = op.strip_prefix("__async_ctor$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::AsyncStaticCtor(method)
+    } else if let Some(method) = op.strip_prefix("__async_opt_ctor$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::AsyncStaticOptCtor(method)
     } else if let Some(method) = op.strip_prefix("__static$") {
         if method.is_empty() {
             return None;
@@ -337,6 +424,7 @@ pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
 /// `#[derive(ToJs, FromJs)] #[js(rename_all = "..")]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenameRule {
+    None,
     CamelCase,
     SnakeCase,
     PascalCase,
@@ -349,6 +437,7 @@ impl RenameRule {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "none" => Some(Self::None),
             "camelCase" => Some(Self::CamelCase),
             "snake_case" => Some(Self::SnakeCase),
             "PascalCase" => Some(Self::PascalCase),
@@ -362,6 +451,7 @@ impl RenameRule {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::None => "none",
             Self::CamelCase => "camelCase",
             Self::SnakeCase => "snake_case",
             Self::PascalCase => "PascalCase",
@@ -375,6 +465,9 @@ impl RenameRule {
     #[must_use]
     pub fn apply(self, ident: &str) -> String {
         let clean = ident.strip_prefix("r#").unwrap_or(ident);
+        if self == Self::None {
+            return clean.to_owned();
+        }
         if self == Self::CamelCase && clean.contains('_') {
             return snake_to_camel_preserving_edges(clean);
         }
@@ -383,6 +476,7 @@ impl RenameRule {
             return clean.to_owned();
         }
         match self {
+            Self::None => clean.to_owned(),
             Self::CamelCase => {
                 let mut out = String::new();
                 for (idx, word) in words.iter().enumerate() {
@@ -585,12 +679,19 @@ impl fmt::Display for ChunkName {
 pub enum ExportSection {
     /// Marshaled export with no code-split chunk (`mires.export.v1`).
     MarshalOnly,
+    /// Marshaled export with boundary validation explicitly disabled (`mires.export.unchecked.v1`).
+    MarshalUnchecked,
     /// Code-split chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
     Chunk {
         /// Validated chunk name.
         name: ChunkName,
         /// Whether JS↔Rust boundary marshaling wraps this export.
         marshal: bool,
+    },
+    /// Code-split marshaled chunk entry with boundary validation explicitly disabled.
+    ChunkUnchecked {
+        /// Validated chunk name.
+        name: ChunkName,
     },
 }
 
@@ -599,10 +700,23 @@ impl ExportSection {
     /// no chunk).
     #[must_use]
     pub fn from_parts(marshal: bool, chunk: Option<ChunkName>) -> Option<Self> {
-        match (marshal, chunk) {
-            (true, None) => Some(Self::MarshalOnly),
-            (marshal, Some(name)) => Some(Self::Chunk { name, marshal }),
-            (false, None) => None,
+        Self::from_parts_checked(marshal, false, chunk)
+    }
+
+    /// Builds an [`ExportSection`] taking an explicit `unchecked` opt-out flag (`None` for raw
+    /// exports with no chunk).
+    #[must_use]
+    pub fn from_parts_checked(
+        marshal: bool,
+        unchecked: bool,
+        chunk: Option<ChunkName>,
+    ) -> Option<Self> {
+        match (marshal, unchecked, chunk) {
+            (true, false, None) => Some(Self::MarshalOnly),
+            (true, true, None) => Some(Self::MarshalUnchecked),
+            (true, true, Some(name)) => Some(Self::ChunkUnchecked { name }),
+            (marshal, _, Some(name)) => Some(Self::Chunk { name, marshal }),
+            (false, _, None) => None,
         }
     }
 
@@ -610,17 +724,24 @@ impl ExportSection {
     #[must_use]
     pub const fn is_marshaled(&self) -> bool {
         match self {
-            Self::MarshalOnly => true,
+            Self::MarshalOnly | Self::MarshalUnchecked | Self::ChunkUnchecked { .. } => true,
             Self::Chunk { marshal, .. } => *marshal,
         }
+    }
+
+    /// Whether this export explicitly opted out of runtime boundary input checks
+    /// (`#[js_export(unchecked)]`).
+    #[must_use]
+    pub const fn is_unchecked(&self) -> bool {
+        matches!(self, Self::MarshalUnchecked | Self::ChunkUnchecked { .. })
     }
 
     /// Borrows the declared chunk name, if any.
     #[must_use]
     pub const fn chunk(&self) -> Option<&ChunkName> {
         match self {
-            Self::MarshalOnly => None,
-            Self::Chunk { name, .. } => Some(name),
+            Self::MarshalOnly | Self::MarshalUnchecked => None,
+            Self::Chunk { name, .. } | Self::ChunkUnchecked { name } => Some(name),
         }
     }
 
@@ -628,8 +749,8 @@ impl ExportSection {
     #[must_use]
     pub fn into_chunk(self) -> Option<ChunkName> {
         match self {
-            Self::MarshalOnly => None,
-            Self::Chunk { name, .. } => Some(name),
+            Self::MarshalOnly | Self::MarshalUnchecked => None,
+            Self::Chunk { name, .. } | Self::ChunkUnchecked { name } => Some(name),
         }
     }
 
@@ -638,6 +759,7 @@ impl ExportSection {
     pub fn encode(&self) -> String {
         match self {
             Self::MarshalOnly => EXPORT_MARSHAL_SECTION.to_owned(),
+            Self::MarshalUnchecked => EXPORT_UNCHECKED_SECTION.to_owned(),
             Self::Chunk {
                 name,
                 marshal: true,
@@ -646,6 +768,7 @@ impl ExportSection {
                 name,
                 marshal: false,
             } => format!("{RAW_CHUNK_PREFIX}{name}"),
+            Self::ChunkUnchecked { name } => format!("{EXPORT_UNCHECKED_CHUNK_PREFIX}{name}"),
         }
     }
 }
@@ -667,6 +790,13 @@ pub fn encode_export_section(section: &ExportSection) -> String {
 pub fn parse_export_section(section: &str) -> Option<ExportSection> {
     if section == EXPORT_MARSHAL_SECTION {
         return Some(ExportSection::MarshalOnly);
+    }
+    if section == EXPORT_UNCHECKED_SECTION {
+        return Some(ExportSection::MarshalUnchecked);
+    }
+    if let Some(rest) = section.strip_prefix(EXPORT_UNCHECKED_CHUNK_PREFIX) {
+        let name = ChunkName::parse(rest).ok()?;
+        return Some(ExportSection::ChunkUnchecked { name });
     }
     if let Some(rest) = section.strip_prefix(EXPORT_CHUNK_PREFIX) {
         let name = ChunkName::parse(rest).ok()?;
@@ -1275,9 +1405,44 @@ mod tests {
             Some(ExportSection::MarshalOnly)
         );
         assert!(ExportSection::MarshalOnly.is_marshaled());
+        assert!(!ExportSection::MarshalOnly.is_unchecked());
         assert_eq!(ExportSection::MarshalOnly.chunk(), None);
 
+        assert_eq!(
+            ExportSection::from_parts_checked(true, true, None),
+            Some(ExportSection::MarshalUnchecked)
+        );
+        assert_eq!(
+            parse_export_section(EXPORT_UNCHECKED_SECTION),
+            Some(ExportSection::MarshalUnchecked)
+        );
+        assert!(ExportSection::MarshalUnchecked.is_marshaled());
+        assert!(ExportSection::MarshalUnchecked.is_unchecked());
+
         let chunk_name = ChunkName::parse("counter-1").expect("valid chunk name");
+        let unchecked_chunk = ExportSection::ChunkUnchecked {
+            name: chunk_name.clone(),
+        };
+        let encoded_unchecked = encode_export_section(&unchecked_chunk);
+        assert_eq!(
+            parse_export_section(&encoded_unchecked),
+            Some(unchecked_chunk.clone())
+        );
+        assert!(unchecked_chunk.is_marshaled());
+        assert!(unchecked_chunk.is_unchecked());
+        assert_eq!(
+            unchecked_chunk.chunk().map(ChunkName::as_str),
+            Some("counter-1")
+        );
+
+        let drop_suffixed = try_encode_class_drop_with_suffix("Counter", "a1b2c3d4").unwrap();
+        assert_eq!(
+            parse_class_export(&drop_suffixed),
+            Some(("Counter", ClassExportOp::Drop))
+        );
+        assert_eq!(RenameRule::parse("none"), Some(RenameRule::None));
+        assert_eq!(RenameRule::None.apply("user_name"), "user_name");
+        assert_eq!(RenameRule::None.apply("r#type"), "type");
         for marshal in [true, false] {
             let section = ExportSection::Chunk {
                 name: chunk_name.clone(),

@@ -283,7 +283,7 @@ pub(crate) fn parse_rename_rule(value: &str, span: Span) -> syn::Result<RenameRu
         syn::Error::new(
             span,
             format!(
-                "unknown `rename_all` convention `{value}`; expected `\"camelCase\"`, \
+                "unknown `rename_all` convention `{value}`; expected `\"none\"`, `\"camelCase\"`, \
                  `\"snake_case\"`, `\"PascalCase\"`, `\"kebab-case\"`, or \
                  `\"SCREAMING_SNAKE_CASE\"`"
             ),

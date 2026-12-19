@@ -21,10 +21,12 @@ use super::classify::{
 };
 use super::helpers::MarshalEmitter;
 use super::{
-    build_js_export_wrapper, build_js_export_wrapper_with_checks, lower_codec_from_js_body,
-    lower_codec_to_js_body, lower_export_out_body, lower_marshal_from_js_body,
-    lower_marshal_to_js_body, needs_js_export_wrapper, needs_js_export_wrapper_with_checks,
-    needs_js_to_rust, needs_rust_to_js, BoundaryCx, FinalizedMarshalPool, MarshalRecorder,
+    build_js_export_wrapper, build_js_export_wrapper_with_checks,
+    find_unsupported_nested_collection, lower_codec_from_js_body, lower_codec_to_js_body,
+    lower_export_out_body, lower_marshal_from_js_body, lower_marshal_from_js_body_with_checks,
+    lower_marshal_from_json_body, lower_marshal_to_js_body, lower_marshal_to_json_body,
+    needs_js_export_wrapper, needs_js_export_wrapper_with_checks, needs_js_to_rust,
+    needs_rust_to_js, BoundaryCx, FinalizedMarshalPool, MarshalRecorder,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -3795,8 +3797,21 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
         lower_marshal_to_js_body(&cx, "$p0", ref_node),
     ));
 
+    let fn_i32_in_unchecked = jsast::stmt_to_string(&jsast::function(
+        "fromjs_i32_unchecked",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body_with_checks(&cx, "$p0", i32_ty, false),
+    ));
+
     assert!(fn_unit_in.contains("return undefined;"), "{fn_unit_in}");
-    assert!(fn_i32_in.contains("return $p0;"), "{fn_i32_in}");
+    assert!(
+        fn_i32_in.contains("TypeError"),
+        "default lower_marshal_from_js_body validates boundary types:\n{fn_i32_in}"
+    );
+    assert!(
+        fn_i32_in_unchecked.contains("return $p0;"),
+        "{fn_i32_in_unchecked}"
+    );
     assert!(
         fn_node_in.contains("function $m_in_0("),
         "cyclic Box ADT must hoist $m_in_0 helper:\n{fn_node_in}"
@@ -5494,12 +5509,13 @@ fn boundary_checks_guards_primitives_collections_and_host_types_in_node() {
         assertTypeError(() => fn_float("1.5", 0), "f32 string");
         assertTypeError(() => fn_float(0, null), "f64 null");
 
-        assert.strictEqual(fn_char(0x1f680), 0x1f680);
-        assert.strictEqual(fn_char(0), 0);
-        assertTypeError(() => fn_char("a"), "char string rejected");
-        assertTypeError(() => fn_char(-1), "char negative");
-        assertTypeError(() => fn_char(0xd800), "char surrogate");
-        assertTypeError(() => fn_char(0x110000), "char out of range");
+        assert.strictEqual(fn_char("\u{{1f680}}"), "\u{{1f680}}");
+        assert.strictEqual(fn_char("\0"), "\0");
+        assert.strictEqual(fn_char("a"), "a");
+        assertTypeError(() => fn_char(0x1f680), "char number rejected");
+        assertTypeError(() => fn_char(""), "char empty string");
+        assertTypeError(() => fn_char("ab"), "char multi-char string");
+        assertTypeError(() => fn_char("\ud800"), "char lone surrogate");
 
         assert.strictEqual(fn_str("hello"), "hello");
         assert.strictEqual(fn_string("world"), "world");
@@ -6086,4 +6102,267 @@ fn blk_registered_export_boundary_keeps_blk_register_for_box_and_vec() {
         !js.contains("__rt.t_box_new_tracked("),
         "BlkRegistered export boundary must not emit unregistered t_box_new_tracked:\n{js}"
     );
+}
+
+#[test]
+fn export_vec_u8_uint8array_json_codec_array_char_tuple_struct_and_field_error_paths() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let char_ty = tt.char_ty();
+    let vec_u8 = tt.vec(u8_ty, usize_ty, unit);
+    let slice_u8 = tt.slice_ref(u8_ty);
+    let ref_vec_u8 = tt.shared_ref(vec_u8, PointerForm::Thin);
+    let pt_ty = tt.plain_struct("Pt", &[("_0", i32_ty), ("_1", i32_ty)]);
+    let newtype_ty = tt.plain_struct("UserId", &[("_0", u32_ty)]);
+    let item_ty = tt.plain_struct("Item", &[("age", u32_ty)]);
+    let vec_items = tt.vec(item_ty, usize_ty, unit);
+    let user_ty = tt.plain_struct("User", &[("items", vec_items)]);
+    let payload_ty = tt.plain_struct(
+        "Payload",
+        &[("bytes", vec_u8), ("ch", char_ty), ("pt", pt_ty)],
+    );
+    let ref_payload = tt.shared_ref(payload_ty, PointerForm::Thin);
+    let json_ref_payload = tt.plain_struct("__MiresJsonRef", &[("_0", ref_payload)]);
+    let ref_json_ref_payload = tt.shared_ref(json_ref_payload, PointerForm::Thin);
+    let json_owned_payload = tt.plain_struct("__MiresJsonOwned", &[("_0", payload_ty)]);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    // Unchecked export still converts tuple structs and Vec<u8> output to Uint8Array.
+    let mut recorder = MarshalRecorder::new().with_boundary_checks(true);
+    let sig_vec_u8 = mk_sig(vec![vec_u8], vec_u8);
+    let sig_slice_u8 = mk_sig(vec![slice_u8], slice_u8);
+    let sig_pt = mk_sig(vec![pt_ty], pt_ty);
+    let sig_nt = mk_sig(vec![newtype_ty], newtype_ty);
+    let sig_user = mk_sig(vec![user_ty], unit);
+    recorder.record_signature(&cx, &sig_vec_u8);
+    recorder.record_signature(&cx, &sig_slice_u8);
+    recorder.record_signature(&cx, &sig_pt);
+    recorder.record_signature(&cx, &sig_nt);
+    recorder.record_signature(&cx, &sig_user);
+    recorder.record_signature_with_checks(&cx, &sig_pt, false);
+
+    let mut pool = recorder.finalize();
+    let w_vec_u8 = pool
+        .build_export_wrapper(&cx, "rt_vec_u8", "inner_id", &sig_vec_u8, None)
+        .expect("Vec<u8> wrapper");
+    let w_slice_u8 = pool
+        .build_export_wrapper(&cx, "rt_slice_u8", "inner_id", &sig_slice_u8, None)
+        .expect("&[u8] wrapper");
+    let w_pt = pool
+        .build_export_wrapper(&cx, "rt_pt", "inner_id", &sig_pt, None)
+        .expect("tuple struct wrapper");
+    let w_pt_unchecked = pool
+        .build_export_wrapper_named_with_checks(
+            &cx,
+            "rt_pt_unchecked",
+            "inner_id",
+            &sig_pt,
+            None,
+            None,
+            false,
+        )
+        .expect("unchecked tuple struct wrapper");
+    let w_nt = pool
+        .build_export_wrapper(&cx, "rt_nt", "inner_id", &sig_nt, None)
+        .expect("newtype wrapper");
+    let w_user = pool
+        .build_export_wrapper(&cx, "check_user", "inner_id", &sig_user, None)
+        .expect("checked user wrapper");
+
+    let fn_json_out = jsast::function(
+        "to_json_payload",
+        vec!["$p0".to_owned()],
+        lower_marshal_to_js_body(&cx, "$p0", ref_json_ref_payload),
+    );
+    let fn_json_in = jsast::function(
+        "from_json_payload",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body(&cx, "$p0", json_owned_payload),
+    );
+    let fn_json_direct = jsast::function(
+        "to_json_vec_u8",
+        vec!["$p0".to_owned()],
+        lower_marshal_to_json_body(&cx, "$p0", ref_vec_u8),
+    );
+    let fn_json_direct_in = jsast::function(
+        "from_json_vec_u8",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_json_body(&cx, "$p0", vec_u8),
+    );
+
+    let mut stmts: Vec<Stmt> = pool.finish().into_iter().map(|(_, s)| s).collect();
+    stmts.extend([
+        w_vec_u8,
+        w_slice_u8,
+        w_pt,
+        w_pt_unchecked,
+        w_nt,
+        w_user,
+        fn_json_out,
+        fn_json_in,
+        fn_json_direct,
+        fn_json_direct_in,
+    ]);
+    let program_src = jsast::program_to_string(&stmts);
+
+    let script = format!(
+        r#"
+        function inner_id(x) {{ return x; }}
+        {program_src}
+
+        // Vec<u8> and &[u8] return detached Uint8Array on JS export boundaries.
+        const u8In = new Uint8Array([1, 2, 255]);
+        const u8Out = rt_vec_u8(u8In);
+        assert.ok(u8Out instanceof Uint8Array, "Vec<u8> output must be Uint8Array");
+        assert.deepStrictEqual(Array.from(u8Out), [1, 2, 255]);
+        const u8FromArr = rt_vec_u8([4, 5]);
+        assert.ok(u8FromArr instanceof Uint8Array);
+        assert.deepStrictEqual(Array.from(u8FromArr), [4, 5]);
+
+        const sliceOut = rt_slice_u8(new Uint8Array([9, 8, 7]));
+        assert.ok(sliceOut instanceof Uint8Array, "&[u8] output must be Uint8Array");
+        assert.deepStrictEqual(Array.from(sliceOut), [9, 8, 7]);
+
+        // JSON mode emits plain JSON array for Vec<u8> (so JSON.stringify produces [1,2], not {{"0":1}}).
+        const rustPayload = from_json_payload({{ bytes: [1, 2], ch: "λ", pt: [10, 20] }})._0;
+        const jsonVal = to_json_payload({{ _0: rustPayload }});
+        assert.ok(Array.isArray(jsonVal.bytes), "JSON mode Vec<u8> must be plain Array");
+        assert.strictEqual(JSON.stringify(jsonVal), '{{"bytes":[1,2],"ch":"λ","pt":[10,20]}}');
+        const rustVec = from_json_vec_u8([3, 4]);
+        assert.strictEqual(JSON.stringify(to_json_vec_u8(rustVec)), "[3,4]");
+
+        // Tuple struct marshals as [a, b], 1-field newtype unwraps cleanly.
+        assert.deepStrictEqual(rt_pt([3, 4]), [3, 4]);
+        assert.deepStrictEqual(rt_pt_unchecked([5, 6]), [5, 6]);
+        assert.strictEqual(rt_nt(42), 42);
+        assert.throws(() => rt_pt([3]), TypeError);
+
+        // Nested checked struct reports full field + array index error path.
+        assert.throws(
+          () => check_user({{ items: [{{ age: 10 }}, {{ age: -5 }}] }}),
+          (err) => err instanceof TypeError && err.message.includes("items: [1]: age:")
+        );
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn unsupported_export_boundary_types_fail_closed() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let i32_ty = tt.int(true, 32);
+    let raw_ptr = tt.raw_mut_ptr(i32_ty);
+
+    let mk_arg_sig = |arg: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![arg],
+        result: unit,
+    };
+
+    // 1. Raw pointer directly
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let err = find_unsupported_nested_collection(&cx, &mk_arg_sig(raw_ptr))
+        .expect("raw pointer must fail closed at #[js_export]");
+    assert!(err.contains("raw pointer"), "{err}");
+
+    // 2. Interior-mutability / smart pointer ADT (e.g. std::rc::Rc / core::cell::RefCell)
+    let rc_ty = tt.id();
+    let rc_def = tt.def();
+    let rc_name = tt.interns.intern_str("Rc");
+    let ptr_key = tt.interns.intern_str("ptr");
+    let rc_fields = vec![FieldDescriptor {
+        key: FieldKey::Name(ptr_key),
+        ty: raw_ptr,
+        offset: 0,
+    }];
+    let rc_full_name = tt.interns.intern_str("alloc::rc::Rc<i32>");
+    tt.insert(TypeDescriptor {
+        id: rc_ty,
+        name: Some(rc_full_name),
+        kind: TypeKind::Adt {
+            def: rc_def,
+            args: vec![i32_ty],
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: rc_name,
+                fields: rc_fields.clone(),
+            },
+            meta: mires_object::jir::types::AdtMeta {
+                candidate: RepresentationCandidate::Rc,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: rc_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: rc_fields,
+        },
+    });
+    let cx2 = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let rc_err = find_unsupported_nested_collection(&cx2, &mk_arg_sig(rc_ty))
+        .expect("Rc<T> must fail closed at #[js_export]");
+    assert!(rc_err.contains("HostBox"), "{rc_err}");
+
+    // 3. Struct wrapping NonNull/raw pointer + PhantomData-only fields
+    let phantom_ty = tt.plain_struct("PhantomData", &[]);
+    let wrapper_ty = tt.plain_struct(
+        "MyPtrWrapper",
+        &[("ptr", raw_ptr), ("_marker", phantom_ty), ("alloc", unit)],
+    );
+    let cx3 = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let wrap_err = find_unsupported_nested_collection(&cx3, &mk_arg_sig(wrapper_ty))
+        .expect("raw-pointer wrapper must fail closed");
+    assert!(wrap_err.contains("HostBox"), "{wrap_err}");
 }

@@ -1,10 +1,26 @@
 import type { MiresBuildSession, MiresBundlerOptions } from "./core.mjs";
 
-export type { MiresBundlerOptions } from "./core.mjs";
+export type {
+  MiresBuildProfile,
+  MiresBundlerOptions,
+  MiresDiscoverChunksMode,
+  MiresEcmaTarget,
+  MiresPanicFmt,
+  MiresPanicMode,
+  MiresRuntimeMode,
+  MiresUseClientMode,
+} from "./core.mjs";
 
 export interface MiresWebpackResolveData {
   request: string;
   context?: string;
+  readonly contextInfo?: {
+    readonly issuer?: string;
+  };
+  readonly createData?: {
+    readonly resource?: string;
+    loaders?: unknown[];
+  };
 }
 
 export interface MiresWebpackCompilation {
@@ -14,6 +30,7 @@ export interface MiresWebpackCompilation {
 
 export interface MiresWebpackCompiler {
   readonly context?: string;
+  readonly watchMode?: boolean;
   readonly options?: {
     readonly mode?: "development" | "production" | "none";
   };
@@ -25,6 +42,12 @@ export interface MiresWebpackCompiler {
     };
     readonly watchRun?: {
       tapPromise(name: string, fn: (compiler: MiresWebpackCompiler) => Promise<void>): void;
+    };
+    readonly watchClose?: {
+      tap(name: string, fn: () => void): void;
+    };
+    readonly shutdown?: {
+      tap(name: string, fn: () => void): void;
     };
     readonly afterCompile?: {
       tap(name: string, fn: (compilation: MiresWebpackCompilation) => void): void;
@@ -40,12 +63,20 @@ export interface MiresWebpackCompiler {
                 fn: (resolveData: MiresWebpackResolveData) => Promise<void>
               ): void;
             };
+            readonly afterResolve?: {
+              tap(
+                name: string,
+                fn: (resolveData: MiresWebpackResolveData) => void
+              ): void;
+            };
           };
         }) => void
       ): void;
     };
   };
 }
+
+export const WEBPACK_LOADER_PATH: string;
 
 export declare class MiresWebpackPlugin {
   readonly options: MiresBundlerOptions;

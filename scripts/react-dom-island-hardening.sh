@@ -92,7 +92,7 @@ fn probe_str(name: &str, v: String) -> String {
 }
 
 // 1a. Stateless root island for StrictMode double mount/unmount/remount.
-#[component(export)]
+#[component(export, island)]
 pub fn StrictStateless(label: String, active: bool) -> Element {
     let cls = if active { "pill on" } else { "pill off" };
     rsx! {
@@ -104,7 +104,7 @@ pub fn StrictStateless(label: String, active: bool) -> Element {
 }
 
 // 1b. Stateful root island for StrictMode listener dedup & DOM slot reset.
-#[component(export)]
+#[component(export, island)]
 pub fn StrictStateful(prefix: String) -> Element {
     let (count, set_count) = use_state(|| 0_u32);
     let n = count.get();
@@ -147,7 +147,7 @@ fn FormSection(heading: String, field_label: String) -> Element {
     }
 }
 
-#[component(export)]
+#[component(export, island)]
 pub fn NestedFormHost(title: String, field_label: String) -> Element {
     let traced_title = probe_str("parent_render", title);
     rsx! {
@@ -159,7 +159,7 @@ pub fn NestedFormHost(title: String, field_label: String) -> Element {
 }
 
 // 2. SSR + hydrateRoot takeover target.
-#[component(export)]
+#[component(export, island)]
 pub fn HydrateApp(heading: String) -> Element {
     let (clicks, set_clicks) = use_state(|| 0_u32);
     let n = clicks.get();
@@ -178,7 +178,7 @@ pub fn render_hydrate_ssr(heading: String) -> String {
 }
 
 // 2b. Pre-hydration form controls preservation target (input text, checkbox, textarea, select).
-#[component(export)]
+#[component(export, island)]
 pub fn HydrateFormApp(initial_account: String) -> Element {
     let (account, set_account) = use_state(move || initial_account.clone());
     let (agreed, set_agreed) = use_state(|| false);
@@ -227,7 +227,7 @@ pub fn render_hydrate_form_ssr(initial_account: String) -> String {
 }
 
 // 4a. Direct `<svg>` root island with dynamic viewBox, stroke-width, and class.
-#[component(export)]
+#[component(export, island)]
 pub fn SvgRootBoard(vb: String, stroke_w: u32, cls: String, r: u32) -> Element {
     let circle_cls = cls.clone();
     rsx! {
@@ -238,7 +238,7 @@ pub fn SvgRootBoard(vb: String, stroke_w: u32, cls: String, r: u32) -> Element {
 }
 
 // 4b. Nested `<svg>` inside HTML shell with dynamic attributes.
-#[component(export)]
+#[component(export, island)]
 pub fn SvgNestedBoard(vb: String, stroke_w: u32, cls: String, label: String) -> Element {
     let rect_cls = cls.clone();
     rsx! {
@@ -252,7 +252,7 @@ pub fn SvgNestedBoard(vb: String, stroke_w: u32, cls: String, label: String) -> 
 }
 
 // 5. Dynamic event handler rebinding capturing changing scalar prop `step`.
-#[component(export)]
+#[component(export, island)]
 pub fn DynamicHandler(step: u32) -> Element {
     let (total, set_total) = use_state(|| 0_u32);
     let cur = total.get();
@@ -265,7 +265,7 @@ pub fn DynamicHandler(step: u32) -> Element {
 }
 
 // 6. Multi-setter event batching (2 state updates in 1 click -> 1 derived evaluation).
-#[component(export)]
+#[component(export, island)]
 pub fn BatchedUpdates() -> Element {
     let (a, set_a) = use_state(|| 0_u32);
     let (b, set_b) = use_state(|| 0_u32);
@@ -291,7 +291,7 @@ pub fn BatchedUpdates() -> Element {
 }
 
 // 7. `RsxChild::If` branch swapping, listener cleanup, and trailing sibling ordering.
-#[component(export)]
+#[component(export, island)]
 pub fn ConditionalView() -> Element {
     let (mode, set_mode) = use_state(|| true);
     let (clicks, set_clicks) = use_state(|| 0_u32);
@@ -389,9 +389,9 @@ const {
   StrictStateful,
   NestedFormHost,
   HydrateApp,
-  render_hydrate_ssr,
+  renderHydrateSsr,
   HydrateFormApp,
-  render_hydrate_form_ssr,
+  renderHydrateFormSsr,
   SvgRootBoard,
   SvgNestedBoard,
   DynamicHandler,
@@ -574,7 +574,7 @@ function assertDirectDomIsland(container, label) {
 // Test 2: hydrateRoot takeover on pre-populated SSR HTML
 // ---------------------------------------------------------------------------
 {
-  const ssrHtml = render_hydrate_ssr("Server Title");
+  const ssrHtml = renderHydrateSsr("Server Title");
   assert.ok(ssrHtml.includes("Server Title"), `expected SSR HTML to contain title, got: ${ssrHtml}`);
   assert.ok(ssrHtml.includes("hydrate-shell"), `expected SSR HTML shell class, got: ${ssrHtml}`);
 
@@ -626,7 +626,7 @@ function assertDirectDomIsland(container, label) {
 // Test 2b: Pre-hydration form state preservation (typed text, checkbox, textarea, select, focus)
 // ---------------------------------------------------------------------------
 {
-  const ssrHtml = render_hydrate_form_ssr("acme");
+  const ssrHtml = renderHydrateFormSsr("acme");
   assert.ok(ssrHtml.includes('value="acme"'), `expected SSR form HTML to contain initial value, got: ${ssrHtml}`);
 
   const c = makeContainer();

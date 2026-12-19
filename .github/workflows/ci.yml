@@ -37,8 +37,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
           bash -n scripts/onboarding-e2e.sh
           shellcheck scripts/onboarding-e2e.sh
 
@@ -409,7 +409,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Ensure stable toolchain is installed for native host tests
         run: |
-          if ! rustup toolchain list | grep -q '^stable'; then
+          if ! rustup toolchain list | grep '^stable' >/dev/null; then
             rustup toolchain install stable --profile minimal
           fi
       - name: Run JS bundler plugin tests & strict declaration typecheck

@@ -326,6 +326,7 @@ fn box_pointee<'a>(cx: &LowerCx<'a>) -> Result<&'a TypeDescriptor, SemanticDecli
         | BodySemantic::StdContainerDrop
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
+        | BodySemantic::JsExportUnchecked
         | BodySemantic::JsExportOut
         | BodySemantic::JsMarshalToJs
         | BodySemantic::JsMarshalFromJs

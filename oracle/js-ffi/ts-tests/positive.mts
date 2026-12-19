@@ -190,7 +190,7 @@ resetModuleState();
 const stateNum: number = bumpModuleState(1);
 
 // 5. Numeric, String, Collection Parity
-const smallIn: SmallInts = { vI8: -1, vU8: 1, vI16: -2, vU16: 2, vI32: -3, vU32: 3, ch: 65 };
+const smallIn: SmallInts = { vI8: -1, vU8: 1, vI16: -2, vU16: 2, vI32: -3, vU32: 3, ch: "A" };
 const [smallOut, smallDigest]: [SmallInts, string] = smallIntsParity(smallIn);
 const bigIn: BigInts = { vI64: -1n, vU64: 1n, vI128: -2n, vU128: 2n };
 const [bigOut, bigDigest]: [BigInts, string] = bigIntsParity(bigIn);
@@ -198,8 +198,8 @@ const [rI128, rU128, rI64, rU64]: [bigint, bigint, bigint, bigint] = bigIntArith
 const flt: FloatReport = floatParity(1.5, -0.0);
 const str1: StringReport = stringParity("hi");
 const str2: StringReport = strRefParity("hi");
-const [bVec, bLen, bHash]: [number[], number, number] = bytesVecParity([1, 2, 3]);
-const [slLen, slHash]: [number, number] = bytesSliceParity([1, 2, 3]);
+const [bVec, bLen, bHash]: [Uint8Array, number, number] = bytesVecParity(new Uint8Array([1, 2, 3]));
+const [slLen, slHash]: [number, number] = bytesSliceParity(new Uint8Array([1, 2, 3]));
 const [nestedOut, nestedSum]: [number[][], bigint] = vecNestedParity([[1, 2]]);
 const [hmStrOut, hmStrKeys, hmStrSum]: [Record<string, number>, string[], bigint] =
   hashmapStrParity({ a: 1 }, "b", 2);

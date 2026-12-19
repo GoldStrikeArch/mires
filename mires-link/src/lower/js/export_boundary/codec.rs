@@ -177,27 +177,6 @@ impl MarshalEmitter<'_, '_> {
         )
     }
 
-    pub(super) fn export_char_js_to_rust(&mut self, expr: Expr) -> Expr {
-        self.guarded_iife(
-            "ch",
-            expr,
-            |v| {
-                or_all([
-                    typeof_ne(v.clone(), "number"),
-                    jsast::not(jsast::method_call(
-                        jsast::id("Number"),
-                        "isInteger",
-                        vec![v.clone()],
-                    )),
-                    out_of_range_expr(v.clone(), jsast::num(0), jsast::num(0x10_FFFF)),
-                    is_surrogate_expr(v),
-                ])
-            },
-            "expected Unicode scalar value for char",
-            |_, v| v,
-        )
-    }
-
     pub(super) fn codec_char_rust_to_js(&self, expr: Expr) -> Expr {
         jsast::method_call(jsast::id("String"), "fromCodePoint", vec![expr])
     }
@@ -400,6 +379,15 @@ impl MarshalEmitter<'_, '_> {
             if !policy.strict_codec {
                 let val = if self.cx.table.is_zst(field.ty) {
                     jsast::undefined()
+                } else if policy.wrap_field_errors && self.needs_js_to_rust_value(field.ty) {
+                    let conv = self.js_to_rust(prop_expr, field.ty);
+                    self.maybe_wrap_field_err(
+                        &mut stmts,
+                        "f",
+                        jsast::string(format!("{wire_key}: ")),
+                        conv,
+                        true,
+                    )
                 } else {
                     self.js_to_rust(prop_expr, field.ty)
                 };
@@ -568,16 +556,21 @@ impl MarshalEmitter<'_, '_> {
             return (Vec::new(), vec![(0, rust_key, expr)]);
         }
 
+        let policy = self.input_policy();
         let active_count = fields
             .iter()
             .enumerate()
             .filter(|(idx, _)| !field_schema(self.cx, ty, v_idx, *idx as u32).is_omit())
             .count();
-        let mut stmts = vec![guard_array_len(
-            val_id.clone(),
-            active_count,
-            format!("expected {active_count}-element array"),
-        )];
+        let mut stmts = if policy.check_shape {
+            vec![guard_array_len(
+                val_id.clone(),
+                active_count,
+                format!("expected {active_count}-element array"),
+            )]
+        } else {
+            Vec::new()
+        };
         let mut decoded = Vec::with_capacity(fields.len());
         let mut slot = 0usize;
 
@@ -597,6 +590,7 @@ impl MarshalEmitter<'_, '_> {
             let elem_expr = jsast::index(val_id.clone(), jsast::num(slot as f64));
             let prefix = jsast::string(format!("[{slot}]: "));
             slot += 1;
+            let wrap_err = policy.wrap_field_errors && self.needs_js_to_rust_value(field.ty);
             let val = if fschema.is_default() {
                 self.emit_defaultable_field_decode(
                     &mut stmts,
@@ -607,12 +601,14 @@ impl MarshalEmitter<'_, '_> {
                         default_fn: fschema.default_fn(),
                         raw_expr: elem_expr,
                         err_prefix: prefix,
-                        wrap_err: true,
+                        wrap_err,
                     },
                 )
+            } else if !policy.strict_codec && self.cx.table.is_zst(field.ty) {
+                jsast::undefined()
             } else {
                 let conv = self.js_to_rust(elem_expr, field.ty);
-                self.maybe_wrap_field_err(&mut stmts, "e", prefix, conv, true)
+                self.maybe_wrap_field_err(&mut stmts, "e", prefix, conv, wrap_err)
             };
             decoded.push((f_idx, rust_key, val));
         }
@@ -1115,7 +1111,7 @@ pub(super) fn build_decode_error_expr(
                 let val = if i == msg_idx {
                     export_emitter.js_to_rust(msg_expr.clone(), field.ty)
                 } else {
-                    jsast::undefined()
+                    default_field_expr(cx, field.ty, None)
                 };
                 entries.push((key, val));
             }

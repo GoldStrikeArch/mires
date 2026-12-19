@@ -24,7 +24,7 @@ impl Drop for Capture {
     }
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     let capture = Capture;
     let cb = callback(move || {

@@ -33,8 +33,8 @@ use mires_jsast::jsast;
 use mires_object::item::AllocatorProvider;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
-    HostPayload, StandardOperation, VtableMethod,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
+    GlobalReference, HostPayload, StandardOperation, VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, FieldKey, NominalAbi, PinnedBoundary,
@@ -397,6 +397,16 @@ fn classify_hash_aux_item(
             ("insert", 2) => HashAuxOp::OccupiedInsert,
             ("remove", 1) => HashAuxOp::OccupiedRemove,
             ("remove_entry", 1) => HashAuxOp::OccupiedRemoveEntry,
+            // `BTreeMap` `OccupiedEntry::remove` / `remove_entry` inline to `OccupiedEntry::remove_kv(self) -> (K, V)`.
+            ("remove_kv", 1)
+                if kind == NativeCollectionKind::BTreeMap
+                    && matches!(
+                        table.get(table.peeled(sig.result)).map(|d| &d.kind),
+                        Some(TypeKind::Tuple(elems)) if elems.len() == 2
+                    ) =>
+            {
+                HashAuxOp::OccupiedRemoveEntry
+            }
             _ => return None,
         },
         AuxTypeRole::VacantEntry => match (method, args.len()) {
@@ -1331,6 +1341,102 @@ fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
             || path.contains("boxed::Box::pin"))
 }
 
+fn is_box_non_zeroed_constructor(item: &LinkItem, interns: &Interns) -> bool {
+    let (crate_name, path) = semantic_ops::item_origin_info(item, interns);
+    (crate_name == "alloc" || path.starts_with("alloc::"))
+        && !path.contains("zeroed")
+        && (path.contains("boxed::Box::new")
+            || path.contains("boxed::Box::try_new")
+            || path.contains("boxed::Box::pin"))
+}
+
+fn is_alloc_backing_storage_item(item: &LinkItem, interns: &Interns) -> bool {
+    if matches!(
+        item.jir.semantic(),
+        Some(BodySemantic::Standard(
+            StandardOperation::BoxNew
+                | StandardOperation::TypedAlloc
+                | StandardOperation::TypedRealloc
+                | StandardOperation::TypedDealloc
+        ))
+    ) {
+        return true;
+    }
+    let (crate_name, path) = semantic_ops::item_origin_info(item, interns);
+    if path.contains("zeroed") {
+        return false;
+    }
+    if path.starts_with("alloc::raw_vec::") || path.starts_with("alloc::alloc::") {
+        return true;
+    }
+    // Trait impls defined in `alloc::alloc` / `alloc::raw_vec` (e.g.
+    // `<alloc::alloc::Global as alloc::alloc::ManagedAlloc<T>>::alloc_elems`,
+    // `<A as alloc::alloc::ManagedAlloc<T>>::alloc_elems`). Because `ManagedAlloc` and
+    // `RawVec` traits belong to `alloc`, downstream crates cannot forge these trait paths.
+    if let Some((_, trait_rest)) = path.split_once(" as ") {
+        if trait_rest.starts_with("alloc::alloc::") || trait_rest.starts_with("alloc::raw_vec::") {
+            return true;
+        }
+    }
+    if path.starts_with("alloc::boxed::Box::new_uninit")
+        || path.starts_with("alloc::boxed::Box::try_new_uninit")
+        || (path.starts_with("<alloc::boxed::Box<") && path.contains("> as core::ops::Drop>::drop"))
+    {
+        return true;
+    }
+    (crate_name == "alloc" || path.starts_with("alloc::"))
+        && (path.contains("raw_vec")
+            || path.starts_with("alloc::alloc::")
+            || path.contains("::alloc::"))
+}
+
+/// Under `TypedHeapMode::BlkRegistered`, `StandardOperation::BoxNew` (`mires_box_new`) is still
+/// intercepted inline at every direct call site whose pointee has known size and `align <= 16`
+/// (`lower/js/call/typed_heap.rs`), so its fallback body is dead for those types.
+fn is_intercepted_blk_box_new_item(
+    heap: &crate::analysis::heap::HeapPlan,
+    item: &LinkItem,
+) -> bool {
+    if !heap.is_blk_registered_typed_heap() {
+        return false;
+    }
+    if !matches!(
+        item.jir.semantic(),
+        Some(BodySemantic::Standard(StandardOperation::BoxNew))
+    ) {
+        return false;
+    }
+    let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
+        return false;
+    };
+    if sig.arguments.len() != 1 {
+        return false;
+    }
+    let types = &interns.types;
+    let Some(elem) = ptr_pointee_unpeeled(types, sig.result) else {
+        return false;
+    };
+    let peeled = types.peeled(elem);
+    let Some(p_desc) = types.get(peeled) else {
+        return false;
+    };
+    let (Some(_size), Some(p_align)) = (p_desc.layout.size(), p_desc.layout.align()) else {
+        return false;
+    };
+    p_align <= 16
+        && types
+            .get(elem)
+            .and_then(|d| d.layout.align())
+            .is_none_or(|a| a <= 16)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AuditItemRole {
+    box_internal: bool,
+    box_constructor: bool,
+    alloc_backing_storage: bool,
+}
+
 fn classify_collection_item(
     item: &LinkItem,
     interns: &Interns,
@@ -2114,6 +2220,11 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                         OpKind::Const(tree) => {
                             collect_const_tree_links(tree, interns, &mut live_in_func);
                         }
+                        OpKind::VtableEq { vtable, .. } => {
+                            if let Some(s) = interns.str(*vtable) {
+                                live_in_func.insert(s);
+                            }
+                        }
                         _ => {}
                     }
                     if let Some(res) = op.result {
@@ -2207,6 +2318,7 @@ fn item_is_audited_callable<F>(
     }
     if table.get(target).is_some_and(|item| {
         crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            || is_intercepted_blk_box_new_item(heap, item)
             || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
     }) {
         return true;
@@ -2694,7 +2806,11 @@ fn compute_fn_ptr_audit<F: std::borrow::Borrow<Func>>(
         };
 
         let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
-        for block in &func.blocks {
+        let reached = crate::analysis::byte_views::reachable_blocks(func, types);
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if !reached.contains(&RBlockId(bi as u32)) {
+                continue;
+            }
             for op in block.all_ops() {
                 let res_ty = op.result.and_then(val_ty);
                 match &op.kind {
@@ -3126,6 +3242,7 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             }
         }
         if crate::analysis::heap::is_dead_native_hook_item(heap, item)
+            || is_intercepted_blk_box_new_item(heap, item)
             || crate::analysis::heap::native_vec_drop_glue_elem(heap, item).is_some()
         {
             continue;
@@ -3197,13 +3314,11 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             }
         };
 
-        let box_internal = is_box_constructor_or_drop(item, interns);
-        let (item_crate_name, item_path) = semantic_ops::item_origin_info(item, interns);
-        let alloc_raw_vec_internal = (item_crate_name == "alloc"
-            || item_path.starts_with("alloc::"))
-            && (item_path.contains("raw_vec")
-                || item_path.starts_with("alloc::alloc::")
-                || item_path.contains("::alloc::"));
+        let item_role = AuditItemRole {
+            box_internal: is_box_constructor_or_drop(item, interns),
+            box_constructor: is_box_non_zeroed_constructor(item, interns),
+            alloc_backing_storage: is_alloc_backing_storage_item(item, interns),
+        };
         let is_audited_fn = |target_str: &str| {
             item_is_audited_callable(
                 target_str,
@@ -3223,8 +3338,7 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
             types,
             interns,
             core_crate_id,
-            box_internal,
-            alloc_raw_vec_internal,
+            item_role,
             supported_map_items,
             active_maps,
             &audited_vtables,
@@ -3783,28 +3897,124 @@ fn is_audited_dyn_coercion(
     to: TypeId,
     audited_vtables: &BTreeSet<(TypeId, Option<DefinitionId>)>,
 ) -> bool {
+    fn go(
+        types: &TypeTable,
+        from: TypeId,
+        to: TypeId,
+        audited_vtables: &BTreeSet<(TypeId, Option<DefinitionId>)>,
+        depth: u8,
+    ) -> bool {
+        if depth >= 8 || from == to {
+            return false;
+        }
+        let fp = types.peeled(from);
+        let tp = types.peeled(to);
+        if fp == tp {
+            return false;
+        }
+        let step_ptr = |ty: TypeId| match types.get(ty).map(|d| &d.kind) {
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                Some(*pointee)
+            }
+            Some(TypeKind::Adt { args, .. })
+                if types
+                    .get(ty)
+                    .is_some_and(|d| d.candidate() == RepresentationCandidate::Box) =>
+            {
+                args.first().copied()
+            }
+            _ => None,
+        };
+        if let (Some(src_pt), Some(dst_pt)) = (step_ptr(fp), step_ptr(tp)) {
+            let (mut s, mut d) = (src_pt, dst_pt);
+            for _ in 0..8 {
+                let dp = types.peeled(d);
+                if let Some(TypeKind::Dynamic { principal, .. }) =
+                    types.get(dp).map(|desc| &desc.kind)
+                {
+                    return audited_vtables.contains(&(s, *principal))
+                        || audited_vtables.contains(&(types.peeled(s), *principal));
+                }
+                let sp = types.peeled(s);
+                match (
+                    types.get(sp).map(|desc| &desc.kind),
+                    types.get(dp).map(|desc| &desc.kind),
+                ) {
+                    (
+                        Some(TypeKind::Adt {
+                            def: def_a,
+                            kind: AdtKind::Struct { fields: fa, .. },
+                            ..
+                        }),
+                        Some(TypeKind::Adt {
+                            def: def_b,
+                            kind: AdtKind::Struct { fields: fb, .. },
+                            ..
+                        }),
+                    ) if def_a == def_b
+                        && !fa.is_empty()
+                        && fa.len() == fb.len()
+                        && fa[..fa.len() - 1]
+                            .iter()
+                            .zip(&fb[..fb.len() - 1])
+                            .all(|(a, b)| a.ty == b.ty) =>
+                    {
+                        s = fa.last().expect("non-empty").ty;
+                        d = fb.last().expect("non-empty").ty;
+                    }
+                    (Some(TypeKind::Tuple(ta)), Some(TypeKind::Tuple(tb)))
+                        if !ta.is_empty()
+                            && ta.len() == tb.len()
+                            && ta[..ta.len() - 1] == tb[..tb.len() - 1] =>
+                    {
+                        s = *ta.last().expect("non-empty");
+                        d = *tb.last().expect("non-empty");
+                    }
+                    _ => return false,
+                }
+            }
+            return false;
+        }
+        // `CoerceUnsized` wrapper struct (`Rc<T> -> Rc<dyn Trait>`, `Arc<T> -> Arc<dyn Trait>`,
+        // `Pin<P> -> Pin<Q>`): same struct def, all other non-ZST fields identical, and a single
+        // differing field recursively coerces to an audited `dyn Trait`.
+        let (
+            Some(TypeKind::Adt {
+                def: def_a,
+                kind: AdtKind::Struct { fields: fa, .. },
+                ..
+            }),
+            Some(TypeKind::Adt {
+                def: def_b,
+                kind: AdtKind::Struct { fields: fb, .. },
+                ..
+            }),
+        ) = (
+            types.get(fp).map(|desc| &desc.kind),
+            types.get(tp).map(|desc| &desc.kind),
+        )
+        else {
+            return false;
+        };
+        if def_a != def_b || fa.len() != fb.len() {
+            return false;
+        }
+        let mut coerced_field: Option<(TypeId, TypeId)> = None;
+        for (a, b) in fa.iter().zip(fb.iter()) {
+            if a.ty == b.ty || (types.is_zst(a.ty) && types.is_zst(b.ty)) {
+                continue;
+            }
+            if coerced_field.is_some() {
+                return false;
+            }
+            coerced_field = Some((a.ty, b.ty));
+        }
+        coerced_field.is_some_and(|(a, b)| go(types, a, b, audited_vtables, depth + 1))
+    }
     if audited_vtables.is_empty() {
         return false;
     }
-    let Some(TypeKind::Reference {
-        pointee: src_pt, ..
-    }) = types.get(types.peeled(from)).map(|d| &d.kind)
-    else {
-        return false;
-    };
-    let Some(TypeKind::Reference {
-        pointee: dst_pt, ..
-    }) = types.get(types.peeled(to)).map(|d| &d.kind)
-    else {
-        return false;
-    };
-    let Some(TypeKind::Dynamic { principal, .. }) =
-        types.get(types.peeled(*dst_pt)).map(|d| &d.kind)
-    else {
-        return false;
-    };
-    audited_vtables.contains(&(*src_pt, *principal))
-        || audited_vtables.contains(&(types.peeled(*src_pt), *principal))
+    go(types, from, to, audited_vtables, 0)
 }
 
 fn is_fmt_argument_type(
@@ -4012,6 +4222,221 @@ fn raw_ptr_only_feeds_fmt_placeholder(
     })
 }
 
+/// True when `v` resolves through `Copy`/`Move` to an exact null (`0`) or `Weak::new()` dangling
+/// sentinel (`usize::MAX`) scalar constant.
+fn is_null_or_dangling_sentinel_const(def_map: &[Option<&OpKind>], mut v: ValueId) -> bool {
+    for _ in 0..8 {
+        match def_map.get(v.0 as usize).copied().flatten() {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+            Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => {
+                return *bits == 0
+                    || (*bytes == 4 && *bits == u128::from(u32::MAX))
+                    || (*bytes == 8 && *bits == u128::from(u64::MAX));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// True when `cast_op` is a `Transmute` or `PointerExposeProvenance` from a non-iterator
+/// pointer/ref to an integer whose result is ONLY ever compared against `0` or `usize::MAX`
+/// (`==`/`!=`, e.g. `ptr.is_null()` or `Weak::upgrade`'s `is_dangling`), never escaping or
+/// exposing pointer arithmetic/address identity.
+fn is_null_check_ptr_cast(
+    func: &Func,
+    types: &TypeTable,
+    uses: &FuncUses<'_>,
+    def_map: &[Option<&OpKind>],
+    cast_op: &Op,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let OpKind::Cast {
+        kind: CastKind::Transmute | CastKind::PointerExposeProvenance,
+        from,
+        to,
+        ..
+    } = &cast_op.kind
+    else {
+        return false;
+    };
+    let Some(pt) = ptr_pointee_unpeeled(types, *from) else {
+        return false;
+    };
+    let elem = unwrap_seq_and_maybe_uninit_keeping_iter(types, pt, active_iter_types);
+    if lookup_active_iter(types, pt, active_iter_types).is_some()
+        || lookup_active_iter(types, elem, active_iter_types).is_some()
+    {
+        return false;
+    }
+    if !matches!(
+        types.get(types.peeled(*to)).map(|d| &d.kind),
+        Some(TypeKind::Integer { .. })
+    ) {
+        return false;
+    }
+    let Some(res) = cast_op.result else {
+        return false;
+    };
+    uses.walk_value_uses(func, res, true, |v, use_op| match &use_op.kind {
+        OpKind::Binary {
+            op: BinaryOp::Eq | BinaryOp::Ne,
+            l,
+            r,
+            ..
+        } => {
+            let other = if *l == v && *r != v {
+                *r
+            } else if *r == v && *l != v {
+                *l
+            } else {
+                return UseStep::Escape;
+            };
+            if is_null_or_dangling_sentinel_const(def_map, other) {
+                UseStep::Matched
+            } else {
+                UseStep::Escape
+            }
+        }
+        _ => UseStep::Escape,
+    })
+}
+
+/// True when `cast_op` is `PtrToPtr` erasing a non-iterator pointer to a ZST pointer (`*const ()`)
+/// whose result ONLY feeds null/dangling sentinel checks (e.g. `rc::Weak::upgrade`'s `is_dangling`).
+fn is_zst_ptr_sentinel_cast(
+    func: &Func,
+    types: &TypeTable,
+    uses: &FuncUses<'_>,
+    def_map: &[Option<&OpKind>],
+    cast_op: &Op,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let OpKind::Cast {
+        kind: CastKind::PtrToPtr,
+        from,
+        to,
+        ..
+    } = &cast_op.kind
+    else {
+        return false;
+    };
+    let (Some(from_pt), Some(to_pt)) = (
+        ptr_pointee_unpeeled(types, *from),
+        ptr_pointee_unpeeled(types, *to),
+    ) else {
+        return false;
+    };
+    if !types.is_zst(to_pt) {
+        return false;
+    }
+    let elem = unwrap_seq_and_maybe_uninit_keeping_iter(types, from_pt, active_iter_types);
+    if lookup_active_iter(types, from_pt, active_iter_types).is_some()
+        || lookup_active_iter(types, elem, active_iter_types).is_some()
+    {
+        return false;
+    }
+    let Some(res) = cast_op.result else {
+        return false;
+    };
+    uses.walk_value_uses(func, res, true, |v, use_op| match &use_op.kind {
+        OpKind::Cast { v: src, .. }
+            if *src == v
+                && is_null_check_ptr_cast(
+                    func,
+                    types,
+                    uses,
+                    def_map,
+                    use_op,
+                    active_iter_types,
+                ) =>
+        {
+            UseStep::Matched
+        }
+        _ => UseStep::Escape,
+    })
+}
+
+fn is_same_pointee_allowed_ptr_cast(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    item_role: AuditItemRole,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    is_harmless_container_ptr_cast(types, from, to, active_iter_types)
+        || ((item_role.box_constructor || item_role.alloc_backing_storage)
+            && is_harmless_box_ctor_ptr_cast(types, from, to, active_iter_types))
+}
+
+/// True when an identity `[Proj::Deref]` `RawView` result (e.g. `Arc::new` turning
+/// `&mut ArcInner<T>` / `Box<ArcInner<T>>` into `*mut ArcInner<T>`) ONLY feeds same-pointee
+/// pointer casts (`Transmute`/`PtrToPtr`/`PointerCoercion`/`Subtype` into `NonNull<T>` /
+/// `*const T`, transparent pointer wrapper construction, or pure null checks), never
+/// mutating, dereferencing, aliasing, or byte-punning through the raw pointer directly.
+fn raw_view_only_feeds_same_pointee_cast(
+    func: &Func,
+    types: &TypeTable,
+    uses: &FuncUses<'_>,
+    def_map: &[Option<&OpKind>],
+    item_role: AuditItemRole,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+    root_val: ValueId,
+) -> bool {
+    let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
+    uses.walk_value_uses(func, root_val, true, |v, use_op| match &use_op.kind {
+        OpKind::Cast {
+            kind:
+                CastKind::Transmute
+                | CastKind::PtrToPtr
+                | CastKind::PointerCoercion
+                | CastKind::Subtype,
+            v: src,
+            from,
+            to,
+        } if *src == v
+            && is_same_pointee_allowed_ptr_cast(
+                types,
+                *from,
+                *to,
+                item_role,
+                active_iter_types,
+            ) =>
+        {
+            UseStep::Matched
+        }
+        OpKind::Cast { v: src, .. }
+            if *src == v
+                && is_null_check_ptr_cast(
+                    func,
+                    types,
+                    uses,
+                    def_map,
+                    use_op,
+                    active_iter_types,
+                ) =>
+        {
+            UseStep::Matched
+        }
+        OpKind::Aggregate { ty, fields, .. }
+            if types.get(*ty).and_then(|d| d.js.transparent).is_some()
+                && fields.iter().filter(|&&f| f == v).count() == 1
+                && val_ty(v).is_some_and(|vt| {
+                    is_same_pointee_allowed_ptr_cast(
+                        types,
+                        vt,
+                        *ty,
+                        item_role,
+                        active_iter_types,
+                    )
+                }) =>
+        {
+            UseStep::Matched
+        }
+        _ => UseStep::Escape,
+    })
+}
+
 /// True when `root_val` (a raw pointer to a non-map/non-iter container `T`) ONLY flows into
 /// `typed_swap_nonoverlapping::<T>` (from `core::mem::swap` / `core::mem::replace`), where
 /// `nested_clone.map` preserves any nested native collections safely.
@@ -4050,8 +4475,549 @@ fn raw_ptr_only_feeds_safe_typed_swap(
         {
             UseStep::Matched
         }
+        OpKind::Intrinsic {
+            name,
+            args,
+            types: targs,
+            ..
+        } if matches!(interns.str(*name), Some("copy" | "copy_nonoverlapping"))
+            && args.len() == 3
+            && (args[0] == v || args[1] == v)
+            && args[2] != v
+            && targs.first().is_some_and(|&elem_ty| {
+                is_plain_copy_container_ty(types, elem_ty, active_iter_types, 0)
+                    && args[..2].iter().all(|&a| {
+                        val_ty(a)
+                            .and_then(|pty| ptr_pointee_unpeeled(types, pty))
+                            .is_some_and(|pt| {
+                                types.peeled(pt) == types.peeled(elem_ty)
+                                    && is_plain_copy_container_ty(types, pt, active_iter_types, 0)
+                            })
+                    })
+            }) =>
+        {
+            UseStep::Matched
+        }
         _ => UseStep::Escape,
     })
+}
+
+/// True when `callee` is a direct call to an `alloc` backing-storage deallocator
+/// (`ManagedDealloc::deallocate_managed` or `Allocator::deallocate`).
+fn is_alloc_deallocate_callee(
+    table: &BTreeMap<JsName, LinkItem>,
+    interns: &Interns,
+    link_name: mires_object::jir::StrId,
+) -> bool {
+    let Some(name) = interns.str(link_name) else {
+        return false;
+    };
+    let Some(item) = table.get(name) else {
+        return false;
+    };
+    let Some(callee_interns) = item.jir.interns() else {
+        return false;
+    };
+    if !is_alloc_backing_storage_item(item, callee_interns) {
+        return false;
+    }
+    let (_, path) = semantic_ops::item_origin_info(item, callee_interns);
+    path.ends_with("::deallocate_managed") || path.ends_with("::deallocate")
+}
+
+/// True when `cast_op` casts a non-iterator pointer to `*mut u8` / `*const u8` whose result ONLY
+/// flows (through `Copy`/`Move` and same-pointee `*u8`/`NonNull<u8>` casts) into the pointer
+/// argument of `StandardOperation::TypedDeallocRaw` or an `alloc` backing-storage deallocator
+/// (`ManagedDealloc::deallocate_managed` / `Allocator::deallocate`), e.g. `rc::Weak::drop` /
+/// `arc::Weak::drop` freeing an already-dropped `RcInner`/`ArcInner` allocation.
+fn is_typed_dealloc_raw_ptr_cast(
+    table: &BTreeMap<JsName, LinkItem>,
+    func: &Func,
+    types: &TypeTable,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    cast_op: &Op,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let OpKind::Cast {
+        kind: CastKind::PtrToPtr | CastKind::Transmute,
+        from,
+        to,
+        ..
+    } = &cast_op.kind
+    else {
+        return false;
+    };
+    let (Some(from_pt), Some(to_pt)) = (
+        ptr_pointee_unpeeled(types, *from),
+        ptr_pointee_unpeeled(types, *to),
+    ) else {
+        return false;
+    };
+    if !types.byte_element(types.peeled(to_pt)) {
+        return false;
+    }
+    let elem = unwrap_seq_and_maybe_uninit_keeping_iter(types, from_pt, active_iter_types);
+    if lookup_active_iter(types, from_pt, active_iter_types).is_some()
+        || lookup_active_iter(types, elem, active_iter_types).is_some()
+    {
+        return false;
+    }
+    let Some(res) = cast_op.result else {
+        return false;
+    };
+    uses.walk_value_uses(func, res, true, |v, use_op| match &use_op.kind {
+        OpKind::Cast {
+            kind:
+                CastKind::Transmute
+                | CastKind::PtrToPtr
+                | CastKind::PointerCoercion
+                | CastKind::Subtype,
+            v: src,
+            from: cf,
+            to: ct,
+        } if *src == v
+            && ptr_pointee_unpeeled(types, *cf)
+                .is_some_and(|p| types.byte_element(types.peeled(p)))
+            && ptr_pointee_unpeeled(types, *ct)
+                .is_some_and(|p| types.byte_element(types.peeled(p))) =>
+        {
+            UseStep::FollowResult
+        }
+        OpKind::Call {
+            args,
+            semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+            ..
+        } if args.first() == Some(&v) && !args[1..].contains(&v) => UseStep::Matched,
+        OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            args,
+            ..
+        } if args.len() == 3
+            && args[1] == v
+            && args[0] != v
+            && args[2] != v
+            && is_alloc_deallocate_callee(table, interns, *link_name) =>
+        {
+            UseStep::Matched
+        }
+        _ => UseStep::Escape,
+    })
+}
+
+/// True when `from` -> `to` casts between two pointers/references whose peeled pointees match
+/// without crossing a union or involving an active iterator (e.g. `*const UnsafeCell<T> -> *mut T`
+/// even when `T` is a direct native map/set).
+fn is_same_peeled_non_iter_ptr_cast(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let (Some(a), Some(b)) = (
+        ptr_pointee_unpeeled(types, from),
+        ptr_pointee_unpeeled(types, to),
+    ) else {
+        return false;
+    };
+    let is_union = |t: TypeId| {
+        matches!(
+            types.get(t).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            })
+        )
+    };
+    if is_union(a)
+        || is_union(b)
+        || types.crosses_transparent_union(a)
+        || types.crosses_transparent_union(b)
+    {
+        return false;
+    }
+    if lookup_active_iter(types, a, active_iter_types).is_some()
+        || lookup_active_iter(types, b, active_iter_types).is_some()
+    {
+        return false;
+    }
+    types.peeled(a) == types.peeled(b)
+}
+
+/// True when `root_val` ONLY flows (through `Copy`/`Move` and same-peeled non-union non-iter
+/// pointer casts) into safe `BorrowView([Proj::Deref])` reborrows (`&T` / `&mut T`) or audited
+/// direct `Drop([Proj::Deref])` calls (`ptr::drop_in_place`).
+fn raw_ptr_only_feeds_safe_reborrow_or_drop(
+    func: &Func,
+    types: &TypeTable,
+    uses: &FuncUses<'_>,
+    root_val: ValueId,
+    require_match: bool,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    uses.walk_value_uses(func, root_val, require_match, |v, use_op| {
+        match &use_op.kind {
+            OpKind::Cast {
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::Transmute
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype,
+                v: src,
+                from,
+                to,
+            } if *src == v
+                && is_same_peeled_non_iter_ptr_cast(types, *from, *to, active_iter_types) =>
+            {
+                UseStep::FollowResult
+            }
+            OpKind::BorrowView {
+                root: Root::Value(r),
+                path: bpath,
+                ..
+            } if *r == v && bpath.as_slice() == [Proj::Deref] => UseStep::Matched,
+            OpKind::Drop {
+                root: Root::Value(r),
+                path: dpath,
+                glue: DropGlue::None | DropGlue::Direct(_),
+            } if *r == v && dpath.as_slice() == [Proj::Deref] => UseStep::Matched,
+            OpKind::Aggregate { ty, fields, .. }
+                if fields.first() == Some(&v)
+                    && !fields[1..].contains(&v)
+                    && types.get(types.peeled(*ty)).is_some_and(|d| {
+                        matches!(
+                            d.candidate(),
+                            RepresentationCandidate::RefCellRef
+                                | RepresentationCandidate::RefCellRefMut
+                        )
+                    }) =>
+            {
+                UseStep::Matched
+            }
+            _ => UseStep::Escape,
+        }
+    })
+}
+
+/// True when `RawView { root, path, .. }` projects cleanly (never crossing a union, enum
+/// downcast, subslice, or stepping into a direct map or active iterator) to a non-iterator pointee
+/// (e.g. `*const UnsafeCell<T>` in `MutexGuard::deref` / `RefCell::borrow` or `&raw mut slice[i]`
+/// in `Vec::Drain::drop`) whose result ONLY flows through same-peeled non-union casts into safe
+/// `BorrowView([Proj::Deref])` references (`&T` / `&mut T`) or audited direct `Drop([Proj::Deref])`
+/// calls, never escaping or being observed as a raw pointer.
+fn raw_view_only_feeds_safe_reborrow(
+    func: &Func,
+    types: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    uses: &FuncUses<'_>,
+    root_val: ValueId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let Some(res_ty) = func.values.get(root_val).map(|d| d.ty) else {
+        return false;
+    };
+    let Some(res_pt) = ptr_pointee_unpeeled(types, res_ty) else {
+        return false;
+    };
+    if lookup_active_iter(types, res_pt, active_iter_types).is_some()
+        || types.crosses_transparent_union(res_pt)
+    {
+        return false;
+    }
+    let mut cur = root_ty;
+    let mut saw_index = false;
+    for step in path {
+        if active_iter_types.contains_key(&cur)
+            || lookup_active_iter(types, cur, active_iter_types).is_some()
+            || map::collection_kind_of(types, cur).is_some()
+        {
+            return false;
+        }
+        match step {
+            Proj::Deref => {
+                let p = types.peeled(cur);
+                let Some(desc) = types.get(p) else {
+                    return false;
+                };
+                match &desc.kind {
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        cur = *pointee;
+                    }
+                    TypeKind::Adt { args, .. }
+                        if desc.candidate() == RepresentationCandidate::Box =>
+                    {
+                        let Some(&pointee) = args.first() else {
+                            return false;
+                        };
+                        cur = pointee;
+                    }
+                    _ => return false,
+                }
+            }
+            Proj::Field { ty: field_ty, .. } => {
+                let is_union = |t: TypeId| {
+                    matches!(
+                        types.get(t).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        })
+                    )
+                };
+                let p = types.peeled(cur);
+                if is_union(cur) || is_union(p) || types.crosses_transparent_union(cur) {
+                    return false;
+                }
+                if is_transparent_unwrap_step(types, cur, *field_ty) {
+                    cur = *field_ty;
+                    continue;
+                }
+                let is_struct_or_tuple = |t: TypeId| {
+                    matches!(
+                        types.get(t).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { .. },
+                                ..
+                            } | TypeKind::Tuple(_)
+                        )
+                    )
+                };
+                if !(is_struct_or_tuple(cur) || is_struct_or_tuple(p)) {
+                    return false;
+                }
+                cur = *field_ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                if types.crosses_transparent_union(cur) {
+                    return false;
+                }
+                match types.get(types.peeled(cur)).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) => {
+                        saw_index = true;
+                        cur = *elem;
+                    }
+                    _ => return false,
+                }
+            }
+            Proj::Downcast { .. } | Proj::Subslice { .. } => return false,
+        }
+    }
+    if lookup_active_iter(types, cur, active_iter_types).is_some()
+        || types.crosses_transparent_union(cur)
+    {
+        return false;
+    }
+    // `Vec::IntoIter::drop` / `Drain::drop` over `!needs_drop` containers can leave a completely
+    // dead `&raw mut slice[i]` after `DropGlue::None` elimination; require a concrete safe
+    // consumer for all other `RawView` shapes (and whenever the pointee is a direct map/iter).
+    let allow_dead_slice_elem = saw_index
+        && !is_direct_map_or_iter(types, cur, active_iter_types)
+        && !is_direct_map_or_iter(types, res_pt, active_iter_types);
+    raw_ptr_only_feeds_safe_reborrow_or_drop(
+        func,
+        types,
+        uses,
+        root_val,
+        !allow_dead_slice_elem,
+        active_iter_types,
+    )
+}
+
+/// True when `ty` is a non-union value type whose JS representation is NEVER directly a native
+/// collection (`Map`/`Set`) or active iterator — including after link-time niche unboxing
+/// (`NullNiche`, `SentinelNiche`, `ErrBox`) — so typed element copy (`copy`/`copy_nonoverlapping`)
+/// using `nested_clone.map` and top-level `overwrite` preserves any nested native collections
+/// without observing baseline collection fields.
+fn is_plain_copy_container_ty(
+    types: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+    depth: u8,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    if is_direct_map_or_iter(types, ty, active_iter_types) {
+        return false;
+    }
+    if types.crosses_transparent_union(ty) {
+        return false;
+    }
+    let peeled = types.peeled(ty);
+    if is_direct_map_or_iter(types, peeled, active_iter_types) {
+        return false;
+    }
+    let Some(desc) = types.get(peeled) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        }
+        | TypeKind::Tuple(_) => true,
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            // An enum variant with a single non-ZST field may be unboxed directly by link-time
+            // niche specialization (`NullNiche` / `SentinelNiche` / `ErrBox`), so require every
+            // such payload to itself be a safe non-map/non-iter container (rejecting e.g.
+            // `Option<HashMap<..>>` where `overwrite(old_map, new_map)` would fail on JS `Map`).
+            variants.iter().all(|v| {
+                let mut non_zst = v.fields.iter().filter(|f| !types.is_zst(f.ty));
+                match (non_zst.next(), non_zst.next()) {
+                    (Some(only), None) => {
+                        is_plain_copy_container_ty(types, only.ty, active_iter_types, depth + 1)
+                    }
+                    _ => true,
+                }
+            })
+        }
+        TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. } => {
+            is_plain_copy_container_ty(types, *elem, active_iter_types, depth + 1)
+        }
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            lookup_active_iter(types, *pointee, active_iter_types).is_none()
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::FnPtr { .. }
+        | TypeKind::FnDef { .. } => true,
+        _ => false,
+    }
+}
+
+/// Conservative check whether `ty` or any transitively reachable type (including ADT type
+/// arguments and ZST children) is a candidate native collection or an active iterator/entry.
+fn ty_contains_map_or_iter(
+    types: &TypeTable,
+    ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    seen.insert(ty);
+    let mut stack = vec![ty];
+    while let Some(current) = stack.pop() {
+        if map::collection_kind_of(types, current).is_some()
+            || lookup_active_iter(types, current, active_iter_types).is_some()
+        {
+            return true;
+        }
+        let Some(desc) = types.get(current) else {
+            return true;
+        };
+        if matches!(
+            desc.kind,
+            TypeKind::Opaque
+                | TypeKind::Adt {
+                    kind: AdtKind::Opaque,
+                    ..
+                }
+        ) {
+            return true;
+        }
+        for_each_walk_child(desc, TypeWalk::WithAdtArgs, |child| {
+            if seen.insert(child) {
+                stack.push(child);
+            }
+        });
+    }
+    false
+}
+
+/// True when `RawView { root, path, .. }` strictly projects through non-union structs/tuples
+/// (e.g. `(*rc_inner).weak.value` in `Rc::downgrade` or `(*guard).flag.value` in drop glue)
+/// without crossing any union, enum downcast, native collection, or active iterator, and both
+/// the projected field type and resulting raw-pointer type are completely free of collections
+/// and active iterators.
+fn is_map_free_field_raw_view(
+    types: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    res_ty: TypeId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let mut cur = root_ty;
+    let mut saw_real_field = false;
+    for step in path {
+        if active_iter_types.contains_key(&cur)
+            || lookup_active_iter(types, cur, active_iter_types).is_some()
+            || map::collection_kind_of(types, cur).is_some()
+        {
+            return false;
+        }
+        match step {
+            Proj::Deref => {
+                let p = types.peeled(cur);
+                let Some(desc) = types.get(p) else {
+                    return false;
+                };
+                match &desc.kind {
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        cur = *pointee;
+                    }
+                    TypeKind::Adt { args, .. }
+                        if desc.candidate() == RepresentationCandidate::Box =>
+                    {
+                        let Some(&pointee) = args.first() else {
+                            return false;
+                        };
+                        cur = pointee;
+                    }
+                    _ => return false,
+                }
+            }
+            Proj::Field { ty: field_ty, .. } => {
+                let is_union = |t: TypeId| {
+                    matches!(
+                        types.get(t).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        })
+                    )
+                };
+                let p = types.peeled(cur);
+                if is_union(cur) || is_union(p) || types.crosses_transparent_union(cur) {
+                    return false;
+                }
+                if is_transparent_unwrap_step(types, cur, *field_ty) {
+                    cur = *field_ty;
+                    continue;
+                }
+                let is_struct_or_tuple = |t: TypeId| {
+                    matches!(
+                        types.get(t).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { .. },
+                                ..
+                            } | TypeKind::Tuple(_)
+                        )
+                    )
+                };
+                if !(is_struct_or_tuple(cur) || is_struct_or_tuple(p)) {
+                    return false;
+                }
+                saw_real_field = true;
+                cur = *field_ty;
+            }
+            Proj::Downcast { .. }
+            | Proj::Index(_)
+            | Proj::ConstantIndex { .. }
+            | Proj::Subslice { .. } => return false,
+        }
+    }
+    saw_real_field
+        && !ty_contains_map_or_iter(types, cur, active_iter_types)
+        && !ty_contains_map_or_iter(types, res_ty, active_iter_types)
 }
 
 #[expect(
@@ -4066,8 +5032,7 @@ fn audit_func(
     types: &TypeTable,
     interns: &Interns,
     core_crate_id: Option<u64>,
-    box_internal: bool,
-    alloc_raw_vec_internal: bool,
+    item_role: AuditItemRole,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
     audited_vtables: &BTreeSet<(TypeId, Option<DefinitionId>)>,
@@ -4080,10 +5045,14 @@ fn audit_func(
     audit: &mut TypeAudit,
 ) {
     let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
+    let reached = crate::analysis::byte_views::reachable_blocks(func, types);
     let mut def_map: Vec<Option<&OpKind>> = vec![None; func.values.len()];
     let mut cell_store_counts: Vec<(u32, Option<RBlockId>)> = vec![(0, None); func.cells.len()];
     for (bi, block) in func.blocks.iter().enumerate() {
         let b_id = RBlockId(bi as u32);
+        if !reached.contains(&b_id) {
+            continue;
+        }
         for op in block.all_ops() {
             if let Some(res) = op.result {
                 if let Some(slot) = def_map.get_mut(res.0 as usize) {
@@ -4143,6 +5112,9 @@ fn audit_func(
 
     for (bi, block) in func.blocks.iter().enumerate() {
         let b_id = RBlockId(bi as u32);
+        if !reached.contains(&b_id) {
+            continue;
+        }
         for (op_idx, op) in block.all_ops().enumerate() {
             let before_op = if repr_debug() {
                 audit.disqualified_maps.clone()
@@ -4401,9 +5373,53 @@ fn audit_func(
                                 active_iter_types,
                             )
                         });
+                    let is_identity_same_pointee_raw_view = path.as_slice() == [Proj::Deref]
+                        && func.root_ty(*root).zip(res_ty).is_some_and(|(r_ty, d_ty)| {
+                            is_same_pointee_allowed_ptr_cast(
+                                types,
+                                r_ty,
+                                d_ty,
+                                item_role,
+                                active_iter_types,
+                            )
+                        })
+                        && op.result.is_some_and(|res| {
+                            let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                            raw_view_only_feeds_same_pointee_cast(
+                                func,
+                                types,
+                                uses,
+                                &def_map,
+                                item_role,
+                                active_iter_types,
+                                res,
+                            )
+                        });
+                    let is_map_free_sibling_field_raw_view =
+                        func.root_ty(*root).zip(res_ty).is_some_and(|(r_ty, d_ty)| {
+                            is_map_free_field_raw_view(types, r_ty, path, d_ty, active_iter_types)
+                        });
+                    let is_safe_reborrow_raw_view =
+                        func.root_ty(*root)
+                            .zip(op.result)
+                            .is_some_and(|(r_ty, res)| {
+                                let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                                raw_view_only_feeds_safe_reborrow(
+                                    func,
+                                    types,
+                                    r_ty,
+                                    path,
+                                    uses,
+                                    res,
+                                    active_iter_types,
+                                )
+                            });
                     if !is_slice_ptr_raw_view
                         && !is_fmt_placeholder_raw_view
                         && !is_typed_swap_raw_view
+                        && !is_identity_same_pointee_raw_view
+                        && !is_map_free_sibling_field_raw_view
+                        && !is_safe_reborrow_raw_view
                     {
                         if let Some(r_ty) = func.root_ty(*root) {
                             disqualify_all_maps(r_ty, memo, audit);
@@ -4413,38 +5429,43 @@ fn audit_func(
                         }
                     }
                     if let Some(r_ty) = func.root_ty(*root) {
-                        if !box_internal {
+                        if !item_role.box_internal {
                             disqualify_all_boxes(r_ty, memo, audit);
                         }
                     }
                     if let Some(ty) = res_ty {
-                        if !box_internal {
+                        if !item_role.box_internal {
                             disqualify_all_boxes(ty, memo, audit);
                         }
                     }
-                    let _ = path;
                 }
-                OpKind::Cast { v, kind, .. } => {
-                    let is_same_elem_ptr_cast = matches!(
-                        kind,
-                        mires_object::jir::semantic::CastKind::PtrToPtr
-                            | mires_object::jir::semantic::CastKind::PointerCoercion
-                            | mires_object::jir::semantic::CastKind::Subtype
-                            | mires_object::jir::semantic::CastKind::Transmute
-                    ) && val_ty(*v).zip(res_ty).is_some_and(
-                        |(s, d)| is_harmless_container_ptr_cast(types, s, d, active_iter_types),
-                    );
-                    let is_dyn_coercion =
-                        matches!(kind, mires_object::jir::semantic::CastKind::PointerCoercion)
-                            && val_ty(*v).zip(res_ty).is_some_and(|(s, d)| {
-                                is_audited_dyn_coercion(types, s, d, audited_vtables)
-                            });
+                OpKind::Cast { v, kind, from, to } => {
+                    let is_same_elem_ptr_cast =
+                        matches!(
+                            kind,
+                            CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Subtype
+                                | CastKind::Transmute
+                        ) && val_ty(*v).zip(res_ty).is_some_and(|(s, d)| {
+                            is_same_pointee_allowed_ptr_cast(
+                                types,
+                                s,
+                                d,
+                                item_role,
+                                active_iter_types,
+                            )
+                        });
+                    let is_dyn_coercion = matches!(kind, CastKind::PointerCoercion)
+                        && val_ty(*v).zip(res_ty).is_some_and(|(s, d)| {
+                            is_audited_dyn_coercion(types, s, d, audited_vtables)
+                        });
                     let is_fmt_placeholder_cast = matches!(
                         kind,
-                        mires_object::jir::semantic::CastKind::PtrToPtr
-                            | mires_object::jir::semantic::CastKind::PointerCoercion
-                            | mires_object::jir::semantic::CastKind::Subtype
-                            | mires_object::jir::semantic::CastKind::Transmute
+                        CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype
+                            | CastKind::Transmute
                     ) && val_ty(*v)
                         .is_some_and(|s| is_non_iter_ptr(types, s, active_iter_types))
                         && res_ty.is_some_and(|d| is_raw_ptr_or_non_null(types, d))
@@ -4463,25 +5484,97 @@ fn audit_func(
                                 is_audited_fn,
                             )
                         });
-                    let is_alloc_raw_vec_cast = alloc_raw_vec_internal
+                    let is_alloc_raw_vec_cast = item_role.alloc_backing_storage
                         && matches!(
                             kind,
-                            mires_object::jir::semantic::CastKind::PtrToPtr
-                                | mires_object::jir::semantic::CastKind::PointerCoercion
-                                | mires_object::jir::semantic::CastKind::Subtype
+                            CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype
                         )
                         && val_ty(*v).zip(res_ty).is_some_and(|(s, d)| {
                             is_alloc_u8_container_ptr_cast(types, s, d, active_iter_types)
                         });
+                    let is_null_check_cast = matches!(
+                        kind,
+                        CastKind::Transmute | CastKind::PointerExposeProvenance
+                    ) && ptr_pointee_unpeeled(types, *from).is_some()
+                        && matches!(
+                            types.get(types.peeled(*to)).map(|d| &d.kind),
+                            Some(TypeKind::Integer { .. })
+                        )
+                        && op.result.is_some()
+                        && {
+                            let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                            is_null_check_ptr_cast(
+                                func,
+                                types,
+                                uses,
+                                &def_map,
+                                op,
+                                active_iter_types,
+                            )
+                        };
+                    let is_zst_sentinel_cast = matches!(kind, CastKind::PtrToPtr)
+                        && op.result.is_some()
+                        && ptr_pointee_unpeeled(types, *to).is_some_and(|pt| types.is_zst(pt))
+                        && {
+                            let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                            is_zst_ptr_sentinel_cast(
+                                func,
+                                types,
+                                uses,
+                                &def_map,
+                                op,
+                                active_iter_types,
+                            )
+                        };
+                    let is_typed_dealloc_raw_cast =
+                        matches!(kind, CastKind::PtrToPtr | CastKind::Transmute)
+                            && op.result.is_some()
+                            && ptr_pointee_unpeeled(types, *to)
+                                .is_some_and(|pt| types.byte_element(types.peeled(pt)))
+                            && {
+                                let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                                is_typed_dealloc_raw_ptr_cast(
+                                    table,
+                                    func,
+                                    types,
+                                    interns,
+                                    uses,
+                                    op,
+                                    active_iter_types,
+                                )
+                            };
+                    let is_safe_reborrow_ptr_cast = matches!(
+                        kind,
+                        CastKind::PtrToPtr
+                            | CastKind::Transmute
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype
+                    ) && val_ty(*v).zip(res_ty).is_some_and(
+                        |(s, d)| is_same_peeled_non_iter_ptr_cast(types, s, d, active_iter_types),
+                    ) && op.result.is_some_and(|res| {
+                        let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                        raw_ptr_only_feeds_safe_reborrow_or_drop(
+                            func,
+                            types,
+                            uses,
+                            res,
+                            true,
+                            active_iter_types,
+                        )
+                    });
                     let skip_map_disqualify = is_same_elem_ptr_cast
                         || is_alloc_raw_vec_cast
                         || is_dyn_coercion
-                        || is_fmt_placeholder_cast;
+                        || is_fmt_placeholder_cast
+                        || is_null_check_cast
+                        || is_zst_sentinel_cast
+                        || is_typed_dealloc_raw_cast
+                        || is_safe_reborrow_ptr_cast;
                     if let Some(s_ty) = val_ty(*v) {
                         if !skip_map_disqualify {
                             disqualify_all_maps(s_ty, memo, audit);
                         }
-                        if !box_internal
+                        if !item_role.box_internal
                             && !matches!(
                                 kind,
                                 mires_object::jir::semantic::CastKind::PointerCoercion
@@ -4510,7 +5603,7 @@ fn audit_func(
                     // `needs_drop`, etc.) take no runtime value arguments and lower to constants
                     // without observing any JS carrier layout (e.g. `Layout::new::<Service>()` in
                     // `RawVec::deallocate`).
-                    let is_const_meta = args.is_empty()
+                    let is_const_meta = (args.is_empty()
                         && matches!(
                             interns.str(*name),
                             Some(
@@ -4521,15 +5614,35 @@ fn audit_func(
                                     | "type_id"
                                     | "type_name"
                             )
-                        );
-                    // Pointer arithmetic (`offset`/`arith_offset`) over elements of a container
-                    // struct `T` (e.g. `slice::IterMut<Service>`) only advances `$o` and never
-                    // observes a nested collection field's JS carrier layout.
+                        ))
+                        || (matches!(
+                            interns.str(*name),
+                            Some("size_of_val" | "align_of_val" | "min_align_of_val")
+                        ) && args
+                            .first()
+                            .and_then(|&a| val_ty(a))
+                            .is_some_and(|ty| is_non_iter_ptr(types, ty, active_iter_types)));
+                    // Pointer arithmetic (`offset`/`arith_offset`) and element-distance queries
+                    // (`ptr_offset_from`/`ptr_offset_from_unsigned`) over elements of a container
+                    // struct `T` (e.g. `slice::IterMut<Service>`, `Vec::drain::Drain<Service>`)
+                    // only touch `$o` and never observe a nested collection field's JS carrier.
                     let is_container_ptr_offset =
-                        matches!(interns.str(*name), Some("offset" | "arith_offset"))
+                        (matches!(interns.str(*name), Some("offset" | "arith_offset"))
                             && args.first().and_then(|&a| val_ty(a)).is_some_and(|ty| {
                                 is_non_map_elem_ptr(types, ty, active_iter_types)
-                            });
+                            }))
+                            || (matches!(
+                                interns.str(*name),
+                                Some("ptr_offset_from" | "ptr_offset_from_unsigned")
+                            ) && args.len() >= 2
+                                && args[..2].iter().all(|&a| {
+                                    val_ty(a).is_some_and(|ty| {
+                                        is_non_map_elem_ptr(types, ty, active_iter_types)
+                                    })
+                                })
+                                && targs.iter().all(|&ty| {
+                                    !is_direct_map_or_iter(types, ty, active_iter_types)
+                                }));
                     // `core::mem::swap` / `core::mem::replace` (`typed_swap_nonoverlapping::<T>`)
                     // over a container enum/struct `T` that is NOT directly a native collection or
                     // active iterator uses `nested_clone.map` and object property overwrite without
@@ -4539,7 +5652,34 @@ fn audit_func(
                         && targs.first().is_some_and(|&ty| {
                             !is_direct_map_or_iter(types, ty, active_iter_types)
                         });
-                    if !is_const_meta && !is_container_ptr_offset && !is_container_typed_swap {
+                    // Typed element copy (`copy` / `copy_nonoverlapping` e.g. `Vec::Drain` tail
+                    // shift) over a non-union container `T` whose JS value is never directly a
+                    // native `Map`/`Set` or active iterator uses `nested_clone.map` and top-level
+                    // element overwrite without inspecting nested collection fields.
+                    let is_container_typed_copy =
+                        matches!(interns.str(*name), Some("copy" | "copy_nonoverlapping"))
+                            && args.len() == 3
+                            && targs.first().is_some_and(|&elem_ty| {
+                                is_plain_copy_container_ty(types, elem_ty, active_iter_types, 0)
+                                    && args[..2].iter().all(|&a| {
+                                        val_ty(a)
+                                            .and_then(|pty| ptr_pointee_unpeeled(types, pty))
+                                            .is_some_and(|pt| {
+                                                types.peeled(pt) == types.peeled(elem_ty)
+                                                    && is_plain_copy_container_ty(
+                                                        types,
+                                                        pt,
+                                                        active_iter_types,
+                                                        0,
+                                                    )
+                                            })
+                                    })
+                            });
+                    if !is_const_meta
+                        && !is_container_ptr_offset
+                        && !is_container_typed_swap
+                        && !is_container_typed_copy
+                    {
                         for &arg in args {
                             if let Some(ty) = val_ty(arg) {
                                 disqualify_all_maps(ty, memo, audit);
@@ -4938,9 +6078,33 @@ fn is_harmless_container_ptr_cast(
         && !is_direct_map_or_iter(types, eb, active_iter_types)
 }
 
-/// Inside `alloc::raw_vec` / `alloc::alloc`, casting between `*mut u8`/`*mut [u8]` and `*mut T`
-/// allocates/deallocates backing storage without inspecting any nested native collection fields
-/// inside `T`.
+/// Inside non-zeroed `Box` constructors (`Box::new` / `Box::try_new` / `Box::pin`), converting
+/// `*mut T` into `Box<T>` is a same-pointee identity representation cast even when `T` is a
+/// direct native map/set (still failing closed on active iterators/entries).
+fn is_harmless_box_ctor_ptr_cast(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+    active_iter_types: &BTreeMap<TypeId, BTreeSet<TypeId>>,
+) -> bool {
+    let (Some(a), Some(b)) = (
+        ptr_pointee_unpeeled(types, from),
+        ptr_pointee_unpeeled(types, to),
+    ) else {
+        return false;
+    };
+    let ea = unwrap_seq_and_maybe_uninit_keeping_iter(types, a, active_iter_types);
+    let eb = unwrap_seq_and_maybe_uninit_keeping_iter(types, b, active_iter_types);
+    types.peeled(ea) == types.peeled(eb)
+        && lookup_active_iter(types, ea, active_iter_types).is_none()
+        && lookup_active_iter(types, eb, active_iter_types).is_none()
+}
+
+/// Inside `alloc` backing-storage wrappers (`alloc_elems`, `mires_box_new`, `mires_typed_alloc`,
+/// `RawVec`, `Box::drop`), casting between `*mut u8`/`*mut [u8]` and `*mut T` allocates or frees
+/// typed JS element slots — valid both for containers holding maps and for direct native
+/// `HashMap`/`HashSet`/`BTreeMap` elements (the slot holds the JS map/set value, never an
+/// internal raw-table byte array), while still failing closed on active iterators/entries.
 fn is_alloc_u8_container_ptr_cast(
     types: &TypeTable,
     from: TypeId,
@@ -4956,8 +6120,8 @@ fn is_alloc_u8_container_ptr_cast(
     let ea = unwrap_seq_and_maybe_uninit_keeping_iter(types, a, active_iter_types);
     let eb = unwrap_seq_and_maybe_uninit_keeping_iter(types, b, active_iter_types);
     let is_u8 = |ty: TypeId| types.byte_element(types.peeled(ty));
-    (is_u8(ea) && !is_direct_map_or_iter(types, eb, active_iter_types))
-        || (is_u8(eb) && !is_direct_map_or_iter(types, ea, active_iter_types))
+    let is_iter = |ty: TypeId| lookup_active_iter(types, ty, active_iter_types).is_some();
+    (is_u8(ea) && !is_iter(eb)) || (is_u8(eb) && !is_iter(ea))
 }
 
 /// Host callback / task / try markers only capture a Rust closure environment behind an opaque JS
@@ -9876,5 +11040,4009 @@ mod tests {
             ),
             "BTreeMap VacantEntry::insert_entry must register EntryAux"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic JIR fixture tests Box<HashMap>/Vec<HashMap> alloc_elems/mires_box_new positive and adversarial fail-closed casts plus BTreeMap remove_kv"
+    )]
+    fn alloc_elems_mires_box_new_direct_map_and_btreemap_remove_kv_with_fail_closed() {
+        let mut interns = Interns::default();
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let u8_ty = TypeId(3);
+        let raw_u8 = TypeId(4);
+        let raw_u32 = TypeId(5);
+        let rs_ty = TypeId(6);
+        let hm_ty = TypeId(7);
+        let raw_hm = TypeId(8);
+        let box_hm = TypeId(9);
+        let bt_ty = TypeId(10);
+        let bt_mut = TypeId(11);
+        let vac_ty = TypeId(12);
+        let occ_ty = TypeId(13);
+        let raw_occ = TypeId(14);
+        let entry_ty = TypeId(15);
+        let kv_ty = TypeId(16);
+        let opt_bt = TypeId(17);
+        let raw_opt_bt = TypeId(18);
+
+        let std_crate = 4u64;
+        let alloc_crate = 5u64;
+        let rs_name = interns.intern_str("RandomState");
+        let hm_name = interns.intern_str("HashMap");
+        let box_name = interns.intern_str("Box");
+        let bt_name = interns.intern_str("BTreeMap");
+        let vac_name = interns.intern_str("VacantEntry");
+        let occ_name = interns.intern_str("OccupiedEntry");
+        let v_vac_name = interns.intern_str("Vacant");
+        let v_occ_name = interns.intern_str("Occupied");
+        let v_none_name = interns.intern_str("None");
+        let v_some_name = interns.intern_str("Some");
+        let f_tag_name = interns.intern_str("tag");
+        let f_ptr_name = interns.intern_str("ptr");
+        let wvm_sym = interns.intern_str("write_via_move");
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let mut u8_d = mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
+            1,
+            false,
+        );
+        u8_d.js.byte_element = true;
+        interns.types.insert(u8_d);
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u8_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u32_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 6,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: rs_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            false,
+        ));
+        let mut hm_d = mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 7,
+                },
+                args: vec![u32_ty, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            24,
+            true,
+        );
+        hm_d.layout = LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap());
+        hm_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(hm_d);
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: hm_ty,
+            },
+            4,
+            false,
+        ));
+        let mut box_hm_d = mk_desc(
+            9,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 9,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: box_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_ptr_name),
+                        ty: raw_hm,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            false,
+        );
+        box_hm_d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Box;
+        box_hm_d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        box_hm_d.js.peeled = raw_hm;
+        box_hm_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: raw_hm,
+        });
+        interns.types.insert(box_hm_d);
+
+        let mut bt_d = mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 10,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: bt_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        bt_d.layout = LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap());
+        bt_d.adt_meta_mut().unwrap().candidate = RepresentationCandidate::BTreeMap;
+        bt_d.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(bt_d);
+        let _ = mk_ref(&mut interns, 11, bt_ty, true);
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 12,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: vac_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            12,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            13,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 13,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: occ_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            12,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            14,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: occ_ty,
+            },
+            4,
+            false,
+        ));
+        let mut entry_d = mk_desc(
+            15,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 15,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: v_vac_name,
+                            logical_discr: 0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: vac_ty,
+                                offset: 4,
+                            }],
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: v_occ_name,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: occ_ty,
+                                offset: 4,
+                            }],
+                        },
+                    ],
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: Some(f_tag_name),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        entry_d.js.enum_repr =
+            Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(entry_d);
+        interns
+            .types
+            .insert(mk_desc(16, TypeKind::Tuple(vec![u32_ty, u32_ty]), 8, true));
+        let mut opt_bt_d = mk_desc(
+            17,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 17,
+                },
+                args: vec![bt_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        mires_object::jir::types::VariantDescriptor {
+                            name: v_none_name,
+                            logical_discr: 0,
+                            fields: vec![],
+                        },
+                        mires_object::jir::types::VariantDescriptor {
+                            name: v_some_name,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: bt_ty,
+                                offset: 4,
+                            }],
+                        },
+                    ],
+                    tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: Some(f_tag_name),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            20,
+            true,
+        );
+        opt_bt_d.layout = LayoutFacts::sized(20, std::num::NonZeroU64::new(8).unwrap());
+        opt_bt_d.js.enum_repr =
+            Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(opt_bt_d);
+        interns.types.insert(mk_desc(
+            18,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: opt_bt,
+            },
+            4,
+            false,
+        ));
+
+        let mk_dref = |interns: &mut Interns, crate_id: u64, name: &str, h: u64| {
+            mires_object::jir::semantic::DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash: h,
+                    },
+                    instantiation: u128::from(h),
+                },
+                link_name: interns.intern_str(name),
+            }
+        };
+
+        let p_hm_new = "std::collections::hash::map::HashMap::new";
+        let p_bt_entry = "alloc::collections::btree::map::BTreeMap::entry";
+        let p_bt_rem_kv = "alloc::collections::btree::map::entry::OccupiedEntry::remove_kv";
+        let p_alloc_hm =
+            "<alloc::alloc::Global as alloc::alloc::ManagedAlloc<HashMap>>::alloc_elems";
+        let p_alloc_opt_bt =
+            "<alloc::alloc::Global as alloc::alloc::ManagedAlloc<Option<BTreeMap>>>::alloc_elems";
+        let p_box_new_hook = "alloc::alloc::mires_box_new";
+        let p_box_new = "alloc::boxed::Box::new";
+        let p_box_drop =
+            "<alloc::boxed::Box<HashMap, alloc::alloc::Global> as core::ops::Drop>::drop";
+        let p_user_cast = "app::bad_cast";
+        let p_evil_trait = "<alloc::alloc::Global as app::EvilAlloc>::cast";
+        let p_btree_node_cast = "alloc::collections::btree::node::LeafNode::cast_raw";
+
+        let id_hm_new = interns.intern_str(p_hm_new);
+        let id_bt_entry = interns.intern_str(p_bt_entry);
+        let id_bt_rem_kv = interns.intern_str(p_bt_rem_kv);
+        let id_alloc_hm = interns.intern_str(p_alloc_hm);
+        let id_alloc_opt_bt = interns.intern_str(p_alloc_opt_bt);
+        let id_box_new_hook = interns.intern_str(p_box_new_hook);
+        let id_box_new = interns.intern_str(p_box_new);
+        let id_box_drop = interns.intern_str(p_box_drop);
+        let id_user_cast = interns.intern_str(p_user_cast);
+        let id_evil_trait = interns.intern_str(p_evil_trait);
+        let id_btree_node_cast = interns.intern_str(p_btree_node_cast);
+
+        let r_hm_new = mk_dref(&mut interns, std_crate, "hm_new", 301);
+        let r_bt_new = mk_dref(&mut interns, alloc_crate, "bt_new", 302);
+        let r_bt_entry = mk_dref(&mut interns, alloc_crate, "bt_entry", 303);
+        let r_bt_rem_kv = mk_dref(&mut interns, alloc_crate, "bt_rem_kv", 304);
+        let r_alloc_hm = mk_dref(&mut interns, alloc_crate, "alloc_elems_hm", 305);
+        let r_alloc_opt_bt = mk_dref(&mut interns, alloc_crate, "alloc_elems_opt_bt", 306);
+        let r_box_new_hook = mk_dref(&mut interns, alloc_crate, "mires_box_new_hm", 307);
+        let r_box_new = mk_dref(&mut interns, alloc_crate, "box_new_hm", 308);
+        let r_box_drop = mk_dref(&mut interns, alloc_crate, "box_drop_hm", 309);
+        let r_adv = mk_dref(&mut interns, 1, "adv_cast", 310);
+
+        let mk_cast_fn = |item_id: ItemId, from_ty: TypeId, to_ty: TypeId| {
+            let sig = mk_sig(vec![from_ty], to_ty);
+            let mut b = FuncBuilder::new(item_id, sig.clone());
+            let p = b.param(from_ty, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::PtrToPtr,
+                    v: p,
+                    from: from_ty,
+                    to: to_ty,
+                },
+                to_ty,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            (sig, b.finish())
+        };
+
+        // 1. Positive `alloc_elems` casting `*mut u8 -> *mut HashMap` and `*mut u8 -> *mut Option<BTreeMap>`.
+        let (sig_alloc_hm, fn_alloc_hm) = mk_cast_fn(r_alloc_hm.item, raw_u8, raw_hm);
+        let (sig_alloc_opt_bt, fn_alloc_opt_bt) =
+            mk_cast_fn(r_alloc_opt_bt.item, raw_u8, raw_opt_bt);
+        // 2. Positive `mires_box_new::<HashMap>` casting `*mut u8 -> *mut HashMap` + `write_via_move`
+        //    (under `BlkRegistered`, `StandardOperation::BoxNew` is intercepted inline; we also test
+        //    pure cast-only `mires_box_new` with `TypedHeapMode::Off` below).
+        let sig_box_hook = mk_sig(vec![hm_ty], raw_hm);
+        let mut bh = FuncBuilder::new(r_box_new_hook.item, sig_box_hook.clone());
+        let bh_x = bh.param(hm_ty, O);
+        let bh_raw = bh.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Address(8)),
+            raw_u8,
+            O,
+        );
+        let bh_ptr = bh.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: mires_object::jir::semantic::CastKind::PtrToPtr,
+                v: bh_raw,
+                from: raw_u8,
+                to: raw_hm,
+            },
+            raw_hm,
+            O,
+        );
+        bh.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: wvm_sym,
+                args: vec![bh_ptr, bh_x],
+                types: vec![hm_ty],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        bh.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bh_ptr)));
+        let fn_box_hook_wvm = bh.finish();
+
+        // 3. `Box::new::<HashMap>` calling `mires_box_new` and transmuting `*mut HashMap -> Box<HashMap>`.
+        let sig_box_new = mk_sig(vec![hm_ty], box_hm);
+        let mut bn = FuncBuilder::new(r_box_new.item, sig_box_new.clone());
+        let bn_x = bn.param(hm_ty, O);
+        let bn_p = bn.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_box_new_hook.item,
+                    link_name: r_box_new_hook.link_name,
+                },
+                args: vec![bn_x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+            },
+            raw_hm,
+            O,
+        );
+        let bn_b = bn.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: mires_object::jir::semantic::CastKind::Transmute,
+                v: bn_p,
+                from: raw_hm,
+                to: box_hm,
+            },
+            box_hm,
+            O,
+        );
+        bn.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bn_b)));
+        let fn_box_new = bn.finish();
+
+        // 4. `<Box<HashMap, Global> as Drop>::drop` casting `*mut HashMap -> *mut u8`.
+        let (sig_box_drop, fn_box_drop) = mk_cast_fn(r_box_drop.item, raw_hm, raw_u8);
+
+        let entry_sig = mk_sig(vec![raw_u8, raw_u32], unit);
+        let mut eb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            entry_sig.clone(),
+        );
+        let p_u8 = eb.param(raw_u8, O);
+        let _p_u32 = eb.param(raw_u32, O);
+        let hm = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_hm_new.item,
+                    link_name: r_hm_new.link_name,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            hm_ty,
+            O,
+        );
+        let _hm_box = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_box_new.item,
+                    link_name: r_box_new.link_name,
+                },
+                args: vec![hm],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            box_hm,
+            O,
+        );
+        let hm_ptr = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_alloc_hm.item,
+                    link_name: r_alloc_hm.link_name,
+                },
+                args: vec![p_u8],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            raw_hm,
+            O,
+        );
+        let _drop_u8 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_box_drop.item,
+                    link_name: r_box_drop.link_name,
+                },
+                args: vec![hm_ptr],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            raw_u8,
+            O,
+        );
+        let _opt_bt_ptr = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_alloc_opt_bt.item,
+                    link_name: r_alloc_opt_bt.link_name,
+                },
+                args: vec![p_u8],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            raw_opt_bt,
+            O,
+        );
+        let bt = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_bt_new.item,
+                    link_name: r_bt_new.link_name,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::BTreeMapNew),
+            },
+            bt_ty,
+            O,
+        );
+        let bt_r = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(bt),
+                path: vec![],
+                mutable: true,
+            },
+            bt_mut,
+            O,
+        );
+        let k0 = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            u32_ty,
+            O,
+        );
+        let ent = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_bt_entry.item,
+                    link_name: r_bt_entry.link_name,
+                },
+                args: vec![bt_r, k0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            entry_ty,
+            O,
+        );
+        let occ = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: ent,
+                variant: Some(1),
+                field: 0,
+            },
+            occ_ty,
+            O,
+        );
+        let _kv = eb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: r_bt_rem_kv.item,
+                    link_name: r_bt_rem_kv.link_name,
+                },
+                args: vec![occ],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            kv_ty,
+            O,
+        );
+        eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let fn_entry = eb.finish();
+
+        let base_items = || -> Vec<LinkItem> {
+            vec![
+                mk_item(
+                    "entry",
+                    1,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    entry_sig.clone(),
+                    vec![
+                        "hm_new",
+                        "box_new_hm",
+                        "alloc_elems_hm",
+                        "box_drop_hm",
+                        "alloc_elems_opt_bt",
+                        "bt_new",
+                        "bt_entry",
+                        "bt_rem_kv",
+                    ],
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    std_crate,
+                    301,
+                    p_hm_new,
+                    id_hm_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], hm_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item(
+                    "bt_new",
+                    302,
+                    &interns,
+                    BodySemantic::Standard(StandardOperation::BTreeMapNew),
+                    mk_sig(vec![], bt_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "bt_entry",
+                    alloc_crate,
+                    303,
+                    p_bt_entry,
+                    id_bt_entry,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![bt_mut, u32_ty], entry_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "bt_rem_kv",
+                    alloc_crate,
+                    304,
+                    p_bt_rem_kv,
+                    id_bt_rem_kv,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![occ_ty], kv_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "alloc_elems_hm",
+                    alloc_crate,
+                    305,
+                    p_alloc_hm,
+                    id_alloc_hm,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig_alloc_hm.clone(),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "alloc_elems_opt_bt",
+                    alloc_crate,
+                    306,
+                    p_alloc_opt_bt,
+                    id_alloc_opt_bt,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig_alloc_opt_bt.clone(),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "mires_box_new_hm",
+                    alloc_crate,
+                    307,
+                    p_box_new_hook,
+                    id_box_new_hook,
+                    &interns,
+                    BodySemantic::Standard(StandardOperation::BoxNew),
+                    sig_box_hook.clone(),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "box_new_hm",
+                    alloc_crate,
+                    308,
+                    p_box_new,
+                    id_box_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig_box_new.clone(),
+                    vec!["mires_box_new_hm"],
+                    false,
+                ),
+                mk_item_with_path(
+                    "box_drop_hm",
+                    alloc_crate,
+                    309,
+                    p_box_drop,
+                    id_box_drop,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig_box_drop.clone(),
+                    vec![],
+                    false,
+                ),
+            ]
+        };
+
+        let drop_glue = DropGlueIndex::default();
+        let opts = Opts::default();
+        let heap_blk = HeapPlan {
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
+            non_rc_raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+
+        let run_case = |extra: Option<(LinkItem, Func)>, heap: &HeapPlan| {
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            for mut item in base_items() {
+                if item.name.as_str() == "entry" {
+                    if let Some((ref adv, _)) = extra {
+                        item.refs.insert(adv.name.clone());
+                    }
+                }
+                live.insert(item.name.clone());
+                table.insert(item.name.clone(), item);
+            }
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            funcs.insert(JsName::new("entry".to_owned()), Ok(fn_entry.clone()));
+            funcs.insert(
+                JsName::new("alloc_elems_hm".to_owned()),
+                Ok(fn_alloc_hm.clone()),
+            );
+            funcs.insert(
+                JsName::new("alloc_elems_opt_bt".to_owned()),
+                Ok(fn_alloc_opt_bt.clone()),
+            );
+            funcs.insert(
+                JsName::new("mires_box_new_hm".to_owned()),
+                Ok(fn_box_hook_wvm.clone()),
+            );
+            funcs.insert(JsName::new("box_new_hm".to_owned()), Ok(fn_box_new.clone()));
+            funcs.insert(
+                JsName::new("box_drop_hm".to_owned()),
+                Ok(fn_box_drop.clone()),
+            );
+            if let Some((adv_item, adv_fn)) = extra {
+                live.insert(adv_item.name.clone());
+                funcs.insert(adv_item.name.clone(), Ok(adv_fn));
+                table.insert(adv_item.name.clone(), adv_item);
+            }
+            let cx = ReprCx {
+                opts: &opts,
+                heap,
+                drop_glue: &drop_glue,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        // Positive: Box<HashMap> + Vec<HashMap> (trait-qualified alloc_elems) + Option<BTreeMap> +
+        // OccupiedEntry::remove_kv all commit under BlkRegistered.
+        let pos = run_case(None, &heap_blk);
+        assert!(
+            pos.committed_native_types.contains(&hm_ty),
+            "Box<HashMap> + alloc_elems<HashMap> must commit: {:?}",
+            pos.block.decisions
+        );
+        assert!(
+            pos.committed_native_types.contains(&bt_ty),
+            "BTreeMap with alloc_elems<Option<BTreeMap>> + OccupiedEntry::remove_kv must commit: {:?}",
+            pos.block.decisions
+        );
+        assert!(
+            matches!(
+                pos.map_inline_ops.get("bt_rem_kv"),
+                Some(MapInlineOp::EntryAux {
+                    op: HashAuxOp::OccupiedRemoveEntry,
+                    ..
+                })
+            ),
+            "BTreeMap OccupiedEntry::remove_kv must lower as OccupiedRemoveEntry: {:?}",
+            pos.map_inline_ops
+        );
+
+        // Positive: pure cast-only `mires_box_new::<HashMap>` also passes `is_alloc_u8_container_ptr_cast`
+        // even under `TypedHeapMode::Off` when the cast itself is audited directly.
+        let mut cast_only_hook_fn = mk_cast_fn(r_box_new_hook.item, raw_u8, raw_hm).1;
+        cast_only_hook_fn.sig = mk_sig(vec![raw_u8], raw_hm);
+        {
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            for item in base_items() {
+                if item.name.as_str() == "mires_box_new_hm" {
+                    let mut hook = mk_item_with_path(
+                        "mires_box_new_hm",
+                        alloc_crate,
+                        307,
+                        p_box_new_hook,
+                        id_box_new_hook,
+                        &interns,
+                        BodySemantic::Ordinary,
+                        mk_sig(vec![raw_u8], raw_hm),
+                        vec![],
+                        false,
+                    );
+                    hook.crate_name = "app".to_owned();
+                    live.insert(hook.name.clone());
+                    table.insert(hook.name.clone(), hook);
+                    continue;
+                }
+                live.insert(item.name.clone());
+                table.insert(item.name.clone(), item);
+            }
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            funcs.insert(JsName::new("entry".to_owned()), Ok(fn_entry.clone()));
+            funcs.insert(
+                JsName::new("alloc_elems_hm".to_owned()),
+                Ok(fn_alloc_hm.clone()),
+            );
+            funcs.insert(
+                JsName::new("alloc_elems_opt_bt".to_owned()),
+                Ok(fn_alloc_opt_bt.clone()),
+            );
+            funcs.insert(
+                JsName::new("mires_box_new_hm".to_owned()),
+                Ok(cast_only_hook_fn),
+            );
+            funcs.insert(JsName::new("box_new_hm".to_owned()), Ok(fn_box_new.clone()));
+            funcs.insert(
+                JsName::new("box_drop_hm".to_owned()),
+                Ok(fn_box_drop.clone()),
+            );
+            let heap_off = HeapPlan::default();
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap_off,
+                drop_glue: &drop_glue,
+            };
+            let out_off = plan_and_commit(&table, &funcs, &live, &cx);
+            assert!(
+                out_off.committed_native_types.contains(&hm_ty),
+                "mires_box_new *mut u8 -> *mut HashMap cast must pass is_alloc_u8_container_ptr_cast: {:?}",
+                out_off.block.decisions
+            );
+        }
+
+        // Adversarial 1: user function casting `*mut u8 -> *mut HashMap` must fail closed.
+        let (sig_adv_hm, fn_adv_hm) = mk_cast_fn(r_adv.item, raw_u8, raw_hm);
+        let adv_user = mk_item_with_path(
+            "adv_cast",
+            1,
+            310,
+            p_user_cast,
+            id_user_cast,
+            &interns,
+            BodySemantic::Ordinary,
+            sig_adv_hm.clone(),
+            vec![],
+            false,
+        );
+        let out_user = run_case(Some((adv_user, fn_adv_hm.clone())), &heap_blk);
+        assert!(
+            !out_user.committed_native_types.contains(&hm_ty),
+            "user *mut u8 -> *mut HashMap cast must disqualify HashMap"
+        );
+
+        // Adversarial 2: user trait impl for `alloc::alloc::Global` must fail closed.
+        let adv_trait = mk_item_with_path(
+            "adv_cast",
+            1,
+            310,
+            p_evil_trait,
+            id_evil_trait,
+            &interns,
+            BodySemantic::Ordinary,
+            sig_adv_hm,
+            vec![],
+            false,
+        );
+        let out_trait = run_case(Some((adv_trait, fn_adv_hm)), &heap_blk);
+        assert!(
+            !out_trait.committed_native_types.contains(&hm_ty),
+            "<alloc::alloc::Global as app::EvilAlloc>::cast must disqualify HashMap"
+        );
+
+        // Adversarial 3: map-internal `btree::node` raw byte cast must fail closed.
+        let (sig_adv_bt, fn_adv_bt) = mk_cast_fn(r_adv.item, raw_u8, raw_opt_bt);
+        let adv_node = mk_item_with_path(
+            "adv_cast",
+            alloc_crate,
+            310,
+            p_btree_node_cast,
+            id_btree_node_cast,
+            &interns,
+            BodySemantic::Ordinary,
+            sig_adv_bt,
+            vec![],
+            false,
+        );
+        let out_node = run_case(Some((adv_node, fn_adv_bt)), &heap_blk);
+        assert!(
+            !out_node.committed_native_types.contains(&bt_ty),
+            "btree::node raw byte cast must disqualify BTreeMap"
+        );
+
+        // Adversarial 4: non-u8 punning cast (`*mut u32 -> *mut HashMap`) even inside `alloc_elems`
+        // must fail closed.
+        let (sig_adv_pun, fn_adv_pun) = mk_cast_fn(r_adv.item, raw_u32, raw_hm);
+        let adv_pun = mk_item_with_path(
+            "adv_cast",
+            alloc_crate,
+            310,
+            p_alloc_hm,
+            id_alloc_hm,
+            &interns,
+            BodySemantic::Ordinary,
+            sig_adv_pun,
+            vec![],
+            false,
+        );
+        let out_pun = run_case(Some((adv_pun, fn_adv_pun)), &heap_blk);
+        assert!(
+            !out_pun.committed_native_types.contains(&hm_ty),
+            "non-u8 *mut u32 -> *mut HashMap cast in alloc_elems must disqualify HashMap"
+        );
+
+        // Adversarial 5: casting `*mut u8 -> *mut OccupiedEntry` (active aux iterator/entry) even
+        // inside `alloc_elems` must fail closed.
+        let (sig_adv_iter, fn_adv_iter) = mk_cast_fn(r_adv.item, raw_u8, raw_occ);
+        let adv_iter = mk_item_with_path(
+            "adv_cast",
+            alloc_crate,
+            310,
+            p_alloc_opt_bt,
+            id_alloc_opt_bt,
+            &interns,
+            BodySemantic::Ordinary,
+            sig_adv_iter,
+            vec![],
+            false,
+        );
+        let out_iter = run_case(Some((adv_iter, fn_adv_iter)), &heap_blk);
+        assert!(
+            !out_iter.committed_native_types.contains(&bt_ty),
+            "*mut u8 -> *mut OccupiedEntry cast in alloc_elems must disqualify BTreeMap"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "eight-case positive and adversarial audit fixture for null-check ptr casts, alloc_elems NonNull casts, and identity [Proj::Deref] RawViews"
+    )]
+    fn null_check_ptr_cast_alloc_elems_non_null_and_identity_raw_view_audit() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            Valid,
+            NullCheckCompareAgainstOne,
+            NullCheckAddrEscapes,
+            NonIdentityRawViewEmptyPath,
+            NonIdentityRawViewFieldPath,
+            IdentityRawViewEscapes,
+            IdentityRawViewBytePuns,
+            IdentityRawViewOnDirectMap,
+        }
+
+        const O: OriginId = OriginId(0);
+        let mut interns = Interns::default();
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let u8_ty = TypeId(3);
+        let bool_ty = TypeId(4);
+        let raw_u8 = TypeId(5);
+        let rs_ty = TypeId(6);
+        let hm_ty = TypeId(7);
+        let raw_hm = TypeId(8);
+        let nn_hm = TypeId(9);
+        let ref_hm = TypeId(10);
+        let wrap_ty = TypeId(11);
+        let ref_wrap = TypeId(12);
+        let raw_wrap = TypeId(13);
+        let nn_wrap = TypeId(14);
+
+        let std_crate = 4u64;
+        let alloc_crate = 5u64;
+        let rs_name = interns.intern_str("RandomState");
+        let hm_name = interns.intern_str("HashMap");
+        let nn_name = interns.intern_str("NonNull");
+        let wrap_name = interns.intern_str("ArcInner");
+        let f_ptr = interns.intern_str("pointer");
+        let f_data = interns.intern_str("data");
+        let f_strong = interns.intern_str("strong");
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let mut u8_d = mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
+            1,
+            false,
+        );
+        u8_d.js.byte_element = true;
+        interns.types.insert(u8_d);
+        interns.types.insert(mk_desc(4, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u8_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 6,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: rs_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            false,
+        ));
+        let mut hm_d = mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 7,
+                },
+                args: vec![u32_ty, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            24,
+            true,
+        );
+        hm_d.layout = LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap());
+        hm_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(hm_d);
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: hm_ty,
+            },
+            4,
+            false,
+        ));
+        let mut nn_hm_d = mk_desc(
+            9,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 9,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: nn_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_ptr),
+                        ty: raw_hm,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            false,
+        );
+        nn_hm_d.js.peeled = raw_hm;
+        nn_hm_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: raw_hm,
+        });
+        interns.types.insert(nn_hm_d);
+        let _ = mk_ref(&mut interns, 10, hm_ty, true);
+        interns.types.insert(mk_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 11,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: wrap_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_data),
+                            ty: hm_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_strong),
+                            ty: u32_ty,
+                            offset: 24,
+                        },
+                    ],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            32,
+            true,
+        ));
+        let _ = mk_ref(&mut interns, 12, wrap_ty, true);
+        interns.types.insert(mk_desc(
+            13,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: wrap_ty,
+            },
+            4,
+            false,
+        ));
+        let mut nn_wrap_d = mk_desc(
+            14,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 14,
+                },
+                args: vec![wrap_ty],
+                kind: AdtKind::Struct {
+                    name: nn_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_ptr),
+                        ty: raw_wrap,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            false,
+        );
+        nn_wrap_d.js.peeled = raw_wrap;
+        nn_wrap_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: raw_wrap,
+        });
+        interns.types.insert(nn_wrap_d);
+
+        let mk_dref = |interns: &mut Interns, crate_id: u64, name: &str, h: u64| {
+            mires_object::jir::semantic::DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash: h,
+                    },
+                    instantiation: u128::from(h),
+                },
+                link_name: interns.intern_str(name),
+            }
+        };
+
+        let p_hm_new = "std::collections::hash::map::HashMap::new";
+        let p_alloc_hm =
+            "<alloc::alloc::Global as alloc::alloc::ManagedAlloc<HashMap>>::alloc_elems";
+        let p_arc_new = "alloc::sync::Arc::new";
+        let p_probe = "app::probe";
+        let id_hm_new = interns.intern_str(p_hm_new);
+        let id_alloc_hm = interns.intern_str(p_alloc_hm);
+        let id_arc_new = interns.intern_str(p_arc_new);
+        let id_probe = interns.intern_str(p_probe);
+
+        let r_hm_new = mk_dref(&mut interns, std_crate, "hm_new", 401);
+        let r_alloc_hm = mk_dref(&mut interns, alloc_crate, "alloc_elems_hm", 402);
+        let r_arc_new = mk_dref(&mut interns, alloc_crate, "arc_new_wrap", 403);
+        let r_probe = mk_dref(&mut interns, 1, "probe", 404);
+
+        // `alloc_elems::<HashMap>`: casts `*mut u8 -> *mut HashMap`, null-checks
+        // `Transmute(*mut HashMap -> usize) == 0`, and casts `*mut HashMap -> NonNull<HashMap>`.
+        let sig_alloc_hm = mk_sig(vec![raw_u8], nn_hm);
+        let mut ab = FuncBuilder::new(r_alloc_hm.item, sig_alloc_hm.clone());
+        let ap_u8 = ab.param(raw_u8, O);
+        let ap = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: ap_u8,
+                from: raw_u8,
+                to: raw_hm,
+            },
+            raw_hm,
+            O,
+        );
+        let a_addr = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: ap,
+                from: raw_hm,
+                to: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        let a_zero = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            u32_ty,
+            O,
+        );
+        let _a_is_null = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: a_addr,
+                r: a_zero,
+                ty: u32_ty,
+            },
+            bool_ty,
+            O,
+        );
+        let a_nn = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: ap,
+                from: raw_hm,
+                to: nn_hm,
+            },
+            nn_hm,
+            O,
+        );
+        ab.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(a_nn)));
+        let fn_alloc_hm = ab.finish();
+
+        // `Arc::new`-shaped helper on `ArcInner<HashMap>`: identity `[Proj::Deref]` `RawView`
+        // feeding ONLY null-check `Transmute -> usize == 0` and `Transmute -> NonNull<ArcInner>`,
+        // plus `PointerExposeProvenance(*mut ArcInner -> usize) != 0`.
+        let sig_arc_new = mk_sig(vec![ref_wrap], nn_wrap);
+        let mut arc_b = FuncBuilder::new(r_arc_new.item, sig_arc_new.clone());
+        let arc_r = arc_b.param(ref_wrap, O);
+        let arc_raw = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(arc_r),
+                path: vec![Proj::Deref],
+                mutable: true,
+            },
+            raw_wrap,
+            O,
+        );
+        let arc_addr = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: arc_raw,
+                from: raw_wrap,
+                to: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        let arc_zero = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            u32_ty,
+            O,
+        );
+        let _arc_is_null = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: arc_addr,
+                r: arc_zero,
+                ty: u32_ty,
+            },
+            bool_ty,
+            O,
+        );
+        let arc_nn = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: arc_raw,
+                from: raw_wrap,
+                to: nn_wrap,
+            },
+            nn_wrap,
+            O,
+        );
+        let arc_exp = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: arc_nn,
+                from: nn_wrap,
+                to: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        let _arc_non_null = arc_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Ne,
+                l: arc_exp,
+                r: arc_zero,
+                ty: u32_ty,
+            },
+            bool_ty,
+            O,
+        );
+        arc_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(arc_nn)));
+        let fn_arc_new = arc_b.finish();
+
+        let run = |case: Case| -> ReprOutcome {
+            let entry_sig = mk_sig(vec![raw_u8], unit);
+            let mut eb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                entry_sig.clone(),
+            );
+            let p_raw_u8 = eb.param(raw_u8, O);
+            let hm = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_hm_new.item,
+                        link_name: r_hm_new.link_name,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                hm_ty,
+                O,
+            );
+            let one = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            let wrap = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: wrap_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![hm, one],
+                },
+                wrap_ty,
+                O,
+            );
+            let wrap_ref = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(wrap),
+                    path: vec![],
+                    mutable: true,
+                },
+                ref_wrap,
+                O,
+            );
+            let _nn_hm = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_alloc_hm.item,
+                        link_name: r_alloc_hm.link_name,
+                    },
+                    args: vec![p_raw_u8],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                nn_hm,
+                O,
+            );
+            let _nn_wrap = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_arc_new.item,
+                        link_name: r_arc_new.link_name,
+                    },
+                    args: vec![wrap_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                nn_wrap,
+                O,
+            );
+
+            let mut entry_refs = vec!["hm_new", "alloc_elems_hm", "arc_new_wrap"];
+            let extra: Option<(Signature, Func)> = match case {
+                Case::Valid => None,
+                Case::NullCheckCompareAgainstOne => {
+                    let sig = mk_sig(vec![ref_wrap], bool_ty);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let r = pb.param(ref_wrap, O);
+                    let addr = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: r,
+                            from: ref_wrap,
+                            to: u32_ty,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    let c1 = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        u32_ty,
+                        O,
+                    );
+                    let cmp = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: addr,
+                            r: c1,
+                            ty: u32_ty,
+                        },
+                        bool_ty,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cmp)));
+                    Some((sig, pb.finish()))
+                }
+                Case::NullCheckAddrEscapes => {
+                    let sig = mk_sig(vec![ref_wrap], u32_ty);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let r = pb.param(ref_wrap, O);
+                    let addr = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: r,
+                            from: ref_wrap,
+                            to: u32_ty,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(addr)));
+                    Some((sig, pb.finish()))
+                }
+                Case::NonIdentityRawViewEmptyPath => {
+                    let sig = mk_sig(vec![wrap_ty], nn_wrap);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let w = pb.param(wrap_ty, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(w),
+                            path: vec![],
+                            mutable: true,
+                        },
+                        raw_wrap,
+                        O,
+                    );
+                    let nn = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: raw,
+                            from: raw_wrap,
+                            to: nn_wrap,
+                        },
+                        nn_wrap,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(nn)));
+                    Some((sig, pb.finish()))
+                }
+                Case::NonIdentityRawViewFieldPath => {
+                    let sig = mk_sig(vec![ref_wrap], nn_hm);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let r = pb.param(ref_wrap, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: hm_ty,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                        raw_hm,
+                        O,
+                    );
+                    let nn = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: raw,
+                            from: raw_hm,
+                            to: nn_hm,
+                        },
+                        nn_hm,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(nn)));
+                    Some((sig, pb.finish()))
+                }
+                Case::IdentityRawViewEscapes => {
+                    let sig = mk_sig(vec![ref_wrap], raw_wrap);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let r = pb.param(ref_wrap, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                        raw_wrap,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(raw)));
+                    Some((sig, pb.finish()))
+                }
+                Case::IdentityRawViewBytePuns => {
+                    let sig = mk_sig(vec![ref_wrap], raw_u8);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let r = pb.param(ref_wrap, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                        raw_wrap,
+                        O,
+                    );
+                    let bytes = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: raw,
+                            from: raw_wrap,
+                            to: raw_u8,
+                        },
+                        raw_u8,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bytes)));
+                    Some((sig, pb.finish()))
+                }
+                Case::IdentityRawViewOnDirectMap => {
+                    let sig = mk_sig(vec![ref_hm], nn_hm);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let r = pb.param(ref_hm, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                        raw_hm,
+                        O,
+                    );
+                    let nn = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: raw,
+                            from: raw_hm,
+                            to: nn_hm,
+                        },
+                        nn_hm,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(nn)));
+                    Some((sig, pb.finish()))
+                }
+            };
+
+            if extra.is_some() {
+                entry_refs.push("probe");
+            }
+            eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let fn_entry = eb.finish();
+
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            let items = vec![
+                mk_item(
+                    "entry",
+                    1,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    entry_sig,
+                    entry_refs,
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    std_crate,
+                    401,
+                    p_hm_new,
+                    id_hm_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], hm_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "alloc_elems_hm",
+                    alloc_crate,
+                    402,
+                    p_alloc_hm,
+                    id_alloc_hm,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig_alloc_hm.clone(),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "arc_new_wrap",
+                    alloc_crate,
+                    403,
+                    p_arc_new,
+                    id_arc_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig_arc_new.clone(),
+                    vec![],
+                    false,
+                ),
+            ];
+            for item in items {
+                live.insert(item.name.clone());
+                table.insert(item.name.clone(), item);
+            }
+            funcs.insert(JsName::new("entry".to_owned()), Ok(fn_entry));
+            funcs.insert(
+                JsName::new("alloc_elems_hm".to_owned()),
+                Ok(fn_alloc_hm.clone()),
+            );
+            funcs.insert(
+                JsName::new("arc_new_wrap".to_owned()),
+                Ok(fn_arc_new.clone()),
+            );
+            if let Some((sig, f)) = extra {
+                let probe_item = mk_item_with_path(
+                    "probe",
+                    1,
+                    404,
+                    p_probe,
+                    id_probe,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    sig,
+                    vec![],
+                    false,
+                );
+                live.insert(probe_item.name.clone());
+                table.insert(probe_item.name.clone(), probe_item);
+                funcs.insert(JsName::new("probe".to_owned()), Ok(f));
+            }
+
+            let drop_glue = DropGlueIndex::default();
+            let opts = Opts::default();
+            let heap = HeapPlan {
+                typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
+                non_rc_raw_alloc_reachable: true,
+                ..HeapPlan::default()
+            };
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap,
+                drop_glue: &drop_glue,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        let ok = run(Case::Valid);
+        assert!(
+            ok.committed_native_types.contains(&hm_ty),
+            "pure null-check ptr casts, alloc_elems *mut T -> NonNull<T>, and identity [Proj::Deref] RawView -> NonNull<ArcInner<T>> must allow HashMap to commit: {:?}",
+            ok.block.decisions
+        );
+
+        for bad in [
+            Case::NullCheckCompareAgainstOne,
+            Case::NullCheckAddrEscapes,
+            Case::NonIdentityRawViewEmptyPath,
+            Case::NonIdentityRawViewFieldPath,
+            Case::IdentityRawViewEscapes,
+            Case::IdentityRawViewBytePuns,
+            Case::IdentityRawViewOnDirectMap,
+        ] {
+            let out = run(bad);
+            assert!(
+                !out.committed_native_types.contains(&hm_ty),
+                "adversarial case {bad:?} MUST disqualify HashMap"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies constant-folded dead branch casts, map-free sibling-field RawView, and container ptr_offset_from with fail-closed adversarial cases"
+    )]
+    fn native_map_dead_branch_cast_map_free_field_raw_view_and_ptr_offset_from() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            /// Dead constant-false ZST branch with `Transmute(usize -> *mut Wrap)`,
+            /// sibling-field `RawView` through `RcInner -> Cell<u32> -> UnsafeCell<u32>`, and
+            /// `ptr_offset_from_unsigned` on `*const Wrap` all allow `HashMap` to commit.
+            ValidAllThree,
+            /// Same ZST branch gated on `Const(true)` (live!) -> MUST fail closed.
+            LiveZstBranchCastDisqualifies,
+            /// `RawView` projecting to a scalar field of a `Union` sharing storage with `Wrap`
+            /// -> MUST fail closed.
+            UnionSiblingFieldRawViewDisqualifies,
+            /// `RawView` projecting into a field of `HashMap` itself -> MUST fail closed.
+            DirectMapFieldRawViewDisqualifies,
+            /// `RawView` projecting to a sibling field whose type contains `HashMap` -> MUST fail closed.
+            MapContainingSiblingFieldRawViewDisqualifies,
+            /// `ptr_offset_from_unsigned` on `*const HashMap` directly -> MUST fail closed.
+            DirectMapPtrOffsetFromDisqualifies,
+        }
+
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let rs_ty = TypeId(4);
+        let hm_ty = TypeId(5);
+        let raw_hm = TypeId(6);
+        let uc_u32 = TypeId(7);
+        let cell_u32 = TypeId(8);
+        let raw_uc_u32 = TypeId(9);
+        let rc_inner_ty = TypeId(10);
+        let raw_rc_inner = TypeId(11);
+        let union_ty = TypeId(12);
+        let raw_union = TypeId(13);
+        let raw_u32 = TypeId(14);
+        let outer_ty = TypeId(15);
+        let raw_outer = TypeId(16);
+
+        let std_crate = 10u64;
+        let alloc_crate = 11u64;
+        let core_crate = 12u64;
+
+        let rs_name = interns.intern_str("RandomState");
+        let hm_name = interns.intern_str("HashMap");
+        let uc_name = interns.intern_str("UnsafeCell");
+        let cell_name = interns.intern_str("Cell");
+        let rc_inner_name = interns.intern_str("RcInner");
+        let union_name = interns.intern_str("BadUnion");
+        let outer_name = interns.intern_str("Outer");
+        let f_value = interns.intern_str("value");
+        let f_strong = interns.intern_str("strong");
+        let f_weak = interns.intern_str("weak");
+        let f_data = interns.intern_str("data");
+        let f_len = interns.intern_str("len");
+        let f_flag = interns.intern_str("flag");
+        let f_wrap = interns.intern_str("wrap");
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 4,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: rs_name,
+                    fields: vec![],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            false,
+        ));
+        let mut hm_d = mk_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 5,
+                },
+                args: vec![u32_ty, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: hm_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_len),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            24,
+            true,
+        );
+        hm_d.layout = LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap());
+        hm_d.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
+        interns.types.insert(hm_d);
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: hm_ty,
+            },
+            4,
+            false,
+        ));
+        let mut uc_d = mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 7,
+                },
+                args: vec![u32_ty],
+                kind: AdtKind::Struct {
+                    name: uc_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_value),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            false,
+        );
+        uc_d.js.peeled = u32_ty;
+        uc_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: u32_ty,
+        });
+        interns.types.insert(uc_d);
+        let mut cell_d = mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 8,
+                },
+                args: vec![u32_ty],
+                kind: AdtKind::Struct {
+                    name: cell_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_value),
+                        ty: uc_u32,
+                        offset: 0,
+                    }],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            4,
+            false,
+        );
+        cell_d.js.peeled = u32_ty;
+        cell_d.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: uc_u32,
+        });
+        interns.types.insert(cell_d);
+        interns.types.insert(mk_desc(
+            9,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: uc_u32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 10,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: rc_inner_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_strong),
+                            ty: cell_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_weak),
+                            ty: cell_u32,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_data),
+                            ty: hm_ty,
+                            offset: 8,
+                        },
+                    ],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            32,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            11,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: rc_inner_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Union {
+                    name: union_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_flag),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_data),
+                            ty: hm_ty,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            24,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            13,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: union_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            14,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: u32_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            15,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 15,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: outer_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_wrap),
+                            ty: rc_inner_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_flag),
+                            ty: u32_ty,
+                            offset: 32,
+                        },
+                    ],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            40,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            16,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: outer_ty,
+            },
+            4,
+            false,
+        ));
+
+        let intr_offset_from_unsigned = interns.intern_str("ptr_offset_from_unsigned");
+        let p_hm_new = "std::collections::hash::map::HashMap::new";
+        let p_probe = "app::probe";
+        let id_hm_new = interns.intern_str(p_hm_new);
+        let id_probe = interns.intern_str(p_probe);
+
+        let r_hm_new = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 501,
+                },
+                instantiation: 501,
+            },
+            link_name: interns.intern_str("hm_new"),
+        };
+        let r_probe = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 502,
+                },
+                instantiation: 502,
+            },
+            link_name: interns.intern_str("probe"),
+        };
+
+        let run = |case: Case| -> ReprOutcome {
+            let entry_sig = mk_sig(vec![], unit);
+            let mut eb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                entry_sig.clone(),
+            );
+            let _hm = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_hm_new.item,
+                        link_name: r_hm_new.link_name,
+                    },
+                    args: vec![],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                hm_ty,
+                O,
+            );
+            eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let fn_entry = eb.finish();
+
+            let (probe_sig, probe_fn) = match case {
+                Case::ValidAllThree | Case::LiveZstBranchCastDisqualifies => {
+                    let sig = mk_sig(vec![raw_rc_inner, raw_rc_inner], u32_ty);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_rc_inner, O);
+                    let p1 = pb.param(raw_rc_inner, O);
+                    let cond = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(matches!(case, Case::LiveZstBranchCastDisqualifies)),
+                            bytes: 1,
+                        }),
+                        bool_ty,
+                        O,
+                    );
+                    let dead_bb = pb.block();
+                    let live_bb = pb.block();
+                    pb.terminate(
+                        FuncBuilder::ENTRY,
+                        RTerm::Switch {
+                            scrut: cond,
+                            scrut_ty: bool_ty,
+                            cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, live_bb)],
+                            default: mires_jir_ssa::repr::BlockTarget::bare(dead_bb),
+                        },
+                    );
+                    let align = pb.op(
+                        dead_bb,
+                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        u32_ty,
+                        O,
+                    );
+                    let _dangling = pb.op(
+                        dead_bb,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: align,
+                            from: u32_ty,
+                            to: raw_rc_inner,
+                        },
+                        raw_rc_inner,
+                        O,
+                    );
+                    pb.terminate(
+                        dead_bb,
+                        RTerm::Goto(mires_jir_ssa::repr::BlockTarget::bare(live_bb)),
+                    );
+
+                    // Sibling-field RawView through `RcInner -> Cell<u32> -> UnsafeCell<u32>`.
+                    let _weak_ptr = pb.op(
+                        live_bb,
+                        OpKind::RawView {
+                            root: Root::Value(p0),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: cell_u32,
+                                },
+                                Proj::Field {
+                                    field: 0,
+                                    ty: uc_u32,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_uc_u32,
+                        O,
+                    );
+                    // `ptr_offset_from_unsigned` on `*const RcInner<HashMap>`.
+                    let dist = pb.op(
+                        live_bb,
+                        OpKind::Intrinsic {
+                            name: intr_offset_from_unsigned,
+                            types: vec![rc_inner_ty],
+                            args: vec![p0, p1],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    pb.terminate(live_bb, RTerm::Return(Some(dist)));
+                    (sig, pb.finish())
+                }
+                Case::UnionSiblingFieldRawViewDisqualifies => {
+                    let sig = mk_sig(vec![raw_union], raw_u32);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_union, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p0),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: u32_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_u32,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(raw)));
+                    (sig, pb.finish())
+                }
+                Case::DirectMapFieldRawViewDisqualifies => {
+                    let sig = mk_sig(vec![raw_hm], raw_u32);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_hm, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p0),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: u32_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_u32,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(raw)));
+                    (sig, pb.finish())
+                }
+                Case::MapContainingSiblingFieldRawViewDisqualifies => {
+                    let sig = mk_sig(vec![raw_outer], raw_rc_inner);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_outer, O);
+                    let raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p0),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: rc_inner_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_rc_inner,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(raw)));
+                    (sig, pb.finish())
+                }
+                Case::DirectMapPtrOffsetFromDisqualifies => {
+                    let sig = mk_sig(vec![raw_hm, raw_hm], u32_ty);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_hm, O);
+                    let p1 = pb.param(raw_hm, O);
+                    let dist = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_offset_from_unsigned,
+                            types: vec![hm_ty],
+                            args: vec![p0, p1],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(dist)));
+                    (sig, pb.finish())
+                }
+            };
+
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            for item in [
+                mk_item(
+                    "entry",
+                    1,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    entry_sig,
+                    vec!["hm_new", "probe"],
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    std_crate,
+                    501,
+                    p_hm_new,
+                    id_hm_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], hm_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "probe",
+                    1,
+                    502,
+                    p_probe,
+                    id_probe,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    probe_sig,
+                    vec![],
+                    false,
+                ),
+            ] {
+                live.insert(item.name.clone());
+                table.insert(item.name.clone(), item);
+            }
+            funcs.insert(JsName::new("entry".to_owned()), Ok(fn_entry));
+            funcs.insert(JsName::new("probe".to_owned()), Ok(probe_fn));
+
+            let drop_glue = DropGlueIndex::default();
+            let opts = Opts::default();
+            let heap = HeapPlan::default();
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap,
+                drop_glue: &drop_glue,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        let ok = run(Case::ValidAllThree);
+        assert!(
+            ok.committed_native_types.contains(&hm_ty),
+            "dead-branch ZST cast, map-free sibling-field RawView, and container ptr_offset_from_unsigned must allow HashMap to commit: {:?}",
+            ok.block.decisions
+        );
+
+        for bad in [
+            Case::LiveZstBranchCastDisqualifies,
+            Case::UnionSiblingFieldRawViewDisqualifies,
+            Case::DirectMapFieldRawViewDisqualifies,
+            Case::MapContainingSiblingFieldRawViewDisqualifies,
+            Case::DirectMapPtrOffsetFromDisqualifies,
+        ] {
+            let out = run(bad);
+            assert!(
+                !out.committed_native_types.contains(&hm_ty),
+                "adversarial case {bad:?} MUST disqualify HashMap"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive positive and adversarial fixture for stdlib map audit rules"
+    )]
+    fn native_map_stdlib_weak_mutex_refcell_drain_and_copy_audit_rules() {
+        use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, VtableBody};
+        use mires_object::jir::types::{
+            AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, NominalAbi,
+            TransparentField, VariantDescriptor,
+        };
+        use std::num::NonZeroU64;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            ValidAll,
+            UnauditedVtableArcCoercion,
+            ZstSentinelCompareAgainstOne,
+            DeallocCastToUserFunc,
+            MutexRawPtrEscapes,
+            RefCellAggregateToUserStruct,
+            DirectMapCopyDisqualifies,
+            OptionDirectMapCopyDisqualifies,
+            DeadDirectMapSliceIndexRawViewDisqualifies,
+        }
+
+        let mut interns = Interns::new();
+        let std_crate = 7100u64;
+        let alloc_crate = 7101u64;
+        let core_crate = 7102u64;
+
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let u8_ty = TypeId(3);
+        let bool_ty = TypeId(4);
+        let rs_ty = TypeId(40);
+        let hm_ty = TypeId(5);
+        let raw_hm = TypeId(6);
+        let ref_hm = TypeId(7);
+        let uc_hm = TypeId(8);
+        let raw_uc_hm = TypeId(9);
+        let nn_hm = TypeId(10);
+        let mutex_hm = TypeId(11);
+        let ref_mutex_hm = TypeId(12);
+        let refcell_hm = TypeId(13);
+        let ref_refcell_hm = TypeId(14);
+        let refcell_ref_hm = TypeId(15);
+        let user_ref_hm = TypeId(16);
+        let rc_inner_ty = TypeId(17);
+        let raw_rc_inner = TypeId(18);
+        let raw_u8 = TypeId(19);
+        let nn_u8 = TypeId(20);
+        let raw_unit = TypeId(21);
+        let slice_rc_inner = TypeId(22);
+        let ref_slice_rc_inner = TypeId(23);
+        let slice_hm = TypeId(24);
+        let ref_slice_hm = TypeId(25);
+        let mu_rc_inner = TypeId(26);
+        let raw_mu_rc_inner = TypeId(27);
+        let opt_hm = TypeId(28);
+        let raw_opt_hm = TypeId(29);
+        let dyn_trait = TypeId(30);
+        let arc_inner_dyn = TypeId(31);
+        let nn_rc_inner = TypeId(32);
+        let nn_arc_inner_dyn = TypeId(33);
+        let arc_concrete = TypeId(34);
+        let arc_dyn = TypeId(35);
+        let global_ty = TypeId(36);
+        let ref_global = TypeId(37);
+        let layout_ty = TypeId(38);
+
+        let trait_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 999,
+        };
+        let s_rs = interns.intern_str("RandomState");
+        let s_hm = interns.intern_str("HashMap");
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_nn = interns.intern_str("NonNull");
+        let s_mutex = interns.intern_str("Mutex");
+        let s_refcell = interns.intern_str("RefCell");
+        let s_ref = interns.intern_str("Ref");
+        let s_user_ref = interns.intern_str("UserRef");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let s_arc = interns.intern_str("Arc");
+        let s_global = interns.intern_str("Global");
+        let s_layout = interns.intern_str("Layout");
+        let f_value = interns.intern_str("value");
+        let f_data = interns.intern_str("data");
+        let f_flag = interns.intern_str("flag");
+        let f_ptr = interns.intern_str("ptr");
+        let f_borrow = interns.intern_str("borrow");
+        let f_uninit = interns.intern_str("uninit");
+        let v_none = interns.intern_str("None");
+        let v_some = interns.intern_str("Some");
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(vec![]), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let mut u8_desc = mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        );
+        u8_desc.js.byte_element = true;
+        interns.types.insert(u8_desc);
+        interns.types.insert(mk_desc(4, TypeKind::Bool, 1, false));
+
+        interns.types.insert(mk_desc(
+            40,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 99,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_rs,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            false,
+        ));
+
+        // TypeId(5): std::collections::HashMap<u32, u32, RandomState>
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 100,
+                },
+                args: vec![u32_ty, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    allocator: AllocatorIdentity::Global,
+                    boundary_kind: BoundaryKind::StdHashMap,
+                    ..AdtMeta::default()
+                },
+            },
+            24,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: hm_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            7,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: hm_ty,
+            },
+            4,
+            false,
+        ));
+
+        // TypeId(8): UnsafeCell<HashMap> (transparent -> hm_ty)
+        let mut uc_desc = mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 101,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: hm_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    ..AdtMeta::default()
+                },
+            },
+            24,
+            true,
+        );
+        uc_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: hm_ty,
+        });
+        uc_desc.js.peeled = hm_ty;
+        interns.types.insert(uc_desc);
+        interns.types.insert(mk_desc(
+            9,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: uc_hm,
+            },
+            4,
+            false,
+        ));
+
+        // TypeId(10): NonNull<HashMap> (transparent -> raw_hm)
+        let mut nn_hm_desc = mk_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 102,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_nn,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_hm,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    ..AdtMeta::default()
+                },
+            },
+            4,
+            false,
+        );
+        nn_hm_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: raw_hm,
+        });
+        nn_hm_desc.js.peeled = raw_hm;
+        interns.types.insert(nn_hm_desc);
+
+        // TypeId(11): Mutex<HashMap> { flag: u32, data: UnsafeCell<HashMap> }
+        interns.types.insert(mk_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 103,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_mutex,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_flag),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_data),
+                            ty: uc_hm,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::Mutex,
+                    ..AdtMeta::default()
+                },
+            },
+            28,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: mutex_hm,
+            },
+            4,
+            false,
+        ));
+
+        // TypeId(13): RefCell<HashMap> { borrow: u32, value: UnsafeCell<HashMap> }
+        interns.types.insert(mk_desc(
+            13,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 104,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_refcell,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_borrow),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: uc_hm,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::RefCell,
+                    ..AdtMeta::default()
+                },
+            },
+            28,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            14,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: refcell_hm,
+            },
+            4,
+            false,
+        ));
+
+        // TypeId(15): core::cell::Ref<HashMap> (RepresentationCandidate::RefCellRef)
+        interns.types.insert(mk_desc(
+            15,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 105,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_ref,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: nn_hm,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_borrow),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::RefCellRef,
+                    ..AdtMeta::default()
+                },
+            },
+            8,
+            true,
+        ));
+
+        // TypeId(16): UserRef<HashMap> (RepresentationCandidate::None — adversarial)
+        interns.types.insert(mk_desc(
+            16,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 106,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_user_ref,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: nn_hm,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_borrow),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+
+        // TypeId(17): RcInner<HashMap> { flag: u32, value: HashMap }
+        let rc_inner_def = DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 107,
+        };
+        interns.types.insert(mk_desc(
+            17,
+            TypeKind::Adt {
+                def: rc_inner_def,
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_flag),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: hm_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            28,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            18,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: rc_inner_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            19,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u8_ty,
+            },
+            4,
+            false,
+        ));
+        // TypeId(20): NonNull<u8> (transparent -> raw_u8)
+        let mut nn_u8_desc = mk_desc(
+            20,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 102,
+                },
+                args: vec![u8_ty],
+                kind: AdtKind::Struct {
+                    name: s_nn,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_u8,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    ..AdtMeta::default()
+                },
+            },
+            4,
+            false,
+        );
+        nn_u8_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: raw_u8,
+        });
+        nn_u8_desc.js.peeled = raw_u8;
+        interns.types.insert(nn_u8_desc);
+        interns.types.insert(mk_desc(
+            21,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: unit,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(22, TypeKind::Slice(rc_inner_ty), 0, true));
+        interns.types.insert(mk_desc(
+            23,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: slice_rc_inner,
+            },
+            8,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(24, TypeKind::Slice(hm_ty), 0, true));
+        interns.types.insert(mk_desc(
+            25,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: slice_hm,
+            },
+            8,
+            false,
+        ));
+
+        // TypeId(26): MaybeUninit<RcInner<HashMap>> (transparent union -> rc_inner_ty)
+        let mut mu_desc = mk_desc(
+            26,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 108,
+                },
+                args: vec![rc_inner_ty],
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_uninit),
+                            ty: unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: rc_inner_ty,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            28,
+            true,
+        );
+        mu_desc.js.crosses_transparent_union = true;
+        mu_desc.js.transparent = Some(TransparentField {
+            field: 1,
+            ty: rc_inner_ty,
+        });
+        mu_desc.js.peeled = rc_inner_ty;
+        interns.types.insert(mu_desc);
+        interns.types.insert(mk_desc(
+            27,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: mu_rc_inner,
+            },
+            4,
+            false,
+        ));
+
+        // TypeId(28): Option<HashMap> (2-variant enum whose Some payload is a direct HashMap)
+        interns.types.insert(mk_desc(
+            28,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 109,
+                },
+                args: vec![hm_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_none,
+                            logical_discr: 0,
+                            fields: vec![],
+                        },
+                        VariantDescriptor {
+                            name: v_some,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: hm_ty,
+                                offset: 0,
+                            }],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            24,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            29,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: opt_hm,
+            },
+            4,
+            false,
+        ));
+
+        // TypeId(30..35): `dyn Trait`, `ArcInner<dyn Trait>`, `Arc<HashMap>` -> `Arc<dyn Trait>`
+        interns.types.insert(mk_desc(
+            30,
+            TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: vec![],
+            },
+            0,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            31,
+            TypeKind::Adt {
+                def: rc_inner_def,
+                args: vec![dyn_trait],
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_flag),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_value),
+                            ty: dyn_trait,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            0,
+            true,
+        ));
+        let raw_arc_inner_dyn = TypeId(39);
+        interns.types.insert(mk_desc(
+            39,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: arc_inner_dyn,
+            },
+            8,
+            false,
+        ));
+        let mut nn_rc_desc = mk_desc(
+            32,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 102,
+                },
+                args: vec![rc_inner_ty],
+                kind: AdtKind::Struct {
+                    name: s_nn,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_rc_inner,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    ..AdtMeta::default()
+                },
+            },
+            4,
+            false,
+        );
+        nn_rc_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: raw_rc_inner,
+        });
+        nn_rc_desc.js.peeled = raw_rc_inner;
+        interns.types.insert(nn_rc_desc);
+
+        let mut nn_arc_dyn_desc = mk_desc(
+            33,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 102,
+                },
+                args: vec![arc_inner_dyn],
+                kind: AdtKind::Struct {
+                    name: s_nn,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: raw_arc_inner_dyn,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    ..AdtMeta::default()
+                },
+            },
+            8,
+            false,
+        );
+        nn_arc_dyn_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: raw_arc_inner_dyn,
+        });
+        nn_arc_dyn_desc.js.peeled = raw_arc_inner_dyn;
+        interns.types.insert(nn_arc_dyn_desc);
+
+        let arc_def = DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 110,
+        };
+        interns.types.insert(mk_desc(
+            34,
+            TypeKind::Adt {
+                def: arc_def,
+                args: vec![hm_ty],
+                kind: AdtKind::Struct {
+                    name: s_arc,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_ptr),
+                        ty: nn_rc_inner,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            35,
+            TypeKind::Adt {
+                def: arc_def,
+                args: vec![dyn_trait],
+                kind: AdtKind::Struct {
+                    name: s_arc,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(f_ptr),
+                        ty: nn_arc_inner_dyn,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+
+        interns.types.insert(mk_desc(
+            36,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 111,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_global,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            0,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            37,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: global_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            38,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 112,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_layout,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            false,
+        ));
+
+        let intr_size_of_val = interns.intern_str("size_of_val");
+        let intr_copy = interns.intern_str("copy");
+        let intr_copy_nonoverlapping = interns.intern_str("copy_nonoverlapping");
+        let p_hm_new = "std::collections::hash::map::HashMap::new";
+        let p_probe = "app::probe";
+        let p_dealloc_managed =
+            "<alloc::alloc::Global as alloc::alloc::ManagedDealloc>::deallocate_managed";
+        let p_evil_dealloc = "app::evil_dealloc";
+        let p_drop_rc_inner = "core::ptr::drop_in_place<RcInner>";
+        let id_hm_new = interns.intern_str(p_hm_new);
+        let id_probe = interns.intern_str(p_probe);
+        let id_dealloc_managed = interns.intern_str(p_dealloc_managed);
+        let id_evil_dealloc = interns.intern_str(p_evil_dealloc);
+        let id_drop_rc_inner = interns.intern_str(p_drop_rc_inner);
+        let id_vtable = interns.intern_str("vtable::hm_trait");
+
+        let r_hm_new = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 601,
+                },
+                instantiation: 601,
+            },
+            link_name: interns.intern_str("hm_new"),
+        };
+        let r_probe = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 602,
+                },
+                instantiation: 602,
+            },
+            link_name: interns.intern_str("probe"),
+        };
+        let r_dealloc_managed = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: alloc_crate,
+                    local_hash: 603,
+                },
+                instantiation: 603,
+            },
+            link_name: interns.intern_str("dealloc_managed"),
+        };
+        let r_evil_dealloc = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 604,
+                },
+                instantiation: 604,
+            },
+            link_name: interns.intern_str("evil_dealloc"),
+        };
+        let r_drop_rc_inner = mires_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: core_crate,
+                    local_hash: 605,
+                },
+                instantiation: 605,
+            },
+            link_name: interns.intern_str("drop_rc_inner"),
+        };
+
+        let run = |case: Case| -> ReprOutcome {
+            let entry_sig = mk_sig(vec![], unit);
+            let mut eb = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                entry_sig.clone(),
+            );
+            let _hm = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: r_hm_new.item,
+                        link_name: r_hm_new.link_name,
+                    },
+                    args: vec![],
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+                hm_ty,
+                O,
+            );
+            eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let fn_entry = eb.finish();
+
+            let drop_sig = mk_sig(vec![raw_rc_inner], unit);
+            let mut db = FuncBuilder::new(r_drop_rc_inner.item, drop_sig.clone());
+            let _dp = db.param(raw_rc_inner, O);
+            db.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let fn_drop_rc_inner = db.finish();
+
+            let dealloc_sig = mk_sig(vec![ref_global, nn_u8, layout_ty], unit);
+            let mut dmb = FuncBuilder::new(r_dealloc_managed.item, dealloc_sig.clone());
+            let _a0 = dmb.param(ref_global, O);
+            let _a1 = dmb.param(nn_u8, O);
+            let _a2 = dmb.param(layout_ty, O);
+            dmb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let fn_dealloc_managed = dmb.finish();
+
+            let mut evb = FuncBuilder::new(r_evil_dealloc.item, dealloc_sig.clone());
+            let _e0 = evb.param(ref_global, O);
+            let _e1 = evb.param(nn_u8, O);
+            let _e2 = evb.param(layout_ty, O);
+            evb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let fn_evil_dealloc = evb.finish();
+
+            let mut probe_refs = vec!["dealloc_managed", "drop_rc_inner"];
+            let (probe_sig, probe_fn) = match case {
+                Case::ValidAll | Case::UnauditedVtableArcCoercion => {
+                    let sig = mk_sig(
+                        vec![
+                            arc_concrete,
+                            raw_rc_inner,
+                            ref_global,
+                            layout_ty,
+                            ref_mutex_hm,
+                            ref_refcell_hm,
+                            ref_slice_rc_inner,
+                            u32_ty,
+                        ],
+                        ref_hm,
+                    );
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p_arc = pb.param(arc_concrete, O);
+                    let p_rc = pb.param(raw_rc_inner, O);
+                    let p_glob = pb.param(ref_global, O);
+                    let p_lay = pb.param(layout_ty, O);
+                    let p_mtx = pb.param(ref_mutex_hm, O);
+                    let p_rcell = pb.param(ref_refcell_hm, O);
+                    let p_slice = pb.param(ref_slice_rc_inner, O);
+                    let p_idx = pb.param(u32_ty, O);
+
+                    // 1. CoerceUnsized `Arc<HashMap> -> Arc<dyn Trait>`
+                    let _arc_d = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: p_arc,
+                            from: arc_concrete,
+                            to: arc_dyn,
+                        },
+                        arc_dyn,
+                        O,
+                    );
+                    // 2. Weak::upgrade ZST sentinel check (`*mut RcInner -> *const () -> u32 == u32::MAX`)
+                    let zst_p = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: p_rc,
+                            from: raw_rc_inner,
+                            to: raw_unit,
+                        },
+                        raw_unit,
+                        O,
+                    );
+                    let zst_addr = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: zst_p,
+                            from: raw_unit,
+                            to: u32_ty,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    let c_max = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(u32::MAX),
+                            bytes: 4,
+                        }),
+                        u32_ty,
+                        O,
+                    );
+                    let _is_dangling = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: zst_addr,
+                            r: c_max,
+                            ty: u32_ty,
+                        },
+                        bool_ty,
+                        O,
+                    );
+                    // 3. Weak::drop `size_of_val` + `*mut RcInner -> *mut u8 -> NonNull<u8>` into `deallocate_managed`
+                    let _sz = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_size_of_val,
+                            types: vec![rc_inner_ty],
+                            args: vec![p_rc],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    let rc_u8 = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: p_rc,
+                            from: raw_rc_inner,
+                            to: raw_u8,
+                        },
+                        raw_u8,
+                        O,
+                    );
+                    let rc_nn = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: rc_u8,
+                            from: raw_u8,
+                            to: nn_u8,
+                        },
+                        nn_u8,
+                        O,
+                    );
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: r_dealloc_managed.item,
+                                link_name: r_dealloc_managed.link_name,
+                            },
+                            args: vec![p_glob, rc_nn, p_lay],
+                            semantic: CallSemantic::Ordinary,
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                    // 4. MutexGuard::deref on direct `Mutex<HashMap>` -> `&HashMap`
+                    let mtx_raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_mtx),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: uc_hm,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_uc_hm,
+                        O,
+                    );
+                    let mtx_cast = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: mtx_raw,
+                            from: raw_uc_hm,
+                            to: raw_hm,
+                        },
+                        raw_hm,
+                        O,
+                    );
+                    let hm_ref = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::BorrowView {
+                            root: Root::Value(mtx_cast),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                        ref_hm,
+                        O,
+                    );
+                    // 5. RefCell::borrow on direct `RefCell<HashMap>` -> `Ref<'_, HashMap>`
+                    let rc_raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_rcell),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: uc_hm,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_uc_hm,
+                        O,
+                    );
+                    let rc_nn_hm = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: rc_raw,
+                            from: raw_uc_hm,
+                            to: nn_hm,
+                        },
+                        nn_hm,
+                        O,
+                    );
+                    let _guard = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Aggregate {
+                            ty: refcell_ref_hm,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![rc_nn_hm, p_idx],
+                        },
+                        refcell_ref_hm,
+                        O,
+                    );
+                    // 6. Drain::drop + IntoIter::drop slice-index `RawView`s
+                    let elem_ptr = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_slice),
+                            path: vec![Proj::Deref, Proj::Index(p_idx)],
+                            mutable: true,
+                        },
+                        raw_rc_inner,
+                        O,
+                    );
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Drop {
+                            root: Root::Value(elem_ptr),
+                            path: vec![Proj::Deref],
+                            glue: DropGlue::Direct(r_drop_rc_inner),
+                        },
+                        O,
+                    );
+                    let _dead_elem_ptr = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_slice),
+                            path: vec![Proj::Deref, Proj::Index(p_idx)],
+                            mutable: true,
+                        },
+                        raw_rc_inner,
+                        O,
+                    );
+                    // 7. `copy` + `slice::swap_unchecked` `MaybeUninit<RcInner>` -> `copy_nonoverlapping`
+                    let c_one = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        u32_ty,
+                        O,
+                    );
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_copy,
+                            types: vec![rc_inner_ty],
+                            args: vec![p_rc, p_rc, c_one],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                    let tmp_cell = pb.cell(mu_rc_inner, true, O);
+                    let tmp_raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Cell(tmp_cell),
+                            path: vec![],
+                            mutable: true,
+                        },
+                        raw_mu_rc_inner,
+                        O,
+                    );
+                    let tmp_cast = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: tmp_raw,
+                            from: raw_mu_rc_inner,
+                            to: raw_rc_inner,
+                        },
+                        raw_rc_inner,
+                        O,
+                    );
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_copy_nonoverlapping,
+                            types: vec![rc_inner_ty],
+                            args: vec![p_rc, tmp_cast, c_one],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(hm_ref)));
+                    (sig, pb.finish())
+                }
+                Case::ZstSentinelCompareAgainstOne => {
+                    let sig = mk_sig(vec![raw_rc_inner], bool_ty);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p_rc = pb.param(raw_rc_inner, O);
+                    let zst_p = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: p_rc,
+                            from: raw_rc_inner,
+                            to: raw_unit,
+                        },
+                        raw_unit,
+                        O,
+                    );
+                    let zst_addr = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: zst_p,
+                            from: raw_unit,
+                            to: u32_ty,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                    let c_one = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                        u32_ty,
+                        O,
+                    );
+                    let cmp = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: zst_addr,
+                            r: c_one,
+                            ty: u32_ty,
+                        },
+                        bool_ty,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cmp)));
+                    (sig, pb.finish())
+                }
+                Case::DeallocCastToUserFunc => {
+                    probe_refs.push("evil_dealloc");
+                    let sig = mk_sig(vec![raw_rc_inner, ref_global, layout_ty], unit);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p_rc = pb.param(raw_rc_inner, O);
+                    let p_glob = pb.param(ref_global, O);
+                    let p_lay = pb.param(layout_ty, O);
+                    let rc_u8 = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: p_rc,
+                            from: raw_rc_inner,
+                            to: raw_u8,
+                        },
+                        raw_u8,
+                        O,
+                    );
+                    let rc_nn = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: rc_u8,
+                            from: raw_u8,
+                            to: nn_u8,
+                        },
+                        nn_u8,
+                        O,
+                    );
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: r_evil_dealloc.item,
+                                link_name: r_evil_dealloc.link_name,
+                            },
+                            args: vec![p_glob, rc_nn, p_lay],
+                            semantic: CallSemantic::Ordinary,
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                    (sig, pb.finish())
+                }
+                Case::MutexRawPtrEscapes => {
+                    let sig = mk_sig(vec![ref_mutex_hm], raw_hm);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p_mtx = pb.param(ref_mutex_hm, O);
+                    let mtx_raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_mtx),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: uc_hm,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_uc_hm,
+                        O,
+                    );
+                    let mtx_cast = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: mtx_raw,
+                            from: raw_uc_hm,
+                            to: raw_hm,
+                        },
+                        raw_hm,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(mtx_cast)));
+                    (sig, pb.finish())
+                }
+                Case::RefCellAggregateToUserStruct => {
+                    let sig = mk_sig(vec![ref_refcell_hm, u32_ty], user_ref_hm);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p_rcell = pb.param(ref_refcell_hm, O);
+                    let p_idx = pb.param(u32_ty, O);
+                    let rc_raw = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_rcell),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: uc_hm,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                        raw_uc_hm,
+                        O,
+                    );
+                    let rc_nn_hm = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: rc_raw,
+                            from: raw_uc_hm,
+                            to: nn_hm,
+                        },
+                        nn_hm,
+                        O,
+                    );
+                    let guard = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::Aggregate {
+                            ty: user_ref_hm,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![rc_nn_hm, p_idx],
+                        },
+                        user_ref_hm,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(guard)));
+                    (sig, pb.finish())
+                }
+                Case::DirectMapCopyDisqualifies => {
+                    let sig = mk_sig(vec![raw_hm, raw_hm, u32_ty], unit);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_hm, O);
+                    let p1 = pb.param(raw_hm, O);
+                    let n = pb.param(u32_ty, O);
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_copy,
+                            types: vec![hm_ty],
+                            args: vec![p0, p1, n],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                    (sig, pb.finish())
+                }
+                Case::OptionDirectMapCopyDisqualifies => {
+                    let sig = mk_sig(vec![raw_opt_hm, raw_opt_hm, u32_ty], unit);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p0 = pb.param(raw_opt_hm, O);
+                    let p1 = pb.param(raw_opt_hm, O);
+                    let n = pb.param(u32_ty, O);
+                    pb.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Intrinsic {
+                            name: intr_copy,
+                            types: vec![opt_hm],
+                            args: vec![p0, p1, n],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                    (sig, pb.finish())
+                }
+                Case::DeadDirectMapSliceIndexRawViewDisqualifies => {
+                    let sig = mk_sig(vec![ref_slice_hm, u32_ty], unit);
+                    let mut pb = FuncBuilder::new(r_probe.item, sig.clone());
+                    let p_slice = pb.param(ref_slice_hm, O);
+                    let p_idx = pb.param(u32_ty, O);
+                    let _dead = pb.op(
+                        FuncBuilder::ENTRY,
+                        OpKind::RawView {
+                            root: Root::Value(p_slice),
+                            path: vec![Proj::Deref, Proj::Index(p_idx)],
+                            mutable: true,
+                        },
+                        raw_hm,
+                        O,
+                    );
+                    pb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                    (sig, pb.finish())
+                }
+            };
+
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+            let mut entry_refs = vec!["hm_new", "probe"];
+            if !matches!(case, Case::UnauditedVtableArcCoercion) {
+                entry_refs.push("vtable_hm_trait");
+            }
+            for item in [
+                mk_item(
+                    "entry",
+                    1,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    entry_sig,
+                    entry_refs,
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    std_crate,
+                    601,
+                    p_hm_new,
+                    id_hm_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], hm_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "probe",
+                    1,
+                    602,
+                    p_probe,
+                    id_probe,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    probe_sig,
+                    probe_refs,
+                    false,
+                ),
+                mk_item_with_path(
+                    "dealloc_managed",
+                    alloc_crate,
+                    603,
+                    p_dealloc_managed,
+                    id_dealloc_managed,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    dealloc_sig.clone(),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "evil_dealloc",
+                    1,
+                    604,
+                    p_evil_dealloc,
+                    id_evil_dealloc,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    dealloc_sig,
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "drop_rc_inner",
+                    core_crate,
+                    605,
+                    p_drop_rc_inner,
+                    id_drop_rc_inner,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    drop_sig,
+                    vec![],
+                    false,
+                ),
+            ] {
+                live.insert(item.name.clone());
+                table.insert(item.name.clone(), item);
+            }
+            if !matches!(case, Case::UnauditedVtableArcCoercion) {
+                let vt_id = ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 606,
+                    },
+                    instantiation: 606,
+                };
+                let mut vt_item = mk_item(
+                    "vtable_hm_trait",
+                    606,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], unit),
+                    vec![],
+                    false,
+                );
+                vt_item.kind = crate::item::ItemKind::Vtable;
+                vt_item.jir = crate::item::LinkJir::from_decoded(
+                    crate::jir::summary::ItemSummary::synthetic_available(
+                        JsName::from("vtable_hm_trait"),
+                        Some(vt_id),
+                    ),
+                    Body::Vtable(VtableBody {
+                        item: vt_id,
+                        concrete: hm_ty,
+                        trait_ref: Some(trait_def),
+                        drop_in_place: None,
+                        size: 24,
+                        align: NonZeroU64::new(8).expect("non-zero"),
+                        methods: vec![],
+                    }),
+                    crate::jir::origin::OriginTable::empty(id_vtable),
+                    std::sync::Arc::new(interns.clone()),
+                );
+                live.insert(vt_item.name.clone());
+                table.insert(vt_item.name.clone(), vt_item);
+            }
+            funcs.insert(JsName::new("entry".to_owned()), Ok(fn_entry));
+            funcs.insert(JsName::new("probe".to_owned()), Ok(probe_fn));
+            funcs.insert(
+                JsName::new("drop_rc_inner".to_owned()),
+                Ok(fn_drop_rc_inner),
+            );
+            funcs.insert(
+                JsName::new("dealloc_managed".to_owned()),
+                Ok(fn_dealloc_managed),
+            );
+            funcs.insert(JsName::new("evil_dealloc".to_owned()), Ok(fn_evil_dealloc));
+
+            let drop_glue = DropGlueIndex::default();
+            let opts = Opts::default();
+            let heap = HeapPlan::default();
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap,
+                drop_glue: &drop_glue,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        let ok = run(Case::ValidAll);
+        assert!(
+            ok.committed_native_types.contains(&hm_ty),
+            "valid stdlib CoerceUnsized, Weak sentinel/dealloc, Mutex/RefCell guards, Drain/IntoIter slice RawView, and container copy must allow HashMap to commit: {:?}",
+            ok.block.decisions
+        );
+
+        for bad in [
+            Case::UnauditedVtableArcCoercion,
+            Case::ZstSentinelCompareAgainstOne,
+            Case::DeallocCastToUserFunc,
+            Case::MutexRawPtrEscapes,
+            Case::RefCellAggregateToUserStruct,
+            Case::DirectMapCopyDisqualifies,
+            Case::OptionDirectMapCopyDisqualifies,
+            Case::DeadDirectMapSliceIndexRawViewDisqualifies,
+        ] {
+            let out = run(bad);
+            assert!(
+                !out.committed_native_types.contains(&hm_ty),
+                "adversarial case {bad:?} MUST disqualify HashMap"
+            );
+        }
     }
 }

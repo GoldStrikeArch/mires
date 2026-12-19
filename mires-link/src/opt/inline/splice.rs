@@ -1,8 +1,30 @@
 //! IR body splicing: replaces a call site with a remapped callee [`Func`] body.
 
 use crate::jir::repr::{
-    BlockTarget, CellId, Func, InvokeOp, OpKind, RBlock, RBlockId, RTerm, ValueId,
+    BlockTarget, Carrier, CellId, Func, InvokeOp, Op, OpKind, RBlock, RBlockId, RTerm, ValueId,
 };
+use crate::jir::semantic::{CastKind, TypeId};
+use crate::jir::types::{TypeKind, TypeTable};
+
+/// Whether a baseline `TypeKind::Dynamic` data pointer extracted by CHA/PIC (`OpKind::Deref(fat)`)
+/// can be bridged directly via zero-cost `CastKind::Subtype` into a concrete callee's sized
+/// non-ZST reference/raw-pointer receiver parameter.
+fn dyn_receiver_bridge_compatible(table: &TypeTable, arg_ty: TypeId, param_ty: TypeId) -> bool {
+    let arg_peeled = table.peeled(arg_ty);
+    if !matches!(
+        table.get(arg_peeled).map(|d| &d.kind),
+        Some(TypeKind::Dynamic { .. })
+    ) {
+        return false;
+    }
+    let param_peeled = table.peeled(param_ty);
+    match table.get(param_peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => table
+            .get(table.peeled(*pointee))
+            .is_some_and(|d| d.layout.is_sized() && !d.layout.is_zst()),
+        _ => false,
+    }
+}
 
 /// Checks the caller/callee boundary invariants that [`splice_owned`] introduces:
 /// argument/parameter count, types, and carriers on the entry edge, and return value presence,
@@ -12,6 +34,7 @@ pub(super) fn splice_boundary_compatible(
     block_id: RBlockId,
     at: usize,
     callee: &Func,
+    table: &TypeTable,
 ) -> bool {
     if callee.blocks.is_empty() {
         return false;
@@ -29,13 +52,21 @@ pub(super) fn splice_boundary_compatible(
     if args.len() != params.len() {
         return false;
     }
-    for (&arg, &param) in args.iter().zip(params.iter()) {
+    for (idx, (&arg, &param)) in args.iter().zip(params.iter()).enumerate() {
         let (Some(arg_def), Some(param_def)) = (caller.values.get(arg), callee.values.get(param))
         else {
             return false;
         };
-        if arg_def.ty != param_def.ty || arg_def.carrier != param_def.carrier {
+        if arg_def.carrier != param_def.carrier {
             return false;
+        }
+        if arg_def.ty != param_def.ty {
+            let bridged = idx == 0
+                && arg_def.carrier == Carrier::Baseline
+                && dyn_receiver_bridge_compatible(table, arg_def.ty, param_def.ty);
+            if !bridged {
+                return false;
+            }
         }
     }
     if let Some(call_res) = call_op.result {
@@ -80,11 +111,17 @@ pub(super) fn splice_owned(func: &mut Func, block_id: RBlockId, at: usize, calle
     let continuation = RBlockId(block_offset + callee.blocks.len() as u32);
 
     let is_invoke_site = func.blocks[block_id].is_invoke_op(at);
-    let call_result = func.blocks[block_id]
+    let call_op_ref = func.blocks[block_id]
         .op(at)
-        .expect("splice is only called on a valid collected call site")
-        .result;
+        .expect("splice is only called on a valid collected call site");
+    let call_result = call_op_ref.result;
+    let call_origin = call_op_ref.origin;
     let returns_value = call_result.is_some();
+    let callee_param0_ty = callee
+        .params()
+        .first()
+        .and_then(|p| callee.values.get(*p))
+        .map(|d| d.ty);
 
     func.values.reserve(callee.values.len());
     for def in &callee.values {
@@ -190,9 +227,26 @@ pub(super) fn splice_owned(func: &mut Func, block_id: RBlockId, at: usize, calle
         let RTerm::Invoke { op, normal, unwind } = old_term else {
             unreachable!("is_invoke_site requires RTerm::Invoke");
         };
-        let OpKind::Call { args, .. } = op.into_op().kind else {
+        let OpKind::Call { mut args, .. } = op.into_op().kind else {
             unreachable!("splice is only called on a collected call site");
         };
+        if let (Some(&arg0), Some(param0_ty)) = (args.first(), callee_param0_ty) {
+            let arg0_ty = func.values[arg0].ty;
+            if arg0_ty != param0_ty {
+                let bridged = func.push_value(param0_ty, Carrier::Baseline, call_origin);
+                func.blocks[block_id].plain_ops.push(Op {
+                    result: Some(bridged),
+                    origin: call_origin,
+                    kind: OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: arg0,
+                        from: arg0_ty,
+                        to: param0_ty,
+                    },
+                });
+                args[0] = bridged;
+            }
+        }
         func.blocks[block_id].term = RTerm::Goto(BlockTarget::new(map_block(RBlockId(0)), args));
         (Vec::new(), RTerm::Goto(normal), Some(unwind))
     } else {
@@ -201,9 +255,26 @@ pub(super) fn splice_owned(func: &mut Func, block_id: RBlockId, at: usize, calle
             .plain_ops
             .pop()
             .expect("splice is only called on a valid collected call site");
-        let OpKind::Call { args, .. } = call_op.kind else {
+        let OpKind::Call { mut args, .. } = call_op.kind else {
             unreachable!("splice is only called on a collected call site");
         };
+        if let (Some(&arg0), Some(param0_ty)) = (args.first(), callee_param0_ty) {
+            let arg0_ty = func.values[arg0].ty;
+            if arg0_ty != param0_ty {
+                let bridged = func.push_value(param0_ty, Carrier::Baseline, call_origin);
+                func.blocks[block_id].plain_ops.push(Op {
+                    result: Some(bridged),
+                    origin: call_origin,
+                    kind: OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: arg0,
+                        from: arg0_ty,
+                        to: param0_ty,
+                    },
+                });
+                args[0] = bridged;
+            }
+        }
         let old_term = std::mem::replace(
             &mut func.blocks[block_id].term,
             RTerm::Goto(BlockTarget::new(map_block(RBlockId(0)), args)),
@@ -386,6 +457,7 @@ mod tests {
 
     #[test]
     fn boundary_check_rejects_arity_type_carrier_and_return_mismatches() {
+        let empty = TypeTable::new();
         let t1 = TypeId(1);
         let t2 = TypeId(2);
         let caller = caller_calling(t1, Carrier::Baseline, Some((t1, Carrier::Baseline)));
@@ -394,7 +466,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &good
+            &good,
+            &empty
         ));
 
         // Argument count mismatch.
@@ -403,7 +476,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &wrong_arity
+            &wrong_arity,
+            &empty
         ));
 
         // Argument type mismatch.
@@ -413,7 +487,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &wrong_arg_ty
+            &wrong_arg_ty,
+            &empty
         ));
 
         // Argument carrier mismatch.
@@ -423,7 +498,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &wrong_arg_carrier
+            &wrong_arg_carrier,
+            &empty
         ));
 
         // Missing callee return value when caller expects a result.
@@ -432,7 +508,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &missing_ret
+            &missing_ret,
+            &empty
         ));
 
         // Return type mismatch.
@@ -442,7 +519,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &wrong_ret_ty
+            &wrong_ret_ty,
+            &empty
         ));
 
         // Return carrier mismatch.
@@ -452,7 +530,8 @@ mod tests {
             &caller,
             FuncBuilder::ENTRY,
             0,
-            &wrong_ret_carrier
+            &wrong_ret_carrier,
+            &empty
         ));
 
         // Void call discarding callee's return value is valid.
@@ -461,7 +540,8 @@ mod tests {
             &void_caller,
             FuncBuilder::ENTRY,
             0,
-            &good
+            &good,
+            &empty
         ));
     }
 }

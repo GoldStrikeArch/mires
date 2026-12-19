@@ -9,8 +9,9 @@ use crate::ast::{
 };
 
 use super::ident::{
-    allocate_unique_field_ident, emit_doc_comment, escape_rust_str, is_js_name, qualify_js_name,
-    sanitize_type_ident, snake_to_camel, strip_raw_prefix,
+    allocate_unique_field_ident, emit_doc_comment, escape_rust_str, format_generics, is_js_name,
+    qualify_js_name, sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel,
+    strip_raw_prefix,
 };
 use super::index::IndexedProgram;
 use super::render::EmitContext;
@@ -18,18 +19,45 @@ use super::rust_type::{is_react_namespace_ident, MiresBuiltin, RustType, TypePos
 use super::scope::ScopeId;
 use super::ts_ops::{
     build_type_param_subst, flatten_union, insert_or_override_member, instantiate_type_alias,
-    strip_undefined, substitute_iface_member, substitute_type, substitute_type_ref, unwrap_parens,
+    merge_union_object_members, strip_undefined, substitute_iface_member, substitute_type,
+    substitute_type_ref, unwrap_parens,
 };
+
+const MAX_COMPOUND_DEPTH: usize = 6;
 
 struct CompoundSubcomponent {
     doc: Option<String>,
-    js_name: String,
+    /// Dotted JS property segments relative to the parent export (e.g. `["Field", "Label"]`).
+    js_segments: Vec<String>,
+    type_params: Vec<TsTypeParam>,
     props_ty: Option<TsType>,
 }
 
 struct ComponentShape {
+    /// `true` when the root itself is a renderable component (false for namespace-object bundles
+    /// like `export const Dialog = { Root, Trigger }` or `export const motion = { div, button }`).
+    is_callable: bool,
+    type_params: Vec<TsTypeParam>,
     props_ty: Option<TsType>,
     compounds: Vec<CompoundSubcomponent>,
+}
+
+/// HTML/SVG prop mixin inferred from `React.*HTMLAttributes` / `SVGProps` / `ComponentProps*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DetectedPropsMixin {
+    Html,
+    HtmlTag(&'static str),
+    Svg,
+}
+
+impl DetectedPropsMixin {
+    fn render_arg(self) -> String {
+        match self {
+            Self::Html => "html".to_owned(),
+            Self::HtmlTag(tag) => format!("html = \"{tag}\""),
+            Self::Svg => "svg".to_owned(),
+        }
+    }
 }
 
 /// A detected TypeScript React component ready to emit inside `mires_react::extern_components!`.
@@ -41,6 +69,7 @@ pub(super) struct DetectedReactComponent {
     /// JavaScript export/property path relative to the current scope's `js_prefix`.
     pub(super) js_name: String,
     pub(super) is_default_export: bool,
+    pub(super) type_params: Vec<TsTypeParam>,
     pub(super) props_ty: Option<TsType>,
 }
 
@@ -60,6 +89,21 @@ pub(super) fn is_react_class_component(cls: &TsClass, react_namespaces: &BTreeSe
 
 fn is_pascal_case_ident(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn to_pascal_component_segment(raw: &str) -> String {
+    let cleaned = sanitize_type_ident(raw);
+    let stripped = strip_raw_prefix(&cleaned);
+    let mut chars = stripped.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {
+            let mut out = String::with_capacity(stripped.len());
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        _ => cleaned,
+    }
 }
 
 fn strip_react_prefix<'a>(
@@ -160,21 +204,88 @@ fn is_react_element_type_ref(r: &TsTypeRef, react_namespaces: &BTreeSet<String>)
     }
 }
 
-fn default_type_param_subst(params: &[TsTypeParam]) -> BTreeMap<String, TsType> {
+pub(super) fn default_type_param_subst(params: &[TsTypeParam]) -> BTreeMap<String, TsType> {
     let mut subst = BTreeMap::new();
     for tp in params {
         let replacement = tp
             .default
-            .clone()
+            .as_ref()
+            .map(|d| {
+                if subst.is_empty() {
+                    d.clone()
+                } else {
+                    substitute_type(d, &subst)
+                }
+            })
             .unwrap_or(TsType::Primitive(TsPrimitive::Unknown));
         subst.insert(tp.name.clone(), replacement);
     }
     subst
 }
 
+fn is_react_element_type_constraint(
+    constraint: Option<&TsType>,
+    react_namespaces: &BTreeSet<String>,
+) -> bool {
+    let Some(ty) = constraint.map(unwrap_parens) else {
+        return false;
+    };
+    match ty {
+        TsType::Reference(r) => strip_react_prefix(&r.path, react_namespaces)
+            .is_some_and(|n| matches!(n, "ElementType" | "JSXElementConstructor")),
+        TsType::KeyOf(inner) => match unwrap_parens(inner) {
+            TsType::Reference(r) => {
+                let segs: Vec<&str> = r.path.iter().map(String::as_str).collect();
+                matches!(segs.as_slice(), ["JSX", "IntrinsicElements"])
+                    || matches!(
+                        segs.as_slice(),
+                        [ns, "JSX", "IntrinsicElements"]
+                            if is_react_namespace_ident(ns, react_namespaces)
+                    )
+            }
+            _ => false,
+        },
+        TsType::Union(arms) => arms
+            .iter()
+            .any(|a| is_react_element_type_constraint(Some(a), react_namespaces)),
+        _ => false,
+    }
+}
+
+/// Splits component type parameters into data generics to preserve on `extern_components!` and
+/// polymorphic `React.ElementType` / `keyof JSX.IntrinsicElements` parameters to substitute with
+/// their default tag so HTML prop mixins resolve cleanly.
+fn split_component_type_params(
+    params: &[TsTypeParam],
+    react_namespaces: &BTreeSet<String>,
+) -> (Vec<TsTypeParam>, BTreeMap<String, TsType>) {
+    let mut kept = Vec::new();
+    let mut subst = BTreeMap::new();
+    for tp in params {
+        if is_react_element_type_constraint(tp.constraint.as_ref(), react_namespaces) {
+            let replacement = tp
+                .default
+                .as_ref()
+                .map(|d| {
+                    if subst.is_empty() {
+                        d.clone()
+                    } else {
+                        substitute_type(d, &subst)
+                    }
+                })
+                .unwrap_or(TsType::Primitive(TsPrimitive::Unknown));
+            subst.insert(tp.name.clone(), replacement);
+        } else {
+            kept.push(tp.clone());
+        }
+    }
+    (kept, subst)
+}
+
 impl IndexedProgram {
-    /// Detects a React component (plus any compound sub-components like `Dialog.Trigger`) on a
-    /// `const` declaration.
+    /// Detects a React component (plus any compound sub-components like `Dialog.Trigger`,
+    /// `Form.Field.Label`, default-export compounds `Form.Item`, and non-callable namespace-object
+    /// component bundles like `Dialog = { Root, Trigger }` or `motion = { div, button }`).
     pub(super) fn detect_const_components(
         &self,
         c: &TsConst,
@@ -183,7 +294,7 @@ impl IndexedProgram {
         let allow_fn_shape = is_pascal_case_ident(&c.name) || c.export.is_default();
         let mut visited = BTreeSet::new();
         let Some(shape) =
-            self.extract_component_shape(&c.ty, scope_id, allow_fn_shape, &mut visited)
+            self.extract_component_shape(&c.ty, scope_id, allow_fn_shape, &mut visited, 0)
         else {
             return Vec::new();
         };
@@ -193,30 +304,37 @@ impl IndexedProgram {
         let base_rust = if c.name == "default" {
             "DefaultComponent".to_owned()
         } else {
-            sanitize_type_ident(&c.name)
+            to_pascal_component_segment(&c.name)
         };
 
-        let mut out = vec![DetectedReactComponent {
-            doc: c.doc.clone(),
-            rust_base_name: base_rust.clone(),
-            js_name: js_target.clone(),
-            is_default_export: is_default,
-            props_ty: shape.props_ty,
-        }];
+        let mut out = Vec::new();
+        if shape.is_callable {
+            out.push(DetectedReactComponent {
+                doc: c.doc.clone(),
+                rust_base_name: base_rust.clone(),
+                js_name: js_target.clone(),
+                is_default_export: is_default,
+                type_params: shape.type_params,
+                props_ty: shape.props_ty,
+            });
+        }
 
-        // Compound sub-components (e.g. `Dialog.Trigger`) require a named parent export path.
-        if !is_default {
-            for sub in shape.compounds {
-                let compound_js = format!("{js_target}.{}", sub.js_name);
-                let sub_rust = format!("{base_rust}{}", sanitize_type_ident(&sub.js_name));
-                out.push(DetectedReactComponent {
-                    doc: sub.doc,
-                    rust_base_name: sub_rust,
-                    js_name: compound_js,
-                    is_default_export: false,
-                    props_ty: sub.props_ty,
-                });
+        // Emit compound sub-components for both named (`Dialog.Trigger`, `motion.div`,
+        // `Form.Field.Label`) and default (`default.Item`, `default.Field.Label`) exports.
+        for sub in shape.compounds {
+            let compound_js = format!("{js_target}.{}", sub.js_segments.join("."));
+            let mut sub_rust = base_rust.clone();
+            for seg in &sub.js_segments {
+                sub_rust.push_str(&to_pascal_component_segment(seg));
             }
+            out.push(DetectedReactComponent {
+                doc: sub.doc,
+                rust_base_name: sub_rust,
+                js_name: compound_js,
+                is_default_export: false,
+                type_params: sub.type_params,
+                props_ty: sub.props_ty,
+            });
         }
 
         out
@@ -235,7 +353,8 @@ impl IndexedProgram {
         if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
             return None;
         }
-        let subst = default_type_param_subst(&f.type_params);
+        let (kept_params, subst) =
+            split_component_type_params(&f.type_params, &self.react_namespaces);
         let props_ty = non_this.first().map(|p| {
             if subst.is_empty() {
                 p.ty.clone()
@@ -253,6 +372,7 @@ impl IndexedProgram {
             rust_base_name,
             js_name: f.export.js_name(&f.name).to_owned(),
             is_default_export: f.export.is_default(),
+            type_params: kept_params,
             props_ty,
         })
     }
@@ -263,7 +383,8 @@ impl IndexedProgram {
             return None;
         }
         let ext = cls.extends.as_ref()?;
-        let subst = default_type_param_subst(&cls.type_params);
+        let (kept_params, subst) =
+            split_component_type_params(&cls.type_params, &self.react_namespaces);
         let props_ty = ext.type_args.first().map(|ty| {
             if subst.is_empty() {
                 ty.clone()
@@ -281,17 +402,26 @@ impl IndexedProgram {
             rust_base_name,
             js_name: cls.export.js_name(&cls.name).to_owned(),
             is_default_export: cls.export.is_default(),
+            type_params: kept_params,
             props_ty,
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "React component shape extractor dispatches across TS references, functions, objects, mapped types, and intersections"
+    )]
     fn extract_component_shape(
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
         allow_fn_shape: bool,
         visited: &mut BTreeSet<String>,
+        depth: usize,
     ) -> Option<ComponentShape> {
+        if depth > MAX_COMPOUND_DEPTH {
+            return None;
+        }
         match unwrap_parens(ty) {
             TsType::Reference(r) => {
                 if let Some(name) = strip_react_prefix(&r.path, &self.react_namespaces) {
@@ -308,25 +438,31 @@ impl IndexedProgram {
                         | "ForwardRefExoticComponent"
                         | "JSXElementConstructor" => {
                             return Some(ComponentShape {
+                                is_callable: true,
+                                type_params: Vec::new(),
                                 props_ty: r.type_args.first().cloned(),
                                 compounds: Vec::new(),
                             });
                         }
                         "ForwardRefRenderFunction" => {
                             return Some(ComponentShape {
+                                is_callable: true,
+                                type_params: Vec::new(),
                                 props_ty: r.type_args.get(1).cloned(),
                                 compounds: Vec::new(),
                             });
                         }
                         "MemoExoticComponent" | "LazyExoticComponent" => {
                             if let Some(inner) = r.type_args.first() {
-                                if let Some(found) =
-                                    self.extract_component_shape(inner, scope_id, true, visited)
+                                if let Some(found) = self
+                                    .extract_component_shape(inner, scope_id, true, visited, depth)
                                 {
                                     return Some(found);
                                 }
                             }
                             return Some(ComponentShape {
+                                is_callable: true,
+                                type_params: Vec::new(),
                                 props_ty: None,
                                 compounds: Vec::new(),
                             });
@@ -335,7 +471,8 @@ impl IndexedProgram {
                     }
                 }
 
-                // Follow local type aliases (e.g. `type IconComp = React.ForwardRefExoticComponent<IconProps>`).
+                // Follow local type aliases & interfaces (e.g. `type IconComp = ForwardRefExoticComponent<...>`
+                // or `interface DialogBundle { Root: FC<...>; Trigger: FC<...> }`).
                 let (key_name, iface_opt, alias_opt) =
                     self.lookup_interface_or_alias(scope_id, &r.path);
                 if !visited.insert(key_name.clone()) {
@@ -349,7 +486,13 @@ impl IndexedProgram {
                     } else {
                         substitute_type(&alias.ty, &subst)
                     };
-                    self.extract_component_shape(&instantiated, scope_id, allow_fn_shape, visited)
+                    self.extract_component_shape(
+                        &instantiated,
+                        scope_id,
+                        allow_fn_shape,
+                        visited,
+                        depth,
+                    )
                 } else if let Some(iface) = iface_opt {
                     let subst = build_type_param_subst(&iface.type_params, &r.type_args)
                         .unwrap_or_else(|| default_type_param_subst(&iface.type_params));
@@ -367,6 +510,7 @@ impl IndexedProgram {
                         scope_id,
                         allow_fn_shape,
                         visited,
+                        depth,
                     );
                     if let Some(mut shape) = direct {
                         for ext in &iface.extends {
@@ -380,7 +524,13 @@ impl IndexedProgram {
                                 scope_id,
                                 allow_fn_shape,
                                 visited,
+                                depth,
                             ) {
+                                if !shape.is_callable && base.is_callable {
+                                    shape.is_callable = true;
+                                    shape.type_params = base.type_params;
+                                    shape.props_ty = base.props_ty;
+                                }
                                 shape.compounds.append(&mut base.compounds);
                             }
                         }
@@ -398,11 +548,13 @@ impl IndexedProgram {
                                 scope_id,
                                 allow_fn_shape,
                                 visited,
+                                depth,
                             ) {
                                 self.collect_compound_subcomponents(
                                     &members,
                                     scope_id,
                                     visited,
+                                    depth,
                                     &mut base.compounds,
                                 );
                                 inherited = Some(base);
@@ -429,7 +581,8 @@ impl IndexedProgram {
                 if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
                     return None;
                 }
-                let subst = default_type_param_subst(type_params);
+                let (kept_params, subst) =
+                    split_component_type_params(type_params, &self.react_namespaces);
                 let props_ty = non_this.first().map(|p| {
                     if subst.is_empty() {
                         p.ty.clone()
@@ -438,24 +591,48 @@ impl IndexedProgram {
                     }
                 });
                 Some(ComponentShape {
+                    is_callable: true,
+                    type_params: kept_params,
                     props_ty,
                     compounds: Vec::new(),
                 })
             }
-            TsType::Object(members) => {
-                self.extract_component_from_members(members, scope_id, allow_fn_shape, visited)
+            TsType::Object(members) => self.extract_component_from_members(
+                members,
+                scope_id,
+                allow_fn_shape,
+                visited,
+                depth,
+            ),
+            TsType::Mapped { .. } => {
+                let evaluated = self.eval_ts_type(ty, scope_id, visited, 12)?;
+                self.extract_component_shape(&evaluated, scope_id, allow_fn_shape, visited, depth)
             }
             TsType::Intersection(parts) => {
                 let mut overload_props: Vec<TsType> = Vec::new();
+                let mut primary_type_params: Option<Vec<TsTypeParam>> = None;
+                let mut multi_call = false;
                 let mut saw_primary = false;
                 let mut compounds = Vec::new();
                 for part in parts {
                     if let Some(mut shape) =
-                        self.extract_component_shape(part, scope_id, allow_fn_shape, visited)
+                        self.extract_component_shape(part, scope_id, allow_fn_shape, visited, depth)
                     {
-                        saw_primary = true;
-                        if let Some(p) = shape.props_ty {
-                            overload_props.push(p);
+                        if shape.is_callable {
+                            if saw_primary {
+                                multi_call = true;
+                            }
+                            saw_primary = true;
+                            if primary_type_params.is_none() {
+                                primary_type_params = Some(shape.type_params);
+                            } else if !shape.type_params.is_empty() {
+                                let subst = default_type_param_subst(&shape.type_params);
+                                shape.props_ty =
+                                    shape.props_ty.map(|p| substitute_type(&p, &subst));
+                            }
+                            if let Some(p) = shape.props_ty {
+                                overload_props.push(p);
+                            }
                         }
                         compounds.append(&mut shape.compounds);
                         continue;
@@ -465,19 +642,34 @@ impl IndexedProgram {
                             members,
                             scope_id,
                             visited,
+                            depth,
                             &mut compounds,
                         );
                     }
                 }
-                if !saw_primary {
+                if !saw_primary && compounds.is_empty() {
                     return None;
                 }
+                let type_params = if multi_call {
+                    if let Some(tps) = primary_type_params.filter(|v| !v.is_empty()) {
+                        let subst = default_type_param_subst(&tps);
+                        overload_props = overload_props
+                            .into_iter()
+                            .map(|p| substitute_type(&p, &subst))
+                            .collect();
+                    }
+                    Vec::new()
+                } else {
+                    primary_type_params.unwrap_or_default()
+                };
                 let props_ty = match overload_props.len() {
                     0 => None,
                     1 => overload_props.pop(),
                     _ => Some(TsType::Union(overload_props)),
                 };
                 Some(ComponentShape {
+                    is_callable: saw_primary,
+                    type_params,
                     props_ty,
                     compounds,
                 })
@@ -492,52 +684,74 @@ impl IndexedProgram {
         scope_id: ScopeId<'_>,
         allow_fn_shape: bool,
         visited: &mut BTreeSet<String>,
+        depth: usize,
     ) -> Option<ComponentShape> {
-        if !allow_fn_shape {
-            return None;
-        }
-        let mut overload_props: Vec<TsType> = Vec::new();
-        let mut saw_call = false;
-        for m in members {
-            if let TsInterfaceMember::CallSignature {
-                type_params,
-                params,
-                return_type,
-            } = m
-            {
-                let Some(ret) = return_type else {
-                    continue;
-                };
-                if !is_react_element_return_type(ret, &self.react_namespaces) {
-                    continue;
-                }
-                let non_this: Vec<&TsParam> = params.iter().filter(|p| p.name != "this").collect();
-                if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
-                    continue;
-                }
-                saw_call = true;
-                let subst = default_type_param_subst(type_params);
-                if let Some(p) = non_this.first() {
-                    let instantiated = if subst.is_empty() {
-                        p.ty.clone()
-                    } else {
-                        substitute_type(&p.ty, &subst)
+        let mut raw_calls: Vec<(&[TsTypeParam], Option<&TsType>)> = Vec::new();
+        if allow_fn_shape {
+            for m in members {
+                if let TsInterfaceMember::CallSignature {
+                    type_params,
+                    params,
+                    return_type,
+                } = m
+                {
+                    let Some(ret) = return_type else {
+                        continue;
                     };
-                    overload_props.push(instantiated);
+                    if !is_react_element_return_type(ret, &self.react_namespaces) {
+                        continue;
+                    }
+                    let non_this: Vec<&TsParam> =
+                        params.iter().filter(|p| p.name != "this").collect();
+                    if non_this.len() > 1 || non_this.iter().any(|p| p.kind.is_rest()) {
+                        continue;
+                    }
+                    raw_calls.push((type_params.as_slice(), non_this.first().map(|p| &p.ty)));
                 }
             }
         }
-        if !saw_call {
+
+        let saw_call = !raw_calls.is_empty();
+        let (type_params, props_ty) = if raw_calls.len() == 1 {
+            let (tps, prop_opt) = raw_calls[0];
+            let (kept, subst) = split_component_type_params(tps, &self.react_namespaces);
+            let props = prop_opt.map(|p| {
+                if subst.is_empty() {
+                    p.clone()
+                } else {
+                    substitute_type(p, &subst)
+                }
+            });
+            (kept, props)
+        } else {
+            let mut overload_props = Vec::new();
+            for (tps, prop_opt) in raw_calls {
+                let subst = default_type_param_subst(tps);
+                if let Some(p) = prop_opt {
+                    let inst = if subst.is_empty() {
+                        p.clone()
+                    } else {
+                        substitute_type(p, &subst)
+                    };
+                    overload_props.push(inst);
+                }
+            }
+            let props = match overload_props.len() {
+                0 => None,
+                1 => overload_props.pop(),
+                _ => Some(TsType::Union(overload_props)),
+            };
+            (Vec::new(), props)
+        };
+
+        let mut compounds = Vec::new();
+        self.collect_compound_subcomponents(members, scope_id, visited, depth, &mut compounds);
+        if !saw_call && compounds.is_empty() {
             return None;
         }
-        let props_ty = match overload_props.len() {
-            0 => None,
-            1 => overload_props.pop(),
-            _ => Some(TsType::Union(overload_props)),
-        };
-        let mut compounds = Vec::new();
-        self.collect_compound_subcomponents(members, scope_id, visited, &mut compounds);
         Some(ComponentShape {
+            is_callable: saw_call,
+            type_params,
             props_ty,
             compounds,
         })
@@ -548,33 +762,60 @@ impl IndexedProgram {
         members: &[TsInterfaceMember],
         scope_id: ScopeId<'_>,
         visited: &mut BTreeSet<String>,
+        depth: usize,
         out: &mut Vec<CompoundSubcomponent>,
     ) {
+        if depth >= MAX_COMPOUND_DEPTH {
+            return;
+        }
         for m in members {
             if let TsInterfaceMember::Property { doc, name, ty, .. } = m {
-                if !is_pascal_case_ident(name) {
+                if !is_pascal_case_ident(name) && !is_known_html_or_svg_tag(name) {
                     continue;
                 }
-                if let Some(sub_shape) = self.extract_component_shape(ty, scope_id, true, visited) {
-                    out.push(CompoundSubcomponent {
-                        doc: doc.clone(),
-                        js_name: name.clone(),
-                        props_ty: sub_shape.props_ty,
-                    });
+                if let Some(sub_shape) =
+                    self.extract_component_shape(ty, scope_id, true, visited, depth + 1)
+                {
+                    if sub_shape.is_callable {
+                        out.push(CompoundSubcomponent {
+                            doc: doc.clone(),
+                            js_segments: vec![name.clone()],
+                            type_params: sub_shape.type_params,
+                            props_ty: sub_shape.props_ty,
+                        });
+                    }
+                    for mut nested in sub_shape.compounds {
+                        nested.js_segments.insert(0, name.clone());
+                        out.push(nested);
+                    }
                 }
             }
         }
     }
 
-    /// Flattens a React component's props type expression into concrete interface members,
-    /// gracefully unwrapping `PropsWithChildren`, `PropsWithoutRef`, `ComponentPropsWithoutRef<T>`,
-    /// `Partial`/`Pick`/`Omit`, `T[K]`, conditional/mapped utilities, discriminated unions,
-    /// local interfaces/aliases, and `Props & React.RefAttributes<...>` intersections.
+    /// Flattens a React component's props type expression into concrete interface members.
     pub(super) fn resolve_react_props_members(
         &self,
         ty: &TsType,
         scope_id: ScopeId<'_>,
         visited: &mut BTreeSet<String>,
+    ) -> Vec<TsInterfaceMember> {
+        self.resolve_react_props_with_mixins(ty, scope_id, visited, None)
+    }
+
+    /// Flattens a React component's props type expression into concrete interface members while
+    /// optionally recording `#[props(html = "...")]` / `#[props(svg)]` mixins instead of dumping
+    /// boilerplate HTML/SVG attribute lists.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "React props resolver dispatches across React utilities, TS utilities, HTML/SVG mixins, and local interfaces"
+    )]
+    fn resolve_react_props_with_mixins(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut BTreeSet<String>,
+        mut mixins: Option<&mut BTreeSet<DetectedPropsMixin>>,
     ) -> Vec<TsInterfaceMember> {
         match unwrap_parens(ty) {
             TsType::Object(members) => members.clone(),
@@ -582,7 +823,12 @@ impl IndexedProgram {
                 let mut combined = Vec::new();
                 let mut seen_idx = BTreeMap::new();
                 for part in parts {
-                    for m in self.resolve_react_props_members(part, scope_id, visited) {
+                    for m in self.resolve_react_props_with_mixins(
+                        part,
+                        scope_id,
+                        visited,
+                        mixins.as_deref_mut(),
+                    ) {
                         insert_or_override_member(&mut combined, &mut seen_idx, m);
                     }
                 }
@@ -601,19 +847,25 @@ impl IndexedProgram {
                     ) {
                         continue;
                     }
-                    let members = self.resolve_react_props_members(arm, scope_id, visited);
+                    let members = self.resolve_react_props_with_mixins(
+                        arm,
+                        scope_id,
+                        visited,
+                        mixins.as_deref_mut(),
+                    );
                     if !members.is_empty() {
                         resolved_arms.push(members);
                     }
                 }
-                merge_union_props_members(&resolved_arms)
+                merge_union_object_members(&resolved_arms)
             }
             TsType::IndexedAccess { .. }
             | TsType::Conditional { .. }
             | TsType::TypeQuery(_)
             | TsType::Mapped { .. } => {
                 if let Some(evaluated) = self.eval_ts_type(ty, scope_id, visited, 20) {
-                    return self.resolve_react_props_members(&evaluated, scope_id, visited);
+                    return self
+                        .resolve_react_props_with_mixins(&evaluated, scope_id, visited, mixins);
                 }
                 Vec::new()
             }
@@ -625,7 +877,9 @@ impl IndexedProgram {
                                 .type_args
                                 .first()
                                 .map(|inner| {
-                                    self.resolve_react_props_members(inner, scope_id, visited)
+                                    self.resolve_react_props_with_mixins(
+                                        inner, scope_id, visited, mixins,
+                                    )
                                 })
                                 .unwrap_or_default();
                             ensure_prop(
@@ -641,7 +895,9 @@ impl IndexedProgram {
                                 .type_args
                                 .first()
                                 .map(|inner| {
-                                    self.resolve_react_props_members(inner, scope_id, visited)
+                                    self.resolve_react_props_with_mixins(
+                                        inner, scope_id, visited, mixins,
+                                    )
                                 })
                                 .unwrap_or_default();
                         }
@@ -650,15 +906,22 @@ impl IndexedProgram {
                                 .type_args
                                 .first()
                                 .map(|inner| {
-                                    self.resolve_react_props_members(inner, scope_id, visited)
+                                    self.resolve_react_props_with_mixins(
+                                        inner,
+                                        scope_id,
+                                        visited,
+                                        mixins.as_deref_mut(),
+                                    )
                                 })
                                 .unwrap_or_default();
-                            ensure_prop(
-                                &mut members,
-                                "ref",
-                                react_type_ref(&["React", "Ref"]),
-                                true,
-                            );
+                            if mixins.as_ref().is_none_or(|m| m.is_empty()) {
+                                ensure_prop(
+                                    &mut members,
+                                    "ref",
+                                    react_type_ref(&["React", "Ref"]),
+                                    true,
+                                );
+                            }
                             return members;
                         }
                         "RefAttributes" | "ClassAttributes" => {
@@ -672,17 +935,22 @@ impl IndexedProgram {
                             return Vec::new();
                         }
                         "ComponentProps" | "ComponentPropsWithRef" => {
+                            let before = mixins.as_ref().map_or(0, |m| m.len());
                             let mut members = self.resolve_component_props_arg(
                                 r.type_args.first(),
                                 scope_id,
                                 visited,
+                                mixins.as_deref_mut(),
                             );
-                            ensure_prop(
-                                &mut members,
-                                "ref",
-                                react_type_ref(&["React", "Ref"]),
-                                true,
-                            );
+                            let added_mixin = mixins.as_ref().is_some_and(|m| m.len() > before);
+                            if !added_mixin {
+                                ensure_prop(
+                                    &mut members,
+                                    "ref",
+                                    react_type_ref(&["React", "Ref"]),
+                                    true,
+                                );
+                            }
                             return members;
                         }
                         "ComponentPropsWithoutRef" => {
@@ -690,9 +958,14 @@ impl IndexedProgram {
                                 r.type_args.first(),
                                 scope_id,
                                 visited,
+                                mixins,
                             );
                         }
                         name if is_react_html_attributes_name(name) => {
+                            if let Some(mixin_set) = mixins {
+                                mixin_set.insert(react_html_attributes_to_mixin(name));
+                                return Vec::new();
+                            }
                             return synthesize_react_html_attr_members(name);
                         }
                         _ => {}
@@ -701,7 +974,9 @@ impl IndexedProgram {
 
                 if r.path.len() == 1 && r.path[0] == "Record" {
                     if let Some(evaluated) = self.eval_ts_type(ty, scope_id, visited, 12) {
-                        return self.resolve_react_props_members(&evaluated, scope_id, visited);
+                        return self.resolve_react_props_with_mixins(
+                            &evaluated, scope_id, visited, mixins,
+                        );
                     }
                 }
 
@@ -711,8 +986,8 @@ impl IndexedProgram {
                             let Some(target) = r.type_args.first() else {
                                 return Vec::new();
                             };
-                            let mut members =
-                                self.resolve_react_props_members(target, scope_id, visited);
+                            let mut members = self
+                                .resolve_react_props_with_mixins(target, scope_id, visited, mixins);
                             for m in &mut members {
                                 match m {
                                     TsInterfaceMember::Property { optional, .. }
@@ -728,8 +1003,8 @@ impl IndexedProgram {
                             let Some(target) = r.type_args.first() else {
                                 return Vec::new();
                             };
-                            let mut members =
-                                self.resolve_react_props_members(target, scope_id, visited);
+                            let mut members = self
+                                .resolve_react_props_with_mixins(target, scope_id, visited, mixins);
                             for m in &mut members {
                                 match m {
                                     TsInterfaceMember::Property { optional, ty, .. } => {
@@ -749,7 +1024,9 @@ impl IndexedProgram {
                                 .type_args
                                 .first()
                                 .map(|inner| {
-                                    self.resolve_react_props_members(inner, scope_id, visited)
+                                    self.resolve_react_props_with_mixins(
+                                        inner, scope_id, visited, mixins,
+                                    )
                                 })
                                 .unwrap_or_default();
                         }
@@ -766,8 +1043,10 @@ impl IndexedProgram {
                             ) else {
                                 return Vec::new();
                             };
+                            // Pass `None` for mixins so `Pick<HTMLAttributes, "id">` keeps ONLY the
+                            // picked fields rather than emitting the full HTML mixin.
                             return self
-                                .resolve_react_props_members(target, scope_id, visited)
+                                .resolve_react_props_with_mixins(target, scope_id, visited, None)
                                 .into_iter()
                                 .filter(|m| match m {
                                     TsInterfaceMember::Property { name, .. }
@@ -787,10 +1066,12 @@ impl IndexedProgram {
                                 scope_id,
                                 &mut BTreeSet::new(),
                             ) else {
-                                return self.resolve_react_props_members(target, scope_id, visited);
+                                return self.resolve_react_props_with_mixins(
+                                    target, scope_id, visited, mixins,
+                                );
                             };
                             return self
-                                .resolve_react_props_members(target, scope_id, visited)
+                                .resolve_react_props_with_mixins(target, scope_id, visited, mixins)
                                 .into_iter()
                                 .filter(|m| match m {
                                     TsInterfaceMember::Property { name, .. }
@@ -811,14 +1092,20 @@ impl IndexedProgram {
                     return Vec::new();
                 }
                 let result = if let Some(iface) = iface_opt {
-                    self.flatten_react_props_interface(&iface, &r.type_args, scope_id, visited)
+                    self.flatten_react_props_interface(
+                        &iface,
+                        &r.type_args,
+                        scope_id,
+                        visited,
+                        mixins,
+                    )
                 } else if let Some(alias) = alias_opt {
                     let instantiated =
                         instantiate_type_alias(&alias, &r.type_args).unwrap_or_else(|| {
                             let subst = default_type_param_subst(&alias.type_params);
                             substitute_type(&alias.ty, &subst)
                         });
-                    self.resolve_react_props_members(&instantiated, scope_id, visited)
+                    self.resolve_react_props_with_mixins(&instantiated, scope_id, visited, mixins)
                 } else {
                     Vec::new()
                 };
@@ -834,8 +1121,13 @@ impl IndexedProgram {
         arg: Option<&TsType>,
         scope_id: ScopeId<'_>,
         visited: &mut BTreeSet<String>,
+        mut mixins: Option<&mut BTreeSet<DetectedPropsMixin>>,
     ) -> Vec<TsInterfaceMember> {
         let Some(raw_arg) = arg else {
+            if let Some(mixin_set) = mixins {
+                mixin_set.insert(DetectedPropsMixin::Html);
+                return Vec::new();
+            }
             return synthesize_html_tag_attr_members("div");
         };
         let evaluated = self
@@ -843,32 +1135,56 @@ impl IndexedProgram {
             .unwrap_or_else(|| raw_arg.clone());
         match unwrap_parens(&evaluated) {
             TsType::Literal(TsLiteral::String(tag)) => {
+                if let Some(mixin_set) = mixins {
+                    mixin_set.insert(html_tag_to_mixin(tag));
+                    return Vec::new();
+                }
                 return synthesize_html_tag_attr_members(tag);
             }
             TsType::TypeQuery(segments) => {
                 if let Some(const_ty) = self.lookup_const_type(scope_id, segments) {
                     if let Some(shape) =
-                        self.extract_component_shape(&const_ty, scope_id, true, visited)
+                        self.extract_component_shape(&const_ty, scope_id, true, visited, 0)
                     {
                         if let Some(props_ty) = shape.props_ty {
-                            return self.resolve_react_props_members(&props_ty, scope_id, visited);
+                            return self.resolve_react_props_with_mixins(
+                                &props_ty, scope_id, visited, mixins,
+                            );
                         }
                     }
                 }
                 if let Some(last) = segments.last() {
                     if is_known_html_or_svg_tag(last) {
+                        if let Some(mixin_set) = mixins {
+                            mixin_set.insert(html_tag_to_mixin(last));
+                            return Vec::new();
+                        }
                         return synthesize_html_tag_attr_members(last);
                     }
+                }
+                if let Some(mixin_set) = mixins {
+                    mixin_set.insert(DetectedPropsMixin::Html);
+                    return Vec::new();
                 }
                 return synthesize_html_tag_attr_members("div");
             }
             other => {
-                if let Some(shape) = self.extract_component_shape(other, scope_id, true, visited) {
+                if let Some(shape) = self.extract_component_shape(other, scope_id, true, visited, 0)
+                {
                     if let Some(props_ty) = shape.props_ty {
-                        return self.resolve_react_props_members(&props_ty, scope_id, visited);
+                        return self.resolve_react_props_with_mixins(
+                            &props_ty,
+                            scope_id,
+                            visited,
+                            mixins.as_deref_mut(),
+                        );
                     }
                 }
             }
+        }
+        if let Some(mixin_set) = mixins {
+            mixin_set.insert(DetectedPropsMixin::Html);
+            return Vec::new();
         }
         synthesize_html_tag_attr_members("div")
     }
@@ -879,6 +1195,7 @@ impl IndexedProgram {
         type_args: &[TsType],
         scope_id: ScopeId<'_>,
         visited: &mut BTreeSet<String>,
+        mut mixins: Option<&mut BTreeSet<DetectedPropsMixin>>,
     ) -> Vec<TsInterfaceMember> {
         let subst = build_type_param_subst(&iface.type_params, type_args)
             .unwrap_or_else(|| default_type_param_subst(&iface.type_params));
@@ -891,9 +1208,12 @@ impl IndexedProgram {
             } else {
                 substitute_type_ref(base_ref, &subst)
             };
-            for m in
-                self.resolve_react_props_members(&TsType::Reference(inst_base), scope_id, visited)
-            {
+            for m in self.resolve_react_props_with_mixins(
+                &TsType::Reference(inst_base),
+                scope_id,
+                visited,
+                mixins.as_deref_mut(),
+            ) {
                 insert_or_override_member(&mut combined, &mut seen_idx, m);
             }
         }
@@ -907,6 +1227,38 @@ impl IndexedProgram {
             insert_or_override_member(&mut combined, &mut seen_idx, inst_member);
         }
         combined
+    }
+}
+
+fn react_html_attributes_to_mixin(name: &str) -> DetectedPropsMixin {
+    match name {
+        "ButtonHTMLAttributes" => DetectedPropsMixin::HtmlTag("button"),
+        "AnchorHTMLAttributes" => DetectedPropsMixin::HtmlTag("a"),
+        "InputHTMLAttributes" => DetectedPropsMixin::HtmlTag("input"),
+        "TextareaHTMLAttributes" => DetectedPropsMixin::HtmlTag("textarea"),
+        "SelectHTMLAttributes" => DetectedPropsMixin::HtmlTag("select"),
+        "FormHTMLAttributes" => DetectedPropsMixin::HtmlTag("form"),
+        "LabelHTMLAttributes" => DetectedPropsMixin::HtmlTag("label"),
+        "ImgHTMLAttributes" => DetectedPropsMixin::HtmlTag("img"),
+        "SVGAttributes" | "SVGProps" => DetectedPropsMixin::Svg,
+        _ => DetectedPropsMixin::Html,
+    }
+}
+
+fn html_tag_to_mixin(tag: &str) -> DetectedPropsMixin {
+    match tag {
+        "button" => DetectedPropsMixin::HtmlTag("button"),
+        "a" => DetectedPropsMixin::HtmlTag("a"),
+        "input" => DetectedPropsMixin::HtmlTag("input"),
+        "textarea" => DetectedPropsMixin::HtmlTag("textarea"),
+        "select" => DetectedPropsMixin::HtmlTag("select"),
+        "form" => DetectedPropsMixin::HtmlTag("form"),
+        "label" => DetectedPropsMixin::HtmlTag("label"),
+        "img" => DetectedPropsMixin::HtmlTag("img"),
+        "svg" | "path" | "circle" | "rect" | "line" | "g" | "polygon" | "polyline" => {
+            DetectedPropsMixin::Svg
+        }
+        _ => DetectedPropsMixin::Html,
     }
 }
 
@@ -936,11 +1288,13 @@ fn is_known_html_or_svg_tag(tag: &str) -> bool {
             | "aside"
             | "button"
             | "canvas"
+            | "circle"
             | "code"
             | "div"
             | "fieldset"
             | "footer"
             | "form"
+            | "g"
             | "h1"
             | "h2"
             | "h3"
@@ -954,12 +1308,17 @@ fn is_known_html_or_svg_tag(tag: &str) -> bool {
             | "input"
             | "label"
             | "li"
+            | "line"
             | "main"
             | "nav"
             | "ol"
             | "option"
             | "p"
+            | "path"
+            | "polygon"
+            | "polyline"
             | "pre"
+            | "rect"
             | "section"
             | "select"
             | "span"
@@ -1000,111 +1359,6 @@ fn synthesize_html_tag_attr_members(tag: &str) -> Vec<TsInterfaceMember> {
         _ => "HTMLAttributes",
     };
     synthesize_react_html_attr_members(attr_kind)
-}
-
-fn merge_union_props_members(arms: &[Vec<TsInterfaceMember>]) -> Vec<TsInterfaceMember> {
-    if arms.is_empty() {
-        return Vec::new();
-    }
-    if arms.len() == 1 {
-        return arms[0].clone();
-    }
-
-    struct Acc {
-        doc: Option<String>,
-        types: Vec<TsType>,
-        required_count: usize,
-    }
-
-    let mut order: Vec<String> = Vec::new();
-    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
-    let total_arms = arms.len();
-
-    for arm in arms {
-        let mut seen_in_arm = BTreeSet::new();
-        for member in arm {
-            let (doc, name, ty, optional) = match member {
-                TsInterfaceMember::Property {
-                    doc,
-                    name,
-                    ty,
-                    optional,
-                    ..
-                } => (doc.clone(), name.clone(), ty.clone(), *optional),
-                TsInterfaceMember::Method {
-                    doc,
-                    name,
-                    type_params,
-                    params,
-                    return_type,
-                    optional,
-                } => (
-                    doc.clone(),
-                    name.clone(),
-                    TsType::Function {
-                        type_params: type_params.clone(),
-                        params: params.clone(),
-                        return_type: Box::new(
-                            return_type
-                                .clone()
-                                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
-                        ),
-                    },
-                    *optional,
-                ),
-                _ => continue,
-            };
-            if !seen_in_arm.insert(name.clone()) {
-                continue;
-            }
-            let stripped = strip_undefined(&ty);
-            let is_never = matches!(
-                unwrap_parens(&stripped),
-                TsType::Primitive(TsPrimitive::Never | TsPrimitive::Undefined)
-            );
-            let entry = map.entry(name.clone()).or_insert_with(|| {
-                order.push(name);
-                Acc {
-                    doc: None,
-                    types: Vec::new(),
-                    required_count: 0,
-                }
-            });
-            if entry.doc.is_none() && doc.is_some() {
-                entry.doc = doc;
-            }
-            if !is_never {
-                entry.types.push(ty);
-                if !optional {
-                    entry.required_count += 1;
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    for name in order {
-        let Some(acc) = map.remove(&name) else {
-            continue;
-        };
-        if acc.types.is_empty() {
-            continue;
-        }
-        let ty = if acc.types.len() == 1 {
-            acc.types.into_iter().next().expect("checked len == 1")
-        } else {
-            TsType::Union(acc.types)
-        };
-        let optional = acc.required_count < total_arms;
-        out.push(TsInterfaceMember::Property {
-            doc: acc.doc,
-            name,
-            ty,
-            optional,
-            readonly: false,
-        });
-    }
-    out
 }
 
 fn react_type_ref(path: &[&str]) -> TsType {
@@ -1303,22 +1557,44 @@ impl<'a> EmitContext<'a> {
         let rust_ident = allocate_component_ident(&comp.rust_base_name, used_type_ns);
         let pad = " ".repeat(indent);
 
-        let raw_members = comp
-            .props_ty
+        let (all_tp_list, tp_renames) = sanitize_type_params_with_renames(&comp.type_params);
+        let active_tp_set: BTreeSet<String> = all_tp_list.iter().cloned().collect();
+        let renamed_props_ty = comp.props_ty.as_ref().map(|ty| {
+            if tp_renames.is_empty() {
+                ty.clone()
+            } else {
+                substitute_type(ty, &tp_renames)
+            }
+        });
+
+        let mut mixins = BTreeSet::new();
+        let raw_members = renamed_props_ty
             .as_ref()
             .map(|ty| {
-                self.program
-                    .resolve_react_props_members(ty, scope_id, &mut BTreeSet::new())
+                self.program.resolve_react_props_with_mixins(
+                    ty,
+                    scope_id,
+                    &mut BTreeSet::new(),
+                    Some(&mut mixins),
+                )
             })
             .unwrap_or_default();
 
-        let empty_params = BTreeSet::new();
+        // When a specific tag mixin (`html = "button"`, `html = "a"`, ...) is already present,
+        // drop redundant generic `html` since every tag mixin already includes common HTML props.
+        if mixins
+            .iter()
+            .any(|m| matches!(m, DetectedPropsMixin::HtmlTag(_)))
+        {
+            mixins.remove(&DetectedPropsMixin::Html);
+        }
+
         let mut seen_js_keys = BTreeSet::new();
-        let mut used_prop_idents: BTreeSet<String> = ["build", "__mires_spread"]
+        let mut used_prop_idents: BTreeSet<String> = ["build", "__mires_spread", "__mires_attr"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut props: Vec<(Option<String>, Option<String>, String, String)> = Vec::new();
+        let mut props: Vec<(Option<String>, Option<String>, String, RustType)> = Vec::new();
 
         for member in &raw_members {
             let (name, ty, optional) = match member {
@@ -1356,25 +1632,35 @@ impl<'a> EmitContext<'a> {
             }
 
             let rust_param = allocate_unique_field_ident(name, &mut used_prop_idents);
-            let allowed_values_doc = self
-                .program
-                .extract_resolved_string_literal_union(&ty, scope_id)
-                .map(|(lits, _)| {
-                    let formatted: Vec<String> =
-                        lits.into_iter().map(|s| format!("`\"{s}\"`")).collect();
-                    format!("Allowed values: {}", formatted.join(" | "))
-                });
             let mut mapped_ty = self
                 .program
                 .map_type(
                     &ty,
                     TypePos::ReactProp,
                     scope_id,
-                    &empty_params,
+                    &active_tp_set,
                     None,
                     Some(&mut self.sink),
                 )
                 .non_unit_or_js_value();
+            // Only attach an `Allowed values:` doc comment when the prop did not already resolve to
+            // a named Rust string-literal enum (which documents its variants directly).
+            let mapped_is_string = matches!(mapped_ty, RustType::OwnedString)
+                || matches!(
+                    &mapped_ty,
+                    RustType::Option(inner) if matches!(inner.as_ref(), RustType::OwnedString)
+                );
+            let allowed_values_doc = if mapped_is_string {
+                self.program
+                    .extract_resolved_string_literal_union(&ty, scope_id)
+                    .map(|(lits, _)| {
+                        let formatted: Vec<String> =
+                            lits.into_iter().map(|s| format!("`\"{s}\"`")).collect();
+                        format!("Allowed values: {}", formatted.join(" | "))
+                    })
+            } else {
+                None
+            };
             // React `children` props commonly use render-prop unions (`ReactNode | ((bag) => ReactNode)`)
             // or `any`/`unknown`; mapping degraded `JsValue` children to `mires_react::ReactNode` keeps
             // `<Comp>...</Comp>` ergonomic in `rsx!` while still allowing `JsValue` via `IntoReactNode`.
@@ -1384,15 +1670,37 @@ impl<'a> EmitContext<'a> {
             if optional {
                 mapped_ty = mapped_ty.option_wrap();
             }
+            // Skip redundant bare `r#ref: Option<mires_react::NodeRef>` when an HTML/SVG mixin
+            // already provides `r#ref`, while preserving typed `NodeRef<mires_web::...>` refs.
+            if name == "ref"
+                && !mixins.is_empty()
+                && matches!(
+                    &mapped_ty,
+                    RustType::Option(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            RustType::Named { path, args }
+                                if path == "mires_react::NodeRef" && args.is_empty()
+                        )
+                )
+            {
+                continue;
+            }
             let raw = strip_raw_prefix(&rust_param);
             let rename_attr = if snake_to_camel(raw) != name {
                 Some(format!("rename = \"{}\"", escape_rust_str(name)))
             } else {
                 None
             };
-            let rendered_ty = self.program.render_type(scope_id, &mapped_ty);
-            props.push((allowed_values_doc, rename_attr, rust_param, rendered_ty));
+            props.push((allowed_values_doc, rename_attr, rust_param, mapped_ty));
         }
+
+        // Prune generic parameters that do not appear in any emitted prop type.
+        let kept_tps: Vec<String> = all_tp_list
+            .into_iter()
+            .filter(|tp| props.iter().any(|(_, _, _, rt)| rt.mentions_param(tp)))
+            .collect();
+        let generics_decl = format_generics(&kept_tps);
 
         emit_doc_comment(out, comp.doc.as_deref(), indent);
         if use_default_attr {
@@ -1400,12 +1708,20 @@ impl<'a> EmitContext<'a> {
         } else if js_path != rust_ident {
             let _ = writeln!(out, "{pad}#[js(name = \"{}\")]", escape_rust_str(&js_path));
         }
+        if !mixins.is_empty() {
+            let mixin_args: Vec<String> = mixins
+                .into_iter()
+                .map(DetectedPropsMixin::render_arg)
+                .collect();
+            let _ = writeln!(out, "{pad}#[props({})]", mixin_args.join(", "));
+        }
 
         if props.is_empty() {
-            let _ = writeln!(out, "{pad}pub fn {rust_ident}();\n");
+            let _ = writeln!(out, "{pad}pub fn {rust_ident}{generics_decl}();\n");
         } else {
-            let _ = writeln!(out, "{pad}pub fn {rust_ident}(");
-            for (allowed_doc, rename_attr, param_ident, ty_str) in props {
+            let _ = writeln!(out, "{pad}pub fn {rust_ident}{generics_decl}(");
+            for (allowed_doc, rename_attr, param_ident, mapped_ty) in props {
+                let ty_str = self.program.render_type(scope_id, &mapped_ty);
                 if let Some(doc) = allowed_doc {
                     let _ = writeln!(out, "{pad}    /// {doc}");
                 }

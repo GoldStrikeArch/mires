@@ -467,6 +467,11 @@ fn expand_post_o_func_refs(
                 OpKind::Const(tree) => {
                     collect_const_tree_symbols(tree, interns, enqueue);
                 }
+                OpKind::VtableEq { vtable, .. } => {
+                    if let Some(s) = interns.str(*vtable) {
+                        enqueue(s);
+                    }
+                }
                 OpKind::Cast { kind, from, to, .. } => {
                     match value::kind(&interns.types, interns.types.peeled(*from)) {
                         Some(TypeKind::FnDef {

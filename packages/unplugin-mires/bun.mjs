@@ -1,3 +1,5 @@
+import fs from "node:fs";
+
 import { createMiresBuildSession } from "./core.mjs";
 
 function escapeRegExp(str) {
@@ -9,8 +11,10 @@ function escapeRegExp(str) {
  * `Bun.plugin(miresBunPlugin(...))` runtime preloading.
  *
  * Compiles the Rust crate via `cargo mires build --message-format=json`, resolves `virtual:mires`,
- * `virtual:mires/<chunk>`, and crate-local assets to emitted `.mjs` files on disk, auto-generates
- * `mires-env.d.ts`, and leaves bare npm imports to Bun's native resolver.
+ * `virtual:mires/<chunk>`, and crate-local assets (handing user `.tsx`/`.ts`/`.jsx`/`.css` files
+ * to Bun's native loader), loads emitted Mires artifacts through `session.loadModule()` (honoring
+ * per-chunk `"use client"` and `sourceMap: false` stripping), auto-generates `mires-env.d.ts`, and
+ * leaves bare npm imports to Bun's native resolver.
  */
 export function miresBunPlugin(options = {}) {
   const session = createMiresBuildSession(options, {
@@ -28,6 +32,9 @@ export function miresBunPlugin(options = {}) {
 
   function resolveVirtualSync(specifier) {
     if (!session.getReport()) {
+      if (options.daemon !== false && (options.daemon === true || session.getProfile() === "dev")) {
+        session.startDevDaemon();
+      }
       session.buildSync();
     }
     const resolved = session.resolveVirtualOnly(specifier);
@@ -38,10 +45,35 @@ export function miresBunPlugin(options = {}) {
     name: "bun-plugin-mires",
 
     setup(build) {
-      if (typeof build?.onStart === "function") {
+      const isBunBuild = typeof build?.onStart === "function";
+
+      if (isBunBuild) {
         build.onStart(async () => {
+          if (session.getReport()) {
+            if (!session.hasTrackedInputsChanged()) {
+              return;
+            }
+            if (options.daemon !== false) {
+              session.startDevDaemon();
+            }
+          } else if (
+            options.daemon !== false &&
+            (options.daemon === true || session.getProfile() === "dev")
+          ) {
+            session.startDevDaemon();
+          }
           await session.build();
         });
+      }
+
+      if (typeof build?.onDispose === "function") {
+        try {
+          build.onDispose(() => {
+            session.stopDevDaemon();
+          });
+        } catch {
+          // Bun currently exposes `onDispose` as an unimplemented stub; `core.mjs` exit cleanup still stops the daemon.
+        }
       }
 
       // Bun's runtime `Bun.plugin(...)` requires `onResolve` to return synchronously (pending
@@ -62,6 +94,27 @@ export function miresBunPlugin(options = {}) {
         const resolved = session.resolveRelativeLocalAsset(args.path, args.importer);
         return resolved ? { path: resolved, namespace: "file" } : undefined;
       });
+
+      if (typeof build?.onLoad === "function") {
+        build.onLoad({ filter: /\.(?:m?js)$/, namespace: "file" }, async (args) => {
+          const loaded = await session.loadModule(args.path, {
+            inlineSourceMap: session.sourceMapEnabled,
+          });
+          if (loaded) {
+            return {
+              contents: loaded.code,
+              loader: "js",
+            };
+          }
+          if (isBunBuild) {
+            // `Bun.build` accepts `undefined` to fall through to its native loader without extra I/O.
+            return undefined;
+          }
+          // `Bun.plugin` runtime requires `onLoad` to return an object for matched files.
+          const contents = await fs.promises.readFile(args.path, "utf8");
+          return { contents, loader: "js" };
+        });
+      }
     },
   };
 }

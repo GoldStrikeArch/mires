@@ -131,7 +131,7 @@ fn can_intercept_native_vec_arr(cx: &JsCx<'_>, op: &Op) -> bool {
     let Ok(vec_ty) = cx.ty_of(*vec_id) else {
         return false;
     };
-    if cx.soa_vec_layout(vec_ty).is_some() {
+    if !cx.heap().is_native_vec_ty(cx.table, vec_ty) || cx.soa_vec_layout(vec_ty).is_some() {
         return false;
     }
     let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(cx.table, vec_ty) else {
@@ -156,14 +156,19 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
     if !op.result.is_some_and(|r| cx.is_inline(r)) {
         match family(cx, op) {
             Some(Family::Host(HostIntrinsic::BadRead)) => {
-                if !args.is_empty() {
+                if args.len() > 2 {
                     return Err(decline(
                         OpClass::Host,
-                        format!("`{}` takes no arguments", HostIntrinsic::BadRead),
+                        format!("`{}` takes at most two arguments", HostIntrinsic::BadRead),
                     ));
                 }
+                let mut call_args = Vec::with_capacity(args.len());
+                for &arg in args {
+                    let expr = cx.expr_of(arg)?;
+                    call_args.push(host_argument(cx, arg, expr)?);
+                }
                 return Ok(super::call::Lowered::Done(vec![jsast::throw(
-                    jsast::rt_call(ShimHelper::HostBadRead.js_name(), Vec::new()),
+                    jsast::rt_call(ShimHelper::HostBadRead.js_name(), call_args),
                 )]));
             }
             Some(Family::Host(HostIntrinsic::Throw)) => {
@@ -443,13 +448,10 @@ fn host_marker(
             vec![one()?],
         )),
         HostIntrinsic::BadRead => {
-            if !values.is_empty() {
-                return wrong("takes no arguments");
+            if values.len() > 2 {
+                return wrong("takes at most two arguments");
             }
-            Ok(jsast::rt_call(
-                ShimHelper::HostBadRead.js_name(),
-                Vec::new(),
-            ))
+            Ok(jsast::rt_call(ShimHelper::HostBadRead.js_name(), values))
         }
         // A JavaScript Number has f64 precision. Reading one as Rust `f32` must round at the
         // boundary, before a comparison or move can observe extra precision.
@@ -1139,24 +1141,184 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     })
 }
 
-/// What the host is handed for the Rust value `arg`, spelled `value`. Every `str` it reaches — or
-/// a `String` the plan keeps as its host string — is decoded to host UTF-16 text; everything else
-/// crosses as it is.
-fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
+/// Recognizes `core::option::Option<T>` in the type table and returns `(none_idx, some_idx, inner_ty)`.
+fn option_param_info(cx: &JsCx<'_>, ty: TypeId) -> Option<(u32, u32, TypeId)> {
+    let peeled = cx.table.peeled(ty);
+    let desc = cx.table.get(peeled)?;
+    if desc.boundary_kind() != mires_object::jir::types::BoundaryKind::Option {
+        return None;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    let &inner_ty = args.first()?;
+    let variants = cx.table.variants(peeled);
+    let mut none_idx = None;
+    let mut some_idx = None;
+    for (idx, variant) in variants.iter().enumerate() {
+        match value::variant_name(cx.interns, variant) {
+            "None" => none_idx = Some(idx as u32),
+            "Some" => some_idx = Some(idx as u32),
+            _ => {}
+        }
+    }
+    Some((none_idx?, some_idx?, inner_ty))
+}
+
+fn host_argument_for_ty(
+    cx: &JsCx<'_>,
+    ty: TypeId,
+    value: Expr,
+    known_ascii: bool,
+    carrier: mires_jir_ssa::repr::Carrier,
+    depth: usize,
+) -> Res<Expr> {
+    if let Some((none_idx, some_idx, inner_ty)) = option_param_info(cx, ty) {
+        let peeled = cx.table.peeled(ty);
+        let repr = cx.table.enum_repr(peeled);
+        let bind_once = |expr: Expr, build: &mut dyn FnMut(Expr) -> Res<Expr>| -> Res<Expr> {
+            if matches!(expr, Expr::Ident(_)) {
+                build(expr)
+            } else {
+                let param = if depth == 0 {
+                    "$o".to_owned()
+                } else {
+                    format!("$o{depth}")
+                };
+                let body = build(jsast::id(param.clone()))?;
+                Ok(jsast::call(jsast::arrow(vec![param], body), vec![expr]))
+            }
+        };
+        return match repr {
+            Some(mires_object::jir::types::EnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            }) if none_variant == none_idx && some_variant == some_idx => {
+                bind_once(value, &mut |v| {
+                    let inner = host_argument_for_ty(
+                        cx,
+                        inner_ty,
+                        v.clone(),
+                        false,
+                        mires_jir_ssa::repr::Carrier::Baseline,
+                        depth + 1,
+                    )?;
+                    Ok(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, v, jsast::null()),
+                        jsast::undefined(),
+                        inner,
+                    ))
+                })
+            }
+            Some(mires_object::jir::types::EnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                ..
+            }) if none_variant == none_idx && some_variant == some_idx => {
+                let sentinel = value::sentinel_none_expr(cx.table).ok_or_else(|| {
+                    decline(
+                        OpClass::Host,
+                        "SentinelNiche `Option` parameter has no sentinel binding",
+                    )
+                })?;
+                bind_once(value, &mut |v| {
+                    let inner = host_argument_for_ty(
+                        cx,
+                        inner_ty,
+                        v.clone(),
+                        false,
+                        mires_jir_ssa::repr::Carrier::Baseline,
+                        depth + 1,
+                    )?;
+                    Ok(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, v, sentinel.clone()),
+                        jsast::undefined(),
+                        inner,
+                    ))
+                })
+            }
+            Some(
+                repr @ (mires_object::jir::types::EnumRepr::Tag { fieldless: false }
+                | mires_object::jir::types::EnumRepr::IntTag { fieldless: false }),
+            ) => {
+                let none_tag = value::variant_tag(cx.table, cx.interns, peeled, none_idx)
+                    .ok_or_else(|| {
+                        decline(OpClass::Host, "tagged `Option` parameter has no `None` tag")
+                    })?;
+                bind_once(value, &mut |v| {
+                    let inner = if cx.table.is_zst(inner_ty) {
+                        jsast::undefined()
+                    } else {
+                        let payload_expr = match cx
+                            .table
+                            .variants(peeled)
+                            .get(some_idx as usize)
+                            .and_then(|var| var.fields.first())
+                        {
+                            Some(field) => match field.key {
+                                mires_object::jir::types::FieldKey::Name(id) => {
+                                    let key = cx.interns.str(id).unwrap_or("_0");
+                                    jsast::member(v.clone(), key.to_owned())
+                                }
+                                mires_object::jir::types::FieldKey::Index(i) => {
+                                    jsast::index(v.clone(), jsast::num(f64::from(i)))
+                                }
+                                mires_object::jir::types::FieldKey::Transparent => v.clone(),
+                            },
+                            None => jsast::member(v.clone(), "_0"),
+                        };
+                        host_argument_for_ty(
+                            cx,
+                            inner_ty,
+                            payload_expr,
+                            false,
+                            mires_jir_ssa::repr::Carrier::Baseline,
+                            depth + 1,
+                        )?
+                    };
+                    Ok(jsast::cond(
+                        jsast::binary(BinOp::StrictEq, value::tag_expr(repr, v), none_tag.clone()),
+                        jsast::undefined(),
+                        inner,
+                    ))
+                })
+            }
+            Some(
+                repr @ (mires_object::jir::types::EnumRepr::Tag { fieldless: true }
+                | mires_object::jir::types::EnumRepr::IntTag { fieldless: true }
+                | mires_object::jir::types::EnumRepr::Number { .. }),
+            ) => {
+                let none_tag = value::variant_tag(cx.table, cx.interns, peeled, none_idx)
+                    .ok_or_else(|| {
+                        decline(
+                            OpClass::Host,
+                            "fieldless `Option` parameter has no `None` tag",
+                        )
+                    })?;
+                // Payload is a ZST (represented as `undefined`), so both arms yield `undefined`
+                // while preserving side effects of `value` when it is not a simple identifier.
+                let cond = jsast::cond(
+                    jsast::binary(BinOp::StrictEq, value::tag_expr(repr, value), none_tag),
+                    jsast::undefined(),
+                    jsast::undefined(),
+                );
+                Ok(cond)
+            }
+            None => Ok(jsast::undefined()),
+            Some(_) => Err(decline(
+                OpClass::Host,
+                "unsupported `Option` representation at the host boundary",
+            )),
+        };
+    }
+
     let mode = cx.str_repr;
-    if mode.is_host_utf16() || (mode.is_bytes() && cx.is_known_ascii(arg)) {
+    if mode.is_host_utf16() || (mode.is_bytes() && known_ascii) {
         return Ok(value);
     }
-    let carrier = cx
-        .func
-        .values
-        .get(arg)
-        .map(|v| v.carrier)
-        .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
     if carrier == mires_jir_ssa::repr::Carrier::FmtKernel {
         return Ok(crate::lower::bstr::host_out_for(value, mode));
     }
-    let ty = cx.ty_of(arg)?;
     crate::lower::bstr::host_convert_carrier_for(
         cx.table,
         cx.interns,
@@ -1172,6 +1334,22 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
             format!("cannot convert `str` value at the host boundary: {why}"),
         )
     })
+}
+
+/// What the host is handed for the Rust value `arg`, spelled `value`.
+///
+/// Unwraps `Option<T>` parameters (`Some(v)` -> lowered `v`, `None` -> `undefined`) across all
+/// `EnumRepr` layouts, and decodes every `str` (or host-string `String`) to host UTF-16 text.
+fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
+    let carrier = cx
+        .func
+        .values
+        .get(arg)
+        .map(|v| v.carrier)
+        .unwrap_or(mires_jir_ssa::repr::Carrier::Baseline);
+    let ty = cx.ty_of(arg)?;
+    let known_ascii = cx.is_known_ascii(arg);
+    host_argument_for_ty(cx, ty, value, known_ascii, carrier, 0)
 }
 
 /// [`crate::lower::bstr::host_convert_for`] at a host crossing, its refusal a decline that names it.
@@ -1322,14 +1500,18 @@ fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr
             ),
         ],
     );
-    if crate::lower::bstr::reaches_str(cx.table, elem_ty) {
+    if option_param_info(cx, elem_ty).is_some()
+        || crate::lower::bstr::reaches_str(cx.table, elem_ty)
+    {
         let elem_param = "$s";
         let elem_id = jsast::id(elem_param);
-        let converted = crossing(
+        let converted = host_argument_for_ty(
             cx,
             elem_ty,
             elem_id.clone(),
-            crate::lower::bstr::Crossing::Out,
+            false,
+            mires_jir_ssa::repr::Carrier::Baseline,
+            0,
         )?;
         if converted != elem_id {
             return Ok(jsast::method_call(
@@ -4852,6 +5034,258 @@ console.log("FAST_AST_MARKERS_OK");
         assert_eq!(
             else_null_js, "o === null",
             "HostIsNull in else branch must not fold"
+        );
+    }
+
+    #[test]
+    fn js_extern_option_parameters_unwrap_across_all_enum_reprs() {
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth,
+            PointerForm, SpecializedEnumRepr, VariantDescriptor, WireEnumRepr,
+        };
+
+        const I32: TypeId = TypeId(100);
+        const UNIT: TypeId = TypeId(101);
+        const STR_T: TypeId = TypeId(102);
+        const REF_STR: TypeId = TypeId(103);
+        const OPT_TAG: TypeId = TypeId(110);
+        const OPT_INT_TAG: TypeId = TypeId(111);
+        const OPT_NULL_NICHE: TypeId = TypeId(112);
+        const OPT_SENTINEL: TypeId = TypeId(113);
+        const OPT_NUMBER: TypeId = TypeId(114);
+        const OPT_STR: TypeId = TypeId(115);
+
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_dummy = interns.intern_str("dummy");
+        let b_call = interns.intern_bytes(b"3.c-.-.0,4.ping");
+
+        interns.intern_type(type_desc(
+            I32,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        let mut unit_desc = type_desc(UNIT, TypeKind::Tuple(Vec::new()), false, false);
+        unit_desc.layout = LayoutFacts::zst();
+        interns.intern_type(unit_desc);
+        interns.intern_type(type_desc(STR_T, TypeKind::Str, true, false));
+        let mut ref_str_desc = type_desc(
+            REF_STR,
+            TypeKind::Reference {
+                pointee: STR_T,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.intern_type(ref_str_desc);
+
+        let make_opt = |id: TypeId, inner: TypeId, wire: WireEnumRepr, payload: bool| {
+            let some_fields = if payload {
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: inner,
+                    offset: 4,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut d = type_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(id.0 as u64),
+                    args: vec![inner],
+                    kind: AdtKind::Enum {
+                        variants: vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                fields: Vec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                fields: some_fields,
+                                logical_discr: 1,
+                            },
+                        ],
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                    },
+                    meta: AdtMeta {
+                        boundary_kind: BoundaryKind::Option,
+                        ..AdtMeta::default()
+                    },
+                },
+                !wire.is_primitive(),
+                false,
+            );
+            d.js.enum_repr = Some(wire);
+            d
+        };
+
+        interns.intern_type(make_opt(
+            OPT_TAG,
+            I32,
+            WireEnumRepr::Tag { fieldless: false },
+            true,
+        ));
+        interns.intern_type(make_opt(
+            OPT_INT_TAG,
+            I32,
+            WireEnumRepr::Tag { fieldless: false },
+            true,
+        ));
+        interns.intern_type(make_opt(
+            OPT_NULL_NICHE,
+            I32,
+            WireEnumRepr::Tag { fieldless: false },
+            true,
+        ));
+        interns.intern_type(make_opt(
+            OPT_SENTINEL,
+            I32,
+            WireEnumRepr::Tag { fieldless: false },
+            true,
+        ));
+        interns.intern_type(make_opt(
+            OPT_NUMBER,
+            UNIT,
+            WireEnumRepr::Number {
+                width: IntWidth::W8,
+                signed: false,
+            },
+            false,
+        ));
+        interns.intern_type(make_opt(
+            OPT_STR,
+            REF_STR,
+            WireEnumRepr::Tag { fieldless: false },
+            true,
+        ));
+
+        interns.types.set_specialized_enum_repr(
+            OPT_INT_TAG,
+            SpecializedEnumRepr::IntTag { fieldless: false },
+        );
+        interns.types.set_specialized_enum_repr(
+            OPT_NULL_NICHE,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
+        interns.types.set_sentinel_none(Some("$sn".to_owned()));
+        interns.types.set_specialized_enum_repr(
+            OPT_SENTINEL,
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant: 0,
+                some_variant: 1,
+                some_field: 0,
+            },
+        );
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 6,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![
+                OPT_TAG,
+                OPT_INT_TAG,
+                OPT_NULL_NICHE,
+                OPT_SENTINEL,
+                OPT_NUMBER,
+                OPT_STR,
+            ],
+            result: UNIT,
+        };
+        let mut b = FuncBuilder::new(item(970), sig);
+        let p_tag = b.param(OPT_TAG, NO_ORIGIN);
+        let p_int = b.param(OPT_INT_TAG, NO_ORIGIN);
+        let p_null = b.param(OPT_NULL_NICHE, NO_ORIGIN);
+        let p_sent = b.param(OPT_SENTINEL, NO_ORIGIN);
+        let p_num = b.param(OPT_NUMBER, NO_ORIGIN);
+        let p_str = b.param(OPT_STR, NO_ORIGIN);
+
+        let call_op = |b: &mut FuncBuilder, hash: u64, arg: ValueId| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(hash),
+                        link_name: s_dummy,
+                    },
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Extern(b_call)),
+                },
+                UNIT,
+                NO_ORIGIN,
+            );
+        };
+        call_op(&mut b, 971, p_tag);
+        call_op(&mut b, 972, p_int);
+        call_op(&mut b, 973, p_null);
+        call_op(&mut b, 974, p_sent);
+        call_op(&mut b, 975, p_num);
+        call_op(&mut b, 976, p_str);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(p_tag, "a".to_owned());
+        plan.names.insert(p_int, "b".to_owned());
+        plan.names.insert(p_null, "c".to_owned());
+        plan.names.insert(p_sent, "d".to_owned());
+        plan.names.insert(p_num, "e".to_owned());
+        plan.names.insert(p_str, "f".to_owned());
+
+        let opts = Opts::default();
+        let summary = empty_summary();
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        let ops = &func.blocks[FuncBuilder::ENTRY].plain_ops;
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &ops[0]).unwrap()),
+            r#"$t0 = a.TAG === "None" ? undefined : a._0, ping($t0)"#
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &ops[1]).unwrap()),
+            "$t1 = b.TAG === 0 ? undefined : b._0, ping($t1)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &ops[2]).unwrap()),
+            "$t2 = c === null ? undefined : c, ping($t2)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &ops[3]).unwrap()),
+            "$t3 = d === $sn ? undefined : d, ping($t3)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &ops[4]).unwrap()),
+            "$t4 = e === 0 ? undefined : undefined, ping($t4)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx, &ops[5]).unwrap()),
+            r#"$t5 = f.TAG === "None" ? undefined : __rt.bstr_out(f._0), ping($t5)"#
         );
     }
 }

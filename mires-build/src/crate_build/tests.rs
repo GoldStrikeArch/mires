@@ -128,6 +128,8 @@ fn default_args_use_sane_defaults_and_isolated_target_dir() {
             "build",
             "--manifest-path",
             expected_manifest.as_str(),
+            "--profile",
+            "dev",
             "--out-dir",
             "/tmp/host/target/debug/build/host-123/out",
             "--target-dir",
@@ -138,6 +140,15 @@ fn default_args_use_sane_defaults_and_isolated_target_dir() {
             "json",
         ]
     );
+
+    let release_args = strings(&builder.build_args(
+        out_dir,
+        &target_dir,
+        Profile::ReleaseSpeed,
+        Some(Path::new("/opt/mires")),
+    ));
+    assert!(release_args.contains(&"--release".to_owned()));
+    assert!(!release_args.contains(&"--profile".to_owned()));
 
     let args_no_root = strings(&builder.build_args(out_dir, &target_dir, Profile::Dev, None));
     assert!(!args_no_root.iter().any(|arg| arg == "--mires-root"));
@@ -1512,4 +1523,380 @@ fn optional_mode_emits_stub_artifacts_and_rust_module_when_toolchain_missing() {
         .build_with_env_and_locator(&skip_env, missing_locator)
         .unwrap();
     assert!(sf_skipped.is_stub);
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn optional_missing_setup_recovery_emits_warning_and_zero_cargo_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("optional-no-cargo-error");
+    let client_dir = dir.path().join("client");
+    fs::create_dir_all(client_dir.join("src")).unwrap();
+    fs::write(
+        client_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo-client\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(client_dir.join("src").join("lib.rs"), "").unwrap();
+
+    let src_rs = dir.path().join("widget.rs");
+    fs::write(&src_rs, "pub fn main() {}\n").unwrap();
+
+    let fake_setup_missing = dir.path().join("fake-cargo-mires-setup");
+    fs::write(
+        &fake_setup_missing,
+        "#!/usr/bin/env bash\necho 'Mires compiler toolchain not found; run `cargo mires setup`' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_setup_missing, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_compile_err = dir.path().join("fake-cargo-mires-fail");
+    fs::write(
+        &fake_compile_err,
+        "#!/usr/bin/env bash\necho 'error[E0425]: cannot find value' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_compile_err, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Optional Crate recovers from missing setup with cargo:warning and ZERO cargo::error.
+    let out_dir = dir.path().join("out-crate");
+    let mut crate_lines = Vec::new();
+    let stub = Crate::new(&client_dir)
+        .out_dir(&out_dir)
+        .optional(true)
+        .emit_rust_module("client_assets.rs")
+        .build_with_env_locator_and_sink(
+            &SkipEnv::default(),
+            |_| Ok(fake_setup_missing.clone()),
+            &mut |line| crate_lines.push(line),
+        )
+        .unwrap();
+    assert!(stub.is_stub);
+    assert!(
+        crate_lines.iter().any(|l| l.starts_with("cargo:warning=")),
+        "expected cargo:warning in {crate_lines:?}"
+    );
+    assert!(
+        !crate_lines.iter().any(|l| l.starts_with("cargo::error=")),
+        "optional recovery must emit zero cargo::error lines: {crate_lines:?}"
+    );
+
+    // Optional SingleFile also recovers cleanly with zero cargo::error lines.
+    let sf_out = dir.path().join("out-sf");
+    let mut sf_lines = Vec::new();
+    let sf_stub = SingleFile::new(&src_rs)
+        .out_dir(&sf_out)
+        .optional(true)
+        .emit_rust_module("widget_assets.rs")
+        .build_with_env_locator_and_sink(
+            &SkipEnv::default(),
+            |_| Ok(fake_setup_missing.clone()),
+            &mut |line| sf_lines.push(line),
+        )
+        .unwrap();
+    assert!(sf_stub.is_stub);
+    assert!(sf_stub.rust_module.as_ref().is_some_and(|p| p.is_file()));
+    assert!(sf_lines.iter().any(|l| l.starts_with("cargo:warning=")));
+    assert!(!sf_lines.iter().any(|l| l.starts_with("cargo::error=")));
+
+    // Real compilation error still emits cargo::error and fails even under optional(true).
+    let mut fatal_lines = Vec::new();
+    let fatal = Crate::new(&client_dir)
+        .out_dir(dir.path().join("out-fatal"))
+        .optional(true)
+        .build_with_env_locator_and_sink(
+            &SkipEnv::default(),
+            |_| Ok(fake_compile_err.clone()),
+            &mut |line| fatal_lines.push(line),
+        );
+    assert!(matches!(fatal, Err(BuildError::CargoMires { .. })));
+    assert!(
+        fatal_lines.iter().any(|l| l.starts_with("cargo::error=")),
+        "unrecovered failure must emit cargo::error: {fatal_lines:?}"
+    );
+}
+
+#[test]
+fn derive_cargo_target_root_walks_nested_out_dir_subdirectories() {
+    let builder = Crate::new("client");
+    let base_target = PathBuf::from("ws").join("target");
+    let nested_debug = base_target
+        .join("debug")
+        .join("build")
+        .join("server-abcd1234")
+        .join("out")
+        .join("client");
+    assert_eq!(
+        builder.resolved_target_dir(&nested_debug),
+        base_target.join(DEFAULT_TARGET_SUBDIR)
+    );
+
+    let deeply_nested_cross = base_target
+        .join("x86_64-pc-windows-msvc")
+        .join("release")
+        .join("build")
+        .join("server-abcd1234")
+        .join("out")
+        .join("assets")
+        .join("js");
+    assert_eq!(
+        builder.resolved_target_dir(&deeply_nested_cross),
+        base_target.join(DEFAULT_TARGET_SUBDIR)
+    );
+}
+
+#[test]
+fn rust_analyzer_detection_covers_internals_proc_macro_and_wrapper_substring() {
+    let ra_builder = Crate::new("client").skip_on_rust_analyzer(true);
+    let sf_ra = SingleFile::new("app.rs").skip_on_rust_analyzer(true);
+
+    let envs = [
+        SkipEnv {
+            rust_analyzer_internals: Some(OsString::from("1")),
+            ..SkipEnv::default()
+        },
+        SkipEnv {
+            ra_proc_macro_client: Some(OsString::from("1")),
+            ..SkipEnv::default()
+        },
+        SkipEnv {
+            rustc_wrapper: Some(OsString::from("/opt/bin/rust-analyzer-proc-macro-srv")),
+            ..SkipEnv::default()
+        },
+        SkipEnv {
+            rustc_workspace_wrapper: Some(OsString::from("my-rust-analyzer-wrapper")),
+            ..SkipEnv::default()
+        },
+    ];
+    for env in &envs {
+        assert!(ra_builder.should_skip_build(env), "Crate skip for {env:?}");
+        assert!(
+            sf_ra.common.should_skip_build(env),
+            "SingleFile skip for {env:?}"
+        );
+    }
+
+    // Explicitly falsy env vars do not trigger skip.
+    assert!(!ra_builder.should_skip_build(&SkipEnv {
+        rust_analyzer_internals: Some(OsString::from("0")),
+        ra_proc_macro_client: Some(OsString::from("false")),
+        ..SkipEnv::default()
+    }));
+
+    let directives = ra_builder.skip_env_rerun_directives();
+    assert!(directives.contains(&"cargo:rerun-if-env-changed=RUST_ANALYZER_INTERNALS".to_owned()));
+    assert!(directives.contains(&"cargo:rerun-if-env-changed=RA_PROC_MACRO_CLIENT".to_owned()));
+}
+
+#[test]
+fn crate_new_flags_use_client_boundary_checks_and_extra_arg() {
+    let out_dir = PathBuf::from("out");
+    let target_dir = PathBuf::from("target");
+    let args = strings(
+        &Crate::new("client")
+            .use_client(true)
+            .boundary_checks(false)
+            .extra_arg("--react-report")
+            .build_args(&out_dir, &target_dir, Profile::Dev, None),
+    );
+    assert!(args.contains(&"--use-client".to_owned()));
+    assert!(args.contains(&"--no-boundary-checks".to_owned()));
+    assert!(args.contains(&"--react-report".to_owned()));
+
+    let args_off = strings(
+        &Crate::new("client")
+            .use_client(false)
+            .boundary_checks(true)
+            .build_args(&out_dir, &target_dir, Profile::Dev, None),
+    );
+    assert!(args_off.contains(&"--no-use-client".to_owned()));
+    assert!(args_off.contains(&"--boundary-checks".to_owned()));
+}
+
+#[test]
+fn rust_module_embeds_local_assets_and_dev_parts_and_omits_release_source_maps_by_default() {
+    use super::publish::{
+        collect_published_relative_paths, render_rust_module, write_rust_module_rel,
+    };
+
+    let dir = TempDir::new("assets-parts-and-maps");
+    let out_dir = dir.path().join("out");
+    let parts_dir = out_dir.join("app.parts");
+    let helpers_dir = out_dir.join("helpers");
+    fs::create_dir_all(&parts_dir).unwrap();
+    fs::create_dir_all(&helpers_dir).unwrap();
+
+    let program = out_dir.join("app.mjs");
+    let map = out_dir.join("app.mjs.map");
+    let part0 = parts_dir.join("p0.mjs");
+    let local_js = helpers_dir.join("util.mjs");
+    fs::write(&program, "export * from './app.parts/p0.mjs';\n").unwrap();
+    fs::write(&map, r#"{"version":3}"#).unwrap();
+    fs::write(&part0, "export const x = 1;\n").unwrap();
+    fs::write(&local_js, "export const helper = () => 2;\n").unwrap();
+
+    let payload = serde_json::json!({
+        "schema": 2,
+        "out_dir": out_dir,
+        "program": program,
+        "source_map": map,
+        "manifest": {
+            "artifacts": {
+                "app.mjs": {
+                    "imports": {
+                        "./helpers/util.mjs": null
+                    }
+                }
+            }
+        },
+        "extra_files": [part0, local_js]
+    });
+    let parsed = parse_cargo_mires_json(&payload.to_string()).unwrap();
+    let artifacts = build_artifacts_from_json(parsed).unwrap();
+
+    assert!(artifacts.extra_files.contains(&part0));
+    assert!(artifacts.extra_files.contains(&local_js));
+
+    let published = collect_published_relative_paths(&out_dir, &artifacts);
+    assert!(published.contains("app.parts/p0.mjs"));
+    assert!(published.contains("helpers/util.mjs"));
+    assert!(published.contains("app.mjs.map"));
+
+    // Release default: SOURCE_MAP is still present, but `.map` is omitted from FILES.
+    let release_builder = Crate::new("client").release();
+    assert!(!release_builder
+        .common
+        .resolved_embed_source_map(Profile::ReleaseSpeed));
+    let rel_mod = validate_relative_module_path("rel_assets.rs").unwrap();
+    let rel_path = write_rust_module_rel(&artifacts, &rel_mod, false).unwrap();
+    let rel_rendered = fs::read_to_string(&rel_path).unwrap();
+    assert!(rel_rendered.contains("pub const SOURCE_MAP: Option<&str> = Some(include_str!("));
+    let files_section = rel_rendered
+        .split("pub const FILES:")
+        .nth(1)
+        .unwrap()
+        .split("pub const EXTERNAL_IMPORTS:")
+        .next()
+        .unwrap();
+    assert!(files_section.contains("\"app.mjs\""));
+    assert!(files_section.contains("\"app.parts/p0.mjs\""));
+    assert!(files_section.contains("\"helpers/util.mjs\""));
+    assert!(
+        !files_section.contains("\"app.mjs.map\""),
+        "release FILES must omit .map by default:\n{files_section}"
+    );
+
+    // Dev or opt-in `.embed_source_map(true)` includes `.map` in FILES.
+    assert!(Crate::new("client")
+        .release()
+        .embed_source_map(true)
+        .common
+        .resolved_embed_source_map(Profile::ReleaseSpeed));
+    let dev_rendered =
+        render_rust_module(&artifacts, &out_dir.join("dev_assets.rs"), true).unwrap();
+    let dev_files = dev_rendered
+        .split("pub const FILES:")
+        .nth(1)
+        .unwrap()
+        .split("pub const EXTERNAL_IMPORTS:")
+        .next()
+        .unwrap();
+    assert!(dev_files.contains("\"app.mjs.map\""));
+}
+
+#[test]
+fn rerun_tracking_discovers_sibling_mods_and_included_assets() {
+    let dir = TempDir::new("mod-and-include-reruns");
+    let client = dir.path().join("client");
+    let src = client.join("src");
+    let sub = src.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(client.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "// include_str!(\"ignored.txt\")\n\
+         pub const TPL: &str = include_str!(\"tpl.html\");\n\
+         pub const BIN: &[u8] = include_bytes!(\"sub/icon.bin\");\n",
+    )
+    .unwrap();
+    fs::write(src.join("tpl.html"), "<h1>hi</h1>").unwrap();
+    fs::write(sub.join("icon.bin"), b"BIN").unwrap();
+    fs::write(src.join("ignored.txt"), "unreferenced").unwrap();
+
+    let crate_reruns = Crate::new(&client).rerun_directives(None);
+    assert!(crate_reruns.contains(&format!(
+        "cargo:rerun-if-changed={}",
+        src.join("tpl.html").display()
+    )));
+    assert!(crate_reruns.contains(&format!(
+        "cargo:rerun-if-changed={}",
+        sub.join("icon.bin").display()
+    )));
+    assert!(!crate_reruns.iter().any(|d| d.contains("ignored.txt")));
+
+    // SingleFile sibling `mod foo;` + nested `mod bar;` + `#[path = "..."]` + `include_str!`.
+    let sf_dir = dir.path().join("standalone");
+    let nested_dir = sf_dir.join("ui");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let app_rs = sf_dir.join("app.rs");
+    let helper_rs = sf_dir.join("helper.rs");
+    let ui_mod_rs = nested_dir.join("mod.rs");
+    let custom_rs = sf_dir.join("custom_mod.rs");
+    let css_file = sf_dir.join("styles.css");
+
+    fs::write(
+        &app_rs,
+        "// mod commented_out;\n\
+         mod helper;\n\
+         pub mod ui;\n\
+         #[path = \"custom_mod.rs\"]\n\
+         mod renamed;\n\
+         mod inline_only {}\n",
+    )
+    .unwrap();
+    fs::write(
+        &helper_rs,
+        "pub const CSS: &str = include_str!(\"styles.css\");\n",
+    )
+    .unwrap();
+    fs::write(&ui_mod_rs, "pub fn render() {}\n").unwrap();
+    fs::write(&custom_rs, "pub fn custom() {}\n").unwrap();
+    fs::write(&css_file, "body { color: red; }\n").unwrap();
+
+    let sf_reruns = SingleFile::new(&app_rs).rerun_directives(None);
+    for expected in [&app_rs, &helper_rs, &ui_mod_rs, &custom_rs, &css_file] {
+        assert!(
+            sf_reruns.contains(&format!("cargo:rerun-if-changed={}", expected.display())),
+            "missing rerun for {} in {sf_reruns:?}",
+            expected.display()
+        );
+    }
+}
+
+#[test]
+fn single_file_supports_skip_on_clippy_and_emit_rust_module() {
+    let dir = TempDir::new("sf-clippy-and-module");
+    let src_rs = dir.path().join("app.rs");
+    fs::write(&src_rs, "pub fn main() {}\n").unwrap();
+    let out_dir = dir.path().join("out");
+
+    let stub = SingleFile::new(&src_rs)
+        .out_dir(&out_dir)
+        .skip_on_clippy(true)
+        .emit_rust_module("app_assets.rs")
+        .build_with_env_and_locator(
+            &SkipEnv {
+                cargo_cfg_clippy: Some(OsString::from("")),
+                ..SkipEnv::default()
+            },
+            |_| panic!("locator must not be called when skipped on clippy"),
+        )
+        .unwrap();
+    assert!(stub.is_stub);
+    let mod_path = stub.rust_module.expect("SingleFile rust_module emitted");
+    assert_eq!(mod_path, out_dir.join("app_assets.rs"));
+    let generated = fs::read_to_string(&mod_path).unwrap();
+    assert!(generated.contains("pub const ENTRY_NAME: &str = \"app.mjs\";"));
+    assert!(generated.contains("pub const ENTRY_JS: &str = include_str!("));
 }

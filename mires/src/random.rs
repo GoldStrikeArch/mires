@@ -4,8 +4,8 @@
 //! (`globalThis.crypto.getRandomValues`) and automatically chunks requests larger than 65,536
 //! bytes so large fills never hit WebCrypto's `QuotaExceededError` limit.
 //!
-//! On native host targets (`cfg(not(mires))`, e.g. `cargo test`), [`fill_bytes`] uses a
-//! deterministic `#![no_std]` fallback so unit tests run cleanly without target-specific setup.
+//! On native host targets (`cfg(not(mires))`, e.g. `cargo test`), non-empty fills fail closed
+//! with [`RandomError`] instead of silently returning predictable pseudo-random bytes.
 
 use alloc::string::ToString;
 use core::fmt;
@@ -75,41 +75,20 @@ pub fn fill_random_bytes(dest: &mut [u8]) -> u32 {
     unsafe { js_getrandom_bytes(dest.as_mut_ptr(), dest.len()) }
 }
 
-/// Fills `dest` with random bytes, returning `0` on success or a non-zero error code on failure.
+/// Fills `dest` with cryptographically secure random bytes, returning `0` on success or a non-zero
+/// error code on failure.
 ///
-/// On `cfg(mires)` targets, delegates to `__rt.js_getrandom_bytes` (`crypto.getRandomValues`),
-/// chunking buffers larger than 65,536 bytes automatically.
-///
-/// On native host targets (`cfg(not(mires))`), fills `dest` via a lightweight `#![no_std]`
-/// SplitMix64 generator so unit tests running natively under `cargo test` work without extra
-/// dependencies.
+/// On native host targets (`cfg(not(mires))`), there is no `#![no_std]` OS CSPRNG available, so
+/// non-empty fills fail closed with a non-zero error code instead of silently returning weak
+/// pseudo-random bytes.
 #[cfg(not(mires))]
 pub fn fill_random_bytes(dest: &mut [u8]) -> u32 {
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    static HOST_SEED_LO: AtomicU32 = AtomicU32::new(0x7f4a_7c15);
-    static HOST_SEED_HI: AtomicU32 = AtomicU32::new(0x9e37_79b9);
-
-    #[inline]
-    fn splitmix64(mut x: u64) -> u64 {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^ (x >> 31)
-    }
-
+    const HOST_CSPRNG_UNAVAILABLE: u32 = 0x0002_0001;
     if dest.is_empty() {
-        return 0;
+        0
+    } else {
+        HOST_CSPRNG_UNAVAILABLE
     }
-    let lo = HOST_SEED_LO.fetch_add(1, Ordering::Relaxed);
-    let hi = HOST_SEED_HI.fetch_add(0x9e37_79b9, Ordering::Relaxed);
-    let mut state = u64::from(lo) | (u64::from(hi) << 32);
-    for chunk in dest.chunks_mut(8) {
-        state = splitmix64(state);
-        let bytes = state.to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-    }
-    0
 }
 
 /// Fills `dest` with cryptographically secure random bytes from the host WebCrypto CSPRNG.
@@ -136,22 +115,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fill_bytes_handles_empty_small_distinct_and_large_buffers() {
+    fn fill_bytes_empty_succeeds_and_non_empty_fails_closed_on_host() {
         let mut empty = [];
         fill_bytes(&mut empty).expect("empty fill must succeed");
 
-        let mut a = [0u8; 32];
-        let mut b = [0u8; 32];
-        fill_bytes(&mut a).expect("first fill must succeed");
-        fill_bytes(&mut b).expect("second fill must succeed");
-        assert!(a.iter().any(|&byte| byte != 0));
-        assert!(b.iter().any(|&byte| byte != 0));
-        assert_ne!(a, b);
+        let mut buf = [0u8; 32];
+        let err = fill_bytes(&mut buf)
+            .expect_err("non-empty fill must fail closed on non-mires host builds");
+        assert_ne!(err.code(), 0);
+        assert_eq!(buf, [0u8; 32]);
 
         let mut large = vec![0u8; 70_000];
-        fill_bytes(&mut large).expect("large fill > 65536 bytes must succeed");
-        assert!(large[..65_536].iter().any(|&byte| byte != 0));
-        assert!(large[65_536..].iter().any(|&byte| byte != 0));
+        assert!(fill_bytes(&mut large).is_err());
     }
 
     #[test]

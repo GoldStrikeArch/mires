@@ -2181,8 +2181,10 @@ impl<'a> JsCx<'a> {
         use crate::analysis::heap::addr_free::{
             aggregate_track_state, is_addr_free_intrinsic, is_addr_free_same_raw_ptr_cast,
             is_array_to_slice_coercion, is_ever_intercepted_std_op, is_ref_or_raw_ptr,
-            is_select_unpredictable_branch, path_uses_value, std_op_addr_free_arg_mode,
-            target_is_dynamic, ty_may_contain_ptr, AddrTrackState, StdOpArgAddrMode,
+            is_select_unpredictable_branch, path_uses_value, peel_single_field_struct,
+            projected_place_ty, same_repr_pointee, single_field_ref_to_raw_wrapper,
+            std_op_addr_free_arg_mode, std_op_deep_param0_addr_mode, target_is_dynamic,
+            ty_may_contain_ptr, AddrTrackState, StdOpArgAddrMode, DEEP_PARAM0_SLOT,
         };
         use mires_jir_ssa::repr::{CellId, RCallee};
         use mires_object::jir::semantic::CallSemantic;
@@ -2199,13 +2201,14 @@ impl<'a> JsCx<'a> {
         let mut seen: Vec<u8> = vec![0; func.values.len()];
         let mut seen_cells_direct: BTreeSet<CellId> = BTreeSet::new();
         let mut seen_cells_wrapped: BTreeSet<CellId> = BTreeSet::new();
+        let mut seen_cells_ref_wrapped: BTreeSet<CellId> = BTreeSet::new();
         for &seed in seeds {
             worklist.push((seed, AddrTrackState::DirectRef));
         }
 
         let lookup_addr_free = |item: mires_object::jir::semantic::ItemId,
                                 link_name: mires_object::jir::interns::StrId,
-                                pre_idx: usize|
+                                slot_idx: usize|
          -> StdOpArgAddrMode {
             let primary = match env.call_retargets.get(&item) {
                 Some(r) => r.as_str(),
@@ -2214,7 +2217,7 @@ impl<'a> JsCx<'a> {
                     None => return StdOpArgAddrMode::MayObserveOrEscape,
                 },
             };
-            let mode = env.heap().addr_free_ref_params.lookup(primary, pre_idx);
+            let mode = env.heap().addr_free_ref_params.lookup(primary, slot_idx);
             if !matches!(mode, StdOpArgAddrMode::MayObserveOrEscape) {
                 return mode;
             }
@@ -2226,11 +2229,40 @@ impl<'a> JsCx<'a> {
                     return env
                         .heap()
                         .addr_free_ref_params
-                        .lookup(source.as_str(), pre_idx);
+                        .lookup(source.as_str(), slot_idx);
                 }
             }
             StdOpArgAddrMode::MayObserveOrEscape
         };
+
+        let check_drop_arg0 =
+            |drop_ref: &mires_object::jir::semantic::DirectItemRef, deep: bool| -> bool {
+                let pre_idx = match env
+                    .abi_plan()
+                    .and_then(|abi| abi.call_signature(drop_ref.item))
+                {
+                    Some(sig) => match sig.pre_abi_param_index(0) {
+                        Some(i) => i,
+                        None => return false,
+                    },
+                    None => 0,
+                };
+                let slot_idx = if deep {
+                    if pre_idx != 0 {
+                        return false;
+                    }
+                    DEEP_PARAM0_SLOT
+                } else {
+                    if pre_idx >= DEEP_PARAM0_SLOT {
+                        return false;
+                    }
+                    pre_idx
+                };
+                !matches!(
+                    lookup_addr_free(drop_ref.item, drop_ref.link_name, slot_idx),
+                    StdOpArgAddrMode::MayObserveOrEscape
+                )
+            };
 
         let check_call = |op: &Op,
                           cur: ValueId,
@@ -2270,10 +2302,16 @@ impl<'a> JsCx<'a> {
                         let Some(pre_idx) = pre_idx else {
                             return false;
                         };
-                        let std_mode = if input_state == AddrTrackState::DirectRef {
-                            std_op_addr_free_arg_mode(*std_op, pre_idx)
-                        } else {
-                            StdOpArgAddrMode::MayObserveOrEscape
+                        let std_mode = match input_state {
+                            AddrTrackState::DirectRef => {
+                                std_op_addr_free_arg_mode(*std_op, pre_idx)
+                            }
+                            AddrTrackState::RefToWrappedAgg if pre_idx == 0 => {
+                                std_op_deep_param0_addr_mode(*std_op)
+                            }
+                            AddrTrackState::WrappedInAgg | AddrTrackState::RefToWrappedAgg => {
+                                StdOpArgAddrMode::MayObserveOrEscape
+                            }
                         };
                         match std_mode {
                             StdOpArgAddrMode::MayObserveOrEscape
@@ -2282,7 +2320,18 @@ impl<'a> JsCx<'a> {
                                 let RCallee::Direct { item, link_name } = callee else {
                                     return false;
                                 };
-                                lookup_addr_free(*item, *link_name, pre_idx)
+                                let slot_idx = if input_state == AddrTrackState::RefToWrappedAgg {
+                                    if pre_idx != 0 {
+                                        return false;
+                                    }
+                                    DEEP_PARAM0_SLOT
+                                } else {
+                                    if pre_idx >= DEEP_PARAM0_SLOT {
+                                        return false;
+                                    }
+                                    pre_idx
+                                };
+                                lookup_addr_free(*item, *link_name, slot_idx)
                             }
                             other => other,
                         }
@@ -2299,7 +2348,18 @@ impl<'a> JsCx<'a> {
                             },
                             None => arg_idx,
                         };
-                        lookup_addr_free(*item, *link_name, pre_idx)
+                        let slot_idx = if input_state == AddrTrackState::RefToWrappedAgg {
+                            if pre_idx != 0 {
+                                return false;
+                            }
+                            DEEP_PARAM0_SLOT
+                        } else {
+                            if pre_idx >= DEEP_PARAM0_SLOT {
+                                return false;
+                            }
+                            pre_idx
+                        };
+                        lookup_addr_free(*item, *link_name, slot_idx)
                     }
                     CallSemantic::GlobalAllocator
                     | CallSemantic::RawParts
@@ -2359,6 +2419,60 @@ impl<'a> JsCx<'a> {
                                 glue: DropGlue::None,
                                 ..
                             } => {}
+                            OpKind::Drop {
+                                root: root @ Root::Value(u),
+                                path,
+                                glue: DropGlue::Direct(drop_ref),
+                            } if *u == cur && !path_uses_value(path, cur) => {
+                                let derefs =
+                                    path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                if derefs >= 2 {
+                                    // Drops an inner loaded pointer target (separate allocation).
+                                } else if derefs == 1 {
+                                    if !check_drop_arg0(drop_ref, false) {
+                                        return true;
+                                    }
+                                } else {
+                                    let need_deep =
+                                        match projected_place_ty(func, table, *root, path) {
+                                            Some(dt) => ty_may_contain_ptr(table, dt),
+                                            None => true,
+                                        };
+                                    if need_deep && !check_drop_arg0(drop_ref, true) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(u),
+                                path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(u),
+                                path,
+                                ..
+                            } if *u == cur && !path_uses_value(path, cur) => {
+                                let derefs =
+                                    path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                if derefs >= 2 {
+                                    // Dereferences an inner loaded pointer (separate allocation).
+                                } else if derefs == 1 {
+                                    if let Some(res) = op.result {
+                                        worklist.push((res, AddrTrackState::DirectRef));
+                                    }
+                                } else if let Some(res) = op.result {
+                                    let Some(res_ty) = func.ty(res) else {
+                                        return true;
+                                    };
+                                    let needs_track =
+                                        value::pointee_of(table, table.peeled(res_ty))
+                                            .is_none_or(|pt| ty_may_contain_ptr(table, pt));
+                                    if needs_track {
+                                        worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                    }
+                                }
+                            }
                             OpKind::CellStore { cell, v } if *v == cur => {
                                 let Some(loads) = idx.safe_cell_loads(*cell) else {
                                     return true;
@@ -2421,6 +2535,60 @@ impl<'a> JsCx<'a> {
                                 ..
                             } => {}
                             OpKind::Drop {
+                                root: root @ Root::Value(u),
+                                path,
+                                glue: DropGlue::Direct(drop_ref),
+                            } if *u == cur && !path_uses_value(path, cur) => {
+                                let derefs =
+                                    path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                if derefs >= 2 {
+                                    // Drops an inner loaded pointer target (separate allocation).
+                                } else if derefs == 1 {
+                                    if !check_drop_arg0(drop_ref, false) {
+                                        return true;
+                                    }
+                                } else {
+                                    let need_deep =
+                                        match projected_place_ty(func, table, *root, path) {
+                                            Some(dt) => ty_may_contain_ptr(table, dt),
+                                            None => true,
+                                        };
+                                    if need_deep && !check_drop_arg0(drop_ref, true) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(u),
+                                path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(u),
+                                path,
+                                ..
+                            } if *u == cur && !path_uses_value(path, cur) => {
+                                let derefs =
+                                    path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                if derefs >= 2 {
+                                    // Dereferences an inner loaded pointer (separate allocation).
+                                } else if derefs == 1 {
+                                    if let Some(res) = op.result {
+                                        worklist.push((res, AddrTrackState::DirectRef));
+                                    }
+                                } else if let Some(res) = op.result {
+                                    let Some(res_ty) = func.ty(res) else {
+                                        return true;
+                                    };
+                                    let needs_track =
+                                        value::pointee_of(table, table.peeled(res_ty))
+                                            .is_none_or(|pt| ty_may_contain_ptr(table, pt));
+                                    if needs_track {
+                                        worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                    }
+                                }
+                            }
+                            OpKind::Drop {
                                 root: Root::Value(u),
                                 path,
                                 glue: DropGlue::Direct(drop_ref),
@@ -2430,27 +2598,8 @@ impl<'a> JsCx<'a> {
                             {
                                 if path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
                                     // Drops an inner loaded pointer target (separate allocation).
-                                } else {
-                                    let pre_idx = match env
-                                        .abi_plan()
-                                        .and_then(|abi| abi.call_signature(drop_ref.item))
-                                    {
-                                        Some(sig) => match sig.pre_abi_param_index(0) {
-                                            Some(i) => i,
-                                            None => return true,
-                                        },
-                                        None => 0,
-                                    };
-                                    if matches!(
-                                        lookup_addr_free(
-                                            drop_ref.item,
-                                            drop_ref.link_name,
-                                            pre_idx,
-                                        ),
-                                        StdOpArgAddrMode::MayObserveOrEscape
-                                    ) {
-                                        return true;
-                                    }
+                                } else if !check_drop_arg0(drop_ref, false) {
+                                    return true;
                                 }
                             }
                             OpKind::CellStore { cell, v } if *v == cur => {
@@ -2553,12 +2702,99 @@ impl<'a> JsCx<'a> {
                                 to,
                             } if *v == cur
                                 && !target_is_dynamic(table, *to)
-                                && value::is_raw(table, *from) == value::is_raw(table, *to)
                                 && (is_addr_free_same_raw_ptr_cast(table, *from, *to)
-                                    || is_array_to_slice_coercion(table, *from, *to)) =>
+                                    || (value::is_raw(table, *from)
+                                        == value::is_raw(table, *to)
+                                        && is_array_to_slice_coercion(table, *from, *to))) =>
                             {
                                 if let Some(res) = op.result {
                                     worklist.push((res, AddrTrackState::DirectRef));
+                                }
+                            }
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                                v,
+                                from,
+                                to,
+                            } if *v == cur
+                                && single_field_ref_to_raw_wrapper(table, *from, *to).is_some() =>
+                            {
+                                let Some(wrapper_ty) =
+                                    single_field_ref_to_raw_wrapper(table, *from, *to)
+                                else {
+                                    return true;
+                                };
+                                let Some(res) = op.result else {
+                                    return true;
+                                };
+                                let peeled_inner = peel_single_field_struct(table, wrapper_ty);
+                                let mut peel_stack = vec![res];
+                                let mut peel_seen = BTreeSet::new();
+                                while let Some(pv) = peel_stack.pop() {
+                                    if !peel_seen.insert(pv) {
+                                        continue;
+                                    }
+                                    for psite in idx.uses_of(func, pv) {
+                                        match psite {
+                                            super::use_index::PtrUseSite::Op(pop) => {
+                                                match &pop.kind {
+                                                    OpKind::Copy(u) | OpKind::Move(u)
+                                                        if *u == pv =>
+                                                    {
+                                                        let Some(pr) = pop.result else {
+                                                            return true;
+                                                        };
+                                                        peel_stack.push(pr);
+                                                    }
+                                                    OpKind::Drop {
+                                                        glue: DropGlue::None,
+                                                        ..
+                                                    } => {}
+                                                    OpKind::Cast {
+                                                        kind:
+                                                            CastKind::PtrToPtr
+                                                            | CastKind::PointerCoercion,
+                                                        v: u,
+                                                        from: pf,
+                                                        to: pt,
+                                                    } if *u == pv
+                                                        && !target_is_dynamic(table, *pt)
+                                                        && value::is_raw(table, *pf)
+                                                        && value::is_raw(table, *pt) =>
+                                                    {
+                                                        let Some(tp_raw) = value::pointee_of(
+                                                            table,
+                                                            table.peeled(*pt),
+                                                        ) else {
+                                                            return true;
+                                                        };
+                                                        let tp = table.peeled(tp_raw);
+                                                        let Some(pr) = pop.result else {
+                                                            return true;
+                                                        };
+                                                        if tp == wrapper_ty {
+                                                            peel_stack.push(pr);
+                                                        } else if peel_single_field_struct(
+                                                            table, tp,
+                                                        ) == peeled_inner
+                                                        {
+                                                            worklist.push((
+                                                                pr,
+                                                                AddrTrackState::DirectRef,
+                                                            ));
+                                                        } else {
+                                                            return true;
+                                                        }
+                                                    }
+                                                    _ => return true,
+                                                }
+                                            }
+                                            super::use_index::PtrUseSite::EdgeArg(_)
+                                            | super::use_index::PtrUseSite::Escape => {
+                                                return true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             OpKind::Cast {
@@ -2582,6 +2818,183 @@ impl<'a> JsCx<'a> {
                                 if is_addr_free_intrinsic(interns, *name, args, cur) => {}
                             OpKind::Call { .. } => {
                                 if !check_call(op, cur, AddrTrackState::DirectRef, &mut worklist) {
+                                    return true;
+                                }
+                            }
+                            _ => return true,
+                        },
+                        AddrTrackState::RefToWrappedAgg => match &op.kind {
+                            OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
+                                if let Some(res) = op.result {
+                                    worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                            OpKind::Deref(ptr) if *ptr == cur => {
+                                if let Some(res) = op.result {
+                                    let Some(res_ty) = func.ty(res) else {
+                                        return true;
+                                    };
+                                    if is_ref_or_raw_ptr(table, res_ty) {
+                                        worklist.push((res, AddrTrackState::DirectRef));
+                                    } else if ty_may_contain_ptr(table, res_ty) {
+                                        worklist.push((res, AddrTrackState::WrappedInAgg));
+                                    }
+                                }
+                            }
+                            OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {}
+                            OpKind::Discriminant(base) | OpKind::SetDiscriminant { base, .. }
+                                if *base == cur => {}
+                            OpKind::Unary {
+                                op: UnaryOp::PtrMetadata,
+                                v,
+                                ..
+                            } if *v == cur => {}
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => {}
+                            OpKind::Drop {
+                                root: root @ Root::Value(u),
+                                path,
+                                glue: DropGlue::Direct(drop_ref),
+                            } if *u == cur && !path_uses_value(path, cur) => {
+                                let derefs =
+                                    path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                if derefs == 0 || derefs >= 3 {
+                                    // 0 derefs drops the reference itself; >= 3 drops a separate
+                                    // allocation loaded through the tracked reference.
+                                } else if derefs == 2 {
+                                    if !check_drop_arg0(drop_ref, false) {
+                                        return true;
+                                    }
+                                } else {
+                                    let need_deep =
+                                        match projected_place_ty(func, table, *root, path) {
+                                            Some(dt) => ty_may_contain_ptr(table, dt),
+                                            None => true,
+                                        };
+                                    if need_deep && !check_drop_arg0(drop_ref, true) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            OpKind::CellStore { cell, v } if *v == cur => {
+                                let Some(reads) = idx.safe_cell_direct_reads(*cell) else {
+                                    return true;
+                                };
+                                if seen_cells_ref_wrapped.insert(*cell) {
+                                    worklist.extend(
+                                        reads.iter().map(|&l| (l, AddrTrackState::RefToWrappedAgg)),
+                                    );
+                                }
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(u),
+                                path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(u),
+                                path,
+                                ..
+                            } if *u == cur
+                                && path.first() == Some(&Proj::Deref)
+                                && !path_uses_value(path, cur) =>
+                            {
+                                let derefs =
+                                    path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                                if derefs >= 3 {
+                                    // Dereferences a separate allocation beyond the tracked ref.
+                                } else if derefs == 2 {
+                                    if let Some(res) = op.result {
+                                        worklist.push((res, AddrTrackState::DirectRef));
+                                    }
+                                } else if let Some(res) = op.result {
+                                    let Some(res_ty) = func.ty(res) else {
+                                        return true;
+                                    };
+                                    let needs_track =
+                                        value::pointee_of(table, table.peeled(res_ty))
+                                            .is_none_or(|pt| ty_may_contain_ptr(table, pt));
+                                    if needs_track {
+                                        worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                    }
+                                }
+                            }
+                            OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v,
+                                ..
+                            } if *v == cur => {
+                                if let Some(res) = op.result {
+                                    worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                            OpKind::Cast {
+                                kind:
+                                    CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Transmute,
+                                v,
+                                from,
+                                to,
+                            } if *v == cur
+                                && !target_is_dynamic(table, *to)
+                                && is_ref_or_raw_ptr(table, *from)
+                                && is_ref_or_raw_ptr(table, *to)
+                                && value::pointee_of(table, table.peeled(*from))
+                                    .zip(value::pointee_of(table, table.peeled(*to)))
+                                    .is_some_and(|(fp, tp)| same_repr_pointee(table, fp, tp)) =>
+                            {
+                                if let Some(res) = op.result {
+                                    worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                            OpKind::Intrinsic { name, args, .. }
+                                if is_select_unpredictable_branch(interns, *name, args, cur) =>
+                            {
+                                if let Some(res) = op.result {
+                                    worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                            OpKind::Intrinsic { name, args, .. }
+                                if matches!(
+                                    interns.str(*name),
+                                    Some(
+                                        "read_via_copy"
+                                            | "volatile_load"
+                                            | "unaligned_volatile_load"
+                                    )
+                                ) && args.len() == 1
+                                    && args[0] == cur =>
+                            {
+                                if let Some(res) = op.result {
+                                    let Some(res_ty) = func.ty(res) else {
+                                        return true;
+                                    };
+                                    if is_ref_or_raw_ptr(table, res_ty) {
+                                        worklist.push((res, AddrTrackState::DirectRef));
+                                    } else if ty_may_contain_ptr(table, res_ty) {
+                                        worklist.push((res, AddrTrackState::WrappedInAgg));
+                                    }
+                                }
+                            }
+                            OpKind::Intrinsic { name, .. }
+                                if matches!(
+                                    interns.str(*name),
+                                    Some(
+                                        "forget"
+                                            | "needs_drop"
+                                            | "discriminant_value"
+                                            | "size_of_val"
+                                            | "align_of_val"
+                                    )
+                                ) => {}
+                            OpKind::Call { .. } => {
+                                if !check_call(
+                                    op,
+                                    cur,
+                                    AddrTrackState::RefToWrappedAgg,
+                                    &mut worklist,
+                                ) {
                                     return true;
                                 }
                             }

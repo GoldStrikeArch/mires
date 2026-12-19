@@ -492,9 +492,9 @@ globalThis.fetch = async (url, init) => {
 };
 
 const mod = await import(process.argv[2]);
-const r1 = mod.run_codec_suite();
+const r1 = mod.runCodecSuite();
 if (r1 !== "CODEC_OK") throw new Error("codec suite failed: " + r1);
-const r2 = mod.run_web_sync_suite();
+const r2 = mod.runWebSyncSuite();
 if (r2 !== "WEB_SYNC_OK") throw new Error("web sync suite failed: " + r2);
 if (drawLog.length !== 5 || drawLog[0][0] !== "fillRect") {
   throw new Error("unexpected canvas drawLog: " + JSON.stringify(drawLog));
@@ -502,7 +502,7 @@ if (drawLog.length !== 5 || drawLog[0][0] !== "fillRect") {
 if (historyEntries.length !== 1 || historyEntries[0].url !== "/orders/101") {
   throw new Error("unexpected historyEntries: " + JSON.stringify(historyEntries));
 }
-const r3 = await mod.run_web_async_suite();
+const r3 = await mod.runWebAsyncSuite();
 if (r3 !== "WEB_ASYNC_OK") throw new Error("web async suite failed: " + r3);
 
 console.log("WEB_CODEC_E2E_NODE_OK");

@@ -28,8 +28,9 @@ use super::{decline, shim_call, JsCx, Res};
 /// `(indirect: true, byte_access: Unsigned | Signed)` state is unrepresentable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlotAccess {
-    /// Regular direct scalar element access (`pointer.$b[pointer.$o]`).
-    DirectScalar,
+    /// Regular direct scalar element access (`pointer.$b[pointer.$o]`), carrying pointee `TypeId`
+    /// so `World2Linear` / `needs_w2_guard` reads dispatch to typed `_w2_*` views even after fusion.
+    DirectScalar(TypeId),
     /// Read-only `u16` slot under `Utf16StrPlan`: `$b` may be either a bare JS `string`
     /// (`$b.charCodeAt($o)`) or a JS/TypedArray buffer (`$b[$o]`).
     DirectU16,
@@ -761,7 +762,7 @@ impl<'a> JsCx<'a> {
                             signed,
                         }) => SlotAccess::DirectByte { signed: *signed },
                         _ if indirect => SlotAccess::IndirectAggregate,
-                        _ => SlotAccess::DirectScalar,
+                        _ => SlotAccess::DirectScalar(pointee),
                     }
                 } else if indirect {
                     SlotAccess::IndirectAggregate
@@ -770,7 +771,7 @@ impl<'a> JsCx<'a> {
                 {
                     SlotAccess::DirectU16
                 } else {
-                    SlotAccess::DirectScalar
+                    SlotAccess::DirectScalar(pointee)
                 };
                 JsPlace::Slot {
                     pointer: value,
@@ -867,6 +868,7 @@ impl<'a> JsCx<'a> {
                 tail,
                 raw_tail,
                 has_more,
+                track_addr,
             )?;
             state.current = place;
             state.carry = tail_carry;
@@ -1038,8 +1040,7 @@ impl<'a> JsCx<'a> {
                 && has_more
                 && table.is_indirect(field_ty)
                 && self.flat_i64_array_info(field_ty).is_none()
-                && (slot_parent.is_some()
-                    || self.heap().ty_needs_field_box_tracking(table, field_ty))
+                && self.heap().ty_needs_field_box_tracking(table, field_ty)
             {
                 let key_expr = field_key_expr(self.interns, key);
                 let mut args = vec![
@@ -1399,7 +1400,11 @@ impl<'a> JsCx<'a> {
                     }
                 }
             };
-            if track_addr && has_more && self.table.is_indirect(element) {
+            if track_addr
+                && has_more
+                && self.table.is_indirect(element)
+                && self.heap().ty_needs_field_box_tracking(self.table, element)
+            {
                 let next = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
                 state.current = match next {
                     JsPlace::Var(Expr::Index(base, idx)) => {
@@ -1556,7 +1561,11 @@ impl<'a> JsCx<'a> {
                     }
                 }
             };
-            if track_addr && has_more && self.table.is_indirect(element) {
+            if track_addr
+                && has_more
+                && self.table.is_indirect(element)
+                && self.heap().ty_needs_field_box_tracking(self.table, element)
+            {
                 let next = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
                 state.current = match next {
                     JsPlace::Var(Expr::Index(base, idx)) => {
@@ -1742,6 +1751,7 @@ impl<'a> JsCx<'a> {
         field_offset: u64,
         tail: Expr,
         raw_tail: Option<Expr>,
+        track_addr: bool,
     ) -> (JsPlace, DerefCarry, PlaceMeta) {
         let is_js_obj = |expr: &Expr| {
             jsast::binary(
@@ -1799,6 +1809,8 @@ impl<'a> JsCx<'a> {
                 ),
             ),
         );
+        let emit_bo = field_offset > 0 && track_addr;
+        let track_dyn_boxes = emit_bo && self.heap().any_boxed;
         let bo_id = jsast::id("$bo");
         let aligned_bo_stmts = || -> Vec<Stmt> {
             // A `dyn Trait` unsized tail's actual byte offset inside its enclosing DST struct is
@@ -1831,7 +1843,7 @@ impl<'a> JsCx<'a> {
                 jsast::const_("$bo", aligned),
             ]
         };
-        let direct_slot = if field_offset > 0 {
+        let direct_slot = if emit_bo {
             jsast::object_of(vec![
                 (ptr::BUF, r_id.clone()),
                 (ptr::OFF, jsast::string(key_name.clone())),
@@ -1840,7 +1852,16 @@ impl<'a> JsCx<'a> {
         } else {
             ptr::slot(r_id.clone(), jsast::string(key_name.clone()))
         };
-        let data_ptr = jsast::cond(is_direct.clone(), direct_slot, v_id.clone());
+        let d_id = jsast::id("$d");
+        let data_ptr = jsast::cond(
+            if track_dyn_boxes {
+                d_id.clone()
+            } else {
+                is_direct.clone()
+            },
+            direct_slot,
+            v_id,
+        );
         let dyn_expr = if let Some(raw_ptr) = raw_tail {
             let rp_id = jsast::id("$rp");
             let s_id = jsast::id("$s");
@@ -1858,46 +1879,46 @@ impl<'a> JsCx<'a> {
                     vec![jsast::ret(ptr::fat_dyn(r_id.clone(), m_id.clone()))],
                 ),
             ];
-            if field_offset > 0 {
-                let boxes = jsast::member(jsast::id("__rt"), "_boxes");
-                stmts.push(jsast::if_(
-                    jsast::binary(
-                        BinOp::And,
-                        jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
-                        is_js_obj(&s_id),
-                    ),
-                    vec![jsast::expr_stmt(jsast::method_call(
-                        boxes,
-                        "set",
-                        vec![r_id.clone(), s_id],
-                    ))],
-                ));
+            if emit_bo {
                 stmts.extend(aligned_bo_stmts());
             }
             stmts.push(jsast::const_(
                 "$v",
                 jsast::member(r_id.clone(), key_name.clone()),
             ));
-            if field_offset > 0 {
+            if track_dyn_boxes {
+                stmts.push(jsast::const_("$d", is_direct));
                 let boxes = jsast::member(jsast::id("__rt"), "_boxes");
-                let fslot = jsast::object_of(vec![
-                    (ptr::BUF, r_id),
-                    (ptr::OFF, jsast::string(key_name)),
-                    (ptr::FIELD_OWNED, jsast::num(1.0)),
-                    (ptr::PtrProp::ByteOff.as_str(), bo_id),
-                ]);
-                stmts.push(jsast::if_(
+                let set_parent = jsast::if_(
                     jsast::binary(
                         BinOp::And,
-                        jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
-                        jsast::unary(jsast::UnOp::Not, is_direct),
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
+                            is_js_obj(&s_id),
+                        ),
+                        jsast::unary(
+                            jsast::UnOp::Not,
+                            jsast::method_call(boxes.clone(), "has", vec![r_id.clone()]),
+                        ),
                     ),
                     vec![jsast::expr_stmt(jsast::method_call(
                         boxes,
                         "set",
-                        vec![v_id, fslot],
+                        vec![r_id.clone(), s_id.clone()],
                     ))],
+                );
+                let track_field = jsast::expr_stmt(shim_call(
+                    ShimHelper::TrackField,
+                    vec![
+                        r_id,
+                        jsast::string(key_name),
+                        bo_id,
+                        jsast::undefined(),
+                        s_id,
+                    ],
                 ));
+                stmts.push(jsast::if_else(d_id, vec![set_parent], vec![track_field]));
             }
             stmts.push(jsast::ret(ptr::fat_dyn(data_ptr, m_id)));
             jsast::call(
@@ -1909,31 +1930,20 @@ impl<'a> JsCx<'a> {
                 jsast::unary(jsast::UnOp::Not, is_js_obj(&r_id)),
                 vec![jsast::ret(ptr::fat_dyn(r_id.clone(), m_id.clone()))],
             )];
-            if field_offset > 0 {
+            if emit_bo {
                 stmts.extend(aligned_bo_stmts());
             }
             stmts.push(jsast::const_(
                 "$v",
                 jsast::member(r_id.clone(), key_name.clone()),
             ));
-            if field_offset > 0 {
-                let boxes = jsast::member(jsast::id("__rt"), "_boxes");
-                let fslot = jsast::object_of(vec![
-                    (ptr::BUF, r_id),
-                    (ptr::OFF, jsast::string(key_name)),
-                    (ptr::FIELD_OWNED, jsast::num(1.0)),
-                    (ptr::PtrProp::ByteOff.as_str(), bo_id),
-                ]);
+            if track_dyn_boxes {
+                stmts.push(jsast::const_("$d", is_direct));
                 stmts.push(jsast::if_(
-                    jsast::binary(
-                        BinOp::And,
-                        jsast::binary(BinOp::StrictNe, boxes.clone(), jsast::null()),
-                        jsast::unary(jsast::UnOp::Not, is_direct),
-                    ),
-                    vec![jsast::expr_stmt(jsast::method_call(
-                        boxes,
-                        "set",
-                        vec![v_id, fslot],
+                    jsast::unary(jsast::UnOp::Not, d_id),
+                    vec![jsast::expr_stmt(shim_call(
+                        ShimHelper::TrackField,
+                        vec![r_id, jsast::string(key_name), bo_id],
                     ))],
                 ));
             }
@@ -1965,6 +1975,7 @@ impl<'a> JsCx<'a> {
         tail: Option<Expr>,
         raw_tail: Option<Expr>,
         has_more: bool,
+        track_addr: bool,
     ) -> Res<(JsPlace, DerefCarry, PlaceMeta)> {
         let Some(tail) = tail else {
             return Err(decline(
@@ -1986,7 +1997,14 @@ impl<'a> JsCx<'a> {
         let tail_peeled = self.table.peeled(tail_ty);
         let tail_kind = value::kind(self.table, tail_peeled);
         if matches!(tail_kind, Some(TypeKind::Dynamic { .. })) {
-            return Ok(self.tail_place_dynamic(record, key, field_offset, tail, raw_tail));
+            return Ok(self.tail_place_dynamic(
+                record,
+                key,
+                field_offset,
+                tail,
+                raw_tail,
+                track_addr,
+            ));
         }
         // Nested custom DST struct (e.g. `RcInner<RefCell<[isize]>>`, `Outer<Inner<dyn Trait>>`,
         // `P<P<[u8]>>`): peel one struct layer while carrying `{ ptr, meta }` forward to deeper
@@ -2426,7 +2444,11 @@ impl<'a> JsCx<'a> {
             } => self.emit_read_u16_slot(pointer.clone()),
             JsPlace::Slot {
                 pointer,
-                access: SlotAccess::DirectScalar | SlotAccess::IndirectAggregate,
+                access: SlotAccess::DirectScalar(pointee),
+            } => self.slot_element_read_scalar_typed(*pointee, pointer.clone(), None),
+            JsPlace::Slot {
+                pointer,
+                access: SlotAccess::IndirectAggregate,
             } => self.slot_element_read_scalar(pointer.clone()),
             JsPlace::ByteAt { buf, off, signed } => {
                 let mut args = vec![buf.clone(), off.clone()];
@@ -2608,16 +2630,27 @@ impl<'a> JsCx<'a> {
             JsPlace::Slot {
                 pointer,
                 access: SlotAccess::DirectByte { .. },
-            } => Ok(vec![jsast::expr_stmt(shim_call(
-                ShimHelper::WriteByte,
-                vec![pointer, value],
-            ))]),
+            } => {
+                if let Some(stmts) = self.try_emit_world2_byte_store(&pointer, &value) {
+                    return Ok(stmts);
+                }
+                Ok(vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::WriteByte,
+                    vec![pointer, value],
+                ))])
+            }
             JsPlace::Slot { pointer, access } => {
                 let indirect = matches!(access, SlotAccess::IndirectAggregate);
-                if !indirect && self.opts.is_optimized() {
-                    if let Some(stmts) = self.try_inline_unscale_scalar_write(ty, &pointer, &value)
-                    {
+                if !indirect {
+                    if let Some(stmts) = self.try_emit_world2_scalar_write(ty, &pointer, &value) {
                         return Ok(stmts);
+                    }
+                    if self.opts.is_optimized() {
+                        if let Some(stmts) =
+                            self.try_inline_unscale_scalar_write(ty, &pointer, &value)
+                        {
+                            return Ok(stmts);
+                        }
                     }
                 }
                 let mut target = self.slot_element(pointer);
@@ -3003,9 +3036,7 @@ impl<'a> JsCx<'a> {
         }
         match meta {
             PlaceMeta::Field(f) => {
-                if f.parent_slot.is_none()
-                    && !self.heap().ty_needs_field_box_tracking(self.table, ty)
-                {
+                if !self.heap().ty_needs_field_box_tracking(self.table, ty) {
                     return self.read_place(&place);
                 }
                 let (base, key) = match place {
@@ -6053,6 +6084,489 @@ mod tests {
         assert!(
             !js_load.contains("__rt.field_ptr(") && js_load.contains("$o: \"state\""),
             "atomic-only u8 field load raw view must elide field_ptr: {js_load}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds JIR fixtures covering WrappedInAgg drop, parent_slot elision, and tail_place_dynamic"
+    )]
+    fn wrapped_in_agg_drop_parent_slot_track_field_and_tail_place_dynamic() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::addr_free::{
+            AddrFreeRefParams as RawAddrFreeRefParams, DEEP_PARAM0_SLOT,
+        };
+        use crate::analysis::heap::{AddrFreeRefParams, HeapPlan};
+        use crate::item::JsName;
+        use crate::jir::summary::ItemSummary;
+        use crate::lower::js::ProgramPlans;
+        use mires_jir_ssa::repr::{
+            Carrier, Func, Op, OpKind, Proj, RBlock, RTerm, Root, ValueDef, ValueId,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, DefinitionId, DirectItemRef, DropGlue, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            PointerForm, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::jir::Interns;
+
+        const T_U32: TypeId = TypeId(0);
+        const T_INNER: TypeId = TypeId(1);
+        const T_OUTER: TypeId = TypeId(2);
+        const T_RAW_OUTER: TypeId = TypeId(3);
+        const T_REF_INNER: TypeId = TypeId(4);
+        const T_GUARD: TypeId = TypeId(5);
+        const T_UNIT: TypeId = TypeId(6);
+
+        let inner_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 101,
+        };
+        let outer_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 102,
+        };
+        let guard_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 103,
+        };
+
+        let mut interns = Interns::default();
+        let s_inner = interns.intern_str("Inner");
+        let s_outer = interns.intern_str("Outer");
+        let s_guard = interns.intern_str("Guard");
+        let s_x = interns.intern_str("x");
+        let s_head = interns.intern_str("head");
+        let s_field_inner = interns.intern_str("inner");
+        let s_ref = interns.intern_str("r");
+        let s_data = interns.intern_str("data");
+        let s_safe_drop = interns.intern_str("guard$safe_drop");
+        let s_evil_drop = interns.intern_str("guard$evil_drop");
+
+        let mk =
+            |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool, pf: Option<PointerForm>| {
+                let int = match &kind {
+                    TypeKind::Integer { signed, width } => Some(IntFacts {
+                        signed: *signed,
+                        width: *width,
+                    }),
+                    _ => None,
+                };
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(
+                        size,
+                        std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                    ),
+                    js: JsFacts {
+                        int,
+                        is_indirect,
+                        needs_clone: is_indirect,
+                        crosses_transparent_union: false,
+                        transparent: None,
+                        peeled: id,
+                        unsized_tail: None,
+                        enum_repr: None,
+                        pointer_form: pf,
+                        byte_element: false,
+                        fields: Vec::new(),
+                    },
+                }
+            };
+
+        interns.intern_type(mk(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        let inner_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_x),
+            ty: T_U32,
+            offset: 0,
+        }];
+        let mut inner_d = mk(
+            T_INNER,
+            TypeKind::Adt {
+                def: inner_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_inner,
+                    fields: inner_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+            None,
+        );
+        inner_d.js.fields = inner_fields;
+        interns.intern_type(inner_d);
+
+        let outer_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_head),
+                ty: T_U32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_field_inner),
+                ty: T_INNER,
+                offset: 4,
+            },
+        ];
+        let mut outer_d = mk(
+            T_OUTER,
+            TypeKind::Adt {
+                def: outer_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: outer_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+            None,
+        );
+        outer_d.js.fields = outer_fields;
+        interns.intern_type(outer_d);
+
+        interns.intern_type(mk(
+            T_RAW_OUTER,
+            TypeKind::RawPointer {
+                pointee: T_OUTER,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_REF_INNER,
+            TypeKind::Reference {
+                pointee: T_INNER,
+                mutable: false,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        let guard_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_ref),
+            ty: T_REF_INNER,
+            offset: 0,
+        }];
+        let mut guard_d = mk(
+            T_GUARD,
+            TypeKind::Adt {
+                def: guard_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_guard,
+                    fields: guard_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+            None,
+        );
+        guard_d.js.fields = guard_fields;
+        interns.intern_type(guard_d);
+        interns.intern_type(mk(T_UNIT, TypeKind::Tuple(Vec::new()), 0, false, None));
+
+        // 1. WrappedInAgg Drop(Direct): `let r = &(*p).inner; let g = Guard { r }; drop(g);`
+        let build_guard_drop_fn = |drop_sym| Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 200,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_RAW_OUTER],
+                result: T_UNIT,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_RAW_OUTER,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_REF_INNER,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_GUARD,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: T_INNER,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Aggregate {
+                            ty: T_GUARD,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(1)],
+                        },
+                    ),
+                    Op::effect(
+                        OriginId(0),
+                        OpKind::Drop {
+                            root: Root::Value(ValueId(2)),
+                            path: Vec::new(),
+                            glue: DropGlue::Direct(DirectItemRef {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 7,
+                                        local_hash: 201,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: drop_sym,
+                            }),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let mut no_addr_no_ret = BTreeMap::new();
+        // `safe_drop` is proven address-free for BOTH param 0 and deep param 0 (slot 63).
+        no_addr_no_ret.insert(
+            JsName::from("guard$safe_drop"),
+            (1u64 << 0) | (1u64 << DEEP_PARAM0_SLOT),
+        );
+        // `evil_drop` is ONLY address-free for direct param 0, NOT deep param 0!
+        no_addr_no_ret.insert(JsName::from("guard$evil_drop"), 1u64 << 0);
+        let addr_free = AddrFreeRefParams::from(RawAddrFreeRefParams {
+            no_addr_no_ret,
+            no_addr_may_ret: BTreeMap::new(),
+        });
+
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let summary = ItemSummary::synthetic_available(JsName::from("place_track_test"), None);
+        let path_inner = vec![
+            Proj::Deref,
+            Proj::Field {
+                field: 1,
+                ty: T_INNER,
+            },
+        ];
+
+        // Case 1a: `Inner` IS boxed, `safe_drop` is in `DEEP_PARAM0_SLOT` ->
+        // `view_may_observe_addr == false` -> elides `_track_field`.
+        let heap_inner_boxed = HeapPlan {
+            any_boxed: true,
+            all_adts_boxed: false,
+            all_non_adt_boxed: false,
+            boxed_defs: BTreeSet::from([inner_def]),
+            addr_free_ref_params: addr_free.clone(),
+            ..HeapPlan::default()
+        };
+        let func_safe = build_guard_drop_fn(s_safe_drop);
+        let plan_safe = crate::lower::fuse::plan(&func_safe, None, &interns.types, &interns, &opts);
+        let mut cx_safe = super::super::JsCx::with_plans(
+            &func_safe,
+            &plan_safe,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap_inner_boxed),
+                byte_views: ByteViewPlan::RawByteDerefs,
+                ..ProgramPlans::default()
+            },
+        );
+        let js_safe = jsast::expr_to_string(
+            &cx_safe
+                .borrow_view_for(
+                    Some(ValueId(1)),
+                    &Root::Value(ValueId(0)),
+                    &path_inner,
+                    false,
+                )
+                .expect("safe guard borrow"),
+        );
+        assert!(
+            !js_safe.contains("__rt._track_field("),
+            "WrappedInAgg Drop(Direct) with DEEP_PARAM0_SLOT must elide _track_field: {js_safe}"
+        );
+
+        // Case 1b: `Inner` IS boxed, `evil_drop` lacks `DEEP_PARAM0_SLOT` ->
+        // MUST fail closed and keep `_track_field(..., parent_slot)`!
+        let func_evil = build_guard_drop_fn(s_evil_drop);
+        let plan_evil = crate::lower::fuse::plan(&func_evil, None, &interns.types, &interns, &opts);
+        let mut cx_evil = super::super::JsCx::with_plans(
+            &func_evil,
+            &plan_evil,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap_inner_boxed),
+                byte_views: ByteViewPlan::RawByteDerefs,
+                ..ProgramPlans::default()
+            },
+        );
+        let js_evil = jsast::expr_to_string(
+            &cx_evil
+                .borrow_view_for(
+                    Some(ValueId(1)),
+                    &Root::Value(ValueId(0)),
+                    &path_inner,
+                    false,
+                )
+                .expect("evil guard borrow"),
+        );
+        assert!(
+            js_evil.contains("__rt._track_field("),
+            "WrappedInAgg Drop(Direct) without DEEP_PARAM0_SLOT must fail closed and keep _track_field: {js_evil}"
+        );
+
+        // Case 2: `parent_slot.is_some()` (`&(*p).inner`) with `!ty_needs_field_box_tracking(Inner)`
+        // (even when `Outer` IS boxed and `evil_drop` makes `track_addr = true`!) ->
+        // must NOT emit `_track_field`.
+        let heap_only_outer_boxed = HeapPlan {
+            any_boxed: true,
+            all_adts_boxed: false,
+            all_non_adt_boxed: false,
+            boxed_defs: BTreeSet::from([outer_def]),
+            addr_free_ref_params: addr_free,
+            ..HeapPlan::default()
+        };
+        let mut cx_untracked_inner = super::super::JsCx::with_plans(
+            &func_evil,
+            &plan_evil,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap_only_outer_boxed),
+                byte_views: ByteViewPlan::RawByteDerefs,
+                ..ProgramPlans::default()
+            },
+        );
+        let js_untracked = jsast::expr_to_string(
+            &cx_untracked_inner
+                .borrow_view_for(
+                    Some(ValueId(1)),
+                    &Root::Value(ValueId(0)),
+                    &path_inner,
+                    false,
+                )
+                .expect("untracked inner borrow"),
+        );
+        assert!(
+            !js_untracked.contains("__rt._track_field("),
+            "parent_slot.is_some() with !ty_needs_field_box_tracking(Inner) must elide _track_field: {js_untracked}"
+        );
+
+        // Case 3: `tail_place_dynamic` gating (`!track_addr`, `!any_boxed`, and `any_boxed`).
+        let (p_no_track, _, _) = cx_evil.tail_place_dynamic(
+            jsast::id("rec"),
+            FieldKey::Name(s_data),
+            16,
+            jsast::id("meta"),
+            Some(jsast::id("rp")),
+            false,
+        );
+        let js_no_track = jsast::expr_to_string(&cx_evil.read_place(&p_no_track));
+        assert!(
+            !js_no_track.contains("_boxes") && !js_no_track.contains("_track_field") && !js_no_track.contains("$bo"),
+            "tail_place_dynamic with track_addr=false must elide _boxes, _track_field, and $bo: {js_no_track}"
+        );
+
+        let heap_no_boxes = HeapPlan {
+            any_boxed: false,
+            all_adts_boxed: false,
+            all_non_adt_boxed: false,
+            ..HeapPlan::default()
+        };
+        let mut cx_no_boxes = super::super::JsCx::with_plans(
+            &func_evil,
+            &plan_evil,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap_no_boxes),
+                ..ProgramPlans::default()
+            },
+        );
+        let (p_no_boxes, _, _) = cx_no_boxes.tail_place_dynamic(
+            jsast::id("rec"),
+            FieldKey::Name(s_data),
+            16,
+            jsast::id("meta"),
+            Some(jsast::id("rp")),
+            true,
+        );
+        let js_no_boxes = jsast::expr_to_string(&cx_no_boxes.read_place(&p_no_boxes));
+        assert!(
+            !js_no_boxes.contains("_boxes") && !js_no_boxes.contains("_track_field"),
+            "tail_place_dynamic with any_boxed=false must elide _boxes and _track_field: {js_no_boxes}"
+        );
+
+        let (p_tracked, _, _) = cx_evil.tail_place_dynamic(
+            jsast::id("rec"),
+            FieldKey::Name(s_data),
+            16,
+            jsast::id("meta"),
+            Some(jsast::id("rp")),
+            true,
+        );
+        let js_tracked = jsast::expr_to_string(&cx_evil.read_place(&p_tracked));
+        assert!(
+            js_tracked.contains("__rt._track_field(")
+                && js_tracked.contains("_boxes.has(")
+                && !js_tracked.contains("$f: 1"),
+            "tail_place_dynamic with track_addr && any_boxed must route !$d through _track_field without fresh fslot allocs: {js_tracked}"
         );
     }
 }

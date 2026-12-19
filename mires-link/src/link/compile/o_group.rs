@@ -839,19 +839,25 @@ fn run_pre_prune_range(
     modified
 }
 
-/// Runs post-inline range elision, invoke pruning, devirtualization, and projection cleanup for one
-/// O-group round, refreshing `graph` when edges change.
+/// Runs post-inline range elision, invoke pruning, devirtualization, post-inline drop splicing,
+/// and projection cleanup for one O-group round, refreshing `graph` when edges change.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-inline orchestration threads item table, funcs, O-group config, inline count, callgraph, stats, and cache"
+)]
 fn run_post_inline_passes(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     ocx: &OGroupCx<'_>,
     inlined_callers: &BTreeSet<JsName>,
+    round_inline_applied: u32,
     graph: &mut Callgraph,
     group: &mut OGroup,
     cache: &mut OGroupCache,
-) -> (bool, u32, BTreeSet<JsName>) {
+) -> (bool, u32, bool, BTreeSet<JsName>) {
     let mut dirty = BTreeSet::new();
     let has_inlined = !inlined_callers.is_empty();
+    let any_inlined = has_inlined || round_inline_applied > 0;
     let passes = PassConfig::from_opts(ocx.ctx.opts);
     if ocx.run_dce
         && has_inlined
@@ -904,13 +910,50 @@ fn run_post_inline_passes(
     }
     let mut round_devirt_applied = 0u32;
     if ocx.run_devirt {
+        let devirt_config = crate::opt::devirtualize::DevirtConfig {
+            ssa_pic: matches!(
+                ocx.ctx.opts.profile,
+                Some(crate::opts::Profile::ReleaseSpeed)
+            ),
+        };
         let post_devirt = crate::profile::time("o.post_devirt", || {
-            crate::opt::devirtualize::run(funcs, table, ocx.ctx.vtables, ocx.live)
+            crate::opt::devirtualize::run_with_config(
+                funcs,
+                table,
+                ocx.ctx.vtables,
+                ocx.live,
+                devirt_config,
+            )
         });
         round_devirt_applied = post_devirt.applied;
         dirty.extend(post_devirt.items.iter().cloned());
         group.devirt.applied += post_devirt.applied;
         group.devirt.items.extend(post_devirt.items);
+        group.witnesses_recorded += post_devirt.witnesses_recorded;
+        group.witnesses_failed += post_devirt.witnesses_failed;
+    }
+    let mut post_drop_inlined = false;
+    if ocx.allow_std_post_repr
+        && ocx.run_inline
+        && ocx.ctx.opts.is_optimized()
+        && (any_inlined || round_devirt_applied > 0)
+    {
+        let drop_inlined = crate::profile::time("o.post_drop_inline", || {
+            crate::opt::drop_inline::run(
+                table,
+                funcs,
+                ocx.live,
+                matches!(
+                    ocx.ctx.opts.profile,
+                    Some(crate::opts::Profile::ReleaseSpeed)
+                ),
+            )
+        });
+        if !drop_inlined.is_empty() {
+            post_drop_inlined = true;
+            dirty.extend(drop_inlined.iter().cloned());
+            group.dce_items.extend(drop_inlined);
+        }
     }
     let interns_map = collect_interns_map(table);
     if ocx.run_dce {
@@ -920,10 +963,15 @@ fn run_post_inline_passes(
         dirty.extend(projection.items.iter().cloned());
         group.dce_items.extend(projection.items);
     }
-    if has_inlined || round_devirt_applied > 0 {
+    if any_inlined || round_devirt_applied > 0 || post_drop_inlined {
         *graph = callgraph::build(funcs, &interns_map);
     }
-    (pruned_post_inline, round_devirt_applied, dirty)
+    (
+        pruned_post_inline,
+        round_devirt_applied,
+        post_drop_inlined,
+        dirty,
+    )
 }
 
 /// Runs whole-map DCE with the summary-driven pure-call oracle (`Const`/`Read`,
@@ -1041,6 +1089,87 @@ fn run_summary_pure_call_dce(
     modified
 }
 
+fn run_pre_inline_atomic_switch_collapse(
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    group: &mut OGroup,
+) -> BTreeSet<JsName> {
+    let check_witnesses = crate::opt::witness::enabled();
+    let outcomes: Vec<PassOutcome> = {
+        let work: Vec<(&JsName, &Func, &Interns)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let interns = interns_map.get(name).copied()?;
+                let func = res.as_ref().ok()?.as_func();
+                crate::opt::dce::func_has_switch_and_atomic_intrinsic(func, interns)
+                    .then_some((name, func, interns))
+            })
+            .collect();
+        if work.is_empty() {
+            return BTreeSet::new();
+        }
+        crate::par::map(&work, |&(name, func, interns)| {
+            let mut rewritten = func.clone();
+            let mut witnesses = Vec::new();
+            if !crate::opt::dce::pre_inline_collapse_atomic_switches(
+                &mut rewritten,
+                &interns.types,
+                interns,
+                &mut witnesses,
+            ) {
+                return PassOutcome::Unchanged;
+            }
+            let witnesses_recorded = witnesses.len() as u32;
+            let carriers = crate::opt::observed_carriers(&rewritten);
+            let Ok(verified) = rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
+            else {
+                return PassOutcome::VerifyFailed { witnesses_recorded };
+            };
+            if check_witnesses && !witnesses.is_empty() {
+                if let Err(err) =
+                    crate::opt::witness::check_all(&witnesses, &verified, &interns.types)
+                {
+                    if crate::opt::witness::strict_zero_failures() {
+                        eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                    }
+                    return PassOutcome::WitnessFailed { witnesses_recorded };
+                }
+            }
+            PassOutcome::Rewritten {
+                name: name.clone(),
+                func: Box::new(verified),
+                witnesses_recorded,
+                extra: (),
+            }
+        })
+    };
+    let mut modified = BTreeSet::new();
+    for outcome in outcomes {
+        match outcome {
+            PassOutcome::Unchanged => {}
+            PassOutcome::VerifyFailed { witnesses_recorded } => {
+                group.witnesses_recorded += witnesses_recorded;
+            }
+            PassOutcome::WitnessFailed { witnesses_recorded } => {
+                group.witnesses_recorded += witnesses_recorded;
+                group.witnesses_failed += 1;
+            }
+            PassOutcome::Rewritten {
+                name,
+                func,
+                witnesses_recorded,
+                extra: (),
+            } => {
+                group.witnesses_recorded += witnesses_recorded;
+                modified.insert(name.clone());
+                group.dce_items.insert(name.clone());
+                funcs.insert(name, Ok(*func));
+            }
+        }
+    }
+    modified
+}
+
 fn collect_interns_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<JsName, &Interns> {
     table
         .iter()
@@ -1113,14 +1242,32 @@ pub(super) fn o_group_with_cache(
         if track && pruned.modified > 0 {
             diff_pruned_invokes(&invokes_before, funcs, &mut pre_dirty);
         }
+        if ctx.opts.is_optimized() {
+            let interns_map = collect_interns_map(table);
+            let atomic_collapsed = crate::profile::time("o.pre_atomic_switch_collapse", || {
+                run_pre_inline_atomic_switch_collapse(funcs, &interns_map, &mut group)
+            });
+            pre_dirty.extend(atomic_collapsed);
+        }
     }
     if allow_std_post_repr && ocx.run_devirt && ctx.opts.is_optimized() {
+        let devirt_config = crate::opt::devirtualize::DevirtConfig {
+            ssa_pic: matches!(ctx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
+        };
         let pre_devirt = crate::profile::time("o.pre_devirt", || {
-            crate::opt::devirtualize::run(funcs, table, ctx.vtables, live)
+            crate::opt::devirtualize::run_with_config(
+                funcs,
+                table,
+                ctx.vtables,
+                live,
+                devirt_config,
+            )
         });
         pre_dirty.extend(pre_devirt.items.iter().cloned());
         group.devirt.applied += pre_devirt.applied;
         group.devirt.items.extend(pre_devirt.items);
+        group.witnesses_recorded += pre_devirt.witnesses_recorded;
+        group.witnesses_failed += pre_devirt.witnesses_failed;
     }
     if allow_std_post_repr && ocx.run_inline && ctx.opts.is_optimized() {
         let drop_inlined = crate::profile::time("o.pre_drop_inline", || {
@@ -1184,15 +1331,17 @@ pub(super) fn o_group_with_cache(
         } else {
             (0, BTreeSet::new(), None)
         };
-        let (pruned_post_inline, round_devirt_applied, post_dirty) = run_post_inline_passes(
-            table,
-            funcs,
-            &ocx,
-            &round_dirty,
-            &mut graph,
-            &mut group,
-            &mut active_cache,
-        );
+        let (pruned_post_inline, round_devirt_applied, post_drop_inlined, post_dirty) =
+            run_post_inline_passes(
+                table,
+                funcs,
+                &ocx,
+                &round_dirty,
+                round_inline_applied,
+                &mut graph,
+                &mut group,
+                &mut active_cache,
+            );
         if let Some(snap) = snapshot.as_mut() {
             snap.post_dirty = post_dirty.clone();
         }
@@ -1200,7 +1349,10 @@ pub(super) fn o_group_with_cache(
         active_cache.round_state.mark_dirty(round_dirty);
         prev_round = snapshot;
         if round + 1 < max_rounds
-            && (round_inline_applied > 0 || round_devirt_applied > 0 || pruned_post_inline)
+            && (round_inline_applied > 0
+                || round_devirt_applied > 0
+                || pruned_post_inline
+                || post_drop_inlined)
         {
             continue;
         }

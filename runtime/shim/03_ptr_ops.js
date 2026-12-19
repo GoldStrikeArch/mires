@@ -13,7 +13,7 @@ globalThis.__rt._has_w = true;
 // of them can be that box, and the place it is asking about is where its object
 // sits in the *other* buffer. Identity finds it: an aggregate is one JavaScript
 // object, and it is in a buffer at most once.
-globalThis.__rt.offset_from = (a, b) => {
+globalThis.__rt.offset_from = (a, b, es) => {
   if (a === b) return 0;
   if (
     a !== null && b !== null && typeof a === "object" && typeof b === "object" &&
@@ -29,7 +29,9 @@ globalThis.__rt.offset_from = (a, b) => {
   if (typeof b === "number" && globalThis.__rt._live_addrs !== null && b >= 4096) {
     b = globalThis.__rt.resolve_addr(b);
   }
-  if (typeof a === "number" || typeof b === "number") return a - b;
+  if (typeof a === "number" || typeof b === "number") {
+    return es > 1 ? Math.trunc((a - b) / es) : a - b;
+  }
   if (a === null || b === null || (a === undefined && b === undefined)) return 0;
   while (a !== null && typeof a === "object" && a.$pr !== undefined && a.$ps === undefined) a = a.$pr;
   while (b !== null && typeof b === "object" && b.$pr !== undefined && b.$ps === undefined) b = b.$pr;
@@ -360,9 +362,9 @@ function _ptr_eq_slow(a, b) {
       if (globalThis.__rt._scalar_view_of !== null) {
         const sv = globalThis.__rt._scalar_view_of.get(b);
         if (sv !== undefined) {
-          o = o * sv.size + sv.phase;
+          o = (inB ? o : o * sv.size) + sv.phase;
           inB = true;
-          if (es === undefined) es = 1;
+          es = 1;
           b = sv.buf;
           continue;
         }
@@ -964,13 +966,13 @@ globalThis.__rt._opaque_prop = (dBuf, dOff, sBuf, sOff, count) => {
   }
 };
 
-globalThis.__rt.copy = (dst, src, count, clone, plain) => {
+globalThis.__rt.copy = (dst, src, count, clone, plain, es) => {
   if (count === 0) return;
   if (
     globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
     ((typeof dst === "number" && (dst | 0) < 0) || (typeof src === "number" && (src | 0) < 0))
   ) {
-    globalThis.__rt._w2.copy(dst, src, count, clone, plain);
+    globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
     return;
   }
   if (globalThis.__rt._opaque_bytes !== null) {
@@ -1423,13 +1425,13 @@ globalThis.__rt.dyn_from_raw = (data, meta) => {
 
 // copy_nonoverlapping(dst, src, count): the same move, without the overlap, so
 // the direction never matters.
-globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain) => {
+globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain, es) => {
   if (count === 0) return;
   if (
     globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
     ((typeof dst === "number" && (dst | 0) < 0) || (typeof src === "number" && (src | 0) < 0))
   ) {
-    globalThis.__rt._w2.copy(dst, src, count, clone, plain);
+    globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
     return;
   }
   if (globalThis.__rt._opaque_bytes !== null) {
@@ -1565,10 +1567,10 @@ globalThis.__rt._copy_window = (dst, src, count, clone, plain, overlapping) => {
 // signedness). With it, only a zero pattern has a name: `0x01` repeated over a
 // four byte integer is `16843009`, which is arithmetic on a representation this
 // model does not have.
-globalThis.__rt.write_bytes = (dst, byte, count, zero) => {
+globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
   if (count === 0) return;
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof dst === "number" && (dst | 0) < 0) {
-    globalThis.__rt._w2.fill(dst, byte, count);
+    globalThis.__rt._w2.fill(dst, byte, count, es);
     return;
   }
   if (typeof dst === "number" && globalThis.__rt._live_addrs !== null && dst >= 4096) {

@@ -134,7 +134,7 @@ impl InputStyle {
             },
             Self::ExportChecked => InputPolicy {
                 check_shape: true,
-                wrap_field_errors: false,
+                wrap_field_errors: true,
                 strict_codec: false,
             },
             Self::JsonCodec => InputPolicy {
@@ -703,7 +703,11 @@ pub(super) fn classify<'a>(
             if mode.is_unchecked_export() =>
         {
             match &plan {
-                MarshalPlan::Struct { ty, .. } if has_export_schema(cx, *ty) => true,
+                MarshalPlan::Struct { ty, fields }
+                    if has_export_schema(cx, *ty) || is_tuple_fields(cx, *ty, 0, fields) =>
+                {
+                    true
+                }
                 MarshalPlan::EnumTagged { ty, js_tag, .. }
                     if *js_tag != value::TAG || has_export_schema(cx, *ty) =>
                 {
@@ -784,6 +788,7 @@ fn needs_conversion_inner(
         MarshalPlan::Array { elem_ty, .. } => needs_conversion_inner(cx, elem_ty, mode, visited),
         MarshalPlan::Struct { ty, fields } => {
             has_export_schema(cx, ty)
+                || is_tuple_fields(cx, ty, 0, fields)
                 || fields.iter().enumerate().any(|(idx, f)| {
                     !field_schema(cx, ty, 0, idx as u32).is_omit()
                         && needs_conversion_inner(cx, f.ty, mode, visited)
@@ -943,9 +948,7 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
     }
     match &desc.kind {
         TypeKind::Bool if mode.checks_js_inputs() => MarshalPlan::CodecBool,
-        TypeKind::Char if mode.is_json_codec() || mode.is_export_checked_in() => {
-            MarshalPlan::CodecChar
-        }
+        TypeKind::Char => MarshalPlan::CodecChar,
         TypeKind::Integer { signed, width }
             if mode.is_json_codec() || mode.is_export_checked_in() =>
         {
@@ -1169,6 +1172,16 @@ pub(super) fn is_nominal_adt(table: &TypeTable, ty: TypeId) -> bool {
                 ..
             }
         )
+}
+
+pub(super) fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W8,
+        })
+    )
 }
 
 pub(super) fn is_str_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
@@ -1692,6 +1705,114 @@ pub(crate) fn find_unsupported_nested_collection(
     }
 }
 
+fn unsupported_boundary_type_reason(
+    cx: &BoundaryCx<'_>,
+    desc: &TypeDescriptor,
+) -> Option<&'static str> {
+    use mires_object::jir::types::{NominalAbi, RepresentationCandidate};
+
+    match &desc.kind {
+        TypeKind::RawPointer { .. } => return Some("raw pointer (`*const T` / `*mut T`)"),
+        TypeKind::Adt {
+            kind: AdtKind::Union { .. },
+            ..
+        } if !desc.js.crosses_transparent_union => return Some("Rust `union`"),
+        _ => {}
+    }
+
+    match desc.candidate() {
+        RepresentationCandidate::Rc => return Some("`Rc<T>`"),
+        RepresentationCandidate::Arc => return Some("`Arc<T>`"),
+        RepresentationCandidate::RefCell => return Some("`RefCell<T>`"),
+        RepresentationCandidate::RefCellRef => return Some("`Ref<T>`"),
+        RepresentationCandidate::RefCellRefMut => return Some("`RefMut<T>`"),
+        RepresentationCandidate::Mutex => return Some("`Mutex<T>`"),
+        RepresentationCandidate::MutexGuard => return Some("`MutexGuard<T>`"),
+        RepresentationCandidate::RwLock => return Some("`RwLock<T>`"),
+        RepresentationCandidate::RwLockReadGuard => return Some("`RwLockReadGuard<T>`"),
+        RepresentationCandidate::RwLockWriteGuard => return Some("`RwLockWriteGuard<T>`"),
+        _ => {}
+    }
+
+    if let TypeKind::Adt {
+        kind: AdtKind::Struct { name, fields },
+        ..
+    } = &desc.kind
+    {
+        if let Some(short_name) = cx.interns.str(*name) {
+            if desc.abi() == NominalAbi::Transparent
+                && matches!(
+                    short_name,
+                    "UnsafeCell" | "Cell" | "SyncUnsafeCell" | "NonNull" | "Unique"
+                )
+            {
+                return Some(match short_name {
+                    "UnsafeCell" => "`UnsafeCell<T>`",
+                    "Cell" => "`Cell<T>`",
+                    "SyncUnsafeCell" => "`SyncUnsafeCell<T>`",
+                    "NonNull" => "`NonNull<T>`",
+                    _ => "`Unique<T>`",
+                });
+            }
+            if let Some(full_name) = desc.name.and_then(|id| cx.interns.str(id)) {
+                if (full_name.starts_with("core::")
+                    || full_name.starts_with("alloc::")
+                    || full_name.starts_with("std::")
+                    || full_name.starts_with("mires_std::"))
+                    && matches!(
+                        short_name,
+                        "Rc" | "Arc"
+                            | "Weak"
+                            | "RefCell"
+                            | "Cell"
+                            | "UnsafeCell"
+                            | "SyncUnsafeCell"
+                            | "NonNull"
+                            | "Unique"
+                            | "Mutex"
+                            | "RwLock"
+                            | "OnceCell"
+                            | "LazyCell"
+                            | "OnceLock"
+                            | "LazyLock"
+                    )
+                {
+                    return Some("std/core interior-mutability or shared-ownership type");
+                }
+            }
+            // Reject internal pointer-plus-PhantomData wrappers (e.g. `NonNull`/`Unique`-shaped
+            // structs whose only non-ZST field is a raw pointer).
+            let mut has_raw_ptr = false;
+            let mut has_other_non_zst = false;
+            for field in fields {
+                if cx.table.is_zst(field.ty) {
+                    continue;
+                }
+                if matches!(
+                    cx.table.get(field.ty).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { .. })
+                ) {
+                    has_raw_ptr = true;
+                } else {
+                    has_other_non_zst = true;
+                }
+            }
+            if has_raw_ptr && !has_other_non_zst {
+                return Some("internal raw-pointer wrapper");
+            }
+        }
+    }
+
+    None
+}
+
+fn format_unsupported_boundary_error(reason: &str) -> String {
+    format!(
+        "cannot marshal {reason} by value across a `#[js_export]` boundary; \
+         wrap it in a `#[js_export]` class or `mires::HostBox<T>` instead"
+    )
+}
+
 fn check_nested_collection_ty(
     cx: &BoundaryCx<'_>,
     ty: TypeId,
@@ -1785,6 +1906,10 @@ fn check_nested_collection_ty(
             return None;
         }
         (BoundaryKind::None | BoundaryKind::Result, _) => {}
+    }
+
+    if let Some(reason) = unsupported_boundary_type_reason(cx, desc) {
+        return Some(format_unsupported_boundary_error(reason));
     }
 
     match &desc.kind {

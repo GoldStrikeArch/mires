@@ -465,6 +465,17 @@ impl<'a> JsCx<'a> {
                 let int32_only = self.uses_i32_wrap(result);
                 self.unary(*un, *ty, operand, int32_only)
             }
+            OpKind::VtableEq { fat, vtable } => {
+                let vtable_name = self.interns.str(*vtable).ok_or_else(|| {
+                    decline(OpClass::Vtable, "VtableEq references unknown vtable symbol")
+                })?;
+                let fat_expr = self.expr_of(*fat)?;
+                Ok(jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(fat_expr, mires_jsast::ptr::META),
+                    jsast::id(vtable_name),
+                ))
+            }
             OpKind::Cast { kind, v, from, to } => {
                 if let Some(super::super::ptr::PtrToIntRootPlan::AlignMask {
                     source, mask, ..

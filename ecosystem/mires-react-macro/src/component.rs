@@ -14,7 +14,8 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     let parsed_attr: ComponentAttr = syn::parse2(attr)?;
     let mut item_fn: ItemFn = syn::parse2(item)?;
 
-    validate_signature(&item_fn)?;
+    validate_signature(&item_fn, &parsed_attr)?;
+    let generics = ComponentGenerics::from_syn(&item_fn.sig.generics)?;
     let params = extract_params(&mut item_fn)?;
     let orig_fn = item_fn.clone();
     let hook_sig = collect_hook_signature_hash(&orig_fn.block);
@@ -57,6 +58,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
 
         let can_flatten = !parsed_attr.is_exported()
             && !parsed_attr.no_memo
+            && !parsed_attr.explicit_react()
             && !orig_fn.block.stmts.is_empty()
             && !block_has_hook(&orig_fn.block)
             && !crate::ssr::contains_early_return(&orig_fn.block)
@@ -101,6 +103,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             (quote! {}, quote! {})
         };
         js_export_attr = direct_export_attr;
+        let force_react = parsed_attr.explicit_react();
         let standalone_fiber_anchor = !parsed_attr.no_memo && is_flattened;
         let main_support = if params.is_empty() {
             emit_zero_param_support(
@@ -110,10 +113,12 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 &display_name,
                 &refresh_suffix,
                 hook_sig.as_deref(),
+                &generics,
                 &cfg_attrs,
                 flatten_plan.as_ref(),
                 ssr_plan.as_ref(),
                 standalone_fiber_anchor,
+                force_react,
             )
         } else {
             emit_props_support(
@@ -123,11 +128,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 &display_name,
                 &refresh_suffix,
                 hook_sig.as_deref(),
+                &generics,
                 &params,
                 &cfg_attrs,
                 flatten_plan.as_ref(),
                 ssr_plan.as_ref(),
                 standalone_fiber_anchor,
+                force_react,
             )
         };
         support_tokens = quote! {
@@ -138,9 +145,19 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     }
 
     if parsed_attr.is_exported() && params.is_empty() && !parsed_attr.no_memo {
-        let export_stmt = emit_zero_param_export_body(&item_fn.sig.ident, &orig_fn.block);
-        item_fn.block.stmts.clear();
-        item_fn.block.stmts.push(export_stmt);
+        if parsed_attr.uses_island_dispatch() {
+            let export_stmt = emit_zero_param_export_body(
+                &item_fn.sig.ident,
+                &orig_fn.block,
+                parsed_attr.effective_render_mode(),
+            );
+            item_fn.block.stmts.clear();
+            item_fn.block.stmts.push(export_stmt);
+        } else {
+            let anchor_tokens = emit_ssa_memo_anchor_tokens();
+            let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
+            item_fn.block.stmts.insert(0, anchor_stmt);
+        }
     } else if !parsed_attr.no_memo && !is_flattened {
         let anchor_tokens = emit_ssa_memo_anchor_tokens();
         let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
@@ -177,11 +194,37 @@ fn emit_ssa_memo_anchor_tokens() -> TokenStream {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderMode {
+    Auto,
+    React,
+}
+
+impl Default for RenderMode {
+    fn default() -> Self {
+        if cfg!(feature = "direct-dom") {
+            Self::Auto
+        } else {
+            Self::React
+        }
+    }
+}
+
+impl RenderMode {
+    const fn dispatch_mode_u32(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::React => 5,
+        }
+    }
+}
+
 /// Export and optimization configuration parsed from `#[component(...)]`.
 #[derive(Default)]
 struct ComponentAttr {
     export: Option<ComponentExport>,
     no_memo: bool,
+    render: Option<RenderMode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +249,25 @@ impl ComponentAttr {
         self.export.is_some()
     }
 
+    fn effective_render_mode(&self) -> RenderMode {
+        self.render.unwrap_or_default()
+    }
+
+    fn explicit_react(&self) -> bool {
+        self.render == Some(RenderMode::React)
+    }
+
+    /// Returns `true` when an exported component should route through `dom_island_dispatch`.
+    ///
+    /// Default `RenderMode::React` exports without the `direct-dom` feature emit a direct
+    /// SSA-memoized React body so `dom_island_rt` is never pulled into lean bundles.
+    fn uses_island_dispatch(&self) -> bool {
+        match self.effective_render_mode() {
+            RenderMode::Auto => true,
+            RenderMode::React => cfg!(feature = "direct-dom"),
+        }
+    }
+
     fn display_name(&self, fn_name: &str) -> String {
         match self.export.as_ref().map(|e| &e.spec) {
             Some(ExportSpec::Named(Some(lit))) => lit.value(),
@@ -220,6 +282,8 @@ enum AttrEntry {
     Chunk(Span, LitStr),
     RenameProps(Span, RenameProps),
     NoMemo(Span),
+    Island(Span),
+    Render(Span, RenderMode),
 }
 
 impl Parse for AttrEntry {
@@ -302,12 +366,45 @@ impl Parse for AttrEntry {
                 }
                 Ok(Self::NoMemo(key.span()))
             }
+            "island" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`island` in `#[component(...)]` takes no value",
+                    ));
+                }
+                Ok(Self::Island(key.span()))
+            }
+            "render" => {
+                if !input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`render` in `#[component(...)]` requires a string value \
+                         (`\"react\"`, `\"island\"`, or `\"auto\"`)",
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                let lit: LitStr = input.parse()?;
+                let mode = match lit.value().as_str() {
+                    "auto" | "island" => RenderMode::Auto,
+                    "react" => RenderMode::React,
+                    other => {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            format!(
+                                "unknown `render` value `{other}`; expected `\"react\"`, `\"island\"`, or `\"auto\"`"
+                            ),
+                        ));
+                    }
+                };
+                Ok(Self::Render(key.span(), mode))
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
                     "unknown `#[component]` argument `{other}`; expected `export`, \
                      `export = \"Name\"`, `export_default`, `chunk = \"..\"`, \
-                     `rename_props = \"..\"`, or `no_memo`"
+                     `rename_props = \"..\"`, `island`, `render = \"react\" | \"island\" | \"auto\"`, or `no_memo`"
                 ),
             )),
         }
@@ -324,6 +421,7 @@ impl Parse for ComponentAttr {
         let mut chunk: Option<(Span, LitStr)> = None;
         let mut rename_props: Option<(Span, RenameProps)> = None;
         let mut no_memo = false;
+        let mut render: Option<RenderMode> = None;
 
         for entry in Punctuated::<AttrEntry, Token![,]>::parse_terminated(input)? {
             match entry {
@@ -380,6 +478,24 @@ impl Parse for ComponentAttr {
                     }
                     no_memo = true;
                 }
+                AttrEntry::Island(span) => {
+                    if render.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate or conflicting `island` / `render` option in `#[component(...)]`",
+                        ));
+                    }
+                    render = Some(RenderMode::Auto);
+                }
+                AttrEntry::Render(span, mode) => {
+                    if render.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate or conflicting `island` / `render` option in `#[component(...)]`",
+                        ));
+                    }
+                    render = Some(mode);
+                }
             }
         }
 
@@ -406,7 +522,11 @@ impl Parse for ComponentAttr {
             }),
         };
 
-        Ok(Self { export, no_memo })
+        Ok(Self {
+            export,
+            no_memo,
+            render,
+        })
     }
 }
 
@@ -661,7 +781,7 @@ fn strip_raw_ident(ident: &Ident) -> String {
     raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
 }
 
-fn validate_signature(item_fn: &ItemFn) -> syn::Result<()> {
+fn validate_signature(item_fn: &ItemFn, attr: &ComponentAttr) -> syn::Result<()> {
     let sig = &item_fn.sig;
     if let Some(kw) = &sig.asyncness {
         return Err(syn::Error::new(
@@ -693,13 +813,164 @@ fn validate_signature(item_fn: &ItemFn) -> syn::Result<()> {
             "`#[component]` does not support variadic functions",
         ));
     }
-    if !sig.generics.params.is_empty() {
+    if !sig.generics.params.is_empty() && attr.is_exported() {
         return Err(syn::Error::new(
             sig.generics.span(),
-            "`#[component]` does not support generic parameters; wrap generic logic inside a concrete component function",
+            "`#[component(export)]` does not support generic parameters because JavaScript exports must be monomorphic",
         ));
     }
     Ok(())
+}
+
+struct ComponentGenerics {
+    type_params: Vec<syn::TypeParam>,
+    const_params: Vec<syn::ConstParam>,
+    where_preds: Vec<syn::WherePredicate>,
+}
+
+impl ComponentGenerics {
+    fn from_syn(generics: &syn::Generics) -> syn::Result<Self> {
+        let mut type_params = Vec::new();
+        let mut const_params = Vec::new();
+        let mut where_preds: Vec<syn::WherePredicate> = Vec::new();
+        for param in &generics.params {
+            match param {
+                syn::GenericParam::Lifetime(lt) => {
+                    return Err(syn::Error::new(
+                        lt.span(),
+                        "`#[component]` does not support lifetime parameters; use owned types or `'static` references",
+                    ));
+                }
+                syn::GenericParam::Type(tp) => {
+                    let mut cleaned = tp.clone();
+                    cleaned.eq_token = None;
+                    cleaned.default = None;
+                    if !cleaned.bounds.is_empty() {
+                        let ident = &cleaned.ident;
+                        let bounds = &cleaned.bounds;
+                        where_preds.push(syn::parse_quote!(#ident: #bounds));
+                        cleaned.colon_token = None;
+                        cleaned.bounds.clear();
+                    }
+                    type_params.push(cleaned);
+                }
+                syn::GenericParam::Const(cp) => {
+                    let mut cleaned = cp.clone();
+                    cleaned.eq_token = None;
+                    cleaned.default = None;
+                    const_params.push(cleaned);
+                }
+            }
+        }
+        if let Some(w) = &generics.where_clause {
+            where_preds.extend(w.predicates.iter().cloned());
+        }
+        Ok(Self {
+            type_params,
+            const_params,
+            where_preds,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.type_params.is_empty() && self.const_params.is_empty()
+    }
+
+    fn decl_tokens(&self) -> TokenStream {
+        if self.is_empty() {
+            return quote! {};
+        }
+        let tps = &self.type_params;
+        let cps = &self.const_params;
+        quote! { <#(#tps,)* #(#cps),*> }
+    }
+
+    fn arg_tokens(&self) -> TokenStream {
+        if self.is_empty() {
+            return quote! {};
+        }
+        let t_ids = self.type_params.iter().map(|t| &t.ident);
+        let c_ids = self.const_params.iter().map(|c| &c.ident);
+        quote! { <#(#t_ids,)* #(#c_ids),*> }
+    }
+
+    fn turbofish_tokens(&self) -> TokenStream {
+        if self.is_empty() {
+            return quote! {};
+        }
+        let args = self.arg_tokens();
+        quote! { ::#args }
+    }
+
+    fn where_clause_tokens(&self) -> TokenStream {
+        if self.where_preds.is_empty() {
+            return quote! {};
+        }
+        let preds = &self.where_preds;
+        quote! { where #(#preds,)* }
+    }
+
+    fn where_clause_with(&self, extra: &[TokenStream]) -> TokenStream {
+        if self.where_preds.is_empty() && extra.is_empty() {
+            return quote! {};
+        }
+        let preds = &self.where_preds;
+        quote! { where #(#preds,)* #(#extra,)* }
+    }
+
+    fn static_bounds(&self) -> Vec<TokenStream> {
+        self.type_params
+            .iter()
+            .map(|tp| {
+                let id = &tp.ident;
+                quote! { #id: 'static }
+            })
+            .collect()
+    }
+
+    fn phantom_ty(&self) -> TokenStream {
+        let t_ids = self.type_params.iter().map(|t| &t.ident);
+        quote! { ::core::marker::PhantomData<fn() -> (#(#t_ids,)*)> }
+    }
+
+    fn builder_decl_tokens(&self, req_type_params: &[Ident]) -> TokenStream {
+        if self.is_empty() && req_type_params.is_empty() {
+            return quote! {};
+        }
+        let mut items: Vec<TokenStream> = Vec::with_capacity(
+            self.type_params.len() + req_type_params.len() + self.const_params.len(),
+        );
+        for tp in &self.type_params {
+            items.push(quote! { #tp });
+        }
+        for rp in req_type_params {
+            items.push(quote! { #rp });
+        }
+        for cp in &self.const_params {
+            items.push(quote! { #cp });
+        }
+        quote! { <#(#items),*> }
+    }
+
+    fn builder_args_tokens(&self, req_args: &[TokenStream]) -> TokenStream {
+        if self.is_empty() && req_args.is_empty() {
+            return quote! {};
+        }
+        let mut items: Vec<TokenStream> =
+            Vec::with_capacity(self.type_params.len() + req_args.len() + self.const_params.len());
+        for tp in &self.type_params {
+            let id = &tp.ident;
+            items.push(quote! { #id });
+        }
+        for ra in req_args {
+            items.push(ra.clone());
+        }
+        for cp in &self.const_params {
+            let id = &cp.ident;
+            items.push(quote! { #id });
+        }
+        quote! { <#(#items),*> }
+    }
 }
 
 fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentParam>> {
@@ -1264,64 +1535,72 @@ fn emit_export_mires_wrapper(
 
     let mut island_body_fn = quote! {};
     let body_tokens = if !ctx.attr.no_memo {
-        let fn_raw_name = ctx.fn_raw_name;
-        let island_body_ident = format_ident!("__mires_island_body_{fn_raw_name}");
-        let island_has_props_init = if all_optional {
-            quote! {
-                let __mires_has_props = !__mires_raw_props.is_undefined();
-            }
-        } else {
-            quote! {}
-        };
         let plain_body = emit_plain_export_body(ctx.orig_fn, plans);
         let ssa_vdom_tokens = quote! {
             let _ = ::mires_react::__private::MemoCache::new(0_u32);
             #plain_body
         };
-        island_body_fn = quote! {
-            #[cfg(all(mires, not(debug_assertions)))]
-            #[inline(never)]
-            #[allow(
-                non_snake_case,
-                dead_code,
-                unused_variables,
-                unused_mut,
-                clippy::all,
-                reason = "linker-driven Direct-DOM island render body for exported component"
-            )]
-            #[doc(hidden)]
-            fn #island_body_ident(
-                __mires_raw_props: ::mires_react::__private::mires::JsValue,
-            ) -> ::mires_react::__private::Element {
-                #island_has_props_init
+        if ctx.attr.uses_island_dispatch() {
+            let fn_raw_name = ctx.fn_raw_name;
+            let island_body_ident = format_ident!("__mires_island_body_{fn_raw_name}");
+            let island_has_props_init = if all_optional {
+                quote! {
+                    let __mires_has_props = !__mires_raw_props.is_undefined();
+                }
+            } else {
+                quote! {}
+            };
+            island_body_fn = quote! {
+                #[cfg(all(mires, not(debug_assertions)))]
+                #[inline(never)]
+                #[allow(
+                    non_snake_case,
+                    dead_code,
+                    unused_variables,
+                    unused_mut,
+                    clippy::all,
+                    reason = "linker-driven Direct-DOM island render body for exported component"
+                )]
+                #[doc(hidden)]
+                fn #island_body_ident(
+                    __mires_raw_props: ::mires_react::__private::mires::JsValue,
+                ) -> ::mires_react::__private::Element {
+                    #island_has_props_init
+                    #(#raw_extracts)*
+                    #ssa_vdom_tokens
+                }
+            };
+            let dispatch_mode = ctx.attr.effective_render_mode().dispatch_mode_u32();
+            let dispatch_tokens = quote! {
+                let __mires_body_fn = ::mires_react::__private::mires::js_once(|| {
+                    ::mires_react::__private::mires::JsFn::<
+                        (::mires_react::__private::mires::JsValue,),
+                        ::mires_react::__private::Element,
+                    >::new(|__mires_p: ::mires_react::__private::mires::JsValue| {
+                        #island_body_ident(__mires_p)
+                    })
+                });
+                ::mires_react::__private::dom_island_dispatch(
+                    __mires_raw_props,
+                    __mires_body_fn,
+                    #dispatch_mode,
+                )
+            };
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    #(#raw_extracts)*
+                    #ssa_vdom_tokens
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    #dispatch_tokens
+                }
+            }
+        } else {
+            quote! {
                 #(#raw_extracts)*
                 #ssa_vdom_tokens
-            }
-        };
-        let dispatch_tokens = quote! {
-            let __mires_body_fn = ::mires_react::__private::mires::js_once(|| {
-                ::mires_react::__private::mires::JsFn::<
-                    (::mires_react::__private::mires::JsValue,),
-                    ::mires_react::__private::Element,
-                >::new(|__mires_p: ::mires_react::__private::mires::JsValue| {
-                    #island_body_ident(__mires_p)
-                })
-            });
-            ::mires_react::__private::dom_island_dispatch(
-                __mires_raw_props,
-                __mires_body_fn,
-                0_u32,
-            )
-        };
-        quote! {
-            #[cfg(debug_assertions)]
-            {
-                #(#raw_extracts)*
-                #ssa_vdom_tokens
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                #dispatch_tokens
             }
         }
     } else {
@@ -1366,8 +1645,10 @@ fn emit_export_mires_wrapper(
 fn emit_zero_param_linker_island_dispatch(
     fn_raw_name: &str,
     plain_stmts: &[syn::Stmt],
+    render: RenderMode,
 ) -> TokenStream {
     let island_body_ident = format_ident!("__mires_island_body_{fn_raw_name}");
+    let dispatch_mode = render.dispatch_mode_u32();
     quote! {
         #[inline(never)]
         #[allow(
@@ -1394,15 +1675,19 @@ fn emit_zero_param_linker_island_dispatch(
         ::mires_react::__private::dom_island_dispatch(
             ::mires_react::__private::mires::JsValue::undefined(),
             __mires_body_fn,
-            0_u32,
+            #dispatch_mode,
         )
     }
 }
 
-fn emit_zero_param_export_body(fn_ident: &Ident, orig_block: &syn::Block) -> syn::Stmt {
+fn emit_zero_param_export_body(
+    fn_ident: &Ident,
+    orig_block: &syn::Block,
+    render: RenderMode,
+) -> syn::Stmt {
     let fn_raw_name = strip_raw_ident(fn_ident);
     let plain_stmts = &orig_block.stmts;
-    let linker_dispatch = emit_zero_param_linker_island_dispatch(&fn_raw_name, plain_stmts);
+    let linker_dispatch = emit_zero_param_linker_island_dispatch(&fn_raw_name, plain_stmts, render);
 
     syn::parse_quote! {
         #[allow(
@@ -1659,8 +1944,10 @@ fn build_flatten_plan(orig_fn: &ItemFn) -> FlattenPlan {
 
 fn emit_zero_param_render_bodies(
     fn_ident: &Ident,
+    generics: &ComponentGenerics,
     flatten: Option<&FlattenPlan>,
 ) -> (TokenStream, TokenStream) {
+    let turbofish = generics.turbofish_tokens();
     if let Some(flatten) = flatten {
         let key_helper = if flatten.fresh_html_tail {
             quote! { ::mires_react::__private::set_fresh_element_key }
@@ -1672,27 +1959,27 @@ fn emit_zero_param_render_bodies(
                 #[cfg(debug_assertions)]
                 {
                     ::mires_react::__private::jsx_component_unkeyed(
-                        Self::__mires_component(),
+                        Self::__mires_component #turbofish(),
                         ::mires_react::__private::obj0(),
                     )
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    #fn_ident()
+                    #fn_ident #turbofish()
                 }
             },
             quote! {
                 #[cfg(debug_assertions)]
                 {
                     ::mires_react::__private::jsx_component_keyed(
-                        Self::__mires_component(),
+                        Self::__mires_component #turbofish(),
                         ::mires_react::__private::obj0(),
                         key,
                     )
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    #key_helper(#fn_ident(), key)
+                    #key_helper(#fn_ident #turbofish(), key)
                 }
             },
         )
@@ -1700,13 +1987,13 @@ fn emit_zero_param_render_bodies(
         (
             quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
-                    Self::__mires_component(),
+                    Self::__mires_component #turbofish(),
                     ::mires_react::__private::obj0(),
                 )
             },
             quote! {
                 ::mires_react::__private::jsx_component_keyed(
-                    Self::__mires_component(),
+                    Self::__mires_component #turbofish(),
                     ::mires_react::__private::obj0(),
                     key,
                 )
@@ -1717,7 +2004,8 @@ fn emit_zero_param_render_bodies(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "zero-param component support codegen takes metadata and optimization plans"
+    clippy::too_many_lines,
+    reason = "zero-param component support codegen emits a cohesive set of companion items"
 )]
 fn emit_zero_param_support(
     vis: &syn::Visibility,
@@ -1726,21 +2014,48 @@ fn emit_zero_param_support(
     display_name: &str,
     refresh_suffix: &str,
     hook_sig: Option<&str>,
+    generics: &ComponentGenerics,
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
     ssr: Option<&SsrPlan>,
     standalone_fiber_anchor: bool,
+    force_react: bool,
 ) -> TokenStream {
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
+    let props_ident = format_ident!("__MiresProps_{fn_raw_name}");
+    let is_generic = !generics.is_empty();
+    let decl_gen = generics.decl_tokens();
+    let arg_gen = generics.arg_tokens();
+    let turbofish = generics.turbofish_tokens();
+    let where_clause = generics.where_clause_tokens();
+    let static_bounds = generics.static_bounds();
+    let static_where = generics.where_clause_with(&static_bounds);
+    let phantom_ty = generics.phantom_ty();
+
+    let props_ty = if is_generic {
+        quote! { #props_ident #arg_gen }
+    } else {
+        quote! { () }
+    };
+    let builder_ty = if is_generic {
+        quote! { #builder_ident #arg_gen }
+    } else {
+        quote! { #builder_ident }
+    };
 
     let raw_register = if let Some(ssr_plan) = ssr.filter(|s| s.register_root_ssr) {
         let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+        let reg_fn = if force_react {
+            quote! { ::mires_react::__private::register_component_react_with_ssr }
+        } else {
+            quote! { ::mires_react::__private::register_component_with_ssr }
+        };
         quote! {{
             let __mires_ssr_func = ::mires_react::__private::mires::JsFn::<
                 (::mires_react::__private::mires::JsValue,),
                 ::mires_react::__private::mires::JsValue,
-            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident().as_value());
-            ::mires_react::__private::register_component_with_ssr::<()>(
+            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident #turbofish().as_value());
+            #reg_fn::<#props_ty>(
                 __mires_func,
                 __mires_ssr_func,
                 #display_name,
@@ -1748,8 +2063,13 @@ fn emit_zero_param_support(
             )
         }}
     } else {
+        let reg_fn = if force_react {
+            quote! { ::mires_react::__private::register_component_react }
+        } else {
+            quote! { ::mires_react::__private::register_component }
+        };
         quote! {
-            ::mires_react::__private::register_component::<()>(
+            #reg_fn::<#props_ty>(
                 __mires_func,
                 #display_name,
                 ::core::concat!(::core::module_path!(), #refresh_suffix),
@@ -1766,17 +2086,78 @@ fn emit_zero_param_support(
 
     let ssr_render_body = if let Some(ssr_plan) = ssr {
         let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! { #ssr_fn_ident() }
+        quote! { #ssr_fn_ident #turbofish() }
     } else {
         quote! { ::mires_react::__private::ssr_bailout() }
     };
 
-    let (render_unkeyed_body, render_keyed_body) = emit_zero_param_render_bodies(fn_ident, flatten);
+    let (render_unkeyed_body, render_keyed_body) =
+        emit_zero_param_render_bodies(fn_ident, generics, flatten);
 
     let fiber_anchor = standalone_fiber_anchor.then(emit_ssa_memo_anchor_tokens);
-    let many_methods = emit_component_many_render_methods(None);
+    let many_methods = emit_component_many_render_methods(
+        is_generic.then_some(&props_ident),
+        generics,
+        is_generic,
+        true,
+    );
+
+    let generic_props_def = if is_generic {
+        quote! {
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            #[allow(
+                non_camel_case_types,
+                dead_code,
+                reason = "generated generic zero-param React component props carrier"
+            )]
+            #vis struct #props_ident #decl_gen #where_clause {
+                __mires_marker: #phantom_ty,
+            }
+
+            #(#cfg_attrs)*
+            impl #decl_gen ::core::clone::Clone for #props_ident #arg_gen #where_clause {
+                #[inline]
+                fn clone(&self) -> Self {
+                    Self {
+                        __mires_marker: ::core::marker::PhantomData,
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let (builder_struct, builder_init, build_ret) = if is_generic {
+        (
+            quote! {
+                #vis struct #builder_ident #decl_gen #where_clause {
+                    __mires_marker: #phantom_ty,
+                }
+            },
+            quote! {
+                #builder_ident {
+                    __mires_marker: ::core::marker::PhantomData,
+                }
+            },
+            quote! {
+                #props_ident {
+                    __mires_marker: ::core::marker::PhantomData,
+                }
+            },
+        )
+    } else {
+        (
+            quote! { #vis struct #builder_ident {} },
+            quote! { #builder_ident {} },
+            quote! {},
+        )
+    };
 
     quote! {
+        #generic_props_def
+
         #(#cfg_attrs)*
         #[doc(hidden)]
         #[allow(
@@ -1784,21 +2165,23 @@ fn emit_zero_param_support(
             dead_code,
             reason = "generated React component props builder"
         )]
-        #vis struct #builder_ident {}
+        #builder_struct
 
         #(#cfg_attrs)*
-        impl #builder_ident {
+        impl #decl_gen #builder_ty #where_clause {
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! {...spread} macro expansion")]
-            pub fn __mires_spread(self, _src: ()) -> Self {
+            pub fn __mires_spread(self, _src: #props_ty) -> Self {
                 self
             }
 
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn build(self) {}
+            pub fn build(self) -> #props_ty {
+                #build_ret
+            }
         }
 
         #(#cfg_attrs)*
@@ -1815,22 +2198,24 @@ fn emit_zero_param_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_props_builder() -> #builder_ident {
-                #builder_ident {}
+            pub fn __mires_props_builder #decl_gen() -> #builder_ty #where_clause {
+                #builder_init
             }
 
             #[doc(hidden)]
             #[cfg_attr(debug_assertions, inline(never))]
             #[cfg_attr(not(debug_assertions), inline)]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_component() -> ::mires_react::__private::Component<()> {
+            pub fn __mires_component #decl_gen() -> ::mires_react::__private::Component<#props_ty>
+            #static_where
+            {
                 ::mires_react::__private::mires::js_once(|| {
                     let __mires_func = ::mires_react::__private::mires::JsFn::<
                         (::mires_react::__private::mires::JsValue,),
                         ::mires_react::__private::Element,
                     >::new(|_raw: ::mires_react::__private::mires::JsValue| {
                         #fiber_anchor
-                        #fn_ident()
+                        #fn_ident #turbofish()
                     });
                     #register_call
                 })
@@ -1839,26 +2224,32 @@ fn emit_zero_param_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_unkeyed(_props: ()) -> ::mires_react::__private::Element {
+            pub fn __mires_render_unkeyed #decl_gen(_props: #props_ty) -> ::mires_react::__private::Element
+            #static_where
+            {
                 #render_unkeyed_body
             }
 
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_keyed(
-                _props: (),
+            pub fn __mires_render_keyed #decl_gen(
+                _props: #props_ty,
                 key: ::mires_react::__private::mires::JsValue,
-            ) -> ::mires_react::__private::Element {
+            ) -> ::mires_react::__private::Element
+            #static_where
+            {
                 #render_keyed_body
             }
 
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
-            pub fn __mires_render_boundary_unkeyed(_props: ()) -> ::mires_react::__private::Element {
+            pub fn __mires_render_boundary_unkeyed #decl_gen(_props: #props_ty) -> ::mires_react::__private::Element
+            #static_where
+            {
                 ::mires_react::__private::jsx_component_unkeyed(
-                    Self::__mires_component(),
+                    Self::__mires_component #turbofish(),
                     ::mires_react::__private::obj0(),
                 )
             }
@@ -1866,12 +2257,14 @@ fn emit_zero_param_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
-            pub fn __mires_render_boundary_keyed(
-                _props: (),
+            pub fn __mires_render_boundary_keyed #decl_gen(
+                _props: #props_ty,
                 key: ::mires_react::__private::mires::JsValue,
-            ) -> ::mires_react::__private::Element {
+            ) -> ::mires_react::__private::Element
+            #static_where
+            {
                 ::mires_react::__private::jsx_component_keyed(
-                    Self::__mires_component(),
+                    Self::__mires_component #turbofish(),
                     ::mires_react::__private::obj0(),
                     key,
                 )
@@ -1882,10 +2275,12 @@ fn emit_zero_param_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render(
-                _props: (),
+            pub fn __mires_render #decl_gen(
+                _props: #props_ty,
                 key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
-            ) -> ::mires_react::__private::Element {
+            ) -> ::mires_react::__private::Element
+            #static_where
+            {
                 match key {
                     ::core::option::Option::Some(k) => Self::__mires_render_keyed(_props, k),
                     ::core::option::Option::None => Self::__mires_render_unkeyed(_props),
@@ -1899,7 +2294,9 @@ fn emit_zero_param_support(
                 unreachable_code,
                 reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
             )]
-            pub fn __mires_ssr_render(_props: ()) -> ::mires_react::__private::SsrHtml {
+            pub fn __mires_ssr_render #decl_gen(_props: #props_ty) -> ::mires_react::__private::SsrHtml
+            #where_clause
+            {
                 #ssr_render_body
             }
         }
@@ -1908,7 +2305,8 @@ fn emit_zero_param_support(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "props component support codegen takes metadata and optimization plans"
+    clippy::too_many_lines,
+    reason = "props component support codegen emits a cohesive set of marker, props, and builder items"
 )]
 fn emit_props_support(
     vis: &syn::Visibility,
@@ -1917,16 +2315,23 @@ fn emit_props_support(
     display_name: &str,
     refresh_suffix: &str,
     hook_sig: Option<&str>,
+    generics: &ComponentGenerics,
     params: &[ComponentParam],
     cfg_attrs: &[&Attribute],
     flatten: Option<&FlattenPlan>,
     ssr: Option<&SsrPlan>,
     standalone_fiber_anchor: bool,
+    force_react: bool,
 ) -> TokenStream {
     let props_ident = format_ident!("__MiresProps_{fn_raw_name}");
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
     let missing_ident = format_ident!("__MiresMissing_{fn_raw_name}");
     let set_ident = format_ident!("__MiresSet_{fn_raw_name}");
+    let is_generic = !generics.is_empty();
+    let decl_gen = generics.decl_tokens();
+    let arg_gen = generics.arg_tokens();
+    let where_clause = generics.where_clause_tokens();
+    let phantom_ty = generics.phantom_ty();
 
     // Map each required parameter to its typestate generic parameter index.
     let mut req_slots: Vec<Option<usize>> = Vec::with_capacity(params.len());
@@ -1968,12 +2373,12 @@ fn emit_props_support(
                         dead_code,
                         reason = "diagnostic marker trait for missing required component prop"
                     )]
-                    #vis trait #trait_ident {
+                    #vis trait #trait_ident #decl_gen #where_clause {
                         fn __mires_unwrap(self) -> #field_ty;
                     }
 
                     #(#cfg_attrs)*
-                    impl #trait_ident for #set_ident<#field_ty> {
+                    impl #decl_gen #trait_ident #arg_gen for #set_ident<#field_ty> #where_clause {
                         #[inline]
                         fn __mires_unwrap(self) -> #field_ty {
                             self.0
@@ -2007,62 +2412,132 @@ fn emit_props_support(
         quote! {}
     };
 
-    let props_type_params: Vec<Ident> = (0..params.len())
-        .map(|i| format_ident!("__MiresPT{i}"))
-        .collect();
-    let props_generics_decl = params.iter().zip(&props_type_params).map(|(p, tp)| {
-        let ty = &p.ty;
-        quote! { #tp = #ty }
-    });
-    let props_fields = params.iter().zip(&props_type_params).map(|(p, tp)| {
-        let id = &p.ident;
-        quote! { pub #id: #tp }
-    });
-
-    let builder_generics = if has_required {
-        quote! { <#(#req_type_params),*> }
-    } else {
-        quote! {}
-    };
-
-    let builder_fields = params.iter().enumerate().map(|(idx, p)| {
-        let id = &p.ident;
-        match req_slots[idx] {
-            Some(slot) => {
-                let tp = &req_type_params[slot];
-                quote! { #id: #tp }
+    let props_struct_tokens = if is_generic {
+        let generic_props_fields = params.iter().map(|p| {
+            let id = &p.ident;
+            let ty = &p.ty;
+            quote! { pub #id: #ty }
+        });
+        let clone_bounds: Vec<TokenStream> = params
+            .iter()
+            .map(|p| {
+                let ty = &p.ty;
+                quote! { #ty: ::core::clone::Clone }
+            })
+            .collect();
+        let clone_where = generics.where_clause_with(&clone_bounds);
+        let clone_fields = params.iter().map(|p| {
+            let id = &p.ident;
+            quote! { #id: ::core::clone::Clone::clone(&self.#id) }
+        });
+        quote! {
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            #[allow(
+                non_camel_case_types,
+                non_snake_case,
+                dead_code,
+                reason = "generated generic React component props struct"
+            )]
+            #vis struct #props_ident #decl_gen #where_clause {
+                #(#generic_props_fields,)*
+                __mires_marker: #phantom_ty,
             }
-            None => {
-                if p.default.is_some() {
-                    let ty = &p.ty;
-                    quote! { #id: ::core::option::Option<#ty> }
-                } else {
-                    let ty = &p.ty;
-                    quote! { #id: #ty }
+
+            #(#cfg_attrs)*
+            impl #decl_gen ::core::clone::Clone for #props_ident #arg_gen #clone_where {
+                #[inline]
+                fn clone(&self) -> Self {
+                    Self {
+                        #(#clone_fields,)*
+                        __mires_marker: ::core::marker::PhantomData,
+                    }
                 }
             }
         }
-    });
-
-    let init_builder_ty = if has_required {
-        let missing_args = req_type_params.iter().map(|_| quote! { #missing_ident });
-        quote! { #builder_ident<#(#missing_args),*> }
     } else {
-        quote! { #builder_ident }
+        let props_type_params: Vec<Ident> = (0..params.len())
+            .map(|i| format_ident!("__MiresPT{i}"))
+            .collect();
+        let props_generics_decl = params.iter().zip(&props_type_params).map(|(p, tp)| {
+            let ty = &p.ty;
+            quote! { #tp = #ty }
+        });
+        let props_fields = params.iter().zip(&props_type_params).map(|(p, tp)| {
+            let id = &p.ident;
+            quote! { pub #id: #tp }
+        });
+        quote! {
+            #(#cfg_attrs)*
+            #[doc(hidden)]
+            #[derive(::core::clone::Clone)]
+            #[allow(
+                non_camel_case_types,
+                non_snake_case,
+                dead_code,
+                reason = "generated React component props struct with deferred Clone bound"
+            )]
+            #vis struct #props_ident<#(#props_generics_decl),*> {
+                #(#props_fields,)*
+            }
+        }
     };
 
-    let init_builder_fields = params.iter().enumerate().map(|(idx, p)| {
-        let id = &p.ident;
-        if req_slots[idx].is_some() {
-            quote! { #id: #missing_ident {} }
-        } else {
-            quote! { #id: ::core::option::Option::None }
-        }
-    });
+    let builder_generics = generics.builder_decl_tokens(&req_type_params);
+
+    let mut builder_fields: Vec<TokenStream> = params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let id = &p.ident;
+            match req_slots[idx] {
+                Some(slot) => {
+                    let tp = &req_type_params[slot];
+                    quote! { #id: #tp }
+                }
+                None => {
+                    if p.default.is_some() {
+                        let ty = &p.ty;
+                        quote! { #id: ::core::option::Option<#ty> }
+                    } else {
+                        let ty = &p.ty;
+                        quote! { #id: #ty }
+                    }
+                }
+            }
+        })
+        .collect();
+    if is_generic {
+        builder_fields.push(quote! { __mires_marker: #phantom_ty });
+    }
+
+    let missing_args: Vec<TokenStream> = req_type_params
+        .iter()
+        .map(|_| quote! { #missing_ident })
+        .collect();
+    let init_builder_args = generics.builder_args_tokens(&missing_args);
+    let init_builder_ty = quote! { #builder_ident #init_builder_args };
+
+    let mut init_builder_fields: Vec<TokenStream> = params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let id = &p.ident;
+            if req_slots[idx].is_some() {
+                quote! { #id: #missing_ident {} }
+            } else {
+                quote! { #id: ::core::option::Option::None }
+            }
+        })
+        .collect();
+    if is_generic {
+        init_builder_fields.push(quote! { __mires_marker: ::core::marker::PhantomData });
+    }
 
     let required_setter_impls = emit_required_setters(
         &builder_ident,
         &set_ident,
+        generics,
         params,
         &req_slots,
         &req_type_params,
@@ -2073,6 +2548,7 @@ fn emit_props_support(
         &builder_ident,
         &props_ident,
         &set_ident,
+        generics,
         params,
         &req_slots,
         &req_type_params,
@@ -2083,6 +2559,7 @@ fn emit_props_support(
         fn_raw_name,
         &builder_ident,
         &props_ident,
+        generics,
         params,
         &req_slots,
         &req_type_params,
@@ -2094,8 +2571,9 @@ fn emit_props_support(
         fn_ident,
         &props_ident,
         &builder_ident,
+        generics,
         &init_builder_ty,
-        &init_builder_fields.collect::<Vec<_>>(),
+        &init_builder_fields,
         &param_idents,
         display_name,
         refresh_suffix,
@@ -2104,23 +2582,13 @@ fn emit_props_support(
         flatten,
         ssr,
         standalone_fiber_anchor,
+        force_react,
     );
 
     quote! {
         #marker_structs
 
-        #(#cfg_attrs)*
-        #[doc(hidden)]
-        #[derive(::core::clone::Clone)]
-        #[allow(
-            non_camel_case_types,
-            non_snake_case,
-            dead_code,
-            reason = "generated React component props struct with deferred Clone bound"
-        )]
-        #vis struct #props_ident<#(#props_generics_decl),*> {
-            #(#props_fields,)*
-        }
+        #props_struct_tokens
 
         #(#cfg_attrs)*
         #[doc(hidden)]
@@ -2130,7 +2598,7 @@ fn emit_props_support(
             dead_code,
             reason = "generated React component props builder"
         )]
-        #vis struct #builder_ident #builder_generics {
+        #vis struct #builder_ident #builder_generics #where_clause {
             #(#builder_fields,)*
         }
 
@@ -2151,32 +2619,61 @@ fn emit_props_support(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "props component registration helper takes generics, metadata, and SSR plan"
+)]
 fn emit_props_register_call(
     props_ident: &Ident,
+    generics: &ComponentGenerics,
     param_idents: &[&Ident],
     display_name: &str,
     refresh_suffix: &str,
     hook_sig: Option<&str>,
     ssr: Option<&SsrPlan>,
+    force_react: bool,
 ) -> TokenStream {
+    let is_generic = !generics.is_empty();
+    let arg_gen = generics.arg_tokens();
+    let turbofish = generics.turbofish_tokens();
+    let props_ty = quote! { #props_ident #arg_gen };
+    let unpacked_ty = if is_generic {
+        props_ty.clone()
+    } else {
+        quote! { __MiresP }
+    };
+    let convert_owned = if is_generic {
+        quote! {
+            let __mires_owned: #props_ty = ::core::clone::Clone::clone(__mires_p);
+        }
+    } else {
+        quote! {
+            let __mires_owned: #props_ident =
+                ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
+        }
+    };
     let raw_register = if let Some(ssr_plan) = ssr.filter(|s| s.register_root_ssr) {
         let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+        let reg_fn = if force_react {
+            quote! { ::mires_react::__private::register_component_react_with_ssr }
+        } else {
+            quote! { ::mires_react::__private::register_component_with_ssr }
+        };
         quote! {{
             let __mires_ssr_func = ::mires_react::__private::mires::JsFn::<
                 (::mires_react::__private::mires::JsValue,),
                 ::mires_react::__private::mires::JsValue,
             >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
                 ::mires_react::__private::unpack_rust_props::<
-                    __MiresP,
+                    #unpacked_ty,
                     ::mires_react::__private::SsrHtml,
-                >(__mires_raw, |__mires_p: &__MiresP| {
-                    let __mires_owned: #props_ident =
-                        ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
-                    #ssr_fn_ident(#(__mires_owned.#param_idents),*)
+                >(__mires_raw, |__mires_p: &#unpacked_ty| {
+                    #convert_owned
+                    #ssr_fn_ident #turbofish(#(__mires_owned.#param_idents),*)
                 })
                 .as_value()
             });
-            ::mires_react::__private::register_component_with_ssr::<__MiresP>(
+            #reg_fn::<#unpacked_ty>(
                 __mires_func,
                 __mires_ssr_func,
                 #display_name,
@@ -2184,8 +2681,13 @@ fn emit_props_register_call(
             )
         }}
     } else {
+        let reg_fn = if force_react {
+            quote! { ::mires_react::__private::register_component_react }
+        } else {
+            quote! { ::mires_react::__private::register_component }
+        };
         quote! {
-            ::mires_react::__private::register_component::<__MiresP>(
+            #reg_fn::<#unpacked_ty>(
                 __mires_func,
                 #display_name,
                 ::core::concat!(::core::module_path!(), #refresh_suffix),
@@ -2209,6 +2711,7 @@ fn emit_props_marker_impl(
     fn_ident: &Ident,
     props_ident: &Ident,
     builder_ident: &Ident,
+    generics: &ComponentGenerics,
     init_builder_ty: &TokenStream,
     init_builder_fields: &[TokenStream],
     param_idents: &[&Ident],
@@ -2219,19 +2722,29 @@ fn emit_props_marker_impl(
     flatten: Option<&FlattenPlan>,
     ssr: Option<&SsrPlan>,
     standalone_fiber_anchor: bool,
+    force_react: bool,
 ) -> TokenStream {
+    let is_generic = !generics.is_empty();
+    let decl_gen = generics.decl_tokens();
+    let arg_gen = generics.arg_tokens();
+    let turbofish = generics.turbofish_tokens();
+    let where_clause = generics.where_clause_tokens();
+    let props_ty = quote! { #props_ident #arg_gen };
+
     let register_call = emit_props_register_call(
         props_ident,
+        generics,
         param_idents,
         display_name,
         refresh_suffix,
         hook_sig,
         ssr,
+        force_react,
     );
 
     let ssr_render_body = if let Some(ssr_plan) = ssr {
         let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! { #ssr_fn_ident(#(props.#param_idents),*) }
+        quote! { #ssr_fn_ident #turbofish(#(props.#param_idents),*) }
     } else {
         quote! {
             let _ = props;
@@ -2240,10 +2753,58 @@ fn emit_props_marker_impl(
     };
 
     let (render_unkeyed_body, render_keyed_body) =
-        emit_props_render_bodies(fn_ident, props_ident, param_idents, flatten);
+        emit_props_render_bodies(fn_ident, props_ident, generics, param_idents, flatten);
 
     let fiber_anchor = standalone_fiber_anchor.then(emit_ssa_memo_anchor_tokens);
-    let many_methods = emit_component_many_render_methods(Some(props_ident));
+    let many_methods =
+        emit_component_many_render_methods(Some(props_ident), generics, is_generic, false);
+
+    let (
+        comp_fn_gen,
+        comp_ret_ty,
+        comp_where,
+        comp_unpack_ty,
+        comp_owned_bind,
+        render_fn_gen,
+        render_prop_ty,
+        render_where,
+        comp_call_turbofish,
+    ) = if is_generic {
+        let mut extra = generics.static_bounds();
+        extra.push(quote! { #props_ty: ::core::clone::Clone + 'static });
+        let gen_where = generics.where_clause_with(&extra);
+        (
+            decl_gen.clone(),
+            props_ty.clone(),
+            gen_where.clone(),
+            props_ty.clone(),
+            quote! {
+                let __mires_owned: #props_ty = ::core::clone::Clone::clone(__mires_p);
+            },
+            decl_gen.clone(),
+            props_ty.clone(),
+            gen_where,
+            turbofish.clone(),
+        )
+    } else {
+        let p_gen = quote! {
+            <__MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static>
+        };
+        (
+            p_gen.clone(),
+            quote! { __MiresP },
+            quote! {},
+            quote! { __MiresP },
+            quote! {
+                let __mires_owned: #props_ident =
+                    ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
+            },
+            p_gen,
+            quote! { __MiresP },
+            quote! {},
+            quote! { ::<__MiresP> },
+        )
+    };
 
     quote! {
         #(#cfg_attrs)*
@@ -2251,7 +2812,7 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_props_builder() -> #init_builder_ty {
+            pub fn __mires_props_builder #decl_gen() -> #init_builder_ty #where_clause {
                 #builder_ident {
                     #(#init_builder_fields,)*
                 }
@@ -2264,9 +2825,8 @@ fn emit_props_marker_impl(
                 dead_code,
                 reason = "called by rsx! macro expansion; Clone bound deferred so exported components with non-Clone props compile cleanly"
             )]
-            pub fn __mires_component<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >() -> ::mires_react::__private::Component<__MiresP>
+            pub fn __mires_component #comp_fn_gen() -> ::mires_react::__private::Component<#comp_ret_ty>
+            #comp_where
             {
                 ::mires_react::__private::mires::js_once(|| {
                     let __mires_func = ::mires_react::__private::mires::JsFn::<
@@ -2275,12 +2835,11 @@ fn emit_props_marker_impl(
                     >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
                         #fiber_anchor
                         ::mires_react::__private::unpack_rust_props::<
-                            __MiresP,
+                            #comp_unpack_ty,
                             ::mires_react::__private::Element,
-                        >(__mires_raw, |__mires_p: &__MiresP| {
-                            let __mires_owned: #props_ident =
-                                ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
-                            #fn_ident(#(__mires_owned.#param_idents),*)
+                        >(__mires_raw, |__mires_p: &#comp_unpack_ty| {
+                            #comp_owned_bind
+                            #fn_ident #turbofish(#(__mires_owned.#param_idents),*)
                         })
                     });
                     #register_call
@@ -2290,11 +2849,10 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_unkeyed<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                props: __MiresP,
+            pub fn __mires_render_unkeyed #render_fn_gen(
+                props: #render_prop_ty,
             ) -> ::mires_react::__private::Element
+            #render_where
             {
                 #render_unkeyed_body
             }
@@ -2302,12 +2860,11 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render_keyed<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                props: __MiresP,
+            pub fn __mires_render_keyed #render_fn_gen(
+                props: #render_prop_ty,
                 key: ::mires_react::__private::mires::JsValue,
             ) -> ::mires_react::__private::Element
+            #render_where
             {
                 #render_keyed_body
             }
@@ -2315,14 +2872,13 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
-            pub fn __mires_render_boundary_unkeyed<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                props: __MiresP,
+            pub fn __mires_render_boundary_unkeyed #render_fn_gen(
+                props: #render_prop_ty,
             ) -> ::mires_react::__private::Element
+            #render_where
             {
                 ::mires_react::__private::jsx_component_unkeyed(
-                    Self::__mires_component::<__MiresP>(),
+                    Self::__mires_component #comp_call_turbofish(),
                     ::mires_react::__private::pack_rust_props(props),
                 )
             }
@@ -2330,15 +2886,14 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion inside ErrorBoundary/Suspense")]
-            pub fn __mires_render_boundary_keyed<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                props: __MiresP,
+            pub fn __mires_render_boundary_keyed #render_fn_gen(
+                props: #render_prop_ty,
                 key: ::mires_react::__private::mires::JsValue,
             ) -> ::mires_react::__private::Element
+            #render_where
             {
                 ::mires_react::__private::jsx_component_keyed(
-                    Self::__mires_component::<__MiresP>(),
+                    Self::__mires_component #comp_call_turbofish(),
                     ::mires_react::__private::pack_rust_props(props),
                     key,
                 )
@@ -2349,12 +2904,11 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_render<
-                __MiresP: ::core::clone::Clone + ::core::convert::Into<#props_ident> + 'static,
-            >(
-                props: __MiresP,
+            pub fn __mires_render #render_fn_gen(
+                props: #render_prop_ty,
                 key: ::core::option::Option<::mires_react::__private::mires::JsValue>,
             ) -> ::mires_react::__private::Element
+            #render_where
             {
                 match key {
                     ::core::option::Option::Some(k) => Self::__mires_render_keyed(props, k),
@@ -2369,7 +2923,9 @@ fn emit_props_marker_impl(
                 unreachable_code,
                 reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
             )]
-            pub fn __mires_ssr_render(props: #props_ident) -> ::mires_react::__private::SsrHtml {
+            pub fn __mires_ssr_render #decl_gen(props: #props_ty) -> ::mires_react::__private::SsrHtml
+            #where_clause
+            {
                 #ssr_render_body
             }
         }
@@ -2379,9 +2935,22 @@ fn emit_props_marker_impl(
 fn emit_props_render_bodies(
     fn_ident: &Ident,
     props_ident: &Ident,
+    generics: &ComponentGenerics,
     param_idents: &[&Ident],
     flatten: Option<&FlattenPlan>,
 ) -> (TokenStream, TokenStream) {
+    let is_generic = !generics.is_empty();
+    let turbofish = generics.turbofish_tokens();
+    let comp_call_turbofish = if is_generic {
+        turbofish.clone()
+    } else {
+        quote! { ::<__MiresP> }
+    };
+    let flat_props_bind = if is_generic {
+        quote! {}
+    } else {
+        quote! { let props: #props_ident = ::core::convert::Into::into(props); }
+    };
     if let Some(flatten) = flatten {
         let key_helper = if flatten.fresh_html_tail {
             quote! { ::mires_react::__private::set_fresh_element_key }
@@ -2393,29 +2962,29 @@ fn emit_props_render_bodies(
                 #[cfg(debug_assertions)]
                 {
                     ::mires_react::__private::jsx_component_unkeyed(
-                        Self::__mires_component::<__MiresP>(),
+                        Self::__mires_component #comp_call_turbofish(),
                         ::mires_react::__private::pack_rust_props(props),
                     )
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    let props: #props_ident = ::core::convert::Into::into(props);
-                    #fn_ident(#(props.#param_idents),*)
+                    #flat_props_bind
+                    #fn_ident #turbofish(#(props.#param_idents),*)
                 }
             },
             quote! {
                 #[cfg(debug_assertions)]
                 {
                     ::mires_react::__private::jsx_component_keyed(
-                        Self::__mires_component::<__MiresP>(),
+                        Self::__mires_component #comp_call_turbofish(),
                         ::mires_react::__private::pack_rust_props(props),
                         key,
                     )
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    let props: #props_ident = ::core::convert::Into::into(props);
-                    #key_helper(#fn_ident(#(props.#param_idents),*), key)
+                    #flat_props_bind
+                    #key_helper(#fn_ident #turbofish(#(props.#param_idents),*), key)
                 }
             },
         )
@@ -2423,13 +2992,13 @@ fn emit_props_render_bodies(
         (
             quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
-                    Self::__mires_component::<__MiresP>(),
+                    Self::__mires_component #comp_call_turbofish(),
                     ::mires_react::__private::pack_rust_props(props),
                 )
             },
             quote! {
                 ::mires_react::__private::jsx_component_keyed(
-                    Self::__mires_component::<__MiresP>(),
+                    Self::__mires_component #comp_call_turbofish(),
                     ::mires_react::__private::pack_rust_props(props),
                     key,
                 )
@@ -2438,7 +3007,71 @@ fn emit_props_render_bodies(
     }
 }
 
-fn emit_component_many_render_methods(props_ident: Option<&Ident>) -> TokenStream {
+fn emit_component_many_render_methods(
+    props_ident: Option<&Ident>,
+    generics: &ComponentGenerics,
+    is_generic: bool,
+    is_zero_param: bool,
+) -> TokenStream {
+    if is_generic {
+        let decl_gen = generics.decl_tokens();
+        let arg_gen = generics.arg_tokens();
+        let props_ident = props_ident.expect("generic components always have a props struct");
+        let props_ty = quote! { #props_ident #arg_gen };
+        let mut extra = generics.static_bounds();
+        if !is_zero_param {
+            extra.push(quote! { #props_ty: ::core::clone::Clone + 'static });
+        }
+        let gen_where = generics.where_clause_with(&extra);
+        return quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion")]
+            pub fn __mires_render_many_unkeyed #decl_gen(
+                props: #props_ty,
+            ) -> ::mires_react::__private::Element
+            #gen_where
+            {
+                Self::__mires_render_unkeyed(props)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion")]
+            pub fn __mires_render_many_keyed #decl_gen(
+                props: #props_ty,
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element
+            #gen_where
+            {
+                Self::__mires_render_keyed(props, key)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_many_unkeyed #decl_gen(
+                props: #props_ty,
+            ) -> ::mires_react::__private::Element
+            #gen_where
+            {
+                Self::__mires_render_boundary_unkeyed(props)
+            }
+
+            #[doc(hidden)]
+            #[inline]
+            #[allow(dead_code, reason = "called by rsx! multi-child expansion inside ErrorBoundary/Suspense")]
+            pub fn __mires_render_boundary_many_keyed #decl_gen(
+                props: #props_ty,
+                key: ::mires_react::__private::mires::JsValue,
+            ) -> ::mires_react::__private::Element
+            #gen_where
+            {
+                Self::__mires_render_boundary_keyed(props, key)
+            }
+        };
+    }
+
     if let Some(props_ident) = props_ident {
         quote! {
             #[doc(hidden)]
@@ -2535,6 +3168,7 @@ fn emit_component_many_render_methods(props_ident: Option<&Ident>) -> TokenStrea
 fn emit_required_setters(
     builder_ident: &Ident,
     set_ident: &Ident,
+    generics: &ComponentGenerics,
     params: &[ComponentParam],
     req_slots: &[Option<usize>],
     req_type_params: &[Ident],
@@ -2543,6 +3177,13 @@ fn emit_required_setters(
     if req_type_params.is_empty() {
         return quote! {};
     }
+    let is_generic = !generics.is_empty();
+    let where_clause = generics.where_clause_tokens();
+    let impl_gen = generics.builder_decl_tokens(req_type_params);
+    let req_args: Vec<TokenStream> = req_type_params.iter().map(|tp| quote! { #tp }).collect();
+    let self_args = generics.builder_args_tokens(&req_args);
+    let marker_forward = is_generic.then(|| quote! { __mires_marker: self.__mires_marker, });
+
     let mut methods = Vec::new();
     for (idx, param) in params.iter().enumerate() {
         let Some(target_slot) = req_slots[idx] else {
@@ -2551,7 +3192,7 @@ fn emit_required_setters(
         let field_ident = &param.ident;
         let field_ty = &param.ty;
 
-        let next_ty_args: Vec<TokenStream> = req_type_params
+        let next_req_args: Vec<TokenStream> = req_type_params
             .iter()
             .enumerate()
             .map(|(slot, tp)| {
@@ -2562,6 +3203,7 @@ fn emit_required_setters(
                 }
             })
             .collect();
+        let next_args = generics.builder_args_tokens(&next_req_args);
 
         let assign_fields = params.iter().enumerate().map(|(p_idx, p)| {
             let pid = &p.ident;
@@ -2594,9 +3236,10 @@ fn emit_required_setters(
             pub fn #field_ident(
                 self,
                 #val_param,
-            ) -> #builder_ident<#(#next_ty_args),*> {
+            ) -> #builder_ident #next_args {
                 #builder_ident {
                     #(#assign_fields,)*
+                    #marker_forward
                 }
             }
 
@@ -2610,7 +3253,7 @@ fn emit_required_setters(
             pub fn #lit_setter<__MiresS: ::core::convert::Into<#field_ty>>(
                 self,
                 __mires_value: __MiresS,
-            ) -> #builder_ident<#(#next_ty_args),*> {
+            ) -> #builder_ident #next_args {
                 let __mires_conv: #field_ty = ::core::convert::Into::into(__mires_value);
                 self.#field_ident(__mires_conv)
             }
@@ -2618,32 +3261,45 @@ fn emit_required_setters(
     }
     quote! {
         #(#cfg_attrs)*
-        impl<#(#req_type_params),*> #builder_ident<#(#req_type_params),*> {
+        impl #impl_gen #builder_ident #self_args #where_clause {
             #(#methods)*
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional setter emission receives builder, props, generics, and param metadata"
+)]
 fn emit_optional_setters(
     builder_ident: &Ident,
     props_ident: &Ident,
     set_ident: &Ident,
+    generics: &ComponentGenerics,
     params: &[ComponentParam],
     req_slots: &[Option<usize>],
     req_type_params: &[Ident],
     cfg_attrs: &[&Attribute],
 ) -> TokenStream {
+    let is_generic = !generics.is_empty();
+    let arg_gen = generics.arg_tokens();
+    let where_clause = generics.where_clause_tokens();
+    let props_ty = quote! { #props_ident #arg_gen };
+    let marker_init = is_generic.then(|| quote! { __mires_marker: ::core::marker::PhantomData, });
+
     let mut methods: Vec<TokenStream> = Vec::new();
 
-    let complete_ty = if req_type_params.is_empty() {
-        quote! { #builder_ident }
-    } else {
-        let set_args = params.iter().filter(|p| !p.is_optional()).map(|p| {
+    let set_args: Vec<TokenStream> = params
+        .iter()
+        .filter(|p| !p.is_optional())
+        .map(|p| {
             let ty = &p.ty;
             quote! { #set_ident<#ty> }
-        });
-        quote! { #builder_ident<#(#set_args),*> }
-    };
+        })
+        .collect();
+    let complete_args = generics.builder_args_tokens(&set_args);
+    let complete_ty = quote! { #builder_ident #complete_args };
+
     let spread_fields = params.iter().enumerate().map(|(idx, p)| {
         let id = &p.ident;
         if req_slots[idx].is_some() {
@@ -2663,11 +3319,12 @@ fn emit_optional_setters(
         )]
         pub fn __mires_spread(
             self,
-            __mires_src: impl ::core::convert::Into<#props_ident>,
+            __mires_src: impl ::core::convert::Into<#props_ty>,
         ) -> #complete_ty {
-            let __mires_p: #props_ident = ::core::convert::Into::into(__mires_src);
+            let __mires_p: #props_ty = ::core::convert::Into::into(__mires_src);
             #builder_ident {
                 #(#spread_fields,)*
+                #marker_init
             }
         }
     });
@@ -2795,29 +3452,38 @@ fn emit_optional_setters(
         }
     }
 
-    let generics = if req_type_params.is_empty() {
-        quote! {}
-    } else {
-        quote! { <#(#req_type_params),*> }
-    };
+    let impl_gen = generics.builder_decl_tokens(req_type_params);
+    let req_args: Vec<TokenStream> = req_type_params.iter().map(|tp| quote! { #tp }).collect();
+    let self_args = generics.builder_args_tokens(&req_args);
 
     quote! {
         #(#cfg_attrs)*
-        impl #generics #builder_ident #generics {
+        impl #impl_gen #builder_ident #self_args #where_clause {
             #(#methods)*
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "build impl emission takes builder, props, generics, and param metadata"
+)]
 fn emit_build_impl(
     fn_raw_name: &str,
     builder_ident: &Ident,
     props_ident: &Ident,
+    generics: &ComponentGenerics,
     params: &[ComponentParam],
     req_slots: &[Option<usize>],
     req_type_params: &[Ident],
     cfg_attrs: &[&Attribute],
 ) -> TokenStream {
+    let is_generic = !generics.is_empty();
+    let arg_gen = generics.arg_tokens();
+    let props_ty = quote! { #props_ident #arg_gen };
+    let where_clause_impl = generics.where_clause_tokens();
+    let marker_init = is_generic.then(|| quote! { __mires_marker: ::core::marker::PhantomData, });
+
     let mut where_preds = Vec::new();
     let mut build_fields = Vec::with_capacity(params.len());
 
@@ -2827,7 +3493,7 @@ fn emit_build_impl(
             let tp = &req_type_params[slot];
             let prop_raw = strip_raw_ident(id);
             let trait_ident = format_ident!("__MiresProp_{fn_raw_name}_{prop_raw}");
-            where_preds.push(quote! { #tp: #trait_ident });
+            where_preds.push(quote! { #tp: #trait_ident #arg_gen });
             build_fields.push(quote! { #id: #trait_ident::__mires_unwrap(self.#id) });
         } else if let Some(def) = &p.default {
             let expr = match def {
@@ -2844,12 +3510,10 @@ fn emit_build_impl(
         }
     }
 
-    let generics = if req_type_params.is_empty() {
-        quote! {}
-    } else {
-        quote! { <#(#req_type_params),*> }
-    };
-    let where_clause = if where_preds.is_empty() {
+    let impl_gen = generics.builder_decl_tokens(req_type_params);
+    let req_args: Vec<TokenStream> = req_type_params.iter().map(|tp| quote! { #tp }).collect();
+    let self_args = generics.builder_args_tokens(&req_args);
+    let build_where = if where_preds.is_empty() {
         quote! {}
     } else {
         quote! { where #(#where_preds,)* }
@@ -2857,15 +3521,16 @@ fn emit_build_impl(
 
     quote! {
         #(#cfg_attrs)*
-        impl #generics #builder_ident #generics {
+        impl #impl_gen #builder_ident #self_args #where_clause_impl {
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn build(self) -> #props_ident
-            #where_clause
+            pub fn build(self) -> #props_ty
+            #build_where
             {
                 #props_ident {
                     #(#build_fields,)*
+                    #marker_init
                 }
             }
         }
@@ -3364,7 +4029,12 @@ mod tests {
         assert!(expand_err("", "fn A(ref x: i32) -> Element { todo!() }")
             .contains("simple identifiers"));
         assert!(
-            expand_err("", "fn A<T>(x: T) -> Element { todo!() }").contains("generic parameters")
+            expand_err("export", "pub fn A<T>(x: T) -> Element { todo!() }")
+                .contains("does not support generic parameters")
+        );
+        assert!(
+            expand_err("", "fn A<'a>(x: &'a str) -> Element { todo!() }")
+                .contains("does not support lifetime parameters")
         );
         assert!(expand_err("", "fn A(key: String) -> Element { todo!() }")
             .contains("`key` is reserved"));
@@ -3496,8 +4166,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies default, island, render=auto, render=react, and error cases together"
+    )]
     fn linker_driven_ssa_memo_and_dom_island_dispatch() {
-        let export_zero = expand_ok(
+        // Default `#[component(export)]` uses lean React VDOM + SSA auto-memoization unless
+        // the `direct-dom` feature is enabled.
+        let export_zero_default = expand_ok(
             "export",
             r#"pub fn App() -> Element {
                 let (count, _set_count) = use_state(|| 0i32);
@@ -3505,27 +4181,78 @@ mod tests {
             }"#,
         );
         assert!(
-            export_zero.contains("MemoCache :: new (0_u32)"),
-            "0-param export must emit c(0) anchor:\n{export_zero}"
+            export_zero_default.contains("MemoCache :: new (0_u32)"),
+            "0-param export must emit c(0) anchor:\n{export_zero_default}"
         );
-        assert!(
-            export_zero.contains("fn __mires_island_body_App"),
-            "0-param export must emit linker island body fn:\n{export_zero}"
-        );
-        assert!(
-            export_zero.contains("dom_island_dispatch"),
-            "0-param export must emit linker dom_island_dispatch:\n{export_zero}"
-        );
-        assert!(
-            !export_zero.contains("dom_island_available")
-                && !export_zero.contains("MIRES_REACT_NO_DOM_ISLAND")
-                && !export_zero.contains("__mires_dom_")
-                && !export_zero.contains("memo_eq_probe"),
-            "0-param export must not emit retired syntactic memo or macro dom_island code:\n{export_zero}"
-        );
+        if cfg!(feature = "direct-dom") {
+            assert!(
+                export_zero_default.contains("fn __mires_island_body_App")
+                    && export_zero_default.contains("dom_island_dispatch")
+                    && export_zero_default.contains("0u32"),
+                "0-param export with direct-dom feature must emit island dispatch mode 0:\n{export_zero_default}"
+            );
+        } else {
+            assert!(
+                !export_zero_default.contains("dom_island_dispatch")
+                    && !export_zero_default.contains("__mires_island_body_App"),
+                "default 0-param export must stay lean React VDOM without dom_island_dispatch:\n{export_zero_default}"
+            );
+        }
 
-        let export_props = expand_ok(
+        // Explicit `island`, `render = "island"`, and `render = "auto"` opt into Direct-DOM island dispatch.
+        for opt_in_attr in [
+            "export, island",
+            r#"export, render = "island""#,
+            r#"export, render = "auto""#,
+        ] {
+            let export_zero = expand_ok(
+                opt_in_attr,
+                r#"pub fn App() -> Element {
+                    let (count, _set_count) = use_state(|| 0i32);
+                    rsx! { <div>{count.get()}</div> }
+                }"#,
+            );
+            assert!(
+                export_zero.contains("MemoCache :: new (0_u32)"),
+                "{opt_in_attr} must emit c(0) anchor:\n{export_zero}"
+            );
+            assert!(
+                export_zero.contains("fn __mires_island_body_App")
+                    && export_zero.contains("dom_island_dispatch")
+                    && export_zero.contains("0u32"),
+                "{opt_in_attr} must emit linker island body fn & mode 0u32:\n{export_zero}"
+            );
+            assert!(
+                !export_zero.contains("dom_island_available")
+                    && !export_zero.contains("MIRES_REACT_NO_DOM_ISLAND")
+                    && !export_zero.contains("__mires_dom_")
+                    && !export_zero.contains("memo_eq_probe"),
+                "{opt_in_attr} must not emit retired syntactic memo or macro dom_island code:\n{export_zero}"
+            );
+        }
+
+        // Default props export stays lean without `dom_island_dispatch` when `direct-dom` is off.
+        let export_props_default = expand_ok(
             "export",
+            r#"pub fn ParentDefault(items: Vec<i32>, selected: u32) -> Element {
+                rsx! { <div>{selected}</div> }
+            }"#,
+        );
+        assert!(
+            export_props_default.contains("MemoCache :: new (0_u32)"),
+            "default props export must keep SSA MemoCache anchor:\n{export_props_default}"
+        );
+        if !cfg!(feature = "direct-dom") {
+            assert!(
+                !export_props_default.contains("dom_island_dispatch")
+                    && !export_props_default.contains("__mires_island_body_ParentDefault"),
+                "default props export must not force dom_island_dispatch:\n{export_props_default}"
+            );
+        }
+
+        // Opt-in `island` props export emits both debug direct wrapper and release island dispatch.
+        let export_props = expand_ok(
+            "export, island",
             r#"pub fn Parent(items: Vec<i32>, selected: u32) -> Element {
                 rsx! { <div>{selected}</div> }
             }"#,
@@ -3552,7 +4279,7 @@ mod tests {
         );
         assert!(
             wrapper_slice.contains("dom_island_dispatch"),
-            "release props export wrapper must call dom_island_dispatch:\n{wrapper_slice}"
+            "release props island export wrapper must call dom_island_dispatch:\n{wrapper_slice}"
         );
         let island_body_slice = &export_props[island_body_start..];
         let body_prop_get = island_body_slice
@@ -3575,14 +4302,14 @@ mod tests {
         );
 
         let all_opt_export = expand_ok(
-            "export",
+            "export, island",
             r#"pub fn OptPanel(title: Option<String>) -> Element {
                 rsx! { <section>{title.unwrap_or_default()}</section> }
             }"#,
         );
         let opt_body_start = all_opt_export
             .find("fn __mires_island_body_OptPanel")
-            .expect("emits linker island body for all-optional export");
+            .expect("emits linker island body for all-optional island export");
         assert!(
             all_opt_export[opt_body_start..]
                 .contains("let __mires_has_props = ! __mires_raw_props . is_undefined () ;"),
@@ -3643,5 +4370,126 @@ mod tests {
                 && !no_memo.contains("__mires_island_body_"),
             "no_memo component must skip c(0) and dom_island_dispatch:\n{no_memo}"
         );
+
+        let exported_react = expand_ok(
+            "export, render = \"react\"",
+            r#"pub fn ReactOnlyCard(label: String) -> Element {
+                rsx! { <section><span>{label}</span></section> }
+            }"#,
+        );
+        assert!(
+            exported_react.contains("MemoCache :: new (0_u32)"),
+            "render=\"react\" export must preserve SSA MemoCache anchor:\n{exported_react}"
+        );
+        if cfg!(feature = "direct-dom") {
+            assert!(
+                exported_react.contains("dom_island_dispatch") && exported_react.contains("5u32"),
+                "render=\"react\" export under direct-dom must pass dispatch mode 5u32:\n{exported_react}"
+            );
+        } else {
+            assert!(
+                !exported_react.contains("dom_island_dispatch"),
+                "render=\"react\" export without direct-dom must avoid dom_island_dispatch:\n{exported_react}"
+            );
+        }
+
+        let zero_param_react = expand_ok(
+            "export, render = \"react\"",
+            r#"pub fn StaticReactBadge() -> Element {
+                rsx! { <span>"ok"</span> }
+            }"#,
+        );
+        assert!(
+            zero_param_react.contains("MemoCache :: new (0_u32)"),
+            "zero-param render=\"react\" export must preserve SSA MemoCache anchor:\n{zero_param_react}"
+        );
+        if cfg!(feature = "direct-dom") {
+            assert!(
+                zero_param_react.contains("5u32"),
+                "zero-param render=\"react\" export under direct-dom must emit mode 5u32:\n{zero_param_react}"
+            );
+        } else {
+            assert!(
+                !zero_param_react.contains("dom_island_dispatch"),
+                "zero-param render=\"react\" export without direct-dom must avoid dom_island_dispatch:\n{zero_param_react}"
+            );
+        }
+
+        let internal_react = expand_ok(
+            "render = \"react\"",
+            r#"fn InnerReactRow(id: i32) -> Element {
+                rsx! { <li>{id}</li> }
+            }"#,
+        );
+        assert!(
+            internal_react.contains("register_component_react")
+                && internal_react.contains("MemoCache :: new (0_u32)"),
+            "internal render=\"react\" component must disable flattening, keep c(0), and use register_component_react:\n{internal_react}"
+        );
+
+        assert!(
+            expand_component(
+                quote! { export, render = "invalid" },
+                quote! { pub fn Bad() -> Element { rsx! { <div /> } } }
+            )
+            .is_err(),
+            "invalid render mode must be rejected"
+        );
+        assert!(
+            expand_component(
+                quote! { render = "react", render = "auto" },
+                quote! { fn Dup() -> Element { rsx! { <div /> } } }
+            )
+            .is_err(),
+            "duplicate render attribute must be rejected"
+        );
+        assert!(
+            expand_component(
+                quote! { export, island, render = "react" },
+                quote! { pub fn Conflict() -> Element { rsx! { <div /> } } }
+            )
+            .is_err(),
+            "conflicting island and render attribute must be rejected"
+        );
+        assert!(
+            expand_component(
+                quote! { export, island = true },
+                quote! { pub fn BadIsland() -> Element { rsx! { <div /> } } }
+            )
+            .is_err(),
+            "island with value must be rejected"
+        );
+    }
+
+    #[test]
+    fn generic_internal_component_supports_type_const_and_where_clauses() {
+        let out = expand_ok(
+            "",
+            r#"pub fn List<T, const N: usize>(
+                items: Vec<T>,
+                render_item: Callback<T>,
+            ) -> Element
+            where
+                T: Clone + 'static,
+            {
+                let _ = (items, render_item, N);
+                rsx! { <ul>"items: {N}"</ul> }
+            }"#,
+        );
+        assert!(
+            out.contains("pub struct __MiresProps_List < T , const N : usize >"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "pub struct __MiresBuilder_List < T , __MiresReq0 , __MiresReq1 , const N : usize >"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub fn __mires_props_builder < T , const N : usize > ()"),
+            "{out}"
+        );
+        assert!(out.contains("T : Clone + 'static"), "{out}");
     }
 }

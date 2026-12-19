@@ -13,14 +13,19 @@ export * from "./react-refresh.mjs";
 export * from "./rollup.mjs";
 export * from "./webpack.mjs";
 export {
+  extractErrorLocation,
   miresPlugin as miresVitePlugin,
   type MiresLoadResult,
   type MiresPluginContext,
+  type MiresViteConfigPatch,
   type MiresViteDevServer,
+  type MiresViteErrorLocation,
+  type MiresViteLoadOptions,
   type MiresViteModuleNode,
   type MiresVitePlugin,
   type MiresVitePluginOptions,
   type MiresViteResolvedConfig,
+  type MiresViteUserConfig,
 } from "./vite.mjs";
 
 export declare const mires: {

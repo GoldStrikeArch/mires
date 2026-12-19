@@ -706,7 +706,7 @@ impl<'a> ParsedDecl<'a> {
         let js = js.ok_or_else(|| {
             syn::Error::new(
                 signature.ident.span(),
-                "every `js_extern` declaration needs a `#[js(..)]` naming its shape",
+                "every `js_bindings!` declaration needs a `#[js(..)]` naming its shape",
             )
         })?;
 
@@ -1535,6 +1535,29 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("mires.ext.3.c-.-.0,8.Math.max"), "{text}");
+    }
+
+    #[test]
+    fn safe_bindings_accept_option_parameters() {
+        let bindings: Bindings = syn::parse_str(
+            r#"
+                #[js(call = "fetch")]
+                pub fn fetch(url: &str, init: Option<JsValue>) -> JsValue;
+
+                pub type Element;
+                impl Element {
+                    pub fn set_attr(&self, name: &str, val: Option<&str>);
+                }
+            "#,
+        )
+        .unwrap();
+        let text = expand_bindings(&bindings).unwrap().to_string();
+        assert!(
+            text.contains("pub fn fetch (url : & str , init : Option < JsValue >) -> JsValue"),
+            "{text}"
+        );
+        assert!(text.contains("mires.ext.3.c-.-.0,5.fetch"), "{text}");
+        assert!(text.contains("val : Option < & str >"), "{text}");
     }
 
     #[test]

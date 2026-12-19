@@ -40,8 +40,112 @@ struct ExternComponentItem {
     doc_attrs: Vec<Attribute>,
     vis: Visibility,
     sig: Signature,
+    generics: ExternGenerics,
     js_attr: ComponentJsAttr,
+    mixins: Vec<PropsMixin>,
     params: Vec<ExternPropParam>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PropsMixin {
+    Html(Option<String>),
+    Svg,
+}
+
+struct ExternGenerics {
+    type_params: Vec<syn::TypeParam>,
+    const_params: Vec<syn::ConstParam>,
+    where_preds: Vec<syn::WherePredicate>,
+}
+
+impl ExternGenerics {
+    fn from_syn(generics: &syn::Generics) -> syn::Result<Self> {
+        let mut type_params = Vec::new();
+        let mut const_params = Vec::new();
+        let mut where_preds: Vec<syn::WherePredicate> = Vec::new();
+        for param in &generics.params {
+            match param {
+                syn::GenericParam::Lifetime(lt) => {
+                    return Err(syn::Error::new(
+                        lt.span(),
+                        "`extern_components!` does not support lifetime parameters on component \
+                         declarations; use elided lifetimes on individual prop types like `Option<&str>`",
+                    ));
+                }
+                syn::GenericParam::Type(tp) => {
+                    let mut cleaned = tp.clone();
+                    cleaned.eq_token = None;
+                    cleaned.default = None;
+                    if !cleaned.bounds.is_empty() {
+                        let ident = &cleaned.ident;
+                        let bounds = &cleaned.bounds;
+                        where_preds.push(syn::parse_quote!(#ident: #bounds));
+                        cleaned.colon_token = None;
+                        cleaned.bounds.clear();
+                    }
+                    type_params.push(cleaned);
+                }
+                syn::GenericParam::Const(cp) => {
+                    let mut cleaned = cp.clone();
+                    cleaned.eq_token = None;
+                    cleaned.default = None;
+                    const_params.push(cleaned);
+                }
+            }
+        }
+        if let Some(w) = &generics.where_clause {
+            where_preds.extend(w.predicates.iter().cloned());
+        }
+        Ok(Self {
+            type_params,
+            const_params,
+            where_preds,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.type_params.is_empty() && self.const_params.is_empty()
+    }
+
+    fn decl_tokens(&self) -> TokenStream {
+        if self.is_empty() {
+            return quote! {};
+        }
+        let tps = &self.type_params;
+        let cps = &self.const_params;
+        quote! { <#(#tps,)* #(#cps),*> }
+    }
+
+    fn where_clause_tokens(&self) -> TokenStream {
+        if self.where_preds.is_empty() {
+            return quote! {};
+        }
+        let preds = &self.where_preds;
+        quote! { where #(#preds,)* }
+    }
+
+    fn phantom_ty(&self) -> TokenStream {
+        let t_ids = self.type_params.iter().map(|t| &t.ident);
+        quote! { ::core::marker::PhantomData<fn() -> (#(#t_ids,)*)> }
+    }
+
+    fn builder_decl_tokens(&self, req_type_params: &[&Ident]) -> TokenStream {
+        if self.is_empty() && req_type_params.is_empty() {
+            return quote! {};
+        }
+        let tps = &self.type_params;
+        let cps = &self.const_params;
+        quote! { <#(#tps,)* #(#req_type_params,)* #(#cps),*> }
+    }
+
+    fn builder_args_tokens(&self, req_args: &[TokenStream]) -> TokenStream {
+        if self.is_empty() && req_args.is_empty() {
+            return quote! {};
+        }
+        let t_ids = self.type_params.iter().map(|t| &t.ident);
+        let c_ids = self.const_params.iter().map(|c| &c.ident);
+        quote! { <#(#t_ids,)* #(#req_args,)* #(#c_ids),*> }
+    }
 }
 
 #[derive(Default)]
@@ -179,12 +283,7 @@ impl Parse for ExternComponentItem {
                 "`extern_components!` does not support `extern` ABI declarations",
             ));
         }
-        if !sig.generics.params.is_empty() {
-            return Err(syn::Error::new(
-                sig.generics.span(),
-                "`extern_components!` does not support generic component declarations",
-            ));
-        }
+        let generics = ExternGenerics::from_syn(&sig.generics)?;
         if let ReturnType::Type(_, ret_ty) = &sig.output {
             if !is_element_type(ret_ty) {
                 return Err(syn::Error::new(
@@ -198,6 +297,7 @@ impl Parse for ExternComponentItem {
         let mut doc_attrs = Vec::new();
         let mut js_attr = ComponentJsAttr::default();
         let mut saw_js_attr = false;
+        let mut mixins = Vec::new();
         for attr in attrs {
             if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
                 cfg_attrs.push(attr);
@@ -212,10 +312,20 @@ impl Parse for ExternComponentItem {
                 }
                 saw_js_attr = true;
                 js_attr = attr.parse_args::<ComponentJsAttr>()?;
+            } else if attr.path().is_ident("props") {
+                let parsed = attr.parse_args_with(parse_props_mixin_list)?;
+                if parsed.is_empty() {
+                    return Err(syn::Error::new(
+                        attr.span(),
+                        "`#[props(...)]` requires at least one mixin (`html`, `html = \"tag\"`, or `svg`)",
+                    ));
+                }
+                mixins.extend(parsed);
             } else {
                 return Err(syn::Error::new(
                     attr.span(),
-                    "unsupported attribute in `extern_components!`; expected `#[js(...)]`, `#[cfg(...)]`, or doc comments",
+                    "unsupported attribute in `extern_components!`; expected `#[js(...)]`, \
+                     `#[props(...)]`, `#[cfg(...)]`, or doc comments",
                 ));
             }
         }
@@ -279,9 +389,62 @@ impl Parse for ExternComponentItem {
             doc_attrs,
             vis,
             sig,
+            generics,
             js_attr,
+            mixins,
             params,
         })
+    }
+}
+
+fn parse_props_mixin_list(input: ParseStream<'_>) -> syn::Result<Vec<PropsMixin>> {
+    let mut out = Vec::new();
+    for entry in Punctuated::<PropsMixin, Token![,]>::parse_terminated(input)? {
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+impl Parse for PropsMixin {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let key: Ident = input.parse()?;
+        match key.to_string().as_str() {
+            "html" => {
+                if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    let lit: LitStr = input.parse()?;
+                    let tag = lit.value();
+                    if tag.is_empty() {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "`#[props(html = \"..\")]` tag name must not be empty",
+                        ));
+                    }
+                    if tag == "svg" {
+                        Ok(Self::Svg)
+                    } else {
+                        Ok(Self::Html(Some(tag)))
+                    }
+                } else {
+                    Ok(Self::Html(None))
+                }
+            }
+            "svg" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`#[props(svg)]` takes no value",
+                    ));
+                }
+                Ok(Self::Svg)
+            }
+            other => Err(syn::Error::new(
+                key.span(),
+                format!(
+                    "unknown `#[props(...)]` mixin `{other}`; expected `html`, `html = \"tag\"`, or `svg`"
+                ),
+            )),
+        }
     }
 }
 
@@ -520,6 +683,7 @@ struct ExternBuilderLayout<'a> {
     builder: &'a Ident,
     missing: &'a Ident,
     set: &'a Ident,
+    generics: &'a ExternGenerics,
     req_slots: &'a [Option<usize>],
     opt_slots: &'a [Option<usize>],
     req_fields: &'a [(Ident, String)],
@@ -537,6 +701,11 @@ fn emit_extern_builder_setters(
     let missing_ident = layout.missing;
     let set_ident = layout.set;
     let cfg_attrs = &item.cfg_attrs;
+    let where_clause = layout.generics.where_clause_tokens();
+    let has_explicit_class = item
+        .params
+        .iter()
+        .any(|p| strip_raw_ident(&p.ident) == "class");
     let mut required_impls = Vec::new();
     let mut optional_methods = Vec::new();
 
@@ -548,6 +717,7 @@ fn emit_extern_builder_setters(
             .clone()
             .unwrap_or_else(|| map_prop_key(&raw_prop, rename_mode));
         let lit_setter = format_ident!("__mires_lit_{raw_prop}");
+        let emit_class_alias = raw_prop == "class_name" && !has_explicit_class;
 
         if let Some(target_slot) = layout.req_slots[idx] {
             let other_type_params: Vec<&Ident> = layout
@@ -557,12 +727,8 @@ fn emit_extern_builder_setters(
                 .filter(|(slot, _)| *slot != target_slot)
                 .map(|(_, tp)| tp)
                 .collect();
-            let impl_generics = if other_type_params.is_empty() {
-                quote! {}
-            } else {
-                quote! { <#(#other_type_params),*> }
-            };
-            let self_ty_args: Vec<TokenStream> = layout
+            let impl_generics = layout.generics.builder_decl_tokens(&other_type_params);
+            let self_req_args: Vec<TokenStream> = layout
                 .req_type_params
                 .iter()
                 .enumerate()
@@ -574,7 +740,8 @@ fn emit_extern_builder_setters(
                     }
                 })
                 .collect();
-            let next_ty_args: Vec<TokenStream> = layout
+            let self_ty_args = layout.generics.builder_args_tokens(&self_req_args);
+            let next_req_args: Vec<TokenStream> = layout
                 .req_type_params
                 .iter()
                 .enumerate()
@@ -586,6 +753,7 @@ fn emit_extern_builder_setters(
                     }
                 })
                 .collect();
+            let next_ty_args = layout.generics.builder_args_tokens(&next_req_args);
 
             let setter_methods = emit_required_prop_methods(
                 field_ident,
@@ -596,23 +764,53 @@ fn emit_extern_builder_setters(
                 layout,
                 &next_ty_args,
             );
+            let class_alias_methods = if emit_class_alias {
+                let class_ident = Ident::new("class", field_ident.span());
+                let class_lit = format_ident!("__mires_lit_class", span = field_ident.span());
+                emit_required_prop_methods(
+                    &class_ident,
+                    &class_lit,
+                    &js_key,
+                    &param.ty,
+                    target_slot,
+                    layout,
+                    &next_ty_args,
+                )
+            } else {
+                quote! {}
+            };
             required_impls.push(quote! {
                 #(#cfg_attrs)*
-                impl #impl_generics #builder_ident<#(#self_ty_args),*> {
+                impl #impl_generics #builder_ident #self_ty_args #where_clause {
                     #setter_methods
+                    #class_alias_methods
                 }
             });
         } else if let (Some(opt_slot), Some(inner_ty)) =
             (layout.opt_slots[idx], &param.option_inner)
         {
             let opt_field = &layout.opt_fields[opt_slot].0;
+            let has_generics = !layout.generics.is_empty();
             optional_methods.push(emit_optional_prop_methods(
                 field_ident,
                 &lit_setter,
                 &js_key,
                 opt_field,
                 inner_ty,
+                has_generics,
             ));
+            if emit_class_alias {
+                let class_ident = Ident::new("class", field_ident.span());
+                let class_lit = format_ident!("__mires_lit_class", span = field_ident.span());
+                optional_methods.push(emit_optional_prop_methods(
+                    &class_ident,
+                    &class_lit,
+                    &js_key,
+                    opt_field,
+                    inner_ty,
+                    has_generics,
+                ));
+            }
         }
     }
 
@@ -670,11 +868,36 @@ fn emit_extern_spread_method(
                     let __mires_obj = ::mires_react::__private::props_new();
                     #(#req_spread_flushes)*
                     #(#opt_spread_flushes)*
+                    if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj.take() {
+                        ::mires_react::__private::props_assign(&__mires_obj, __mires_ex);
+                    }
                     __mires_obj
                 }
             };
             ::mires_react::__private::props_assign(&__mires_sp, __mires_extra);
             self.__mires_spread_obj = ::core::option::Option::Some(__mires_sp);
+            self
+        }
+
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(
+            dead_code,
+            reason = "called by rsx! for data-*/aria-* and mixin props on external components"
+        )]
+        pub fn __mires_attr(
+            mut self,
+            __mires_key: &str,
+            __mires_val: ::mires_react::__private::mires::JsValue,
+        ) -> Self {
+            if let ::core::option::Option::Some(ref __mires_sp) = self.__mires_spread_obj {
+                ::mires_react::__private::prop_set(__mires_sp, __mires_key, __mires_val);
+            } else {
+                let __mires_ex = self
+                    .__mires_extra_obj
+                    .get_or_insert_with(::mires_react::__private::props_new);
+                ::mires_react::__private::prop_set(__mires_ex, __mires_key, __mires_val);
+            }
             self
         }
     }
@@ -689,6 +912,10 @@ fn emit_extern_component(
     let vis = &item.vis;
     let cfg_attrs = &item.cfg_attrs;
     let doc_attrs = &item.doc_attrs;
+    let generics = &item.generics;
+    let is_generic = !generics.is_empty();
+    let user_decl_gen = generics.decl_tokens();
+    let where_clause = generics.where_clause_tokens();
 
     let rename_mode = item
         .js_attr
@@ -708,12 +935,16 @@ fn emit_extern_component(
     let mut req_type_params: Vec<Ident> = Vec::new();
     let mut req_fields: Vec<(Ident, String)> = Vec::new();
     let mut opt_fields: Vec<(Ident, String)> = Vec::new();
+    let mut explicit_rust_names: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_js_keys: BTreeSet<String> = BTreeSet::new();
     for p in &item.params {
         let raw_prop = strip_raw_ident(&p.ident);
         let js_key = p
             .js_rename
             .clone()
             .unwrap_or_else(|| map_prop_key(&raw_prop, rename_mode));
+        explicit_rust_names.insert(raw_prop);
+        explicit_js_keys.insert(js_key.clone());
         if p.option_inner.is_some() {
             let slot = opt_fields.len();
             opt_fields.push((format_ident!("__mires_o{slot}"), js_key));
@@ -727,7 +958,9 @@ fn emit_extern_component(
             opt_slots.push(None);
         }
     }
-    let has_required = !req_type_params.is_empty();
+    if explicit_rust_names.contains("class_name") {
+        explicit_rust_names.insert(String::from("class"));
+    }
 
     let marker_structs = emit_extern_marker_structs(
         item,
@@ -740,11 +973,12 @@ fn emit_extern_component(
         &req_slots,
     );
 
-    let builder_generics = if has_required {
-        quote! { <#(#req_type_params),*> }
-    } else {
-        quote! {}
-    };
+    let req_tp_refs: Vec<&Ident> = req_type_params.iter().collect();
+    let builder_decl_generics = generics.builder_decl_tokens(&req_tp_refs);
+    let req_arg_tokens: Vec<TokenStream> =
+        req_type_params.iter().map(|tp| quote! { #tp }).collect();
+    let builder_self_args = generics.builder_args_tokens(&req_arg_tokens);
+
     let builder_req_field_decls: Vec<TokenStream> = req_fields
         .iter()
         .map(|(fid, _)| quote! { #fid: ::mires_react::__private::mires::JsValue })
@@ -761,7 +995,7 @@ fn emit_extern_component(
         .iter()
         .map(|(fid, _)| quote! { #fid: ::core::option::Option::None })
         .collect();
-    let builder_phantom_fields: Vec<TokenStream> = req_type_params
+    let mut builder_phantom_fields: Vec<TokenStream> = req_type_params
         .iter()
         .enumerate()
         .map(|(slot, tp)| {
@@ -769,24 +1003,30 @@ fn emit_extern_component(
             quote! { #fid: ::core::marker::PhantomData<#tp> }
         })
         .collect();
-    let builder_phantom_inits: Vec<TokenStream> = (0..req_type_params.len())
+    let mut builder_phantom_inits: Vec<TokenStream> = (0..req_type_params.len())
         .map(|slot| {
             let fid = format_ident!("__mires_req_{slot}");
             quote! { #fid: ::core::marker::PhantomData }
         })
         .collect();
+    if is_generic {
+        let phantom_ty = generics.phantom_ty();
+        builder_phantom_fields.push(quote! { __mires_type_marker: #phantom_ty });
+        builder_phantom_inits.push(quote! { __mires_type_marker: ::core::marker::PhantomData });
+    }
 
-    let init_builder_ty = if has_required {
-        let missing_args = req_type_params.iter().map(|_| quote! { #missing_ident });
-        quote! { #builder_ident<#(#missing_args),*> }
-    } else {
-        quote! { #builder_ident }
-    };
+    let missing_args: Vec<TokenStream> = req_type_params
+        .iter()
+        .map(|_| quote! { #missing_ident })
+        .collect();
+    let init_builder_args = generics.builder_args_tokens(&missing_args);
+    let init_builder_ty = quote! { #builder_ident #init_builder_args };
 
     let layout = ExternBuilderLayout {
         builder: &builder_ident,
         missing: &missing_ident,
         set: &set_ident,
+        generics,
         req_slots: &req_slots,
         opt_slots: &opt_slots,
         req_fields: &req_fields,
@@ -796,6 +1036,11 @@ fn emit_extern_component(
     };
     let (required_impls, optional_methods) =
         emit_extern_builder_setters(item, rename_mode, &layout);
+    let mixin_methods = emit_mixin_prop_methods(
+        &item.mixins,
+        &mut explicit_rust_names,
+        &mut explicit_js_keys,
+    );
 
     let spread_method = emit_extern_spread_method(
         &req_type_params,
@@ -806,13 +1051,22 @@ fn emit_extern_component(
 
     let shared_impl = quote! {
         #(#cfg_attrs)*
-        impl #builder_generics #builder_ident #builder_generics {
+        impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
             #spread_method
             #(#optional_methods)*
+            #(#mixin_methods)*
         }
     };
 
-    let build_impl = emit_extern_build_impl(item, &raw_name, cfg_attrs, &builder_generics, &layout);
+    let build_impl = emit_extern_build_impl(
+        item,
+        &raw_name,
+        cfg_attrs,
+        &builder_decl_generics,
+        &builder_self_args,
+        &where_clause,
+        &layout,
+    );
 
     let render_methods = emit_extern_render_methods(&getter_ident);
 
@@ -829,8 +1083,9 @@ fn emit_extern_component(
             dead_code,
             reason = "generated external React component props builder"
         )]
-        #vis struct #builder_ident #builder_generics {
+        #vis struct #builder_ident #builder_decl_generics #where_clause {
             __mires_spread_obj: ::core::option::Option<::mires_react::__private::mires::JsObject>,
+            __mires_extra_obj: ::core::option::Option<::mires_react::__private::mires::JsObject>,
             #(#builder_req_field_decls,)*
             #(#builder_opt_field_decls,)*
             #(#builder_phantom_fields,)*
@@ -863,9 +1118,10 @@ fn emit_extern_component(
             #[doc(hidden)]
             #[inline(always)]
             #[allow(dead_code, reason = "called by rsx! macro expansion")]
-            pub fn __mires_props_builder() -> #init_builder_ty {
+            pub fn __mires_props_builder #user_decl_gen() -> #init_builder_ty #where_clause {
                 #builder_ident {
                     __mires_spread_obj: ::core::option::Option::None,
+                    __mires_extra_obj: ::core::option::Option::None,
                     #(#builder_req_inits,)*
                     #(#builder_opt_inits,)*
                     #(#builder_phantom_inits,)*
@@ -991,7 +1247,9 @@ fn emit_extern_build_impl(
     item: &ExternComponentItem,
     raw_name: &str,
     cfg_attrs: &[Attribute],
-    builder_generics: &TokenStream,
+    builder_decl_generics: &TokenStream,
+    builder_self_args: &TokenStream,
+    where_clause: &TokenStream,
     layout: &ExternBuilderLayout<'_>,
 ) -> TokenStream {
     let builder_ident = layout.builder;
@@ -1014,14 +1272,30 @@ fn emit_extern_build_impl(
             }
         }
     });
+    let build_none_branch = if layout.req_fields.is_empty() && layout.opt_fields.is_empty() {
+        quote! {
+            let __mires_props = match self.__mires_extra_obj {
+                ::core::option::Option::Some(__mires_ex) => __mires_ex,
+                ::core::option::Option::None => ::mires_react::__private::obj0(),
+            };
+            (__mires_props, false)
+        }
+    } else {
+        quote! {
+            let __mires_props = ::mires_react::__private::#obj_fn(#(#inline_obj_args),*);
+            #(#overflow_req_sets)*
+            #(#opt_sets)*
+            if let ::core::option::Option::Some(__mires_ex) = self.__mires_extra_obj {
+                ::mires_react::__private::props_assign(&__mires_props, __mires_ex);
+            }
+            (__mires_props, false)
+        }
+    };
     let build_body = quote! {
         match self.__mires_spread_obj {
             ::core::option::Option::Some(__mires_sp) => (__mires_sp, true),
             ::core::option::Option::None => {
-                let __mires_props = ::mires_react::__private::#obj_fn(#(#inline_obj_args),*);
-                #(#overflow_req_sets)*
-                #(#opt_sets)*
-                (__mires_props, false)
+                #build_none_branch
             }
         }
     };
@@ -1038,7 +1312,7 @@ fn emit_extern_build_impl(
         }
         quote! {
             #(#cfg_attrs)*
-            impl #builder_generics #builder_ident #builder_generics {
+            impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
                 #[doc(hidden)]
                 #[inline(always)]
                 #[allow(dead_code, reason = "called by rsx! macro expansion")]
@@ -1053,7 +1327,7 @@ fn emit_extern_build_impl(
     } else {
         quote! {
             #(#cfg_attrs)*
-            impl #builder_ident {
+            impl #builder_decl_generics #builder_ident #builder_self_args #where_clause {
                 #[doc(hidden)]
                 #[inline(always)]
                 #[allow(dead_code, reason = "called by rsx! macro expansion")]
@@ -1152,11 +1426,11 @@ fn emit_required_prop_methods(
     ty: &Type,
     target_slot: usize,
     layout: &ExternBuilderLayout<'_>,
-    next_ty_args: &[TokenStream],
+    next_ty_args: &TokenStream,
 ) -> TokenStream {
     let builder_ident = layout.builder;
     let phantom_inits = layout.phantom_inits;
-    let ret_ty = quote! { #builder_ident<#(#next_ty_args),*> };
+    let ret_ty = quote! { #builder_ident #next_ty_args };
     let req_forwards: Vec<TokenStream> = layout
         .req_fields
         .iter()
@@ -1180,6 +1454,7 @@ fn emit_required_prop_methods(
         }
         #builder_ident {
             __mires_spread_obj: self.__mires_spread_obj,
+            __mires_extra_obj: self.__mires_extra_obj,
             #(#req_forwards,)*
             #(#opt_forwards,)*
             #(#phantom_inits,)*
@@ -1234,6 +1509,11 @@ fn emit_required_prop_methods(
     }
 
     if is_callback_type(ty) {
+        let cb_where = if !layout.generics.is_empty() {
+            callback_static_where_clause(ty)
+        } else {
+            quote! {}
+        };
         return quote! {
             #[doc(hidden)]
             #[inline(always)]
@@ -1241,7 +1521,9 @@ fn emit_required_prop_methods(
             pub fn #field_ident(
                 self,
                 __mires_value: impl ::core::convert::Into<#ty>,
-            ) -> #ret_ty {
+            ) -> #ret_ty
+            #cb_where
+            {
                 let __mires_cb: #ty = ::core::convert::Into::into(__mires_value);
                 let __mires_val = ::mires_react::__private::callback_to_js(__mires_cb);
                 #store_and_ret
@@ -1253,7 +1535,9 @@ fn emit_required_prop_methods(
             pub fn #lit_setter<__MiresS: ::core::convert::Into<#ty>>(
                 self,
                 __mires_value: __MiresS,
-            ) -> #ret_ty {
+            ) -> #ret_ty
+            #cb_where
+            {
                 self.#field_ident(__mires_value)
             }
         };
@@ -1359,6 +1643,7 @@ fn emit_optional_prop_methods(
     js_key: &str,
     opt_field: &Ident,
     inner_ty: &Type,
+    has_generics: bool,
 ) -> TokenStream {
     if is_react_node_type(inner_ty) {
         let store = emit_opt_prop_store(
@@ -1417,6 +1702,11 @@ fn emit_optional_prop_methods(
     }
 
     if is_callback_type(inner_ty) {
+        let cb_where = if has_generics {
+            callback_static_where_clause(inner_ty)
+        } else {
+            quote! {}
+        };
         let store = emit_opt_prop_store(
             opt_field,
             js_key,
@@ -1432,7 +1722,9 @@ fn emit_optional_prop_methods(
             >(
                 mut self,
                 __mires_value: __MiresV,
-            ) -> Self {
+            ) -> Self
+            #cb_where
+            {
                 if let ::core::option::Option::Some(__mires_cb) =
                     ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
                         __mires_value,
@@ -1449,7 +1741,9 @@ fn emit_optional_prop_methods(
             pub fn #lit_setter<__MiresS: ::core::convert::Into<#inner_ty>>(
                 self,
                 __mires_value: __MiresS,
-            ) -> Self {
+            ) -> Self
+            #cb_where
+            {
                 let __mires_cb: #inner_ty = ::core::convert::Into::into(__mires_value);
                 self.#field_ident(::core::option::Option::Some(__mires_cb))
             }
@@ -1702,6 +1996,882 @@ fn is_style_type(ty: &Type) -> bool {
 
 fn is_callback_type(ty: &Type) -> bool {
     type_last_ident_matches(ty, "Callback")
+}
+
+fn callback_static_where_clause(ty: &Type) -> TokenStream {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return quote! {};
+    };
+    let Some(last) = tp.path.segments.last() else {
+        return quote! {};
+    };
+    let PathArguments::AngleBracketed(ab) = &last.arguments else {
+        return quote! {};
+    };
+    if let Some(GenericArgument::Type(arg_ty)) = ab.args.first() {
+        quote! { where #arg_ty: 'static }
+    } else {
+        quote! {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MixinPropKind {
+    Str,
+    Bool,
+    Num,
+    NumOrStr,
+    Style,
+    ReactNode,
+    Ref,
+    MouseEvent,
+    FocusEvent,
+    KeyboardEvent,
+    ChangeEvent,
+    FormEvent,
+}
+
+struct MixinPropSpec {
+    rust_name: &'static str,
+    js_key: &'static str,
+    kind: MixinPropKind,
+}
+
+const COMMON_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "id",
+        js_key: "id",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "class_name",
+        js_key: "className",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "class",
+        js_key: "className",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "style",
+        js_key: "style",
+        kind: MixinPropKind::Style,
+    },
+    MixinPropSpec {
+        rust_name: "title",
+        js_key: "title",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "role",
+        js_key: "role",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "hidden",
+        js_key: "hidden",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "tab_index",
+        js_key: "tabIndex",
+        kind: MixinPropKind::Num,
+    },
+    MixinPropSpec {
+        rust_name: "dir",
+        js_key: "dir",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "lang",
+        js_key: "lang",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "draggable",
+        js_key: "draggable",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "aria_label",
+        js_key: "aria-label",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "aria_labelledby",
+        js_key: "aria-labelledby",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "aria_describedby",
+        js_key: "aria-describedby",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "aria_expanded",
+        js_key: "aria-expanded",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "aria_controls",
+        js_key: "aria-controls",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "aria_hidden",
+        js_key: "aria-hidden",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "aria_disabled",
+        js_key: "aria-disabled",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "aria_selected",
+        js_key: "aria-selected",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "aria_checked",
+        js_key: "aria-checked",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "aria_current",
+        js_key: "aria-current",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "aria_live",
+        js_key: "aria-live",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "aria_haspopup",
+        js_key: "aria-haspopup",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "as_child",
+        js_key: "asChild",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "ref",
+        js_key: "ref",
+        kind: MixinPropKind::Ref,
+    },
+    MixinPropSpec {
+        rust_name: "node_ref",
+        js_key: "ref",
+        kind: MixinPropKind::Ref,
+    },
+    MixinPropSpec {
+        rust_name: "on_click",
+        js_key: "onClick",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_double_click",
+        js_key: "onDoubleClick",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_mouse_down",
+        js_key: "onMouseDown",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_mouse_up",
+        js_key: "onMouseUp",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_mouse_enter",
+        js_key: "onMouseEnter",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_mouse_leave",
+        js_key: "onMouseLeave",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_pointer_down",
+        js_key: "onPointerDown",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_pointer_up",
+        js_key: "onPointerUp",
+        kind: MixinPropKind::MouseEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_focus",
+        js_key: "onFocus",
+        kind: MixinPropKind::FocusEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_blur",
+        js_key: "onBlur",
+        kind: MixinPropKind::FocusEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_key_down",
+        js_key: "onKeyDown",
+        kind: MixinPropKind::KeyboardEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_key_up",
+        js_key: "onKeyUp",
+        kind: MixinPropKind::KeyboardEvent,
+    },
+];
+
+const BUTTON_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "disabled",
+        js_key: "disabled",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "type",
+        js_key: "type",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "name",
+        js_key: "name",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "value",
+        js_key: "value",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "auto_focus",
+        js_key: "autoFocus",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "form",
+        js_key: "form",
+        kind: MixinPropKind::Str,
+    },
+];
+
+const INPUT_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "type",
+        js_key: "type",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "name",
+        js_key: "name",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "value",
+        js_key: "value",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "default_value",
+        js_key: "defaultValue",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "placeholder",
+        js_key: "placeholder",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "checked",
+        js_key: "checked",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "default_checked",
+        js_key: "defaultChecked",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "disabled",
+        js_key: "disabled",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "read_only",
+        js_key: "readOnly",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "required",
+        js_key: "required",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "auto_focus",
+        js_key: "autoFocus",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "auto_complete",
+        js_key: "autoComplete",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "min",
+        js_key: "min",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "max",
+        js_key: "max",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "step",
+        js_key: "step",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "on_change",
+        js_key: "onChange",
+        kind: MixinPropKind::ChangeEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_input",
+        js_key: "onInput",
+        kind: MixinPropKind::ChangeEvent,
+    },
+];
+
+const TEXTAREA_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "name",
+        js_key: "name",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "value",
+        js_key: "value",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "default_value",
+        js_key: "defaultValue",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "placeholder",
+        js_key: "placeholder",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "disabled",
+        js_key: "disabled",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "read_only",
+        js_key: "readOnly",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "required",
+        js_key: "required",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "rows",
+        js_key: "rows",
+        kind: MixinPropKind::Num,
+    },
+    MixinPropSpec {
+        rust_name: "cols",
+        js_key: "cols",
+        kind: MixinPropKind::Num,
+    },
+    MixinPropSpec {
+        rust_name: "on_change",
+        js_key: "onChange",
+        kind: MixinPropKind::ChangeEvent,
+    },
+];
+
+const SELECT_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "name",
+        js_key: "name",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "value",
+        js_key: "value",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "default_value",
+        js_key: "defaultValue",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "disabled",
+        js_key: "disabled",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "required",
+        js_key: "required",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "multiple",
+        js_key: "multiple",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "on_change",
+        js_key: "onChange",
+        kind: MixinPropKind::ChangeEvent,
+    },
+];
+
+const ANCHOR_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "href",
+        js_key: "href",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "target",
+        js_key: "target",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "rel",
+        js_key: "rel",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "download",
+        js_key: "download",
+        kind: MixinPropKind::Str,
+    },
+];
+
+const FORM_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "action",
+        js_key: "action",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "method",
+        js_key: "method",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "no_validate",
+        js_key: "noValidate",
+        kind: MixinPropKind::Bool,
+    },
+    MixinPropSpec {
+        rust_name: "on_submit",
+        js_key: "onSubmit",
+        kind: MixinPropKind::FormEvent,
+    },
+];
+
+const LABEL_MIXIN_PROPS: &[MixinPropSpec] = &[MixinPropSpec {
+    rust_name: "html_for",
+    js_key: "htmlFor",
+    kind: MixinPropKind::Str,
+}];
+
+const IMG_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "src",
+        js_key: "src",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "alt",
+        js_key: "alt",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "width",
+        js_key: "width",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "height",
+        js_key: "height",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "loading",
+        js_key: "loading",
+        kind: MixinPropKind::Str,
+    },
+];
+
+const SVG_MIXIN_PROPS: &[MixinPropSpec] = &[
+    MixinPropSpec {
+        rust_name: "width",
+        js_key: "width",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "height",
+        js_key: "height",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "view_box",
+        js_key: "viewBox",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "color",
+        js_key: "color",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "fill",
+        js_key: "fill",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "stroke",
+        js_key: "stroke",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "stroke_width",
+        js_key: "strokeWidth",
+        kind: MixinPropKind::NumOrStr,
+    },
+    MixinPropSpec {
+        rust_name: "stroke_linecap",
+        js_key: "strokeLinecap",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "stroke_linejoin",
+        js_key: "strokeLinejoin",
+        kind: MixinPropKind::Str,
+    },
+    MixinPropSpec {
+        rust_name: "xmlns",
+        js_key: "xmlns",
+        kind: MixinPropKind::Str,
+    },
+];
+
+const CHILDREN_MIXIN_PROP: MixinPropSpec = MixinPropSpec {
+    rust_name: "children",
+    js_key: "children",
+    kind: MixinPropKind::ReactNode,
+};
+
+fn emit_mixin_prop_methods(
+    mixins: &[PropsMixin],
+    seen_rust_names: &mut BTreeSet<String>,
+    seen_js_keys: &mut BTreeSet<String>,
+) -> Vec<TokenStream> {
+    if mixins.is_empty() {
+        return Vec::new();
+    }
+    let mut specs: Vec<&MixinPropSpec> = Vec::new();
+    let mut include_children = false;
+    for mixin in mixins {
+        specs.extend(COMMON_MIXIN_PROPS.iter());
+        match mixin {
+            PropsMixin::Html(None) => {
+                include_children = true;
+            }
+            PropsMixin::Html(Some(tag)) => match tag.as_str() {
+                "button" => {
+                    specs.extend(BUTTON_MIXIN_PROPS.iter());
+                    include_children = true;
+                }
+                "input" => {
+                    specs.extend(INPUT_MIXIN_PROPS.iter());
+                }
+                "textarea" => {
+                    specs.extend(TEXTAREA_MIXIN_PROPS.iter());
+                    include_children = true;
+                }
+                "select" => {
+                    specs.extend(SELECT_MIXIN_PROPS.iter());
+                    include_children = true;
+                }
+                "a" => {
+                    specs.extend(ANCHOR_MIXIN_PROPS.iter());
+                    include_children = true;
+                }
+                "form" => {
+                    specs.extend(FORM_MIXIN_PROPS.iter());
+                    include_children = true;
+                }
+                "label" => {
+                    specs.extend(LABEL_MIXIN_PROPS.iter());
+                    include_children = true;
+                }
+                "img" => {
+                    specs.extend(IMG_MIXIN_PROPS.iter());
+                }
+                _ => {
+                    include_children = true;
+                }
+            },
+            PropsMixin::Svg => {
+                specs.extend(SVG_MIXIN_PROPS.iter());
+                include_children = true;
+            }
+        }
+    }
+    if include_children {
+        specs.push(&CHILDREN_MIXIN_PROP);
+    }
+
+    let mut out = Vec::new();
+    for spec in specs {
+        let is_alias = matches!(spec.rust_name, "class" | "node_ref");
+        if seen_rust_names.contains(spec.rust_name) {
+            continue;
+        }
+        if !is_alias && seen_js_keys.contains(spec.js_key) {
+            continue;
+        }
+        seen_rust_names.insert(spec.rust_name.to_owned());
+        if !is_alias {
+            seen_js_keys.insert(spec.js_key.to_owned());
+        }
+        out.push(emit_single_mixin_setter(spec));
+    }
+    out
+}
+
+fn mixin_rust_ident(name: &str) -> Ident {
+    match name {
+        "type" | "ref" => Ident::new_raw(name, Span::call_site()),
+        other => Ident::new(other, Span::call_site()),
+    }
+}
+
+fn emit_single_mixin_setter(spec: &MixinPropSpec) -> TokenStream {
+    let field_ident = mixin_rust_ident(spec.rust_name);
+    let lit_setter = format_ident!("__mires_lit_{}", spec.rust_name);
+    let js_key = spec.js_key;
+
+    match spec.kind {
+        MixinPropKind::Str => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin string prop setter")]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalString<__MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_s) =
+                    ::mires_react::__private::IntoOptionalString::into_optional_string(__mires_value)
+                {
+                    self.__mires_attr(#js_key, __mires_s)
+                } else {
+                    self
+                }
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin string-literal prop setter")]
+            pub fn #lit_setter(self, __mires_value: &str) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        },
+        MixinPropKind::Bool => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin bool prop setter")]
+            pub fn #field_ident<__MiresV: ::core::convert::Into<::core::option::Option<bool>>>(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_b) = ::core::convert::Into::into(__mires_value) {
+                    self.__mires_attr(#js_key, ::mires_react::__private::mires::JsValue::erase(__mires_b))
+                } else {
+                    self
+                }
+            }
+        },
+        MixinPropKind::Num => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin numeric prop setter")]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalJsNum<__MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_num) =
+                    ::mires_react::__private::IntoOptionalJsNum::into_optional_js_num(__mires_value)
+                {
+                    self.__mires_attr(#js_key, ::mires_react::__private::mires::JsValue::erase(__mires_num))
+                } else {
+                    self
+                }
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin numeric literal prop setter")]
+            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoJsNum>(
+                self,
+                __mires_value: __MiresS,
+            ) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        },
+        MixinPropKind::NumOrStr => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin NumOrStr prop setter")]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoOptionalNumOrStr<__MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> Self {
+                if let ::core::option::Option::Some(__mires_ns) =
+                    ::mires_react::__private::IntoOptionalNumOrStr::into_optional_num_or_str(__mires_value)
+                {
+                    self.__mires_attr(#js_key, __mires_ns)
+                } else {
+                    self
+                }
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin NumOrStr literal prop setter")]
+            pub fn #lit_setter(self, __mires_value: &str) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        },
+        MixinPropKind::Style => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin Style prop setter")]
+            pub fn #field_ident(
+                self,
+                __mires_value: impl ::mires_react::__private::IntoStyle,
+            ) -> Self {
+                let __mires_style = __mires_value.into_style();
+                if !__mires_style.is_undefined() {
+                    self.__mires_attr(#js_key, __mires_style)
+                } else {
+                    self
+                }
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin Style literal prop setter")]
+            pub fn #lit_setter<__MiresS: ::mires_react::__private::IntoStyle>(
+                self,
+                __mires_value: __MiresS,
+            ) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        },
+        MixinPropKind::ReactNode => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin ReactNode prop setter")]
+            pub fn #field_ident(
+                self,
+                __mires_value: impl ::mires_react::__private::IntoReactNode,
+            ) -> Self {
+                self.__mires_attr(#js_key, __mires_value.into_react_node().as_value())
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin ReactNode literal prop setter")]
+            pub fn #lit_setter(self, __mires_value: &str) -> Self {
+                self.#field_ident(__mires_value)
+            }
+        },
+        MixinPropKind::Ref => quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin ref prop setter")]
+            pub fn #field_ident(
+                self,
+                __mires_value: impl ::mires_react::__private::IntoPropValue,
+            ) -> Self {
+                let __mires_val = __mires_value.into_prop_value();
+                if !__mires_val.is_undefined() {
+                    self.__mires_attr(#js_key, __mires_val)
+                } else {
+                    self
+                }
+            }
+        },
+        MixinPropKind::MouseEvent
+        | MixinPropKind::FocusEvent
+        | MixinPropKind::KeyboardEvent
+        | MixinPropKind::ChangeEvent
+        | MixinPropKind::FormEvent => {
+            let ev_ty = match spec.kind {
+                MixinPropKind::MouseEvent => quote! { ::mires_react::__private::MouseEvent },
+                MixinPropKind::FocusEvent => quote! { ::mires_react::__private::FocusEvent },
+                MixinPropKind::KeyboardEvent => quote! { ::mires_react::__private::KeyboardEvent },
+                MixinPropKind::ChangeEvent => quote! { ::mires_react::__private::ChangeEvent },
+                MixinPropKind::FormEvent => quote! { ::mires_react::__private::FormEvent },
+                _ => unreachable!(),
+            };
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(dead_code, non_snake_case, reason = "generated external component HTML/SVG mixin event prop setter")]
+                pub fn #field_ident<
+                    __MiresM,
+                    __MiresV: ::mires_react::__private::IntoOptionalCallback<
+                        ::mires_react::__private::Callback<#ev_ty>,
+                        __MiresM,
+                    >,
+                >(
+                    self,
+                    __mires_value: __MiresV,
+                ) -> Self {
+                    if let ::core::option::Option::Some(__mires_cb) =
+                        ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                            __mires_value,
+                        )
+                    {
+                        self.__mires_attr(#js_key, ::mires_react::__private::callback_to_js(__mires_cb))
+                    } else {
+                        self
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_f64_type(ty: &Type) -> bool {
@@ -1987,5 +3157,49 @@ mod tests {
             expand_err(r#"module = "lib"; pub fn Bad(key: String);"#).contains("`key` is reserved")
         );
         assert!(expand_err(r#"module = "lib"; pub fn Bad() -> u32;"#).contains("return `Element`"));
+        assert!(
+            expand_err(r#"module = "lib"; #[props(bogus)] pub fn Bad();"#)
+                .contains("unknown `#[props(...)]` mixin")
+        );
+        assert!(expand_err(r#"module = "lib"; pub fn Bad<'a>(x: &'a str);"#)
+            .contains("does not support lifetime parameters"));
+    }
+
+    #[test]
+    fn extern_components_support_generics_mixins_class_alias_and_extra_attrs() {
+        let out = expand_ok(
+            r#"
+            module = "@radix-ui/react-dialog";
+
+            #[props(html = "button")]
+            pub fn Trigger(as_child: Option<bool>, children: Option<ReactNode>);
+
+            #[props(svg)]
+            pub fn Icon(size: Option<NumOrStr>);
+
+            pub fn Table<T: Clone>(
+                data: Vec<T>,
+                class_name: Option<String>,
+                on_select: Option<Callback<T>>,
+            );
+            "#,
+        );
+        // Trigger gains HTML button mixin props + class alias + __mires_attr.
+        assert!(out.contains("pub fn disabled"), "{out}");
+        assert!(out.contains("pub fn on_pointer_down"), "{out}");
+        assert!(out.contains("pub fn aria_expanded"), "{out}");
+        assert!(out.contains("pub fn __mires_attr"), "{out}");
+        // Icon gains SVG mixin props.
+        assert!(out.contains("pub fn view_box"), "{out}");
+        assert!(out.contains("pub fn stroke_width"), "{out}");
+        // Table preserves `<T: Clone>`, `class` alias for `class_name`, and `where T: 'static` on Callback<T>.
+        assert!(
+            out.contains("pub struct __MiresExtBuilder_Table < T"),
+            "{out}"
+        );
+        assert!(out.contains("where T : Clone"), "{out}");
+        assert!(out.contains("pub fn class"), "{out}");
+        assert!(out.contains("pub fn __mires_lit_class"), "{out}");
+        assert!(out.contains("where T : 'static"), "{out}");
     }
 }

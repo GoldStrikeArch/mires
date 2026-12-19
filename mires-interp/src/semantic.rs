@@ -26,7 +26,7 @@ pub fn run_body(
     let mut heap = Heap::new();
     let tracked: Vec<Value> = args
         .iter()
-        .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. }))
+        .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. } | Value::Dyn { .. }))
         .cloned()
         .collect();
     let (ret, trace) = match SemanticInterpreter::new(body, table, interns, hooks, &mut heap, args)

@@ -953,6 +953,11 @@ fn collect_restricted_reachable_items<F: std::borrow::Borrow<Func>>(
                                 ControlFlow::<()>::Continue(())
                             });
                         }
+                        OpKind::VtableEq { vtable, .. } => {
+                            if let Some(s) = interns.str(*vtable) {
+                                reachable_refs.insert(s);
+                            }
+                        }
                         OpKind::Cast { kind, from, to, .. } => {
                             match value::kind(&interns.types, interns.types.peeled(*from)) {
                                 Some(TypeKind::FnDef {

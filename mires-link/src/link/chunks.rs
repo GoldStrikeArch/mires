@@ -16,7 +16,7 @@ use super::emit::{
     export_name_of, print_units_with_opts, root_identity, stub_missing, Unit, UnitDest,
 };
 use super::statics::{self, EvalUnit, InitializedItem};
-use super::{layout, reach_from, report_zombies};
+use super::{layout, reach_from, reach_from_indexed, report_zombies};
 
 /// Dense index identifying one named entry chunk in a `ChunkPartition`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -371,6 +371,49 @@ impl<'a> ChunkPartition<'a> {
     }
 }
 
+/// Computes the reachable item set for the primary (unchunked) entry module in split mode.
+///
+/// Excludes every root claimed by a named chunk — either via `#[js_export(chunk = "...")]` or via
+/// explicit `-Cllvm-args=js-chunk=<name>:<entry>` — so chunk-only exports and their exclusive
+/// external imports (e.g. `react-dom/server` in an `ssr` chunk) never leak into the primary entry.
+pub(super) fn reach_primary_entry(
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+    target: &SplitTarget<'_>,
+) -> (Vec<JsName>, Vec<u32>) {
+    let discover = !matches!(opts.module.discover_chunks, DiscoverChunks::Off);
+    let mut chunk_claimed: BTreeSet<&JsName> = BTreeSet::new();
+    if discover {
+        for (name, item) in table {
+            if item.linkage.chunk().is_some() {
+                chunk_claimed.insert(name);
+            }
+        }
+    }
+    for spec in target.chunks.values() {
+        for entry in &spec.entries {
+            if let Some(root) = entry_item(table, entry) {
+                chunk_claimed.insert(root);
+            }
+        }
+    }
+
+    let extra_roots: BTreeSet<&str> = opts.roots.iter().map(String::as_str).collect();
+    let primary_roots: Vec<JsName> = table
+        .iter()
+        .filter(|(name, item)| {
+            (item.linkage.is_root() || extra_roots.contains(name.as_str()))
+                && !chunk_claimed.contains(name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    if primary_roots.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    reach_from_indexed(table, &primary_roots)
+}
+
 /// Writes one file per requested chunk beside `output`, plus the shared chunk when two chunks reach
 /// a common item.
 ///
@@ -392,8 +435,9 @@ impl<'a> ChunkPartition<'a> {
 /// reach can reach is also reached by both, so it never imports from a chunk and the module graph
 /// has no cycles.
 ///
-/// The file the compiler was asked for is written as it always was: a split is an *extra*
-/// emission, which is what keeps `--emit=obj` runnable and leaves an unsplit build untouched.
+/// In split mode, the primary output file holds only unchunked entry points (see
+/// [`reach_primary_entry`]) so chunk-only exports and imports stay confined to their chunks.
+#[cfg(test)]
 pub(super) fn write_chunks(
     dcx: &Sink,
     opts: &Opts,
@@ -402,6 +446,33 @@ pub(super) fn write_chunks(
     target: &SplitTarget<'_>,
     deployment: &mut ArtifactManifest,
     wide_byte_views: bool,
+) {
+    let mut reported = BTreeSet::new();
+    write_chunks_with_reported(
+        dcx,
+        opts,
+        sources,
+        table,
+        target,
+        deployment,
+        wide_byte_views,
+        &mut reported,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares zombie deduplication set between primary entry and chunk walks"
+)]
+pub(super) fn write_chunks_with_reported(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    table: &BTreeMap<JsName, LinkItem>,
+    target: &SplitTarget<'_>,
+    deployment: &mut ArtifactManifest,
+    wide_byte_views: bool,
+    reported: &mut BTreeSet<JsName>,
 ) {
     let SplitTarget {
         output,
@@ -480,9 +551,8 @@ pub(super) fn write_chunks(
         }
     }
 
-    // Zombies once each, reported by the first chunk that reaches the item, so that the chain
-    // walks back to an entry point the caller asked for.
-    let mut reported = BTreeSet::new();
+    // Zombies once each, reported by the first chunk (or primary entry) that reaches the item,
+    // so that the chain walks back to an entry point the caller asked for.
     for entry in &partition.entries {
         report_zombies(
             dcx,
@@ -490,7 +560,7 @@ pub(super) fn write_chunks(
             &entry.plan.reachable,
             &entry.plan.parents,
             Some(entry.plan.name),
-            &mut reported,
+            reported,
         );
     }
 

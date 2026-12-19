@@ -1,9 +1,21 @@
 import type { MiresBundlerOptions, MiresSourceMap } from "./core.mjs";
 
-export type { MiresBundlerOptions } from "./core.mjs";
+export type {
+  MiresBuildProfile,
+  MiresBundlerOptions,
+  MiresDiscoverChunksMode,
+  MiresEcmaTarget,
+  MiresPanicFmt,
+  MiresPanicMode,
+  MiresRuntimeMode,
+  MiresUseClientMode,
+} from "./core.mjs";
 
 export interface MiresRollupPluginContext {
   addWatchFile?(id: string): void;
+  readonly meta?: {
+    readonly watchMode?: boolean;
+  };
 }
 
 export interface MiresRollupLoadResult {
@@ -16,6 +28,8 @@ export interface MiresRollupPlugin {
   buildStart(this: MiresRollupPluginContext): Promise<void>;
   resolveId(source: string, importer?: string): Promise<string | null>;
   load(id: string): Promise<MiresRollupLoadResult | null>;
+  closeWatcher(): void;
+  closeBundle(): void;
 }
 
 /**

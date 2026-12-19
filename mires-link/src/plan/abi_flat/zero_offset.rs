@@ -256,6 +256,7 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
                 BodySemantic::DropGlue { .. }
                     | BodySemantic::PanicImpl
                     | BodySemantic::JsExport
+                    | BodySemantic::JsExportUnchecked
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
                     | BodySemantic::JsMarshalFromJs

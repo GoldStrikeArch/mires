@@ -97,7 +97,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$install_hooks" -eq 1 ]; then
-	chmod +x "$root/.githooks/pre-commit"
+	chmod +x "$root/.githooks/pre-commit" "$root/.githooks/pre-push"
 	git config core.hooksPath .githooks
 	echo "fast-gate: installed git hooks via core.hooksPath=.githooks"
 	exit 0
@@ -459,7 +459,7 @@ fi
 
 if [ "$touch_cli" -eq 1 ]; then
 	step "Standalone consumer check"
-	if rustup toolchain list 2>/dev/null | grep -q '^stable'; then
+	if rustup toolchain list 2>/dev/null | grep '^stable' >/dev/null; then
 		cargo +stable check --manifest-path examples/standalone-consumer/Cargo.toml
 	else
 		cargo check --manifest-path examples/standalone-consumer/Cargo.toml

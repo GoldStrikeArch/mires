@@ -2151,7 +2151,7 @@ fn dynamic_encode_utf8_and_bstr_char_affix_fast_paths() {
 fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() {
     use std::collections::BTreeMap;
 
-    use super::super::unsize::{VtablePicEntry, VtablePicIndex};
+    use super::super::unsize::{VtablePicEntry, VtablePicIndex, VtablePicMethod};
     use super::Lowered;
     use mires_object::jir::semantic::DefinitionId;
     use mires_object::jir::types::{
@@ -2271,21 +2271,27 @@ fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() 
         }]),
     };
 
+    let method_sig = |name: &str| VtablePicMethod {
+        name: name.to_owned(),
+        param_count: 2,
+        arg_tys: vec![t_u32],
+        ret_ty: Some(t_u32),
+    };
     let mut pics = VtablePicIndex::new();
     pics.insert(
         principal,
         vec![
             VtablePicEntry {
                 vtable: "vt_a".to_owned(),
-                methods: BTreeMap::from([(3, "fn_a".to_owned())]),
+                methods: BTreeMap::from([(3, method_sig("fn_a"))]),
             },
             VtablePicEntry {
                 vtable: "vt_b".to_owned(),
-                methods: BTreeMap::from([(3, "fn_b".to_owned())]),
+                methods: BTreeMap::from([(3, method_sig("fn_b"))]),
             },
             VtablePicEntry {
                 vtable: "vt_c".to_owned(),
-                methods: BTreeMap::from([(3, "fn_a".to_owned())]),
+                methods: BTreeMap::from([(3, method_sig("fn_a"))]),
             },
         ],
     );
@@ -2311,7 +2317,14 @@ fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() 
             },
         );
         let Lowered::Value(prelude, expr) = cx
-            .emit_virtual_call(3, t_dyn, vec![jsast::id("r"), jsast::id("x")], false)
+            .emit_virtual_call(
+                3,
+                t_dyn,
+                &[ValueId(0), ValueId(1)],
+                Some(ValueId(2)),
+                vec![jsast::id("r"), jsast::id("x")],
+                false,
+            )
             .unwrap()
         else {
             panic!("expected value lowering");
@@ -2345,4 +2358,548 @@ fn virtual_call_emits_guarded_pic_in_release_speed_and_plain_dispatch_in_size() 
         !size_js.contains("vt_a") && size_js.contains(".$m[3]("),
         "ReleaseSize must keep compact plain virtual dispatch: {size_js}"
     );
+}
+
+#[test]
+fn vtable_eq_lowers_to_meta_strict_eq_and_records_vtable_ref() {
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind};
+    use std::num::NonZeroU64;
+
+    let align4 = NonZeroU64::new(4).expect("non-zero");
+    let principal = DefinitionId {
+        crate_id: 9,
+        local_hash: 42,
+    };
+    let t_bool = TypeId(1);
+    let t_dyn = TypeId(2);
+    let t_ref_dyn = TypeId(3);
+
+    let mut interns = Interns::default();
+    let vt_foo = interns.intern_str("vt_foo");
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.types.insert(TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+        js: base_js(t_bool),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_dyn,
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(principal),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unknown(false),
+        js: base_js(t_dyn),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_dyn,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_dyn,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::FatDyn),
+            ..base_js(t_ref_dyn)
+        },
+    });
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        },
+        sig: Signature {
+            arguments: vec![t_ref_dyn],
+            result: t_bool,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: t_ref_dyn,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: t_bool,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![Op {
+                result: Some(ValueId(1)),
+                origin: OriginId(0),
+                kind: OpKind::VtableEq {
+                    fat: ValueId(0),
+                    vtable: vt_foo,
+                },
+            }],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+    let verified = func
+        .into_verified::<crate::jir::repr::AnyStage>(&interns.types)
+        .expect("VtableEq function verifies");
+
+    let js_name = JsName::from("check_vt");
+    let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+    let opts = crate::opts::Opts::default();
+    let body = Body::Function(FnBody {
+        item: verified.item,
+        semantic: BodySemantic::Ordinary,
+        signature: verified.sig.clone(),
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+    });
+    let items_idx = host::ItemIndex::new();
+    let vtables_idx = unsize::VtableIndex::new();
+    let input = LowerInput {
+        name: &js_name,
+        summary: &summary,
+        body: crate::item::BodyRef::Decoded(&body),
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &opts,
+        items: &items_idx,
+        drop_glue: host::EMPTY_DROP_GLUE,
+        vtables: &vtables_idx,
+        phase: crate::lower::LoweringPhase::BuildOnly,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
+        heap: None,
+        nested_clone: NestedClone::default(),
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        track_panic_unwind: false,
+    };
+    let lowered = crate::lower::lower_func(&input, &verified).expect("VtableEq lowers cleanly");
+    let js = jsast::stmt_to_string(&lowered.decl);
+    assert!(
+        js.contains(".$m === vt_foo"),
+        "OpKind::VtableEq must lower to `fat.$m === vt_foo`, got: {js}"
+    );
+    assert!(
+        lowered.refs.contains(&JsName::from("vt_foo")),
+        "LoweredItem.refs must retain the vtable symbol so tree-shaking never drops it: {:?}",
+        lowered.refs
+    );
+}
+
+#[test]
+fn virtual_call_vtable_pic_filters_by_arity_arg_and_return_signature() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use mires_jsast::jsast::Expr;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemKind, JsName};
+    use mires_object::jir::interns::{Interns, StrId};
+    use mires_object::jir::origin::{OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, DirectItemRef, FnBody, ItemId,
+        Local, LocalId, LocalRole, Signature, SpreadArgument, Terminator, VtableBody, VtableMethod,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
+    };
+    use mires_object::opts::Profile;
+
+    use super::Lowered;
+    use crate::item::{ItemMap, LinkItem, LinkJir, Linkage};
+
+    let align4 = NonZeroU64::new(4).expect("non-zero");
+    let fn_trait = DefinitionId {
+        crate_id: 1,
+        local_hash: 0xF00D,
+    };
+    let t_u32 = TypeId(1);
+    let t_bool = TypeId(2);
+    let t_ref_u32 = TypeId(3);
+    let t_tuple_empty = TypeId(4);
+    let t_tuple_ref_u32 = TypeId(5);
+    let t_dyn_fn = TypeId(6);
+    let t_ref_dyn_fn = TypeId(7);
+
+    let mut interns = Interns::default();
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..base_js(t_u32)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+        js: base_js(t_bool),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: base_js(t_ref_u32),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_tuple_empty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_js(t_tuple_empty),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_tuple_ref_u32,
+        name: None,
+        kind: TypeKind::Tuple(vec![t_ref_u32]),
+        layout: LayoutFacts::sized(4, align4),
+        js: base_js(t_tuple_ref_u32),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_dyn_fn,
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(fn_trait),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unknown(false),
+        js: base_js(t_dyn_fn),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_ref_dyn_fn,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_dyn_fn,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::FatDyn),
+            ..base_js(t_ref_dyn_fn)
+        },
+    });
+
+    // Build 6 live `Fn` vtables under the SAME `core::ops::Fn` principal (exceeding the 4-target
+    // cap if unfiltered):
+    // - 2 `Fn() -> u32` (0-arg, spread empty tuple)
+    // - 1 `Fn() -> bool` (0-arg, mismatched return type)
+    // - 3 `Fn(&u32) -> bool` (1-arg, spread 1-tuple `(&u32,)`)
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let specs: &[(&str, &str, TypeId, u16, TypeId, u64)] = &[
+        ("vt_zero_a", "fn_zero_a", t_tuple_empty, 0, t_u32, 1),
+        ("vt_zero_b", "fn_zero_b", t_tuple_empty, 0, t_u32, 2),
+        ("vt_zero_bool", "fn_zero_bool", t_tuple_empty, 0, t_bool, 3),
+        ("vt_one_a", "fn_one_a", t_tuple_ref_u32, 1, t_bool, 4),
+        ("vt_one_b", "fn_one_b", t_tuple_ref_u32, 1, t_bool, 5),
+        ("vt_one_c", "fn_one_c", t_tuple_ref_u32, 1, t_bool, 6),
+    ];
+    for &(vt_name, fn_name, tuple_ty, spread_arity, ret_ty, hash) in specs {
+        let mut fn_ins = interns.clone();
+        let fn_sym = fn_ins.intern_str(fn_name);
+        let shared = Arc::new(fn_ins);
+        let fn_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        };
+        let fn_body = Body::Function(FnBody {
+            item: fn_item_id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![t_ref_u32, tuple_ty],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: Some(SpreadArgument {
+                        local: LocalId(2),
+                        arity: spread_arity,
+                    }),
+                    caller_location: false,
+                    inline: Default::default(),
+                },
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    ty: ret_ty,
+                    role: LocalRole::Return,
+                },
+                Local {
+                    ty: t_ref_u32,
+                    role: LocalRole::Argument,
+                },
+                Local {
+                    ty: tuple_ty,
+                    role: LocalRole::Argument,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+                cleanup: false,
+            }]),
+        });
+        let fn_js = JsName::from(fn_name);
+        table.insert(
+            fn_js.clone(),
+            LinkItem {
+                name: fn_js.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: String::new(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(fn_js, Some(fn_item_id))
+                        .with_kind(ItemKind::Fn),
+                    fn_body,
+                    OriginTable::empty(StrId(0)),
+                    Arc::clone(&shared),
+                ),
+            },
+        );
+        let vt_body = Body::Vtable(VtableBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100 + hash,
+                },
+                instantiation: 0,
+            },
+            concrete: t_u32,
+            trait_ref: Some(fn_trait),
+            drop_in_place: None,
+            size: 4,
+            align: align4,
+            methods: vec![VtableMethod::Method(DirectItemRef {
+                item: fn_item_id,
+                link_name: fn_sym,
+            })],
+        });
+        let vt_js = JsName::from(vt_name);
+        table.insert(
+            vt_js.clone(),
+            LinkItem {
+                name: vt_js.clone(),
+                kind: ItemKind::Vtable,
+                js: String::new(),
+                refs: BTreeSet::from([JsName::from(fn_name)]),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: String::new(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(vt_js, Some(vt_body.item()))
+                        .with_kind(ItemKind::Vtable),
+                    vt_body,
+                    OriginTable::empty(StrId(0)),
+                    shared,
+                ),
+            },
+        );
+    }
+
+    let live: BTreeSet<JsName> = table.keys().cloned().collect();
+    let pics = crate::link::compile::build_vtable_pic_index(&table, &live);
+    assert_eq!(
+        pics.get(&fn_trait).map(Vec::len),
+        Some(6),
+        "all 6 live Fn vtables should be indexed under the shared Fn principal"
+    );
+
+    let emit_for_site = |arg_tys: &[TypeId], ret_ty: TypeId, arg_exprs: Vec<Expr>| -> String {
+        let mut values = Vec::new();
+        let mut params = Vec::new();
+        for &ty in arg_tys {
+            let vid = ValueId(values.len() as u32);
+            values.push(ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            params.push(vid);
+        }
+        let res_id = ValueId(values.len() as u32);
+        values.push(ValueDef {
+            ty: ret_ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 90,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: arg_tys.to_vec(),
+                result: ret_ty,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(values),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: params.clone(),
+                plain_ops: vec![Op {
+                    result: Some(res_id),
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Virtual {
+                            slot: 3,
+                            receiver: t_dyn_fn,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        args: params.clone(),
+                        track_caller: CallerLocation::None,
+                    },
+                }],
+                term: RTerm::Return(Some(res_id)),
+            }]),
+        };
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        let summary = ItemSummary::synthetic_available(JsName::from("dispatch_fn"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            super::super::ProgramPlans {
+                vtable_pics: &pics,
+                ..super::super::ProgramPlans::default()
+            },
+        );
+        let Lowered::Value(prelude, expr) = cx
+            .emit_virtual_call(3, t_dyn_fn, &params, Some(res_id), arg_exprs, false)
+            .expect("emit_virtual_call succeeds")
+        else {
+            panic!("expected value lowering");
+        };
+        let mut out = String::new();
+        for s in &prelude {
+            out.push_str(&jsast::stmt_to_string(s));
+        }
+        out.push_str(&jsast::expr_to_string(&expr));
+        out
+    };
+
+    // 0-arg `Fn() -> u32`: MUST emit ONLY `vt_zero_a` and `vt_zero_b` (excluding all 3 1-arg
+    // `Fn(&u32) -> bool` vtables AND the 0-arg `Fn() -> bool` mismatched return type!).
+    let zero_arg_js = emit_for_site(&[t_ref_dyn_fn], t_u32, vec![jsast::id("f")]);
+    assert!(
+        zero_arg_js.contains("vt_zero_a")
+            && zero_arg_js.contains("fn_zero_a(")
+            && zero_arg_js.contains("vt_zero_b")
+            && zero_arg_js.contains("fn_zero_b(")
+            && zero_arg_js.contains("[3]("),
+        "0-arg Fn() -> u32 call should emit 2-target guarded PIC: {zero_arg_js}"
+    );
+    for excluded in ["vt_zero_bool", "vt_one_a", "vt_one_b", "vt_one_c"] {
+        assert!(
+            !zero_arg_js.contains(excluded),
+            "0-arg Fn() -> u32 PIC must exclude {excluded}: {zero_arg_js}"
+        );
+    }
+
+    // 1-arg `Fn(&u32) -> bool`: MUST emit ONLY the 3 1-arg vtables!
+    let one_arg_js = emit_for_site(
+        &[t_ref_dyn_fn, t_ref_u32],
+        t_bool,
+        vec![jsast::id("f"), jsast::id("x")],
+    );
+    assert!(
+        one_arg_js.contains("vt_one_a")
+            && one_arg_js.contains("vt_one_b")
+            && one_arg_js.contains("vt_one_c")
+            && one_arg_js.contains("fn_one_a(")
+            && one_arg_js.contains("fn_one_b(")
+            && one_arg_js.contains("fn_one_c("),
+        "1-arg Fn(&u32) -> bool call should emit 3-target guarded PIC: {one_arg_js}"
+    );
+    for excluded in ["vt_zero_a", "vt_zero_b", "vt_zero_bool"] {
+        assert!(
+            !one_arg_js.contains(excluded),
+            "1-arg Fn(&u32) -> bool PIC must exclude {excluded}: {one_arg_js}"
+        );
+    }
 }

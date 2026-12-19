@@ -35,6 +35,7 @@ pub struct ResolvedCompileConfig {
     pub runtime: ResolvedRuntime,
     pub dts: bool,
     pub source_map: bool,
+    pub boundary_checks: bool,
     pub debug_names: bool,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
@@ -221,6 +222,7 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
     );
     let dts = opts.dts.unwrap_or(true);
     let source_map = opts.source_map.unwrap_or(true);
+    let boundary_checks = opts.boundary_checks.unwrap_or(true);
     let panic = opts.panic.unwrap_or(PanicMode::Abort);
     let panic_fmt = opts
         .panic_fmt
@@ -267,6 +269,7 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         runtime,
         dts,
         source_map,
+        boundary_checks,
         debug_names: opts.debug_names,
         panic,
         panic_fmt,
@@ -368,11 +371,7 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
     ));
     args.push(format!(
         "-Cllvm-args=js-boundary-checks={}",
-        if cfg.profile.is_release() {
-            "off"
-        } else {
-            "on"
-        }
+        if cfg.boundary_checks { "on" } else { "off" }
     ));
 
     if cfg.debug_names && cfg.profile.is_release() {
@@ -581,11 +580,19 @@ mod tests {
         assert!(rel_args.contains(&"-Cllvm-args=js-shim-module=./runtime.mjs".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-dts=off".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-source-map=off".to_owned()));
-        assert!(rel_args.contains(&"-Cllvm-args=js-boundary-checks=off".to_owned()));
+        assert!(rel_args.contains(&"-Cllvm-args=js-boundary-checks=on".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-minify=locals".to_owned()));
         assert!(rel_args
             .windows(2)
             .any(|w| w == ["--cfg", "getrandom_backend=\"custom\""]));
+
+        let no_bc_opts = CompileCliOptions {
+            boundary_checks: Some(false),
+            ..rel_opts
+        };
+        let no_bc_cfg = resolve_compile_config(&no_bc_opts).unwrap();
+        let no_bc_args = build_rustc_args(&no_bc_cfg, &sample_toolchain(false));
+        assert!(no_bc_args.contains(&"-Cllvm-args=js-boundary-checks=off".to_owned()));
     }
 
     #[test]

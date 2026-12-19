@@ -87,8 +87,13 @@ pub fn marshal_from_js_unchecked<T>(value: JsValue) -> T {
     }
 }
 
-/// Converts `&T` via [`marshal_to_js`] and serializes it into a native [`JsString`] using
-/// `JSON.stringify`, without requiring any trait bounds or `#[derive(...)]` on `T`.
+/// Converts `&T` via JSON-safe `MarshalPool` lowering and serializes it into a native
+/// [`JsString`] using `JSON.stringify`, without requiring any trait bounds or `#[derive(...)]`
+/// on `T`.
+///
+/// In JSON mode: `Vec<u8>` emits a plain JSON array `[1, 2]`, `Option::None` emits `null`,
+/// `i64`/`u64` converts to a finite JS number, `char` emits a 1-character string, and tuple
+/// structs emit JSON arrays.
 ///
 /// # Errors
 ///
@@ -100,7 +105,8 @@ pub fn marshal_from_js_unchecked<T>(value: JsValue) -> T {
 pub fn marshal_to_json_js<T: ?Sized>(value: &T) -> Result<JsString, JsDecodeError> {
     #[cfg(mires)]
     {
-        crate::json_stringify(marshal_to_js(value))
+        let wrapped = __MiresJsonRef(value);
+        crate::json_stringify(__mires_marshal_to_js(&wrapped))
             .map_err(|err| JsDecodeError::from_js_exception("JSON.stringify failed", err))
     }
     #[cfg(not(mires))]
@@ -147,7 +153,7 @@ pub fn marshal_from_json_js<T>(json: JsString) -> Result<T, JsDecodeError> {
     {
         let parsed = crate::json_parse_js(json)
             .map_err(|err| JsDecodeError::from_js_exception("JSON.parse failed", err))?;
-        marshal_from_js(parsed)
+        marshal_from_js_json(parsed)
     }
     #[cfg(not(mires))]
     {
@@ -156,8 +162,8 @@ pub fn marshal_from_json_js<T>(json: JsString) -> Result<T, JsDecodeError> {
     }
 }
 
-/// Parses a JSON `&str` via `JSON.parse` and unmarshals the result into `T` via
-/// [`marshal_from_js`], without requiring any trait bounds or `#[derive(...)]` on `T`.
+/// Parses a JSON `&str` via `JSON.parse` and unmarshals the result into `T` via JSON-safe
+/// `MarshalPool` lowering, without requiring any trait bounds or `#[derive(...)]` on `T`.
 ///
 /// # Errors
 ///
@@ -171,13 +177,32 @@ pub fn marshal_from_json<T>(json: &str) -> Result<T, JsDecodeError> {
     {
         let parsed = crate::json_parse(json)
             .map_err(|err| JsDecodeError::from_js_exception("JSON.parse failed", err))?;
-        marshal_from_js(parsed)
+        marshal_from_js_json(parsed)
     }
     #[cfg(not(mires))]
     {
         let _ = json;
         panic!("mires::marshal_from_json is only available on the mires JS target")
     }
+}
+
+#[cfg(mires)]
+struct __MiresJsonRef<'a, T: ?Sized>(&'a T);
+
+#[cfg(mires)]
+struct __MiresJsonOwned<T>(T);
+
+#[cfg(mires)]
+fn marshal_from_js_json<T>(value: JsValue) -> Result<T, JsDecodeError> {
+    let out: Cell<Option<T>> = Cell::new(None);
+    crate::try_host(|| {
+        let wrapped: __MiresJsonOwned<T> = __mires_marshal_from_js(value);
+        out.set(Some(wrapped.0));
+        JsValue::undefined()
+    })
+    .map_err(|err| JsDecodeError::from_js_exception("marshal_from_json failed", err))?;
+    out.into_inner()
+        .ok_or_else(|| JsDecodeError::new("marshal_from_json produced no value"))
 }
 
 #[cfg(mires)]

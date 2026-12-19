@@ -6248,4 +6248,600 @@ mod unit {
             );
         }
     }
+
+    #[test]
+    fn result_and_lock_result_non_escaping_scalarized_and_escaping_kept_materialized() {
+        const GUARD: TypeId = TypeId(100);
+        const LOCK_RES: TypeId = TypeId(101);
+        const ERRBOX_RES: TypeId = TypeId(102);
+        const UNIT_TY: TypeId = TypeId(103);
+        const NICHE_RES: TypeId = TypeId(104);
+        const PINNED_RES: TypeId = TypeId(105);
+        const HOST_ENUM: TypeId = TypeId(106);
+
+        let mut tbl = table();
+        // Unit ZST.
+        let mut unit_d = descriptor(
+            UNIT_TY,
+            TypeKind::Tuple(Vec::new()),
+            js(UNIT_TY, Vec::new(), false),
+        );
+        unit_d.layout = LayoutFacts::sized(0, std::num::NonZeroU64::MIN);
+        tbl.insert(unit_d);
+
+        // Indirect guard type with `DropKind::OwnDrop` (like `RwLockReadGuard` / `MutexGuard`).
+        let guard_field = FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: I32,
+            offset: 0,
+        };
+        let mut guard_d = descriptor(
+            GUARD,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: StrId(0),
+                    fields: vec![guard_field.clone()],
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            js(GUARD, vec![guard_field], true),
+        );
+        guard_d.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(mires_object::jir::types::DropKind::Own);
+        tbl.insert(guard_d);
+
+        let mk_result_enum = |id: TypeId,
+                              ok_ty: TypeId,
+                              err_ty: TypeId,
+                              drop: mires_object::jir::types::DropKind,
+                              boundary: mires_object::jir::types::PinnedBoundary,
+                              bk: mires_object::jir::types::BoundaryKind,
+                              is_indirect: bool| {
+            let meta = mires_object::jir::types::AdtMeta {
+                boundary,
+                boundary_kind: bk,
+                ..mires_object::jir::types::AdtMeta::default()
+            };
+            let mut j = js(id, Vec::new(), is_indirect);
+            j.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+            let mut d = descriptor(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: id.0 as u64,
+                    },
+                    args: vec![ok_ty, err_ty],
+                    kind: mires_object::jir::types::AdtKind::Enum {
+                        variants: vec![
+                            VariantDescriptor {
+                                name: StrId(0),
+                                fields: vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: ok_ty,
+                                    offset: 0,
+                                }],
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: StrId(1),
+                                fields: vec![FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: err_ty,
+                                    offset: 0,
+                                }],
+                                logical_discr: 1,
+                            },
+                        ],
+                        tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                        result_ok_variant: Some(0),
+                        tag_key: None,
+                    },
+                    meta,
+                },
+                j,
+            );
+            d.layout = LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()).with_drop(drop);
+            d
+        };
+
+        // 1. `LockResult<Guard>` (`BoundaryKind::Result`, `FieldDrop`, `IntTag { fieldless: false }`).
+        tbl.insert(mk_result_enum(
+            LOCK_RES,
+            GUARD,
+            GUARD,
+            mires_object::jir::types::DropKind::Structural,
+            mires_object::jir::types::PinnedBoundary::None,
+            mires_object::jir::types::BoundaryKind::Result,
+            true,
+        ));
+        tbl.set_specialized_enum_repr(
+            LOCK_RES,
+            mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+        );
+
+        // 2. `Result<i32, i32>` (`BoundaryKind::Result`, `ErrBox`).
+        tbl.insert(mk_result_enum(
+            ERRBOX_RES,
+            I32,
+            I32,
+            mires_object::jir::types::DropKind::None,
+            mires_object::jir::types::PinnedBoundary::None,
+            mires_object::jir::types::BoundaryKind::Result,
+            false,
+        ));
+        tbl.set_specialized_enum_repr(
+            ERRBOX_RES,
+            mires_object::jir::types::SpecializedEnumRepr::ErrBox {
+                ok_variant: 0,
+                ok_field: 0,
+                err_variant: 1,
+                err_field: 0,
+            },
+        );
+
+        // 3. `Result<i32, ()>` (`BoundaryKind::Result`, `NullNiche`).
+        tbl.insert(mk_result_enum(
+            NICHE_RES,
+            I32,
+            UNIT_TY,
+            mires_object::jir::types::DropKind::None,
+            mires_object::jir::types::PinnedBoundary::None,
+            mires_object::jir::types::BoundaryKind::Result,
+            false,
+        ));
+        tbl.set_specialized_enum_repr(
+            NICHE_RES,
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: 1,
+                some_variant: 0,
+            },
+        );
+
+        // 4. `PinnedBoundary::Host` Result (must NOT be scalarized).
+        tbl.insert(mk_result_enum(
+            PINNED_RES,
+            I32,
+            I32,
+            mires_object::jir::types::DropKind::None,
+            mires_object::jir::types::PinnedBoundary::Host,
+            mires_object::jir::types::BoundaryKind::Result,
+            true,
+        ));
+
+        // 5. Non-Result `BoundaryKind::HostAny` enum (must NOT be scalarized).
+        tbl.insert(mk_result_enum(
+            HOST_ENUM,
+            I32,
+            I32,
+            mires_object::jir::types::DropKind::None,
+            mires_object::jir::types::PinnedBoundary::None,
+            mires_object::jir::types::BoundaryKind::HostAny,
+            true,
+        ));
+
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+        let has_aggregate_of = |f: &Func, target_ty: TypeId| {
+            f.blocks.iter().any(|bb| {
+                bb.plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == target_ty))
+            })
+        };
+
+        // Case 1: Non-escaping `LockResult<Guard>` (`Ok(guard)` matched + unwrapped + `DropGlue::None`).
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(9101),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![GUARD],
+                    result: GUARD,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let b_ok = b.block();
+            let b_err = b.block();
+            let g = b.param(GUARD, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: LOCK_RES,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![g],
+                },
+                LOCK_RES,
+                NO_ORIGIN,
+            );
+            let discr = b.op(e, OpKind::Discriminant(res), I32, NO_ORIGIN);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: discr,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::new(0, BlockTarget::new(b_ok, Vec::new()))],
+                    default: BlockTarget::new(b_err, Vec::new()),
+                },
+            );
+            let out = b.op(
+                b_ok,
+                OpKind::Field {
+                    base: res,
+                    variant: Some(0),
+                    field: 0,
+                },
+                GUARD,
+                NO_ORIGIN,
+            );
+            b.effect(
+                b_ok,
+                OpKind::Drop {
+                    root: Root::Value(res),
+                    path: Vec::new(),
+                    glue: mires_object::jir::semantic::DropGlue::None,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(b_ok, RTerm::Return(Some(out)));
+            b.terminate(b_err, RTerm::Unreachable);
+
+            let mut f = b.finish();
+            f.verify(&tbl).expect("pre verify LockResult");
+            let stats = run(&mut f, &tbl);
+            f.verify(&tbl).expect("post verify LockResult");
+            assert_eq!(
+                stats.scalarized, 1,
+                "LockResult Ok must scalarize: {stats:?}"
+            );
+            assert_eq!(stats.escaped, 0);
+            assert!(
+                !has_aggregate_of(&f, LOCK_RES),
+                "scalarized LockResult must have no Aggregate left"
+            );
+        }
+
+        // Case 2: Non-escaping multi-variant `ErrBox` `Result<i32, i32>` merged across Ok and Err.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(9102),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![I32, I32, I32],
+                    result: I32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let b_ok = b.block();
+            let b_err = b.block();
+            let b_merge = b.block();
+            let b_use_ok = b.block();
+            let b_use_err = b.block();
+
+            let flag = b.param(I32, NO_ORIGIN);
+            let ok_v = b.param(I32, NO_ORIGIN);
+            let err_v = b.param(I32, NO_ORIGIN);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::new(0, BlockTarget::new(b_ok, Vec::new()))],
+                    default: BlockTarget::new(b_err, Vec::new()),
+                },
+            );
+            let r_ok = b.op(
+                b_ok,
+                OpKind::Aggregate {
+                    ty: ERRBOX_RES,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ok_v],
+                },
+                ERRBOX_RES,
+                NO_ORIGIN,
+            );
+            b.terminate(b_ok, RTerm::Goto(BlockTarget::new(b_merge, vec![r_ok])));
+
+            let r_err = b.op(
+                b_err,
+                OpKind::Aggregate {
+                    ty: ERRBOX_RES,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![err_v],
+                },
+                ERRBOX_RES,
+                NO_ORIGIN,
+            );
+            b.terminate(b_err, RTerm::Goto(BlockTarget::new(b_merge, vec![r_err])));
+
+            let merged = b.block_param(b_merge, ERRBOX_RES, NO_ORIGIN);
+            let discr = b.op(b_merge, OpKind::Discriminant(merged), I32, NO_ORIGIN);
+            b.terminate(
+                b_merge,
+                RTerm::Switch {
+                    scrut: discr,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::new(0, BlockTarget::new(b_use_ok, Vec::new()))],
+                    default: BlockTarget::new(b_use_err, Vec::new()),
+                },
+            );
+            let u_ok = b.op(
+                b_use_ok,
+                OpKind::Field {
+                    base: merged,
+                    variant: Some(0),
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(b_use_ok, RTerm::Return(Some(u_ok)));
+            let u_err = b.op(
+                b_use_err,
+                OpKind::Field {
+                    base: merged,
+                    variant: Some(1),
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(b_use_err, RTerm::Return(Some(u_err)));
+
+            let orig = b.finish();
+            orig.verify(&tbl).expect("pre verify ErrBox Result");
+            let mut opt_f = orig.clone();
+            let stats = run(&mut opt_f, &tbl);
+            opt_f.verify(&tbl).expect("post verify ErrBox Result");
+            assert!(
+                stats.scalarized >= 3 && stats.escaped == 0,
+                "multi-variant non-escaping ErrBox Result must scalarize: {stats:?}"
+            );
+            assert!(
+                !has_aggregate_of(&opt_f, ERRBOX_RES),
+                "scalarized ErrBox Result must have no Aggregate left"
+            );
+            let empty_interns = crate::jir::interns::Interns::default();
+            for flag_val in [0u128, 1u128] {
+                let args = vec![
+                    (
+                        mires_interp::Value::from_int(flag_val, mires_interp::IntWidth::W32, true),
+                        None,
+                    ),
+                    (
+                        mires_interp::Value::from_int(11, mires_interp::IntWidth::W32, true),
+                        None,
+                    ),
+                    (
+                        mires_interp::Value::from_int(22, mires_interp::IntWidth::W32, true),
+                        None,
+                    ),
+                ];
+                assert!(matches!(
+                    crate::lower::ssa::check::compare_funcs(
+                        &orig,
+                        &opt_f,
+                        &tbl,
+                        &empty_interns,
+                        &std::collections::BTreeMap::new(),
+                        &args,
+                        super::STEPS,
+                    ),
+                    crate::lower::ssa::check::Verdict::Agree
+                ));
+            }
+        }
+
+        // Case 3: Non-escaping single-variant `NullNiche` `Result<i32, ()>`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(9103),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![I32],
+                    result: I32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: NICHE_RES,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                NICHE_RES,
+                NO_ORIGIN,
+            );
+            let _d = b.op(e, OpKind::Discriminant(res), I32, NO_ORIGIN);
+            let v = b.op(
+                e,
+                OpKind::Field {
+                    base: res,
+                    variant: Some(0),
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(v)));
+            let mut f = b.finish();
+            f.verify(&tbl).expect("pre verify NullNiche Result");
+            let stats = run(&mut f, &tbl);
+            f.verify(&tbl).expect("post verify NullNiche Result");
+            assert_eq!(
+                stats.scalarized, 1,
+                "NullNiche Result Ok must scalarize: {stats:?}"
+            );
+            assert!(!has_aggregate_of(&f, NICHE_RES));
+        }
+
+        // Case 4: Escaping `Result<i32, i32>` returned from function MUST stay materialized.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(9104),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![I32],
+                    result: ERRBOX_RES,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ERRBOX_RES,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                ERRBOX_RES,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            let mut f = b.finish();
+            f.verify(&tbl).expect("pre verify escaping Result return");
+            let stats = run(&mut f, &tbl);
+            f.verify(&tbl).expect("post verify escaping Result return");
+            assert_eq!(stats.scalarized, 0, "returned Result must NOT scalarize");
+            assert_eq!(stats.escaped, 1, "returned Result must be marked escaped");
+            assert!(has_aggregate_of(&f, ERRBOX_RES));
+        }
+
+        // Case 5: Escaping `Result<i32, i32>` passed to a `Call` or `Throw` MUST stay materialized.
+        for use_throw in [false, true] {
+            let mut b = FuncBuilder::new(
+                mk_item(if use_throw { 9106 } else { 9105 }),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![I32],
+                    result: UNIT_TY,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ERRBOX_RES,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                ERRBOX_RES,
+                NO_ORIGIN,
+            );
+            if use_throw {
+                b.terminate(e, RTerm::Throw(Some(res)));
+            } else {
+                let _ = b.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(9199),
+                            link_name: StrId(0),
+                        },
+                        args: vec![res],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    UNIT_TY,
+                    NO_ORIGIN,
+                );
+                b.terminate(e, RTerm::Return(None));
+            }
+            let mut f = b.finish();
+            f.verify(&tbl)
+                .expect("pre verify escaping Result call/throw");
+            let stats = run(&mut f, &tbl);
+            f.verify(&tbl)
+                .expect("post verify escaping Result call/throw");
+            assert_eq!(
+                stats.scalarized, 0,
+                "call/throw escaping Result (throw={use_throw}) must stay materialized"
+            );
+            assert_eq!(stats.escaped, 1);
+            assert!(has_aggregate_of(&f, ERRBOX_RES));
+        }
+
+        // Case 6: `PinnedBoundary::Export` Result and non-Result `BoundaryKind::HostAny` MUST be rejected.
+        for (ty, id_n) in [(PINNED_RES, 9107), (HOST_ENUM, 9108)] {
+            let mut b = FuncBuilder::new(
+                mk_item(id_n),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![I32],
+                    result: I32,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                ty,
+                NO_ORIGIN,
+            );
+            let v = b.op(
+                e,
+                OpKind::Field {
+                    base: res,
+                    variant: Some(0),
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(v)));
+            let mut f = b.finish();
+            f.verify(&tbl).expect("pre verify pinned/host enum");
+            let stats = run(&mut f, &tbl);
+            f.verify(&tbl).expect("post verify pinned/host enum");
+            assert_eq!(
+                stats.objects, 0,
+                "pinned/host boundary enum {ty:?} must be rejected"
+            );
+            assert_eq!(stats.scalarized, 0);
+            assert!(has_aggregate_of(&f, ty));
+        }
+    }
 }

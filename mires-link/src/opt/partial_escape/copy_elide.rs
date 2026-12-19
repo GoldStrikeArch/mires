@@ -1125,7 +1125,7 @@ fn is_exclusively_consumed_at(
                         }
                     }
                     let is_readonly = match &u_op.kind {
-                        OpKind::Discriminant(_) => true,
+                        OpKind::Discriminant(_) | OpKind::VtableEq { .. } => true,
                         OpKind::Field { .. } => u_op
                             .result
                             .is_some_and(|r| !table.needs_clone(func.values[r].ty)),
@@ -2063,6 +2063,7 @@ fn unmutated_fieldless_aggregate(
                     match &u_op.kind {
                         OpKind::Copy(_)
                         | OpKind::Discriminant(_)
+                        | OpKind::VtableEq { .. }
                         | OpKind::Field { .. }
                         | OpKind::Drop {
                             glue: DropGlue::None,

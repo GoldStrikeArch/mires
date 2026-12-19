@@ -123,7 +123,7 @@ pub struct UserRecord {
 }
 
 /// Discriminated union enum with unit, tuple, renamed struct, and nested-struct variants.
-#[js_export(rename_all = "camelCase")]
+#[js_export]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowAction {
     Idle,
@@ -946,7 +946,7 @@ pub fn hashmap_struct_parity(
 // ============================================================================
 
 /// Recursive expression AST backed by `Box<ExprTree>` (exercises arbitrary nesting beyond 16).
-#[js_export(rename_all = "camelCase")]
+#[js_export]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprTree {
     Lit(i32),

@@ -19,8 +19,10 @@ pub use path::{SafeRelPath, SafeRelPathError};
 pub use sha256::{Sha256Hex, Sha256HexError};
 #[cfg(feature = "sysroot")]
 pub use sysroot::{
-    collect_rs_files, collect_sorted_patches, compute_sysroot_key, format_sysroot_key_material,
-    mires_crate_digest, patches_digest, sha256_bytes, sha256_file, PanicTarget, SysrootKeyInput,
+    collect_rs_files, collect_sorted_patches, compute_sysroot_key,
+    compute_sysroot_key_with_dylib_sha, format_sysroot_key_material,
+    format_sysroot_key_material_with_dylib_sha, mires_crate_digest, patches_digest, sha256_bytes,
+    sha256_file, PanicTarget, SysrootKeyInput,
 };
 
 use std::collections::BTreeMap;
@@ -901,7 +903,19 @@ pub fn check_cfg_expr(spec: &str) -> Option<String> {
     CfgSpec::parse(spec).ok().map(|cfg| cfg.check_cfg_expr())
 }
 
+fn is_preserved_cargo_env(name: &str) -> bool {
+    matches!(
+        name,
+        "CARGO_HOME" | "CARGO_NET_OFFLINE" | "CARGO_NET_GIT_FETCH_WITH_CLI"
+    ) || name.starts_with("CARGO_REGISTRIES_")
+        || name.starts_with("CARGO_HTTP_")
+        || name.starts_with("CARGO_TERM_")
+}
+
 fn should_scrub_env_key(name: &str) -> bool {
+    if is_preserved_cargo_env(name) {
+        return false;
+    }
     name.starts_with("CARGO")
         || name.starts_with("MIRES_WRAPPER_")
         || matches!(
@@ -912,6 +926,7 @@ fn should_scrub_env_key(name: &str) -> bool {
                 | "RUSTC_WORKSPACE_WRAPPER"
                 | "RUSTUP_TOOLCHAIN"
                 | "RUSTFLAGS"
+                | "OUT_DIR"
         )
 }
 
@@ -1258,8 +1273,14 @@ mod tests {
     fn scrub_env_matches_cargo_rustc_and_mires_wrapper_vars() {
         for var in [
             "CARGO",
-            "CARGO_HOME",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION",
+            "CARGO_CFG_MIRES",
+            "CARGO_TARGET_DIR",
             "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_INCREMENTAL",
             "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
             "MIRES_WRAPPER_ACTIVE",
             "MIRES_WRAPPER_MODE",
@@ -1269,10 +1290,26 @@ mod tests {
             "RUSTC_WORKSPACE_WRAPPER",
             "RUSTUP_TOOLCHAIN",
             "RUSTFLAGS",
+            "OUT_DIR",
         ] {
             assert!(should_scrub_env_key(var), "expected `{var}` to be scrubbed");
         }
-        for var in ["PATH", "HOME", "MIRES_ROOT", "MIRES_HOME", "MIRES_PANIC"] {
+        for var in [
+            "PATH",
+            "HOME",
+            "MIRES_ROOT",
+            "MIRES_HOME",
+            "MIRES_PANIC",
+            "CARGO_HOME",
+            "CARGO_NET_OFFLINE",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+            "CARGO_REGISTRIES_PRIVATE_INDEX",
+            "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+            "CARGO_HTTP_PROXY",
+            "CARGO_HTTP_CAINFO",
+            "CARGO_TERM_COLOR",
+            "CARGO_TERM_PROGRESS_WHEN",
+        ] {
             assert!(
                 !should_scrub_env_key(var),
                 "expected `{var}` NOT to be scrubbed"

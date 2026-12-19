@@ -244,6 +244,11 @@ pub enum Value {
         off: u64,
         len: u64,
     },
+    /// A `dyn Trait` fat pointer: data pointer location and vtable symbol (`{ $p, $m }`).
+    Dyn {
+        data: Location,
+        vtable: StrId,
+    },
     /// A function value by its link name (a function item, function pointer, or closure that
     /// erases to one).
     Fn(StrId),
@@ -359,6 +364,7 @@ impl fmt::Display for Value {
             }
             Self::Ptr(location) => write!(f, "&{location:?}"),
             Self::Slice { buf, off, len } => write!(f, "&{buf:?}[{off}..{}]", off + len),
+            Self::Dyn { data, vtable } => write!(f, "&dyn({data:?}, vt#{})", vtable.0),
             Self::Fn(name) => write!(f, "fn#{}", name.0),
             Self::Opaque(why) => write!(f, "opaque({why})"),
         }

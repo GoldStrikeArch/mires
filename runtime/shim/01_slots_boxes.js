@@ -168,14 +168,20 @@ globalThis.__rt._track_elem = (buf, idx, es) => {
 globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
   if (obj === null || typeof obj !== "object") return obj[key];
   const v = obj[key];
-  if (
-    parent === undefined &&
-    _box_fb === null &&
-    v !== null && typeof v === "object"
-  ) {
+  if (_box_fb === null && v !== null && typeof v === "object") {
     const cur = v[_box_sym];
     if (cur !== undefined && cur.$b === obj && cur.$o === key && cur.$bo !== undefined) {
-      return v;
+      if (parent === undefined) return v;
+      const pcur = obj[_box_sym];
+      if (
+        pcur !== undefined &&
+        (pcur === parent ||
+          (pcur.$b !== undefined &&
+            pcur.$b[pcur.$o] === obj &&
+            !(_has_boxed && globalThis.__rt._boxed.has(pcur.$b))))
+      ) {
+        return v;
+      }
     }
   }
   if (v !== undefined && typeof key === "string" && !_box_has.call(obj, key)) {
@@ -184,7 +190,15 @@ globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
   if (globalThis.__rt._boxes !== null) {
     if (parent !== undefined && parent !== null && typeof parent === "object" && parent.$b !== undefined) {
       const pcur = _box_fb === null ? obj[_box_sym] : _box_get_fb(obj);
-      if (pcur === undefined || pcur.$b === undefined || pcur.$b[pcur.$o] !== obj) {
+      if (
+        pcur === undefined ||
+        pcur.$b === undefined ||
+        pcur.$b[pcur.$o] !== obj ||
+        (pcur !== parent &&
+          _has_boxed &&
+          globalThis.__rt._boxed.has(pcur.$b) &&
+          !globalThis.__rt._boxed.has(parent.$b))
+      ) {
         _box_set_obj(obj, parent);
       }
     }
@@ -193,7 +207,11 @@ globalThis.__rt._track_field = (obj, key, bo, ps, parent) => {
       if (cur !== undefined) {
         if (cur.$b === obj && cur.$o === key) {
           if (cur.$bo !== undefined) return v;
-        } else if (cur.$b !== undefined && cur.$b[cur.$o] === v) {
+        } else if (
+          cur.$b !== undefined &&
+          cur.$b[cur.$o] === v &&
+          !(_has_boxed && globalThis.__rt._boxed.has(cur.$b))
+        ) {
           return v;
         }
       }
@@ -332,7 +350,11 @@ let _has_views = false;
 let _has_exotic_blocks = false;
 function _tag_view(v) {
   _has_views = true;
-  Object.defineProperty(v, globalThis.__rt._view_sym, { value: 1 });
+  if (globalThis.__rt._fast_sym) {
+    v[globalThis.__rt._view_sym] = 1;
+  } else {
+    Object.defineProperty(v, globalThis.__rt._view_sym, { value: 1 });
+  }
   return v;
 }
 

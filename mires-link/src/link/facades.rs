@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::analysis::std_index::StdCrateIndex;
 use crate::diag::Sink;
 use crate::item::{BodyRef, ItemKind, ItemMap, JsName, LinkItem, Linkage};
-use crate::jir::semantic::{BodySemantic, Callee, Terminator};
+use crate::jir::semantic::{Callee, Terminator};
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
 use crate::jir::{DefinitionId, Interns};
 use crate::jsast;
@@ -255,7 +255,7 @@ pub(super) fn js_export_facades(
         ) else {
             continue;
         };
-        if semantic != BodySemantic::JsExport {
+        if !semantic.is_js_export() {
             continue;
         }
         if signature.abi.spread.is_some()
@@ -277,11 +277,12 @@ pub(super) fn js_export_facades(
             unsupported_zombies.push((name.clone(), reason));
             continue;
         }
-        if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.boundary_checks) {
+        let checks = opts.boundary_checks && !semantic.is_js_export_unchecked();
+        if !needs_js_export_wrapper_with_checks(&boundary, signature, checks) {
             continue;
         }
-        recorder.record_signature(&boundary, signature);
-        eligible.push(name.clone());
+        recorder.record_signature_with_checks(&boundary, signature, checks);
+        eligible.push((name.clone(), checks));
     }
 
     for (name, reason) in unsupported_zombies {
@@ -304,7 +305,7 @@ pub(super) fn js_export_facades(
     let mut facades = Vec::new();
     let mut reserved_inners: BTreeSet<JsName> = BTreeSet::new();
 
-    for name in &eligible {
+    for (name, checks) in &eligible {
         let Some(item) = table.get(name) else {
             continue;
         };
@@ -351,13 +352,14 @@ pub(super) fn js_export_facades(
             .dts
             .as_ref()
             .map(|dts| dts.params.iter().map(|p| p.name.clone()).collect());
-        if let Some(decl) = pool.build_export_wrapper_named(
+        if let Some(decl) = pool.build_export_wrapper_named_with_checks(
             &boundary,
             name.as_str(),
             inner.as_str(),
             signature,
             param_names.as_deref(),
             loc_arg,
+            *checks,
         ) {
             reserved_inners.insert(inner.clone());
             facades.push((name.clone(), inner, decl));

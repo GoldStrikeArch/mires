@@ -36,6 +36,10 @@ mod zero_copy;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jsast::artifact::{
+    ReactArtifactReport, ReactComponentReport, ReactComponentRole, ReactRenderer,
+    REACT_REPORT_SCHEMA,
+};
 use mires_marker_abi::host::HostIntrinsic;
 
 use crate::analysis::heap::HeapPlan;
@@ -153,56 +157,162 @@ fn scan_presence(
     p
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReactMemoPassStats {
+    pub(super) zero_copy_slots: u32,
+    pub(super) custom_hooks_memoized: u32,
+    pub(super) memo_scopes_by_fn: BTreeMap<JsName, u32>,
+    pub(super) callbacks_by_fn: BTreeMap<JsName, u32>,
+    pub(super) keyed_lists_by_fn: BTreeMap<JsName, u32>,
+    pub(super) scalar_states_unboxed: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReactMemoOutcome {
+    pub(crate) touched: BTreeSet<JsName>,
+    pub(crate) report: Option<ReactArtifactReport>,
+}
+
 /// Runs whole-program zero-copy memo `HostBox` clone elision (5.4), custom-hook memoization (5.2),
 /// and verified event-only `Callback` stabilization (5.3) over `live` functions. Returns the set
-/// of modified function names.
+/// of modified function names and optional React optimization report.
 pub(crate) fn run(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
     heap: &HeapPlan,
-) -> BTreeSet<JsName> {
+) -> ReactMemoOutcome {
     let presence = scan_presence(table, funcs, live);
+    let mut stats = ReactMemoPassStats::default();
     let mut touched = if presence.has_box_new && presence.has_slot_set {
-        zero_copy::elide_memo_host_box_clones(table, funcs, live, items, heap)
+        let (zc_touched, zc_slots) =
+            zero_copy::elide_memo_host_box_clones_with_count(table, funcs, live, items, heap);
+        stats.zero_copy_slots = zc_slots;
+        zc_touched
     } else {
         BTreeSet::new()
     };
+    let mut island_report: Option<ReactArtifactReport> = None;
     if presence.has_memo_cache_alloc
         || presence.has_react_hook
         || presence.has_island_dispatch_marker
     {
         let facts = analysis::analyze_program(table, funcs, live, items);
         if presence.has_react_hook {
-            touched.extend(custom_hooks::memoize_custom_hooks_with_facts(
+            let (ch_touched, ch_count) = custom_hooks::memoize_custom_hooks_with_stats(
                 table, funcs, live, items, heap, &facts,
-            ));
+            );
+            stats.custom_hooks_memoized = ch_count;
+            touched.extend(ch_touched);
         }
         if presence.has_memo_cache_alloc {
-            touched.extend(scopes::memoize_c0_components_keeping_empty(
+            let (sc_touched, sc_counts) = scopes::memoize_c0_components_keeping_empty(
                 table, funcs, live, items, heap, &facts,
-            ));
+            );
+            stats.memo_scopes_by_fn = sc_counts;
+            touched.extend(sc_touched);
         }
         if presence.has_memo_cache_alloc && presence.has_box_new {
-            touched.extend(callbacks::stabilize_event_only_callbacks(
-                table, funcs, live, items,
-            ));
+            let (cb_touched, cb_counts) =
+                callbacks::stabilize_event_only_callbacks_with_counts(table, funcs, live, items);
+            stats.callbacks_by_fn = cb_counts;
+            touched.extend(cb_touched);
         }
         if presence.has_memo_cache_alloc {
-            touched.extend(keyed::memoize_keyed_lists(
-                table, funcs, live, items, heap, &facts,
-            ));
+            let (kl_touched, kl_counts) =
+                keyed::memoize_keyed_lists_with_counts(table, funcs, live, items, heap, &facts);
+            stats.keyed_lists_by_fn = kl_counts;
+            touched.extend(kl_touched);
             touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
         }
         if presence.has_island_dispatch_marker {
-            touched.extend(island::run(table, funcs, live, items, &facts));
+            let island_out = island::run_with_report(table, funcs, live, items, &facts, &stats);
+            touched.extend(island_out.touched);
+            island_report = island_out.report;
         }
     }
     if presence.has_any_host_box {
-        touched.extend(unbox_scalar::run(table, funcs, live, items));
+        let (unbox_touched, unbox_count) = unbox_scalar::run_with_count(table, funcs, live, items);
+        stats.scalar_states_unboxed = unbox_count;
+        touched.extend(unbox_touched);
     }
-    touched
+
+    let report = match island_report {
+        Some(mut rep) => {
+            rep.scalar_states_unboxed = stats.scalar_states_unboxed;
+            Some(rep)
+        }
+        None if presence.has_memo_cache_alloc
+            || presence.has_react_hook
+            || presence.has_island_dispatch_marker =>
+        {
+            let total_callbacks: u32 = stats.callbacks_by_fn.values().copied().sum();
+            let comp_fns: BTreeSet<&JsName> = stats
+                .memo_scopes_by_fn
+                .keys()
+                .chain(stats.keyed_lists_by_fn.keys())
+                .chain(stats.callbacks_by_fn.keys())
+                .collect();
+            let mut components: Vec<ReactComponentReport> = comp_fns
+                .into_iter()
+                .map(|fn_name| {
+                    let (name, role) = if let Some(item) = table.get(fn_name) {
+                        if let Some(fixed) = item.linkage.fixed_name_str() {
+                            (fixed.to_owned(), ReactComponentRole::ExportedRoot)
+                        } else if !item.debug_path.is_empty() {
+                            (item.debug_path.clone(), ReactComponentRole::InternalChild)
+                        } else {
+                            (
+                                fn_name.as_str().to_owned(),
+                                ReactComponentRole::InternalChild,
+                            )
+                        }
+                    } else {
+                        (
+                            fn_name.as_str().to_owned(),
+                            ReactComponentRole::InternalChild,
+                        )
+                    };
+                    ReactComponentReport {
+                        name,
+                        role,
+                        renderer: ReactRenderer::ReactVdom,
+                        reason: None,
+                        memo_scopes: stats.memo_scopes_by_fn.get(fn_name).copied().unwrap_or(0),
+                        keyed_lists: stats.keyed_lists_by_fn.get(fn_name).copied().unwrap_or(0),
+                        templates: 0,
+                        callbacks_stabilized: stats
+                            .callbacks_by_fn
+                            .get(fn_name)
+                            .copied()
+                            .unwrap_or(0),
+                        direct_hooks: false,
+                    }
+                })
+                .collect();
+            components.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.name.cmp(&b.name)));
+            let any_activity = stats.custom_hooks_memoized > 0
+                || total_callbacks > 0
+                || stats.zero_copy_slots > 0
+                || stats.scalar_states_unboxed > 0
+                || !components.is_empty();
+            any_activity.then_some(ReactArtifactReport {
+                schema: REACT_REPORT_SCHEMA,
+                browser_dom_only: false,
+                templates_synthesized: 0,
+                custom_hooks_memoized: stats.custom_hooks_memoized,
+                callbacks_stabilized: total_callbacks,
+                zero_copy_slots: stats.zero_copy_slots,
+                scalar_states_unboxed: stats.scalar_states_unboxed,
+                plugins: Default::default(),
+                components,
+            })
+        }
+        None => None,
+    };
+
+    ReactMemoOutcome { touched, report }
 }
 
 /// Runs zero-copy memo `HostBox` clone elision before post-repr `o_group` so shrunk memo helpers

@@ -790,9 +790,48 @@ fn download_verified_archive(
     Ok(archive_path)
 }
 
+fn resolve_proxy_for_url(
+    url: &str,
+    https_proxy: Option<&str>,
+    http_proxy: Option<&str>,
+    cargo_http_proxy: Option<&str>,
+) -> Option<String> {
+    let pick = |val: Option<&str>| {
+        val.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if url.starts_with("https://") {
+        pick(https_proxy).or_else(|| pick(cargo_http_proxy))
+    } else if url.starts_with("http://") {
+        pick(http_proxy).or_else(|| pick(cargo_http_proxy))
+    } else {
+        None
+    }
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty()))
+}
+
 fn run_curl_download(url: &str, dest: &Path, verbose: bool) -> Result<()> {
+    let https_proxy = env_non_empty(&["HTTPS_PROXY", "https_proxy"]);
+    let http_proxy = env_non_empty(&["HTTP_PROXY", "http_proxy"]);
+    let cargo_http_proxy = env_non_empty(&["CARGO_HTTP_PROXY"]);
+    let proxy = resolve_proxy_for_url(
+        url,
+        https_proxy.as_deref(),
+        http_proxy.as_deref(),
+        cargo_http_proxy.as_deref(),
+    );
+
     let mut cmd = Command::new("curl");
-    cmd.args(["-f", "-s", "-S", "-L", "-o"])
+    cmd.args(["-f", "-s", "-S", "-L"]);
+    if let Some(proxy_url) = proxy {
+        cmd.arg("--proxy").arg(proxy_url);
+    }
+    cmd.arg("-o")
         .arg(dest)
         .arg(url)
         .stdout(Stdio::null())
@@ -801,9 +840,17 @@ fn run_curl_download(url: &str, dest: &Path, verbose: bool) -> Result<()> {
         } else {
             Stdio::piped()
         });
-    let output = cmd
-        .output()
-        .map_err(|err| io_err(format!("failed to invoke `curl` to download `{url}`"), err))?;
+    let output = cmd.output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            MiresError::Toolchain(format!(
+                "`curl` was not found in PATH (required to download `{url}`); \
+                 install `curl` or download the toolchain archive manually and run \
+                 `cargo mires setup --from-archive <path>`"
+            ))
+        } else {
+            io_err(format!("failed to invoke `curl` to download `{url}`"), err)
+        }
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(command_failed(
@@ -1373,6 +1420,11 @@ pub fn ensure_checkout_backend_built(
         .unwrap_or(default_linker);
 
     if dylib_path.is_file() && mires_link_path.is_file() {
+        if let Some(warning) =
+            check_checkout_binaries_freshness(checkout_root, &dylib_path, &mires_link_path)
+        {
+            eprintln!("warning: {warning}");
+        }
         return Ok((dylib_path, mires_link_path));
     }
 
@@ -1424,6 +1476,81 @@ pub fn ensure_checkout_backend_built(
         )));
     }
     Ok((dylib_path, final_linker))
+}
+
+fn check_checkout_binaries_freshness(
+    checkout_root: &Path,
+    dylib_path: &Path,
+    mires_link_path: &Path,
+) -> Option<String> {
+    let dylib_mtime = fs::metadata(dylib_path).ok()?.modified().ok()?;
+    let linker_mtime = fs::metadata(mires_link_path).ok()?.modified().ok()?;
+
+    let backend_newer = has_newer_source_in(
+        &[
+            checkout_root.join("backend").join("src"),
+            checkout_root.join("backend").join("Cargo.toml"),
+            checkout_root.join("mires-object").join("src"),
+            checkout_root.join("mires-object").join("Cargo.toml"),
+        ],
+        dylib_mtime,
+    );
+    let linker_newer = has_newer_source_in(
+        &[
+            checkout_root.join("mires-link").join("src"),
+            checkout_root.join("mires-link").join("Cargo.toml"),
+            checkout_root.join("runtime").join("shim"),
+        ],
+        linker_mtime,
+    );
+
+    match (backend_newer, linker_newer) {
+        (true, true) => Some(
+            "local Mires backend and linker sources are newer than built binaries in `target/release`; \
+             run `bash scripts/build.sh --locked` to rebuild"
+                .to_owned(),
+        ),
+        (true, false) => Some(
+            "local Mires backend sources (`backend/` / `mires-object/`) are newer than the built dylib; \
+             run `bash scripts/build.sh --locked` to rebuild"
+                .to_owned(),
+        ),
+        (false, true) => Some(
+            "local Mires linker/runtime sources are newer than the built `mires-link` binary; \
+             run `bash scripts/build.sh --locked` to rebuild"
+                .to_owned(),
+        ),
+        (false, false) => None,
+    }
+}
+
+fn has_newer_source_in(roots: &[PathBuf], bin_mtime: std::time::SystemTime) -> bool {
+    let mut stack: Vec<PathBuf> = roots.iter().filter(|p| p.exists()).cloned().collect();
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            if meta.modified().is_ok_and(|m| m > bin_mtime) {
+                return true;
+            }
+        } else if meta.is_dir() {
+            let Ok(entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|n| n.starts_with('.') || n == "target")
+                {
+                    continue;
+                }
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 fn fixup_macos_dylib_id(staged_dylib: &Path) -> Result<()> {
@@ -1759,5 +1886,63 @@ mod tests {
             return;
         }
         assert_eq!(read_pinned_channel(repo_root), DEFAULT_PINNED_CHANNEL);
+    }
+
+    #[test]
+    fn resolves_proxy_for_download_urls_and_detects_stale_checkout_backend() {
+        assert_eq!(
+            resolve_proxy_for_url(
+                "https://github.com/org/repo/releases/download/v1/a.tar.gz",
+                Some("http://https-proxy:8443"),
+                Some("http://http-proxy:8080"),
+                Some("http://cargo-proxy:3128"),
+            )
+            .as_deref(),
+            Some("http://https-proxy:8443")
+        );
+        assert_eq!(
+            resolve_proxy_for_url(
+                "https://github.com/org/repo/releases/download/v1/a.tar.gz",
+                None,
+                Some("http://http-proxy:8080"),
+                Some("http://cargo-proxy:3128"),
+            )
+            .as_deref(),
+            Some("http://cargo-proxy:3128")
+        );
+        assert_eq!(
+            resolve_proxy_for_url(
+                "http://example.invalid/a.tar.gz",
+                Some("http://https-proxy:8443"),
+                Some("http://http-proxy:8080"),
+                None,
+            )
+            .as_deref(),
+            Some("http://http-proxy:8080")
+        );
+
+        let root_guard = unique_temp_dir("freshness");
+        let root = root_guard.path();
+        let backend_src = root.join("backend").join("src");
+        let release_dir = root.join("target").join("release");
+        fs::create_dir_all(&backend_src).unwrap();
+        fs::create_dir_all(&release_dir).unwrap();
+        let src_file = backend_src.join("lib.rs");
+        fs::write(&src_file, "// v1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let dylib = release_dir.join(current_dylib_filename());
+        let linker = release_dir.join(current_mires_link_filename());
+        fs::write(&dylib, b"bin").unwrap();
+        fs::write(&linker, b"bin").unwrap();
+        assert_eq!(
+            check_checkout_binaries_freshness(root, &dylib, &linker),
+            None
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&src_file, "// v2 newer\n").unwrap();
+        let warning = check_checkout_binaries_freshness(root, &dylib, &linker)
+            .expect("newer backend source must trigger staleness warning");
+        assert!(warning.contains("scripts/build.sh"), "{warning}");
     }
 }

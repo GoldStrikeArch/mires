@@ -181,6 +181,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             if matches!(
                 func.semantic,
                 BodySemantic::JsExport
+                    | BodySemantic::JsExportUnchecked
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
                     | BodySemantic::JsMarshalFromJs

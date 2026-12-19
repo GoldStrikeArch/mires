@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -9,14 +10,25 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as unpluginIndex from "./index.mjs";
 import { miresBunPlugin } from "./bun.mjs";
 import {
+  buildCargoMiresArgs,
   createMiresBuildSession,
+  defaultDtsShimFilename,
+  resolveMiresLinkBinary,
   runCargoMiresBuild,
   runCargoMiresBuildSync,
+  shouldPrependUseClient,
 } from "./core.mjs";
 import { miresEsbuildPlugin } from "./esbuild.mjs";
-import { createWithMires, getMiresTurbopackAliases, withMires } from "./next.mjs";
+import {
+  createWithMires,
+  getMiresTurbopackAliases,
+  getMiresTurbopackConfig,
+  withMires,
+} from "./next.mjs";
 import { miresRollupPlugin } from "./rollup.mjs";
-import { MiresWebpackPlugin, miresWebpackPlugin } from "./webpack.mjs";
+import { MiresWebpackPlugin, miresWebpackPlugin, WEBPACK_LOADER_PATH } from "./webpack.mjs";
+
+const require = createRequire(import.meta.url);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -155,8 +167,12 @@ test("index barrel exports all bundler adapters and core helpers", () => {
   assert.equal(typeof unpluginIndex.withMires, "function");
   assert.equal(typeof unpluginIndex.createWithMires, "function");
   assert.equal(typeof unpluginIndex.getMiresTurbopackAliases, "function");
+  assert.equal(typeof unpluginIndex.getMiresTurbopackConfig, "function");
   assert.equal(typeof unpluginIndex.miresBunPlugin, "function");
   assert.equal(typeof unpluginIndex.createMiresBuildSession, "function");
+  assert.equal(typeof unpluginIndex.buildCargoMiresArgs, "function");
+  assert.equal(typeof unpluginIndex.resolveMiresLinkBinary, "function");
+  assert.equal(typeof unpluginIndex.shouldPrependUseClient, "function");
   assert.equal(typeof unpluginIndex.runCargoMiresBuild, "function");
   assert.equal(typeof unpluginIndex.runCargoMiresBuildSync, "function");
 });
@@ -695,6 +711,774 @@ test("miresBunPlugin hooks work and bundle/preload in real Bun runtime when avai
         `Bun integration failed (status ${bunRun.status}):\nstdout: ${bunRun.stdout}\nstderr: ${bunRun.stderr}`
       );
       assert.match(bunRun.stdout, /BUN_INTEGRATION_OK/);
+    }
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("per-chunk useClient auto inspects each module's own imports and skips SSR chunks", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const outDir = path.join(tmp.dir, "target", "mires");
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const clientPath = path.join(outDir, "client.mjs");
+    const clientMapPath = path.join(outDir, "client.mjs.map");
+    const ssrPath = path.join(outDir, "ssr.mjs");
+    const ssrMapPath = path.join(outDir, "ssr.mjs.map");
+    const utilPath = path.join(outDir, "util.mjs");
+
+    fs.writeFileSync(
+      clientPath,
+      [
+        'import { jsx } from "react/jsx-runtime";',
+        'import { hydrateRoot } from "react-dom/client";',
+        "export function App() { return jsx('div', {}); }",
+        "export function mount(el) { hydrateRoot(el, App()); }",
+        "//# sourceMappingURL=client.mjs.map",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      clientMapPath,
+      JSON.stringify({ version: 3, file: "client.mjs", sources: ["src/lib.rs"], names: [], mappings: "AAAA;AACA" }),
+      "utf8"
+    );
+
+    fs.writeFileSync(
+      ssrPath,
+      [
+        'import { jsx } from "react/jsx-runtime";',
+        'import { renderToString } from "react-dom/server";',
+        "export function renderApp() { return renderToString(jsx('div', {})); }",
+        "//# sourceMappingURL=ssr.mjs.map",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      ssrMapPath,
+      JSON.stringify({ version: 3, file: "ssr.mjs", sources: ["src/lib.rs"], names: [], mappings: "AAAA" }),
+      "utf8"
+    );
+
+    fs.writeFileSync(utilPath, "export function add(a, b) { return a + b; }\n", "utf8");
+
+    const report = {
+      program: clientPath,
+      source_map: clientMapPath,
+      out_dir: outDir,
+      chunks: [
+        { name: "ssr", kind: "entry", path: ssrPath, source_map: ssrMapPath, dts: null },
+        { name: "util", kind: "entry", path: utilPath, source_map: null, dts: null },
+      ],
+      external_imports: ["react", "react/jsx-runtime", "react-dom/client", "react-dom/server"],
+      dep_files: [],
+    };
+
+    const session = createMiresBuildSession({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      useClient: "auto",
+      execBuild: async () => report,
+    });
+    await session.build();
+
+    const loadedClient = await session.loadModule(clientPath, { inlineSourceMap: true });
+    assert.ok(loadedClient.code.startsWith('"use client";\n'));
+    assert.equal(loadedClient.map.mappings, ";AAAA;AACA");
+    // Verify inlined source map also received the shifted mappings!
+    const b64Match = /sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)/.exec(loadedClient.code);
+    assert.ok(b64Match);
+    const decodedInlineMap = JSON.parse(Buffer.from(b64Match[1], "base64").toString("utf8"));
+    assert.equal(decodedInlineMap.mappings, ";AAAA;AACA");
+
+    const loadedSsr = await session.loadModule(ssrPath);
+    assert.ok(!loadedSsr.code.includes('"use client"'), "SSR chunk importing react-dom/server must never be tagged use client");
+    assert.equal(loadedSsr.map.mappings, "AAAA");
+
+    const loadedUtil = await session.loadModule(utilPath);
+    assert.ok(!loadedUtil.code.includes('"use client"'), "non-React utility chunk must not be tagged use client");
+
+    // Existing "use server" or "use client" directives are respected.
+    assert.equal(shouldPrependUseClient('"use server";\nimport React from "react";\n', "auto"), false);
+    assert.equal(shouldPrependUseClient('/* comment */\n"use client";\nimport React from "react";\n', "auto"), false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("multi-crate dtsShim auto-namespacing, isolated default outDir, ../ local assets, and first-class Cargo CLI args", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const projectRoot = tmp.dir;
+    const crateDir = path.join(projectRoot, "rust-auth");
+    const fx = writeFixtureArtifacts(crateDir);
+    fs.mkdirSync(path.join(projectRoot, "src"), { recursive: true });
+    fs.mkdirSync(path.join(crateDir, "shared"), { recursive: true });
+    const sharedTheme = path.join(crateDir, "shared", "theme.ts");
+    const rootButton = path.join(projectRoot, "src", "RootButton.tsx");
+    fs.writeFileSync(sharedTheme, "export const color = 'blue';\n", "utf8");
+    fs.writeFileSync(rootButton, "export const RootButton = () => null;\n", "utf8");
+
+    // 1. Default isolated outDir when `package` is set and `outDir` is unset.
+    const argsWithPkg = buildCargoMiresArgs(
+      {
+        crateDir,
+        package: "auth-crate",
+        features: ["ssr", "hydrate"],
+        allFeatures: true,
+        noDefaultFeatures: true,
+        lib: true,
+        chunks: { ssr: "render_ssr", counter: "mount_counter" },
+        reexport: ["shared-models"],
+        panic: "abort",
+        panicFmt: "minimal",
+        ecmaTarget: "2020",
+        devEsm: true,
+        boundaryChecks: false,
+        cfgs: ["web"],
+      },
+      "release-fast"
+    );
+    assert.ok(argsWithPkg.includes("--package"));
+    assert.ok(argsWithPkg.includes("auth-crate"));
+    const outDirIdx = argsWithPkg.indexOf("--out-dir");
+    assert.notEqual(outDirIdx, -1);
+    assert.equal(argsWithPkg[outDirIdx + 1], path.join(crateDir, "target", "mires", "auth-crate"));
+    assert.ok(argsWithPkg.includes("--profile"));
+    assert.ok(argsWithPkg.includes("release-fast"));
+    assert.ok(argsWithPkg.includes("--all-features"));
+    assert.ok(argsWithPkg.includes("--no-default-features"));
+    assert.ok(argsWithPkg.includes("--features"));
+    assert.ok(argsWithPkg.includes("ssr"));
+    assert.ok(argsWithPkg.includes("hydrate"));
+    assert.ok(argsWithPkg.includes("--lib"));
+    assert.ok(argsWithPkg.includes("--chunk"));
+    assert.ok(argsWithPkg.includes("ssr:render_ssr"));
+    assert.ok(argsWithPkg.includes("counter:mount_counter"));
+    assert.ok(argsWithPkg.includes("--reexport"));
+    assert.ok(argsWithPkg.includes("shared-models"));
+    assert.ok(argsWithPkg.includes("--panic"));
+    assert.ok(argsWithPkg.includes("abort"));
+    assert.ok(argsWithPkg.includes("--panic-fmt"));
+    assert.ok(argsWithPkg.includes("minimal"));
+    assert.ok(argsWithPkg.includes("--ecma-target"));
+    assert.ok(argsWithPkg.includes("2020"));
+    assert.ok(argsWithPkg.includes("--dev-esm"));
+    assert.ok(argsWithPkg.includes("--no-boundary-checks"));
+
+    // bin + boundaryChecks: true + devEsm: false
+    const argsWithBin = buildCargoMiresArgs(
+      { crateDir, bin: "worker", devEsm: false, boundaryChecks: true },
+      "dev"
+    );
+    assert.ok(argsWithBin.includes("--bin"));
+    assert.ok(argsWithBin.includes("worker"));
+    assert.ok(argsWithBin.includes("--no-dev-esm"));
+    assert.ok(argsWithBin.includes("--boundary-checks"));
+
+    // Cannot specify both lib and bin
+    assert.throws(() => buildCargoMiresArgs({ crateDir, lib: true, bin: "app" }, "dev"), /lib.*bin/);
+
+    // 2. Auto-namespaced dtsShim when virtualId !== "virtual:mires".
+    assert.equal(defaultDtsShimFilename("virtual:mires"), "mires-env.d.ts");
+    assert.equal(defaultDtsShimFilename("virtual:auth"), "mires-env-auth.d.ts");
+    assert.equal(defaultDtsShimFilename("virtual:mires/billing"), "mires-env-mires-billing.d.ts");
+
+    const authSession = createMiresBuildSession({
+      crateDir,
+      projectRoot,
+      virtualId: "virtual:auth",
+      execBuild: async () => fx.report,
+    });
+    await authSession.build();
+    assert.equal(
+      authSession.getGeneratedDtsShimPath(),
+      path.join(projectRoot, "src", "mires-env-auth.d.ts")
+    );
+    assert.ok(!fs.existsSync(path.join(projectRoot, "src", "mires-env.d.ts")));
+
+    // 3. `../` local asset resolution inside crate & enclosing projectRoot, while blocking outside escapes.
+    assert.equal(
+      await authSession.resolveId("../shared/theme", fx.programPath),
+      sharedTheme
+    );
+    assert.equal(
+      await authSession.resolveId("../src/RootButton", fx.programPath),
+      rootButton
+    );
+    assert.equal(
+      await authSession.resolveId("../../../etc/passwd", fx.programPath),
+      null
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("MiresWebpackPlugin routes emitted modules through session.loadModule and resolves local assets", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: true });
+    const buttonTsx = path.join(fx.srcDir, "Button.tsx");
+    const stylesCss = path.join(fx.srcDir, "styles.css");
+    fs.writeFileSync(buttonTsx, "export const Button = () => null;\n", "utf8");
+    fs.writeFileSync(stylesCss, ".btn { color: red; }\n", "utf8");
+
+    const ssrPath = path.join(fx.outDir, "ssr.mjs");
+    fs.writeFileSync(
+      ssrPath,
+      'import { renderToString } from "react-dom/server";\nexport const html = () => renderToString(null);\n',
+      "utf8"
+    );
+    const report = {
+      ...fx.report,
+      chunks: [
+        ...fx.report.chunks,
+        { name: "ssr", kind: "entry", path: ssrPath, source_map: null, dts: null },
+      ],
+    };
+
+    const nextConfig = withMires(
+      {},
+      {
+        crateDir: tmp.dir,
+        execBuild: async () => report,
+      }
+    );
+    const clientCfg = nextConfig.webpack({ plugins: [] }, { dev: true, isServer: false, dir: tmp.dir });
+    const plugin = clientCfg.plugins[0];
+
+    const hooks = {
+      beforeCompile: [],
+      normalModuleFactory: [],
+      shutdown: [],
+    };
+    plugin.apply({
+      context: tmp.dir,
+      options: { mode: "development" },
+      hooks: {
+        beforeCompile: { tapPromise: (_n, fn) => hooks.beforeCompile.push(fn) },
+        normalModuleFactory: { tap: (_n, fn) => hooks.normalModuleFactory.push(fn) },
+        shutdown: { tap: (_n, fn) => hooks.shutdown.push(fn) },
+      },
+    });
+    await hooks.beforeCompile[0]();
+
+    const beforeResolveHooks = [];
+    const afterResolveHooks = [];
+    hooks.normalModuleFactory[0]({
+      hooks: {
+        beforeResolve: { tapPromise: (_n, fn) => beforeResolveHooks.push(fn) },
+        afterResolve: { tap: (_n, fn) => afterResolveHooks.push(fn) },
+      },
+    });
+
+    // Local .tsx and .css relative imports from emitted Mires artifacts resolve to crateDir/src/.
+    const tsxReq = { request: "./Button", contextInfo: { issuer: fx.programPath } };
+    await beforeResolveHooks[0](tsxReq);
+    assert.equal(tsxReq.request, buttonTsx);
+
+    const cssReq = { request: "./styles.css", contextInfo: { issuer: fx.programPath } };
+    await beforeResolveHooks[0](cssReq);
+    assert.equal(cssReq.request, stylesCss);
+
+    // afterResolve attaches webpack-loader.cjs to emitted Mires modules, NOT user .tsx files.
+    const emittedData = { createData: { resource: fx.programPath, loaders: [] } };
+    afterResolveHooks[0](emittedData);
+    assert.equal(emittedData.createData.loaders.length, 1);
+    assert.equal(emittedData.createData.loaders[0].loader, WEBPACK_LOADER_PATH);
+
+    const tsxData = { createData: { resource: buttonTsx, loaders: [] } };
+    afterResolveHooks[0](tsxData);
+    assert.equal(tsxData.createData.loaders.length, 0);
+
+    // Run webpack-loader.cjs directly for client entry and SSR chunk!
+    const webpackLoader = require(WEBPACK_LOADER_PATH);
+    const runLoader = (resourcePath, loaderOptions) =>
+      new Promise((resolve, reject) => {
+        webpackLoader.call(
+          {
+            resourcePath,
+            getOptions: () => loaderOptions,
+            async: () => (err, code, map) => {
+              if (err) reject(err);
+              else resolve({ code, map });
+            },
+          },
+          fs.readFileSync(resourcePath, "utf8")
+        );
+      });
+
+    const loadedClient = await runLoader(fx.programPath, emittedData.createData.loaders[0].options);
+    assert.ok(loadedClient.code.startsWith('"use client";\n'));
+    assert.equal(loadedClient.map.mappings, ";AAAA");
+
+    const loadedSsr = await runLoader(ssrPath, emittedData.createData.loaders[0].options);
+    assert.ok(!loadedSsr.code.includes('"use client"'));
+
+    // Also verify sourceMap: false strips sourceMappingURL via webpack-loader.cjs.
+    const noMapPlugin = miresWebpackPlugin({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      sourceMap: false,
+      execBuild: async () => report,
+    });
+    const noMapHooks = { beforeCompile: [], nmf: [], shutdown: [] };
+    noMapPlugin.apply({
+      context: tmp.dir,
+      options: { mode: "production" },
+      hooks: {
+        beforeCompile: { tapPromise: (_n, fn) => noMapHooks.beforeCompile.push(fn) },
+        normalModuleFactory: { tap: (_n, fn) => noMapHooks.nmf.push(fn) },
+        shutdown: { tap: (_n, fn) => noMapHooks.shutdown.push(fn) },
+      },
+    });
+    await noMapHooks.beforeCompile[0]();
+    let noMapAfter = null;
+    noMapHooks.nmf[0]({ hooks: { afterResolve: { tap: (_n, fn) => (noMapAfter = fn) } } });
+    const noMapData = { createData: { resource: fx.programPath, loaders: [] } };
+    noMapAfter(noMapData);
+    const noMapResult = await runLoader(fx.programPath, noMapData.createData.loaders[0].options);
+    assert.doesNotMatch(noMapResult.code, /sourceMappingURL/);
+    assert.equal(noMapResult.map, undefined);
+
+    hooks.shutdown[0]();
+    noMapHooks.shutdown[0]();
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("getMiresTurbopackConfig and turbopack-loader.cjs avoid startup double-build, forward options, wire chunk sentinels, and preserve source maps", () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: true });
+    const ssrPath = path.join(fx.outDir, "ssr.mjs");
+    const ssrMapPath = path.join(fx.outDir, "ssr.mjs.map");
+    fs.writeFileSync(
+      ssrPath,
+      'import { renderToString } from "react-dom/server";\nexport const render = () => renderToString(null);\n//# sourceMappingURL=ssr.mjs.map\n',
+      "utf8"
+    );
+    fs.writeFileSync(
+      ssrMapPath,
+      JSON.stringify({ version: 3, file: "ssr.mjs", sources: ["src/lib.rs"], names: ["render"], mappings: "AAAA" }),
+      "utf8"
+    );
+
+    const report = {
+      ...fx.report,
+      chunks: [
+        ...fx.report.chunks,
+        { name: "ssr", kind: "entry", path: ssrPath, source_map: ssrMapPath, dts: null },
+      ],
+    };
+
+    const countFile = path.join(tmp.dir, "build-count.txt");
+    const argsLogFile = path.join(tmp.dir, "build-args.json");
+    fs.writeFileSync(countFile, "0", "utf8");
+    const mockBin = path.join(tmp.dir, "fake-cargo-mires.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const countFile = ${JSON.stringify(countFile)};`,
+        `const argsLogFile = ${JSON.stringify(argsLogFile)};`,
+        'const prev = Number(fs.readFileSync(countFile, "utf8") || "0");',
+        'fs.writeFileSync(countFile, String(prev + 1), "utf8");',
+        'fs.writeFileSync(argsLogFile, JSON.stringify(process.argv.slice(2)), "utf8");',
+        `console.log(${JSON.stringify(JSON.stringify(report))});`,
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      package: "my-app",
+      emitDts: false,
+      cfgs: ["web_client"],
+      runtime: "external",
+      shimModule: "./shim.mjs",
+      discoverChunks: "on",
+      sharedChunk: "shared",
+      boundaryChecks: true,
+      features: ["ssr"],
+      lib: true,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+
+    // Startup build ran ONCE via getMiresTurbopackConfig.
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 1);
+    const startupArgs = JSON.parse(fs.readFileSync(argsLogFile, "utf8"));
+    assert.ok(startupArgs.includes("--package"));
+    assert.ok(startupArgs.includes("my-app"));
+    assert.ok(startupArgs.includes("--no-dts"));
+    assert.ok(startupArgs.includes("--cfg"));
+    assert.ok(startupArgs.includes("web_client"));
+    assert.ok(startupArgs.includes("--runtime"));
+    assert.ok(startupArgs.includes("external"));
+    assert.ok(startupArgs.includes("--shim-module"));
+    assert.ok(startupArgs.includes("--discover-chunks"));
+    assert.ok(startupArgs.includes("--shared-chunk"));
+    assert.ok(startupArgs.includes("--boundary-checks"));
+    assert.ok(startupArgs.includes("--features"));
+    assert.ok(startupArgs.includes("--lib"));
+
+    // Both virtual:mires and virtual:mires/<chunk> point to `.mires-entry` sentinels!
+    assert.match(turboCfg.resolveAlias["virtual:mires"], /\.mires-entry$/);
+    assert.match(turboCfg.resolveAlias["virtual:mires/counter"], /\.mires-entry$/);
+    assert.match(turboCfg.resolveAlias["virtual:mires/ssr"], /\.mires-entry$/);
+
+    const ruleLoader = turboCfg.rules["*.mires-entry"].loaders[0];
+    assert.equal(ruleLoader.options.package, "my-app");
+    assert.equal(ruleLoader.options.emitDts, false);
+    assert.deepEqual(ruleLoader.options.cfgs, ["web_client"]);
+    assert.equal(ruleLoader.options.runtime, "external");
+    assert.equal(ruleLoader.options.boundaryChecks, true);
+    assert.equal(ruleLoader.options.lib, true);
+
+    const turboLoader = require(ruleLoader.loader);
+    const runTurboLoader = (sentinelRelPath) => {
+      const sentinelAbs = path.resolve(tmp.dir, sentinelRelPath);
+      const sentinelSource = fs.readFileSync(sentinelAbs, "utf8");
+      const deps = [];
+      const ctxDeps = [];
+      let callbackRes = null;
+      turboLoader.call(
+        {
+          getOptions: () => ruleLoader.options,
+          addDependency: (d) => deps.push(d),
+          addContextDependency: (d) => ctxDeps.push(d),
+          callback: (err, code, map) => {
+            if (err) throw err;
+            callbackRes = { code, map };
+          },
+        },
+        sentinelSource
+      );
+      return { ...callbackRes, deps, ctxDeps };
+    };
+
+    // Loading entry, counter chunk, and ssr chunk right after startup reuses cache -> ZERO extra builds!
+    const entryRes = runTurboLoader(turboCfg.resolveAlias["virtual:mires"]);
+    const counterRes = runTurboLoader(turboCfg.resolveAlias["virtual:mires/counter"]);
+    const ssrRes = runTurboLoader(turboCfg.resolveAlias["virtual:mires/ssr"]);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 1, "must not double-build on startup");
+
+    // Client entry gets "use client"; + shifted source map; SSR & counter chunks do NOT!
+    assert.ok(entryRes.code.startsWith('"use client";\n'));
+    assert.equal(entryRes.map.mappings, ";AAAA");
+    assert.ok(entryRes.deps.includes(fx.rsFile));
+    assert.ok(entryRes.ctxDeps.includes(fx.srcDir));
+
+    assert.ok(!counterRes.code.includes('"use client"'));
+    assert.equal(counterRes.map.mappings, "AAAA");
+
+    assert.ok(!ssrRes.code.includes('"use client"'));
+    assert.equal(ssrRes.map.mappings, "AAAA");
+
+    // Modifying a tracked Rust input invalidates cache -> triggers exactly ONE rebuild!
+    fs.writeFileSync(fx.rsFile, "// edited rust source\n", "utf8");
+    const afterEditEntry = runTurboLoader(turboCfg.resolveAlias["virtual:mires"]);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 2);
+    assert.ok(afterEditEntry.code.startsWith('"use client";\n'));
+    // Sibling chunk reuses the fresh post-edit build without building a 3rd time.
+    runTurboLoader(turboCfg.resolveAlias["virtual:mires/counter"]);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 2);
+
+    // Legacy aliases `packageName` and `dts` are still accepted by getMiresTurbopackConfig.
+    const legacyCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      packageName: "legacy-pkg",
+      dts: false,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const legacyOpts = legacyCfg.rules["*.mires-entry"].loaders[0].options;
+    assert.equal(legacyOpts.package, "legacy-pkg");
+    assert.equal(legacyOpts.emitDts, false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("miresEsbuildPlugin resolves crate-local .tsx/.css without mires-file namespace and skips rebuilds on JS-only edits", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const buttonTsx = path.join(fx.srcDir, "Button.tsx");
+    const stylesCss = path.join(fx.srcDir, "styles.css");
+    fs.writeFileSync(buttonTsx, "export const Button = () => null;\n", "utf8");
+    fs.writeFileSync(stylesCss, ".btn { color: green; }\n", "utf8");
+
+    let buildCount = 0;
+    const onStartHandlers = [];
+    const onResolveHandlers = [];
+    const onDisposeHandlers = [];
+
+    const plugin = miresEsbuildPlugin({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      execBuild: async () => {
+        buildCount += 1;
+        return fx.report;
+      },
+    });
+    plugin.setup({
+      initialOptions: { absWorkingDir: tmp.dir },
+      onStart: (cb) => onStartHandlers.push(cb),
+      onResolve: (opts, cb) => onResolveHandlers.push({ opts, cb }),
+      onLoad: () => {},
+      onDispose: (cb) => onDisposeHandlers.push(cb),
+    });
+
+    assert.equal(onDisposeHandlers.length, 1);
+    await onStartHandlers[0]();
+    assert.equal(buildCount, 1);
+
+    const resolver = onResolveHandlers[0].cb;
+    // Emitted artifact stays in `mires-file` namespace.
+    assert.deepEqual(await resolver({ path: "./helper.js", importer: fx.programPath }), {
+      path: fx.helperPath,
+      namespace: "mires-file",
+    });
+    // Crate-local `.tsx` and `.css` source files omit `namespace` so esbuild's native loader handles them.
+    assert.deepEqual(await resolver({ path: "./Button", importer: fx.programPath }), {
+      path: buttonTsx,
+    });
+    assert.deepEqual(await resolver({ path: "./styles.css", importer: fx.programPath }), {
+      path: stylesCss,
+    });
+
+    // Watch rebuild triggered by a JS-only edit (no tracked Rust files modified) -> skips cargo-mires build!
+    fs.writeFileSync(path.join(tmp.dir, "unrelated.ts"), "export const x = 1;\n", "utf8");
+    await onStartHandlers[0]();
+    assert.equal(buildCount, 1);
+
+    // Watch rebuild after editing a tracked Rust source file -> rebuilds!
+    fs.writeFileSync(fx.rsFile, "// updated rust code\n", "utf8");
+    await onStartHandlers[0]();
+    assert.equal(buildCount, 2);
+
+    onDisposeHandlers[0]();
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("miresBunPlugin onLoad honors useClient and sourceMap: false and supports crate-local .tsx in real Bun", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: true });
+    const compTsx = path.join(fx.srcDir, "Widget.tsx");
+    fs.writeFileSync(compTsx, "export const WIDGET_VALUE: number = 9;\n", "utf8");
+
+    const onLoadHandlers = [];
+    const onResolveHandlers = [];
+    let onStartCb = null;
+    const plugin = miresBunPlugin({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      useClient: "auto",
+      sourceMap: false,
+      execBuild: async () => fx.report,
+    });
+    plugin.setup({
+      onStart: (cb) => (onStartCb = cb),
+      onResolve: (opts, cb) => onResolveHandlers.push({ opts, cb }),
+      onLoad: (opts, cb) => onLoadHandlers.push({ opts, cb }),
+    });
+    await onStartCb();
+    assert.equal(onLoadHandlers.length, 1);
+
+    const loadedProgram = await onLoadHandlers[0].cb({ path: fx.programPath, namespace: "file" });
+    assert.ok(loadedProgram.contents.startsWith('"use client";\n'));
+    assert.doesNotMatch(loadedProgram.contents, /sourceMappingURL/);
+
+    const resolvedTsx = onResolveHandlers[2].cb({ path: "./Widget", importer: fx.programPath });
+    assert.deepEqual(resolvedTsx, { path: compTsx, namespace: "file" });
+
+    // Verify in real Bun.build when `bun` is installed.
+    const bunCheck = spawnSync("bun", ["--version"], { encoding: "utf8" });
+    if (bunCheck.status === 0) {
+      fs.writeFileSync(
+        fx.programPath,
+        [
+          'import { WIDGET_VALUE } from "./Widget";',
+          'import { double } from "./helper.js";',
+          "export function compute(x) { return double(x) + WIDGET_VALUE; }",
+          "//# sourceMappingURL=demo.mjs.map",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      const entryFile = path.join(tmp.dir, "bun-tsx-entry.mjs");
+      fs.writeFileSync(
+        entryFile,
+        'import { compute } from "virtual:mires";\nexport const out = compute(5);\n',
+        "utf8"
+      );
+      const runner = path.join(tmp.dir, "run-bun-tsx.mjs");
+      const bunPluginUrl = pathToFileURL(path.join(__dirname, "bun.mjs")).href;
+      fs.writeFileSync(
+        runner,
+        [
+          `import fs from "node:fs";`,
+          `import { miresBunPlugin } from ${JSON.stringify(bunPluginUrl)};`,
+          `const buildRes = await Bun.build({`,
+          `  entrypoints: [${JSON.stringify(entryFile)}],`,
+          `  outdir: ${JSON.stringify(path.join(tmp.dir, "bun-tsx-out"))},`,
+          `  plugins: [miresBunPlugin({ crateDir: ${JSON.stringify(tmp.dir)}, projectRoot: ${JSON.stringify(tmp.dir)}, useClient: true, sourceMap: false, execBuild: async () => (${JSON.stringify(fx.report)}) })],`,
+          `});`,
+          `if (!buildRes.success) throw new Error(JSON.stringify(buildRes.logs));`,
+          `const bundledCode = fs.readFileSync(buildRes.outputs[0].path, "utf8");`,
+          `if (!bundledCode.includes("use client")) throw new Error("missing use client in bundle");`,
+          `if (bundledCode.includes("sourceMappingURL")) throw new Error("sourceMappingURL was not stripped");`,
+          `const mod = await import(buildRes.outputs[0].path);`,
+          `if (mod.out !== 19) throw new Error("expected 19, got " + mod.out);`,
+          `console.log("BUN_LOADMODULE_TSX_OK");`,
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      const run = spawnSync("bun", ["run", runner], { cwd: tmp.dir, encoding: "utf8" });
+      assert.equal(run.status, 0, `Bun loadModule+tsx failed:\n${run.stdout}\n${run.stderr}`);
+      assert.match(run.stdout, /BUN_LOADMODULE_TSX_OK/);
+    }
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("resolveMiresLinkBinary discovers mires-link via toolchain path, MIRES_HOME, and PATH, and build waits for daemon socket", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const binName = process.platform === "win32" ? "mires-link.exe" : "mires-link";
+
+    // 1. Query `cargo-mires toolchain path`
+    const tcRoot = path.join(tmp.dir, "managed-tc");
+    const tcBin = path.join(tcRoot, "bin", binName);
+    fs.mkdirSync(path.dirname(tcBin), { recursive: true });
+    fs.writeFileSync(tcBin, "#!/bin/sh\n", "utf8");
+
+    const fakeCargoMires = path.join(tmp.dir, "fake-cargo-mires-tc.mjs");
+    fs.writeFileSync(
+      fakeCargoMires,
+      `if (process.argv[2] === "toolchain" && process.argv[3] === "path") { console.log(${JSON.stringify(tcRoot)}); process.exit(0); } process.exit(1);\n`,
+      "utf8"
+    );
+
+    const viaToolchain = resolveMiresLinkBinary(
+      { crateDir: tmp.dir, cargoMiresBin: [process.execPath, fakeCargoMires] },
+      { PATH: "" }
+    );
+    assert.equal(viaToolchain, tcBin);
+
+    // 2. Fallback to `$MIRES_HOME/toolchains/<version>/bin/mires-link` (newest version wins)
+    const miresHome = path.join(tmp.dir, "mires-home");
+    const oldBin = path.join(miresHome, "toolchains", "v0.1.0", "bin", binName);
+    const newBin = path.join(miresHome, "toolchains", "v0.2.0", "bin", binName);
+    fs.mkdirSync(path.dirname(oldBin), { recursive: true });
+    fs.mkdirSync(path.dirname(newBin), { recursive: true });
+    fs.writeFileSync(oldBin, "", "utf8");
+    fs.writeFileSync(newBin, "", "utf8");
+
+    const failingCargo = path.join(tmp.dir, "fail-cargo.mjs");
+    fs.writeFileSync(failingCargo, "process.exit(1);\n", "utf8");
+
+    const viaMiresHome = resolveMiresLinkBinary(
+      { crateDir: tmp.dir, cargoMiresBin: [process.execPath, failingCargo] },
+      { MIRES_HOME: miresHome, PATH: "" }
+    );
+    assert.equal(viaMiresHome, newBin);
+
+    const viaPinnedTc = resolveMiresLinkBinary(
+      { crateDir: tmp.dir, cargoMiresBin: [process.execPath, failingCargo] },
+      { MIRES_HOME: miresHome, MIRES_TOOLCHAIN: "0.1.0", PATH: "" }
+    );
+    assert.equal(viaPinnedTc, oldBin);
+
+    // 3. Fallback to `mires-link` on `PATH`
+    const pathBinDir = path.join(tmp.dir, "path-bin");
+    const pathBin = path.join(pathBinDir, binName);
+    fs.mkdirSync(pathBinDir, { recursive: true });
+    fs.writeFileSync(pathBin, "", "utf8");
+    const viaPath = resolveMiresLinkBinary(
+      { crateDir: tmp.dir, cargoMiresBin: [process.execPath, failingCargo] },
+      { MIRES_HOME: path.join(tmp.dir, "empty-home"), PATH: pathBinDir }
+    );
+    assert.equal(viaPath, pathBin);
+
+    // 4. Bounded poll waits for daemon socket to appear before first `build()`, then cleans up reliably.
+    if (process.platform !== "win32") {
+      const fx = writeFixtureArtifacts(tmp.dir);
+      const fakeDaemonBin = path.join(tmp.dir, "fake-mires-link");
+      fs.writeFileSync(
+        fakeDaemonBin,
+        [
+          `#!${process.execPath}`,
+          'const fs = require("node:fs");',
+          'if (process.argv.includes("--noop")) process.exit(0);',
+          'const idx = process.argv.indexOf("--socket");',
+          "const sock = idx !== -1 ? process.argv[idx + 1] : null;",
+          "setTimeout(() => {",
+          '  if (sock) fs.writeFileSync(sock, "ready", "utf8");',
+          "}, 40);",
+          'process.stdin.on("end", () => process.exit(0));',
+          "process.stdin.resume();",
+          "",
+        ].join("\n"),
+        { encoding: "utf8", mode: 0o755 }
+      );
+      // Warm macOS first-exec script scan so the timed 500ms socket poll measures only the 40ms startup delay.
+      spawnSync(fakeDaemonBin, ["--noop"], { stdio: "ignore" });
+
+      const seenSockFile = path.join(tmp.dir, "seen-sock.txt");
+      const mockBuildBin = path.join(tmp.dir, "mock-build-with-daemon.mjs");
+      fs.writeFileSync(
+        mockBuildBin,
+        [
+          'import fs from "node:fs";',
+          `fs.writeFileSync(${JSON.stringify(seenSockFile)}, process.env.MIRES_DAEMON_SOCK || "", "utf8");`,
+          `console.log(${JSON.stringify(JSON.stringify(fx.report))});`,
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+
+      const prevLinkBin = process.env.MIRES_LINK_BIN;
+      const prevDaemonSock = process.env.MIRES_DAEMON_SOCK;
+      process.env.MIRES_LINK_BIN = fakeDaemonBin;
+      delete process.env.MIRES_DAEMON_SOCK;
+      try {
+        const session = createMiresBuildSession({
+          crateDir: tmp.dir,
+          projectRoot: tmp.dir,
+          cargoMiresBin: [process.execPath, mockBuildBin],
+        });
+        const sockPath = session.startDevDaemon();
+        assert.ok(sockPath, "expected daemon to start");
+        assert.ok(!fs.existsSync(sockPath), "socket should not exist instantaneously before 40ms delay");
+
+        // First build must wait up to 500ms for the socket to appear instead of racing!
+        await session.build();
+        const passedSock = fs.readFileSync(seenSockFile, "utf8");
+        assert.equal(passedSock, sockPath, "first build should receive MIRES_DAEMON_SOCK after bounded poll");
+
+        session.stopDevDaemon();
+        assert.ok(!fs.existsSync(sockPath), "stopDevDaemon should remove socket file");
+      } finally {
+        if (prevLinkBin === undefined) delete process.env.MIRES_LINK_BIN;
+        else process.env.MIRES_LINK_BIN = prevLinkBin;
+        if (prevDaemonSock === undefined) delete process.env.MIRES_DAEMON_SOCK;
+        else process.env.MIRES_DAEMON_SOCK = prevDaemonSock;
+      }
     }
   } finally {
     tmp.cleanup();

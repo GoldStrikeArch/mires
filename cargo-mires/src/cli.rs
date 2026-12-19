@@ -335,6 +335,40 @@ pub enum BindgenTarget {
     Module(String),
 }
 
+/// JavaScript runtime engine for executing tests in `cargo mires test`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TestJsRuntime {
+    #[default]
+    Node,
+    Bun,
+    Deno,
+}
+
+impl TestJsRuntime {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Bun => "bun",
+            Self::Deno => "deno",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "node" => Some(Self::Node),
+            "bun" => Some(Self::Bun),
+            "deno" => Some(Self::Deno),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TestJsRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// CLI options shared by `build`, `check`, and `watch`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BuildCliOptions {
@@ -349,6 +383,7 @@ pub struct BuildCliOptions {
     pub out_dir: Option<PathBuf>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
+    pub boundary_checks: Option<bool>,
     pub use_client: Option<bool>,
     pub npm: Option<bool>,
     pub panic: Option<PanicMode>,
@@ -366,6 +401,7 @@ pub struct BuildCliOptions {
     pub discover_chunks: Option<DiscoverChunks>,
     pub shim_module: Option<String>,
     pub message_format: Option<MessageFormat>,
+    pub react_report: bool,
     pub verbose: bool,
 }
 
@@ -393,9 +429,12 @@ pub struct TestCliOptions {
     pub all_features: bool,
     pub no_default_features: bool,
     pub target_dir: Option<PathBuf>,
+    pub cfgs: Vec<CfgSpec>,
     pub targets: TestTargetFilter,
     pub no_run: bool,
     pub diff_mode: DiffMode,
+    pub runtime: TestJsRuntime,
+    pub dom: bool,
     pub fixture_fs: Vec<PathBuf>,
     pub verbose: bool,
     pub filters: Vec<String>,
@@ -408,7 +447,6 @@ pub struct SysrootCliOptions {
     pub clean: bool,
     pub print_path: bool,
     pub profile: Option<ProfileSelection>,
-    pub ecma_target: Option<EcmaTarget>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
     pub rust_opt_level: Option<mires_config::RustOptLevel>,
@@ -474,6 +512,7 @@ pub struct CompileCliOptions {
     pub shim_module: Option<String>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
+    pub boundary_checks: Option<bool>,
     pub debug_names: bool,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
@@ -564,6 +603,7 @@ pub struct ScaffoldCliOptions {
     pub name: Option<String>,
     pub template: ScaffoldTemplate,
     pub mires_path: Option<PathBuf>,
+    pub ssr: bool,
     pub force: bool,
 }
 
@@ -576,10 +616,14 @@ pub struct BindgenCliOptions {
     pub include: Vec<String>,
     pub use_mires_web: bool,
     pub use_mires_react: bool,
+    pub ts_resolve: Option<bool>,
     pub no_follow: bool,
     pub no_header: bool,
     pub strict: bool,
     pub check: bool,
+    pub sync: bool,
+    pub manifest_path: Option<PathBuf>,
+    pub package: Option<String>,
 }
 
 /// CLI options for `cargo mires add` (integrate Mires into an existing project).
@@ -588,6 +632,8 @@ pub struct AddCliOptions {
     pub path: PathBuf,
     pub react: bool,
     pub vite: bool,
+    pub nextjs: bool,
+    pub esbuild: bool,
     pub mires_path: Option<PathBuf>,
     pub dry_run: bool,
 }
@@ -598,6 +644,8 @@ impl Default for AddCliOptions {
             path: PathBuf::from("."),
             react: false,
             vite: false,
+            nextjs: false,
+            esbuild: false,
             mires_path: None,
             dry_run: false,
         }
@@ -609,6 +657,7 @@ impl Default for AddCliOptions {
 pub struct TypesCliOptions {
     pub package: Option<String>,
     pub manifest_path: Option<PathBuf>,
+    pub target_selection: TargetSelection,
     pub out: Option<PathBuf>,
     pub no_shim: bool,
     pub virtual_id: String,
@@ -629,6 +678,7 @@ impl Default for TypesCliOptions {
         Self {
             package: None,
             manifest_path: None,
+            target_selection: TargetSelection::Auto,
             out: None,
             no_shim: false,
             virtual_id: "virtual:mires".to_owned(),
@@ -702,12 +752,24 @@ where
         "-h" | "--help" => Ok(Command::Help(None)),
         "help" => Ok(Command::Help(rest.first().cloned())),
         "-V" | "--version" => Ok(Command::Version),
-        "build" => finish_subcommand("build", parse_build_like(rest), Command::Build),
-        "check" => finish_subcommand("check", parse_build_like(rest), Command::Check),
+        "build" => finish_subcommand(
+            "build",
+            parse_build_like(BuildLikeMode::Build, rest),
+            Command::Build,
+        ),
+        "check" => finish_subcommand(
+            "check",
+            parse_build_like(BuildLikeMode::Check, rest),
+            Command::Check,
+        ),
         "compile" => finish_subcommand("compile", parse_compile(rest), Command::Compile),
         "link" => finish_subcommand("link", parse_link(rest), Command::Link),
         "test" => finish_subcommand("test", parse_test(rest), Command::Test),
-        "watch" => finish_subcommand("watch", parse_build_like(rest), Command::Watch),
+        "watch" => finish_subcommand(
+            "watch",
+            parse_build_like(BuildLikeMode::Watch, rest),
+            Command::Watch,
+        ),
         "sysroot" => finish_subcommand("sysroot", parse_sysroot(rest), Command::Sysroot),
         "setup" => finish_subcommand("setup", parse_setup(rest), Command::Setup),
         "toolchain" => finish_subcommand("toolchain", parse_toolchain(rest), Command::Toolchain),
@@ -836,6 +898,7 @@ struct CommonBuildFlags<'a> {
     shim_module: Option<&'a mut Option<String>>,
     dts: Option<&'a mut Option<bool>>,
     source_map: Option<&'a mut Option<bool>>,
+    boundary_checks: Option<&'a mut Option<bool>>,
     panic: Option<&'a mut Option<PanicMode>>,
     panic_fmt: Option<&'a mut Option<PanicFmt>>,
     mires_root: Option<&'a mut Option<PathBuf>>,
@@ -962,6 +1025,20 @@ impl CommonBuildFlags<'_> {
                 reject_value(flag, inline_value)?;
                 *slot = Some(false);
             }
+            "--boundary-checks" => {
+                let Some(slot) = self.boundary_checks else {
+                    return Ok(false);
+                };
+                reject_value(flag, inline_value)?;
+                *slot = Some(true);
+            }
+            "--no-boundary-checks" => {
+                let Some(slot) = self.boundary_checks else {
+                    return Ok(false);
+                };
+                reject_value(flag, inline_value)?;
+                *slot = Some(false);
+            }
             "--panic" => {
                 let Some(slot) = self.panic else {
                     return Ok(false);
@@ -1054,9 +1131,61 @@ impl CommonBuildFlags<'_> {
     }
 }
 
-fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuildLikeMode {
+    Build,
+    Check,
+    Watch,
+}
+
+impl BuildLikeMode {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Check => "check",
+            Self::Watch => "watch",
+        }
+    }
+}
+
+fn is_build_emit_only_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--out-dir"
+            | "--npm"
+            | "--no-npm"
+            | "--dev-esm"
+            | "--no-dev-esm"
+            | "--chunk"
+            | "--shared-chunk"
+            | "--discover-chunks"
+            | "--use-client"
+            | "--no-use-client"
+            | "--dts"
+            | "--no-dts"
+            | "--source-map"
+            | "--no-source-map"
+            | "--boundary-checks"
+            | "--no-boundary-checks"
+            | "--format"
+            | "--runtime"
+            | "--shim-module"
+            | "--ecma-target"
+            | "--debug-names"
+            | "--reexport"
+            | "--message-format"
+            | "--react-report"
+    )
+}
+
+fn parse_build_like(
+    mode: BuildLikeMode,
+    args: &[String],
+) -> Result<ParsedSubcommand<BuildCliOptions>> {
     let mut opts = BuildCliOptions::default();
     let mut parser = ArgParser::new(args);
+    let allow_emit = mode != BuildLikeMode::Check;
+    let allow_message_format = mode == BuildLikeMode::Build;
 
     while let Some(arg) = parser.next_arg() {
         if matches!(arg, "-h" | "--help") {
@@ -1064,17 +1193,30 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
         }
 
         let (flag, inline_value) = split_flag(arg);
+        if mode == BuildLikeMode::Check && is_build_emit_only_flag(flag) {
+            return Err(MiresError::Cli(format!(
+                "option `{flag}` is not supported by `check` (build/emit-only option; use `cargo mires build`)"
+            )));
+        }
+        if mode == BuildLikeMode::Watch && flag == "--message-format" {
+            return Err(MiresError::Cli(
+                "option `--message-format` is not supported by `watch` (use `cargo mires build`)"
+                    .to_owned(),
+            ));
+        }
+
         if (CommonBuildFlags {
             package: Some(&mut opts.package),
             manifest_path: Some(&mut opts.manifest_path),
             profile: Some(&mut opts.profile),
-            ecma_target: Some(&mut opts.ecma_target),
-            debug_names: Some(&mut opts.debug_names),
-            format: Some(&mut opts.format),
-            runtime: Some(&mut opts.runtime),
-            shim_module: Some(&mut opts.shim_module),
-            dts: Some(&mut opts.dts),
-            source_map: Some(&mut opts.source_map),
+            ecma_target: allow_emit.then_some(&mut opts.ecma_target),
+            debug_names: allow_emit.then_some(&mut opts.debug_names),
+            format: allow_emit.then_some(&mut opts.format),
+            runtime: allow_emit.then_some(&mut opts.runtime),
+            shim_module: allow_emit.then_some(&mut opts.shim_module),
+            dts: allow_emit.then_some(&mut opts.dts),
+            source_map: allow_emit.then_some(&mut opts.source_map),
+            boundary_checks: allow_emit.then_some(&mut opts.boundary_checks),
             panic: Some(&mut opts.panic),
             panic_fmt: Some(&mut opts.panic_fmt),
             mires_root: Some(&mut opts.mires_root),
@@ -1083,8 +1225,8 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
             no_default_features: Some(&mut opts.no_default_features),
             target_dir: Some(&mut opts.target_dir),
             cfgs: Some(&mut opts.cfgs),
-            chunks: Some(&mut opts.chunks),
-            message_format: Some(&mut opts.message_format),
+            chunks: allow_emit.then_some(&mut opts.chunks),
+            message_format: allow_message_format.then_some(&mut opts.message_format),
             verbose: Some(&mut opts.verbose),
         })
         .try_parse(&mut parser, flag, inline_value)?
@@ -1093,22 +1235,22 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
         }
 
         match flag {
-            "--out-dir" => {
+            "--out-dir" if allow_emit => {
                 opts.out_dir = Some(parser.take_path(flag, inline_value)?);
             }
-            "--npm" => {
+            "--npm" if allow_emit => {
                 reject_value(flag, inline_value)?;
                 opts.npm = Some(true);
             }
-            "--no-npm" => {
+            "--no-npm" if allow_emit => {
                 reject_value(flag, inline_value)?;
                 opts.npm = Some(false);
             }
-            "--dev-esm" => {
+            "--dev-esm" if allow_emit => {
                 reject_value(flag, inline_value)?;
                 opts.dev_esm = Some(true);
             }
-            "--no-dev-esm" => {
+            "--no-dev-esm" if allow_emit => {
                 reject_value(flag, inline_value)?;
                 opts.dev_esm = Some(false);
             }
@@ -1130,7 +1272,7 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 }
                 opts.target_selection = TargetSelection::Bin(name);
             }
-            "--reexport" => {
+            "--reexport" if allow_emit => {
                 let raw = parser.take_value(flag, inline_value)?;
                 let normalized = normalize_reexport_crate(&raw).ok_or_else(|| {
                     MiresError::Cli(format!(
@@ -1139,11 +1281,11 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 })?;
                 opts.reexport.push(normalized);
             }
-            "--shared-chunk" => {
+            "--shared-chunk" if allow_emit => {
                 opts.shared_chunk =
                     Some(parser.take_non_empty(flag, inline_value, "chunk name")?);
             }
-            "--discover-chunks" => {
+            "--discover-chunks" if allow_emit => {
                 opts.discover_chunks = Some(parser.take_enum(
                     flag,
                     inline_value,
@@ -1151,16 +1293,23 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                     "`auto`, `on`, or `off`",
                 )?);
             }
-            "--use-client" => {
+            "--use-client" if allow_emit => {
                 reject_value(flag, inline_value)?;
                 opts.use_client = Some(true);
             }
-            "--no-use-client" => {
+            "--no-use-client" if allow_emit => {
                 reject_value(flag, inline_value)?;
                 opts.use_client = Some(false);
             }
+            "--react-report" if allow_emit => {
+                reject_value(flag, inline_value)?;
+                opts.react_report = true;
+            }
             other => {
-                return Err(MiresError::Cli(format!("unknown option `{other}`")));
+                return Err(MiresError::Cli(format!(
+                    "unknown option `{other}` for `{}`",
+                    mode.name()
+                )));
             }
         }
     }
@@ -1188,6 +1337,7 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
             shim_module: Some(&mut opts.shim_module),
             dts: Some(&mut opts.dts),
             source_map: Some(&mut opts.source_map),
+            boundary_checks: Some(&mut opts.boundary_checks),
             panic: Some(&mut opts.panic),
             panic_fmt: Some(&mut opts.panic_fmt),
             cfgs: Some(&mut opts.cfgs),
@@ -1361,6 +1511,7 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
             all_features: Some(&mut opts.all_features),
             no_default_features: Some(&mut opts.no_default_features),
             target_dir: Some(&mut opts.target_dir),
+            cfgs: Some(&mut opts.cfgs),
             verbose: Some(&mut opts.verbose),
             ..Default::default()
         })
@@ -1409,6 +1560,18 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
             "--compare-stdout" => {
                 reject_value(flag, inline_value)?;
                 opts.diff_mode = DiffMode::OutcomesAndStdout;
+            }
+            "--runtime" => {
+                opts.runtime = parser.take_enum(
+                    flag,
+                    inline_value,
+                    TestJsRuntime::parse,
+                    "`node`, `bun`, or `deno`",
+                )?;
+            }
+            "--dom" => {
+                reject_value(flag, inline_value)?;
+                opts.dom = true;
             }
             "--fixture-fs" => {
                 opts.fixture_fs.push(parser.take_path(flag, inline_value)?);
@@ -1757,6 +1920,14 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
                 reject_value(flag, inline_value)?;
                 opts.use_mires_react = true;
             }
+            "--ts-resolve" => {
+                reject_value(flag, inline_value)?;
+                opts.ts_resolve = Some(true);
+            }
+            "--no-ts-resolve" => {
+                reject_value(flag, inline_value)?;
+                opts.ts_resolve = Some(false);
+            }
             "--no-follow" => {
                 reject_value(flag, inline_value)?;
                 opts.no_follow = true;
@@ -1772,6 +1943,16 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
             "--check" => {
                 reject_value(flag, inline_value)?;
                 opts.check = true;
+            }
+            "--sync" => {
+                reject_value(flag, inline_value)?;
+                opts.sync = true;
+            }
+            "--manifest-path" => {
+                opts.manifest_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "-p" | "--package" => {
+                opts.package = Some(parser.take_value(flag, inline_value)?);
             }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
@@ -1800,12 +1981,26 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
         (false, None) => BindgenTarget::Auto,
     };
 
-    opts.input = input.ok_or_else(|| {
-        MiresError::Cli(
-            "`bindgen` requires an `<INPUT>` (`.d.ts` file, package directory, or npm package specifier)"
-                .to_owned(),
-        )
-    })?;
+    if opts.sync {
+        if input.is_some() {
+            return Err(MiresError::Cli(
+                "`bindgen --sync` reads targets from `[package.metadata.mires.bindgen]` and does not take a positional `<INPUT>`"
+                    .to_owned(),
+            ));
+        }
+        if opts.output.is_some() {
+            return Err(MiresError::Cli(
+                "`bindgen --sync` cannot be combined with `-o` / `--out`".to_owned(),
+            ));
+        }
+    } else {
+        opts.input = input.ok_or_else(|| {
+            MiresError::Cli(
+                "`bindgen` requires an `<INPUT>` (`.d.ts` file, package directory, or npm package specifier) or `--sync`"
+                    .to_owned(),
+            )
+        })?;
+    }
 
     Ok(ParsedSubcommand::Opts(opts))
 }
@@ -1822,6 +2017,7 @@ fn parse_scaffold(
     let mut name: Option<String> = None;
     let mut template = ScaffoldTemplate::default();
     let mut mires_path: Option<PathBuf> = None;
+    let mut ssr = false;
     let mut force = false;
     let mut parser = ArgParser::new(args);
 
@@ -1844,6 +2040,10 @@ fn parse_scaffold(
             }
             "--mires-path" => {
                 mires_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--ssr" => {
+                reject_value(flag, inline_value)?;
+                ssr = true;
             }
             "--force" => {
                 reject_value(flag, inline_value)?;
@@ -1881,6 +2081,7 @@ fn parse_scaffold(
         name,
         template,
         mires_path,
+        ssr,
         force,
     }))
 }
@@ -1903,6 +2104,14 @@ fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOptions>> {
             "--vite" => {
                 reject_value(flag, inline_value)?;
                 opts.vite = true;
+            }
+            "--nextjs" => {
+                reject_value(flag, inline_value)?;
+                opts.nextjs = true;
+            }
+            "--esbuild" => {
+                reject_value(flag, inline_value)?;
+                opts.esbuild = true;
             }
             "--mires-path" => {
                 opts.mires_path = Some(parser.take_path(flag, inline_value)?);
@@ -1946,6 +2155,24 @@ fn parse_types(args: &[String]) -> Result<ParsedSubcommand<TypesCliOptions>> {
             }
             "--manifest-path" => {
                 opts.manifest_path = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--lib" => {
+                reject_value(flag, inline_value)?;
+                if matches!(opts.target_selection, TargetSelection::Bin(_)) {
+                    return Err(MiresError::Cli(
+                        "cannot pass both `--lib` and `--bin`".to_owned(),
+                    ));
+                }
+                opts.target_selection = TargetSelection::Lib;
+            }
+            "--bin" => {
+                let name = parser.take_value(flag, inline_value)?;
+                if opts.target_selection == TargetSelection::Lib {
+                    return Err(MiresError::Cli(
+                        "cannot pass both `--lib` and `--bin`".to_owned(),
+                    ));
+                }
+                opts.target_selection = TargetSelection::Bin(name);
             }
             "-o" | "--out" => {
                 opts.out = Some(parser.take_path(flag, inline_value)?);
@@ -2088,6 +2315,7 @@ Options:
   -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), fullstack, nextjs (alias: next), or esbuild
       --name <NAME>           Set the Cargo package name (default: directory name)
       --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
+      --ssr                   Include sample `render_to_string` SSR export in the `vite-react` starter
       --force                 Allow scaffolding into a non-empty directory and overwrite existing files
   -h, --help                  Print help
 ";
@@ -2104,12 +2332,13 @@ Options:
   -t, --template <TEMPLATE>   Project template: lib (default), vite-react (alias: react), fullstack, nextjs (alias: next), or esbuild
       --name <NAME>           Set the Cargo package name (default: directory name)
       --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
+      --ssr                   Include sample `render_to_string` SSR export in the `vite-react` starter
       --force                 Overwrite existing files
   -h, --help                  Print help
 ";
 
 const HELP_ADD: &str = "\
-Safely integrate Mires into an existing Rust and/or Vite/React project
+Safely integrate Mires into an existing Rust and/or Vite/React/Next.js/esbuild project
 
 Usage: cargo mires add [PATH] [OPTIONS]
 
@@ -2117,8 +2346,10 @@ Arguments:
   [PATH]                      Existing crate directory (default: `.`)
 
 Options:
-      --react                 Add `mires-react` and `mires-web` (plus React Vite setup with `--vite`)
+      --react                 Add `mires-react` and `mires-web` (plus React setup with `--vite`)
       --vite                  Add `unplugin-mires` to `package.json` and wire `vite.config.*`
+      --nextjs                Add `unplugin-mires` to `package.json` and wire `next.config.*`
+      --esbuild               Add `unplugin-mires` to `package.json` and scaffold/wire esbuild config
       --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
       --dry-run               Print planned edits without modifying any files
   -h, --help                  Print help
@@ -2132,6 +2363,8 @@ Usage: cargo mires types [OPTIONS]
 Options:
   -p, --package <NAME>        Package to generate declarations for
       --manifest-path <PATH>  Path to Cargo.toml
+      --lib                   Generate declarations for the library target
+      --bin <NAME>            Generate declarations for the named binary target
   -o, --out <PATH>            Output path for the ambient shim (default: `src/mires-env.d.ts` or `mires-env.d.ts`)
       --no-shim               Emit only `.d.mts` files in `--out-dir` without writing `mires-env.d.ts`
       --virtual-id <ID>       Virtual module specifier (default: `virtual:mires`)
@@ -2164,6 +2397,10 @@ Options:
 ";
 
 /// Format top-level or subcommand usage help.
+#[expect(
+    clippy::too_many_lines,
+    reason = "centralized CLI help text for every subcommand"
+)]
 pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("new") => HELP_NEW,
@@ -2209,22 +2446,29 @@ Subcommands:
             "\
 Generate idiomatic Mires `js_bindings!` and `#[js_interface]` Rust code from TypeScript `.d.ts` declarations
 
-Usage: cargo mires bindgen <INPUT> [OPTIONS]
+Usage:
+  cargo mires bindgen <INPUT> [OPTIONS]
+  cargo mires bindgen --sync [OPTIONS]
 
 Arguments:
   <INPUT>                     Path to a `.d.ts` file, package directory, or bare npm package (e.g. `marked`)
 
 Options:
   -o, --out <PATH>            Write generated Rust to <PATH> (default: stdout)
+      --sync                  Regenerate all bindings declared under `[package.metadata.mires.bindgen]`
+  -p, --package <NAME>        Package whose `[package.metadata.mires.bindgen]` to sync
+      --manifest-path <PATH>  Path to Cargo.toml (with `--sync`)
       --module <SPEC>         ES module specifier (default: inferred from node_modules/package.json)
       --global                Emit host global bindings instead of an ES module import
       --include <NAMES>       Comma-separated exported names to include (+ transitive deps; repeatable)
       --use-mires-web         Map standard DOM/Web types (`HTMLElement`, `Document`, ...) to `mires_web::*`
       --react                 Emit `mires_react::extern_components!` and `mires_react::*` types for React `.d.ts`
+      --ts-resolve / --no-ts-resolve
+                              Enable or disable TypeScript compiler type-resolution assistance
       --no-follow             Do not follow relative `import` / `export ... from` across `.d.ts` files
       --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
       --strict                Fail if warnings, 0 declarations, or `JsValue` degradations occur
-      --check                 Verify `-o <PATH>` matches generated bindings without writing
+      --check                 Verify output file(s) match generated bindings without writing
   -h, --help                  Print help
 "
         }
@@ -2251,7 +2495,7 @@ Options:
         }
         Some("test") => {
             "\
-Compile and run Rust `#[test]` suites in Node.js via Mires
+Compile and run Rust `#[test]` suites in a JavaScript runtime via Mires
 
 Usage: cargo mires test [OPTIONS] [TESTNAME]... [-- <HARNESS_ARGS>...]
 
@@ -2269,6 +2513,9 @@ Options:
       --ecma-target <VER>     JS syntax ceiling: 2018|2020|latest (default by profile)
       --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full)
+      --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable)
+      --runtime <ENGINE>      JS test runtime: node|bun|deno (default: node)
+      --dom                   Bootstrap a lightweight DOM environment (happy-dom or jsdom)
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
   -F, --features <LIST>       Space or comma separated Cargo features
       --all-features          Activate all available features
@@ -2329,6 +2576,8 @@ Options:
       --dts / --no-dts        Emit TypeScript declarations (default: on for esm)
       --source-map / --no-source-map
                               Emit source map .map file (default: on)
+      --boundary-checks / --no-boundary-checks
+                              Validate JS arguments at exported boundaries (default: on)
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
@@ -2343,11 +2592,36 @@ Options:
   -h, --help                  Print help
 "
         }
-        Some("build" | "check" | "watch") => {
+        Some("check") => {
             "\
-Compile, typecheck, or watch a Cargo crate targeting JavaScript via Mires
+Typecheck a Cargo crate against the Mires sysroot without JS codegen or linking
 
-Usage: cargo mires <build|check|watch> [OPTIONS]
+Usage: cargo mires check [OPTIONS]
+
+Options:
+  -p, --package <NAME>        Package to check
+      --manifest-path <PATH>  Path to Cargo.toml
+      --release               Check with release profile settings
+      --profile <PROFILE>     Profile: dev|release|release-fast|release-speed|release-size
+      --panic <MODE>          Panic strategy: abort|unwind (default: abort)
+      --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
+      --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `client_mode`)
+      --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
+  -F, --features <LIST>       Space or comma separated Cargo features
+      --all-features          Activate all available features
+      --no-default-features   Do not activate the `default` feature
+      --target-dir <DIR>      Override Cargo target directory
+      --lib                   Check only the package's library target
+      --bin <NAME>            Check only the named binary target
+  -v, --verbose               Print verbose compiler/wrapper logs
+  -h, --help                  Print help
+"
+        }
+        Some("build" | "watch") => {
+            "\
+Compile or watch a Cargo crate targeting JavaScript via Mires
+
+Usage: cargo mires <build|watch> [OPTIONS]
 
 Options:
   -p, --package <NAME>        Package to compile
@@ -2365,6 +2639,10 @@ Options:
       --dts / --no-dts        Emit TypeScript .d.ts declarations (default: on for esm)
       --source-map / --no-source-map
                               Emit source map .map files (default: on)
+      --boundary-checks / --no-boundary-checks
+                              Validate JS arguments at exported boundaries (default: on)
+      --use-client / --no-use-client
+                              Prepend `\"use client\";` to emitted client React modules (default: off)
       --npm / --no-npm        Emit package.json in --out-dir
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
       --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
@@ -2373,7 +2651,8 @@ Options:
       --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable)
       --shared-chunk <NAME>   Name for the shared chunk holding common items
       --discover-chunks <M>   Auto-discover `#[js_export(chunk = ...)]`: auto|on|off (default: auto)
-      --message-format <FMT>  Build output format: human|json (default: human)
+      --message-format <FMT>  Build output format: human|json (default: human; `build` only)
+      --react-report          Print React renderer, memoization, and template diagnostics
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
   -F, --features <LIST>       Space or comma separated Cargo features
       --all-features          Activate all available features
@@ -2831,12 +3110,14 @@ mod tests {
             "--shim-module",
             "custom-runtime",
             "--message-format=json",
+            "--react-report",
         ])
         .unwrap();
 
         let Command::Build(opts) = cmd else {
             panic!("expected Build");
         };
+        assert!(opts.react_report);
         assert_eq!(
             opts.cfgs,
             vec![
@@ -3382,6 +3663,7 @@ mod tests {
                 name: None,
                 template: ScaffoldTemplate::Lib,
                 mires_path: None,
+                ssr: false,
                 force: false,
             })
         );
@@ -3396,6 +3678,7 @@ mod tests {
                 "--name",
                 "web-app",
                 "--mires-path=/opt/mires",
+                "--ssr",
                 "--force",
             ])
             .unwrap(),
@@ -3405,6 +3688,7 @@ mod tests {
                 name: Some("web-app".to_owned()),
                 template: ScaffoldTemplate::ViteReact,
                 mires_path: Some(PathBuf::from("/opt/mires")),
+                ssr: true,
                 force: true,
             })
         );
@@ -3417,6 +3701,7 @@ mod tests {
                 name: None,
                 template: ScaffoldTemplate::ViteReact,
                 mires_path: None,
+                ssr: false,
                 force: false,
             })
         );
@@ -3429,6 +3714,7 @@ mod tests {
                 name: None,
                 template: ScaffoldTemplate::Fullstack,
                 mires_path: None,
+                ssr: false,
                 force: false,
             })
         );
@@ -3441,6 +3727,7 @@ mod tests {
                 name: None,
                 template: ScaffoldTemplate::Nextjs,
                 mires_path: None,
+                ssr: false,
                 force: false,
             })
         );
@@ -3453,6 +3740,7 @@ mod tests {
                 name: None,
                 template: ScaffoldTemplate::Esbuild,
                 mires_path: None,
+                ssr: false,
                 force: false,
             })
         );
@@ -3505,5 +3793,126 @@ mod tests {
         );
         assert!(parse_args(["cargo-mires", "doctor", "--unknown"]).is_err());
         assert!(parse_args(["cargo-mires", "doctor", "--json=1"]).is_err());
+    }
+
+    #[test]
+    fn rejects_build_only_flags_on_check_and_message_format_on_watch() {
+        for flag_args in [
+            vec!["cargo-mires", "check", "--npm"],
+            vec!["cargo-mires", "check", "--out-dir", "dist"],
+            vec!["cargo-mires", "check", "--chunk", "a:b"],
+            vec!["cargo-mires", "check", "--dev-esm"],
+            vec!["cargo-mires", "check", "--use-client"],
+            vec!["cargo-mires", "check", "--no-boundary-checks"],
+            vec!["cargo-mires", "check", "--dts"],
+            vec!["cargo-mires", "check", "--source-map"],
+            vec!["cargo-mires", "check", "--message-format", "json"],
+            vec!["cargo-mires", "watch", "--message-format", "json"],
+        ] {
+            let err = parse_args(&flag_args).unwrap_err();
+            assert!(
+                err.to_string().contains("not supported"),
+                "expected clear unsupported error for {flag_args:?}, got: {err}"
+            );
+        }
+
+        // Valid check flags still work.
+        assert!(parse_args([
+            "cargo-mires",
+            "check",
+            "-p",
+            "demo",
+            "--release",
+            "--panic",
+            "unwind",
+            "--cfg",
+            "web",
+            "--lib",
+        ])
+        .is_ok());
+
+        // Help text for `build` documents `--use-client` and `--no-boundary-checks`.
+        let build_help = help_text(Some("build"));
+        assert!(build_help.contains("--use-client"), "{build_help}");
+        assert!(build_help.contains("--no-boundary-checks"), "{build_help}");
+    }
+
+    #[test]
+    fn parses_boundary_checks_types_target_test_extras_bindgen_sync_and_add_bundlers() {
+        let Command::Build(b) =
+            parse_args(["cargo-mires", "build", "--no-boundary-checks"]).unwrap()
+        else {
+            panic!("expected Build");
+        };
+        assert_eq!(b.boundary_checks, Some(false));
+
+        let Command::Compile(c) =
+            parse_args(["cargo-mires", "compile", "a.rs", "--boundary-checks"]).unwrap()
+        else {
+            panic!("expected Compile");
+        };
+        assert_eq!(c.boundary_checks, Some(true));
+
+        let Command::Types(t) = parse_args(["cargo-mires", "types", "--lib"]).unwrap() else {
+            panic!("expected Types");
+        };
+        assert_eq!(t.target_selection, TargetSelection::Lib);
+        let Command::Types(t_bin) = parse_args(["cargo-mires", "types", "--bin", "app"]).unwrap()
+        else {
+            panic!("expected Types");
+        };
+        assert_eq!(
+            t_bin.target_selection,
+            TargetSelection::Bin("app".to_owned())
+        );
+        assert!(parse_args(["cargo-mires", "types", "--lib", "--bin", "app"]).is_err());
+
+        let Command::Test(test_opts) = parse_args([
+            "cargo-mires",
+            "test",
+            "--cfg",
+            "client_mode",
+            "--runtime",
+            "bun",
+            "--dom",
+        ])
+        .unwrap() else {
+            panic!("expected Test");
+        };
+        assert_eq!(
+            test_opts.cfgs,
+            vec![CfgSpec::Flag("client_mode".to_owned())]
+        );
+        assert_eq!(test_opts.runtime, TestJsRuntime::Bun);
+        assert!(test_opts.dom);
+        assert!(parse_args(["cargo-mires", "test", "--runtime", "v8"]).is_err());
+
+        let Command::Bindgen(bg_sync) = parse_args([
+            "cargo-mires",
+            "bindgen",
+            "--sync",
+            "--check",
+            "--ts-resolve",
+            "-p",
+            "web",
+        ])
+        .unwrap() else {
+            panic!("expected Bindgen");
+        };
+        assert!(bg_sync.sync);
+        assert!(bg_sync.check);
+        assert_eq!(bg_sync.ts_resolve, Some(true));
+        assert_eq!(bg_sync.package.as_deref(), Some("web"));
+        assert!(parse_args(["cargo-mires", "bindgen", "--sync", "marked"]).is_err());
+        assert!(parse_args(["cargo-mires", "bindgen", "--sync", "-o", "src/a.rs"]).is_err());
+
+        let Command::Add(add_opts) =
+            parse_args(["cargo-mires", "add", "--nextjs", "--esbuild", "--react"]).unwrap()
+        else {
+            panic!("expected Add");
+        };
+        assert!(add_opts.nextjs);
+        assert!(add_opts.esbuild);
+        assert!(add_opts.react);
     }
 }

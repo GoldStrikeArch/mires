@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use mires_config::{PanicTarget, RustOptLevel, Sha256Hex, SysrootKeyInput};
 
@@ -45,9 +46,20 @@ pub fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
 }
 
 /// Compute the 64-character SHA-256 sysroot cache key matching `scripts/sysroot-cache.sh` byte-for-byte.
+#[cfg(test)]
 pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<Sha256Hex> {
     let rustc_identity = query_rustc_identity(input.channel)?;
     mires_config::compute_sysroot_key(input, &rustc_identity).map_err(MiresError::Toolchain)
+}
+
+/// Compute the sysroot cache key reusing a precomputed backend dylib SHA-256 digest.
+pub fn compute_sysroot_key_with_dylib_sha(
+    input: &SysrootKeyInput<'_>,
+    dylib_sha256: &Sha256Hex,
+) -> Result<Sha256Hex> {
+    let rustc_identity = query_rustc_identity(input.channel)?;
+    mires_config::compute_sysroot_key_with_dylib_sha(input, dylib_sha256, &rustc_identity)
+        .map_err(MiresError::Toolchain)
 }
 
 /// Check whether a sysroot directory has all expected core libraries (`core`,
@@ -140,15 +152,18 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
     let target_name = panic.target_name();
     let normalized_args = normalize_sysroot_emit_args(req.emit_args_raw, panic);
     let rust_opt_str = req.rust_opt_level.map_or("", RustOptLevel::as_str);
-    let key = compute_sysroot_key(&SysrootKeyInput {
-        sources_root: req.sources_root,
-        dylib_path: req.dylib_path,
-        channel: req.channel,
-        panic_target: req.panic_target,
-        panic_fmt: req.panic_fmt,
-        emit_args_raw: req.emit_args_raw,
-        rust_opt_level: req.rust_opt_level,
-    })?;
+    let key = compute_sysroot_key_with_dylib_sha(
+        &SysrootKeyInput {
+            sources_root: req.sources_root,
+            dylib_path: req.dylib_path,
+            channel: req.channel,
+            panic_target: req.panic_target,
+            panic_fmt: req.panic_fmt,
+            emit_args_raw: req.emit_args_raw,
+            rust_opt_level: req.rust_opt_level,
+        },
+        req.dylib_sha256,
+    )?;
 
     let sysroot_dir = req.sysroots_dir.join(key.as_str());
     let cache_dir = req.cache_root.join("sysroot-cache").join(key.as_str());
@@ -842,39 +857,79 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+const DEFAULT_KEY_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
+const KEY_LOCK_INITIAL_POLL: Duration = Duration::from_millis(50);
+const KEY_LOCK_MAX_POLL: Duration = Duration::from_secs(1);
+/// Lock directory without a written PID older than this is presumed abandoned mid-creation.
+const EMPTY_LOCK_STALE_AGE: Duration = Duration::from_secs(5);
+/// Fallback stale-lock threshold when process-liveness checks cannot determine PID status.
+const FALLBACK_LOCK_STALE_AGE: Duration = Duration::from_secs(30 * 60);
+
 struct KeyLock {
     dir: PathBuf,
 }
 
 impl KeyLock {
     fn acquire(lock_parent: &Path, key: &str) -> Result<Self> {
+        Self::acquire_with_timeout(lock_parent, key, DEFAULT_KEY_LOCK_TIMEOUT)
+    }
+
+    fn acquire_with_timeout(lock_parent: &Path, key: &str, timeout: Duration) -> Result<Self> {
         fs::create_dir_all(lock_parent)
             .map_err(|err| io_err(format!("failed to create `{}`", lock_parent.display()), err))?;
         let lock_dir = lock_parent.join(key);
-        if fs::create_dir(&lock_dir).is_err() {
-            let owner = fs::read_to_string(lock_dir.join("pid")).unwrap_or_default();
-            let owner_trimmed = owner.trim();
-            if !owner_trimmed.is_empty() && is_pid_stale(owner_trimmed) {
-                let _ = fs::remove_dir_all(&lock_dir);
-                fs::create_dir(&lock_dir).map_err(|err| {
-                    io_err(
-                        format!("sysroot `{key}` is already being built (failed to reclaim lock)"),
+        let started = Instant::now();
+        let mut poll = KEY_LOCK_INITIAL_POLL;
+        let mut logged_wait = false;
+
+        loop {
+            match fs::create_dir(&lock_dir) {
+                Ok(()) => {
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let _ = fs::write(lock_dir.join("pid"), std::process::id().to_string());
+                    let _ = fs::write(lock_dir.join("timestamp"), now_secs.to_string());
+                    return Ok(Self { dir: lock_dir });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let owner = fs::read_to_string(lock_dir.join("pid")).unwrap_or_default();
+                    let owner_trimmed = owner.trim();
+                    if is_lock_stale(&lock_dir, owner_trimmed) {
+                        let _ = fs::remove_dir_all(&lock_dir);
+                        continue;
+                    }
+                    let suffix = if owner_trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" by pid {owner_trimmed}")
+                    };
+                    let elapsed = started.elapsed();
+                    if elapsed >= timeout {
+                        return Err(MiresError::Toolchain(format!(
+                            "timed out after {}s waiting for sysroot `{key}` lock held{suffix}",
+                            timeout.as_secs()
+                        )));
+                    }
+                    if !logged_wait {
+                        eprintln!(
+                            "cargo-mires: sysroot `{key}` is being built{suffix}; waiting for lock..."
+                        );
+                        logged_wait = true;
+                    }
+                    let remaining = timeout.saturating_sub(elapsed);
+                    thread::sleep(poll.min(remaining));
+                    poll = (poll * 2).min(KEY_LOCK_MAX_POLL);
+                }
+                Err(err) => {
+                    return Err(io_err(
+                        format!("failed to acquire sysroot lock `{}`", lock_dir.display()),
                         err,
-                    )
-                })?;
-            } else {
-                let suffix = if owner_trimmed.is_empty() {
-                    String::new()
-                } else {
-                    format!(" by pid {owner_trimmed}")
-                };
-                return Err(MiresError::Toolchain(format!(
-                    "sysroot `{key}` is already being built{suffix}"
-                )));
+                    ));
+                }
             }
         }
-        let _ = fs::write(lock_dir.join("pid"), std::process::id().to_string());
-        Ok(Self { dir: lock_dir })
     }
 }
 
@@ -882,6 +937,28 @@ impl Drop for KeyLock {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn lock_age(lock_dir: &Path) -> Option<Duration> {
+    if let Ok(raw) = fs::read_to_string(lock_dir.join("timestamp")) {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            let created = UNIX_EPOCH + Duration::from_secs(secs);
+            return SystemTime::now().duration_since(created).ok();
+        }
+    }
+    let meta = fs::metadata(lock_dir).ok()?;
+    let modified = meta.modified().ok()?;
+    SystemTime::now().duration_since(modified).ok()
+}
+
+fn is_lock_stale(lock_dir: &Path, owner_pid: &str) -> bool {
+    if owner_pid.is_empty() {
+        return lock_age(lock_dir).is_some_and(|age| age >= EMPTY_LOCK_STALE_AGE);
+    }
+    if is_pid_stale(owner_pid) {
+        return true;
+    }
+    lock_age(lock_dir).is_some_and(|age| age >= FALLBACK_LOCK_STALE_AGE)
 }
 
 #[cfg(unix)]
@@ -897,7 +974,29 @@ fn is_pid_stale(pid: &str) -> bool {
         .is_ok_and(|status| !status.success())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_pid_stale(pid: &str) -> bool {
+    if !pid.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let filter = format!("PID eq {pid}");
+    let Ok(output) = Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let quoted_pid = format!(",\"{pid}\",");
+    !stdout.contains(&quoted_pid)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_pid_stale(_pid: &str) -> bool {
     false
 }
@@ -1163,5 +1262,44 @@ mod tests {
             Some(modern_cb)
         );
         assert_eq!(find_newest_rlib(&modern_release, "liballoc-"), None);
+    }
+
+    #[test]
+    fn key_lock_waits_for_concurrent_holder_and_reclaims_stale_locks() {
+        let base =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-keylock").unwrap();
+        let locks = base.path().join(".locks");
+
+        // 1. Concurrent waiter blocks until the first lock drops, then acquires cleanly.
+        let held = KeyLock::acquire_with_timeout(&locks, "k-wait", Duration::from_secs(2)).unwrap();
+        let locks_clone = locks.clone();
+        let waiter = thread::spawn(move || {
+            KeyLock::acquire_with_timeout(&locks_clone, "k-wait", Duration::from_secs(5))
+        });
+        thread::sleep(Duration::from_millis(120));
+        drop(held);
+        let acquired = waiter.join().unwrap().expect("waiter should acquire lock");
+        drop(acquired);
+
+        // 2. Active lock exceeding timeout errors with a timeout message.
+        let _active =
+            KeyLock::acquire_with_timeout(&locks, "k-timeout", Duration::from_secs(2)).unwrap();
+        let err = KeyLock::acquire_with_timeout(&locks, "k-timeout", Duration::from_millis(120))
+            .err()
+            .expect("expected timeout error");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Stale timestamped lock (e.g. crashed Windows/Unix process) is reclaimed immediately.
+        let stale_dir = locks.join("k-stale");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("pid"), std::process::id().to_string()).unwrap();
+        fs::write(stale_dir.join("timestamp"), "1").unwrap();
+        let reclaimed =
+            KeyLock::acquire_with_timeout(&locks, "k-stale", Duration::from_millis(200))
+                .expect("stale lock must be reclaimed");
+        drop(reclaimed);
     }
 }

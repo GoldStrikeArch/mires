@@ -241,6 +241,11 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
                         OpKind::Const(c) => {
                             collect_const_refs(c, interns, &mut reachable_refs);
                         }
+                        OpKind::VtableEq { vtable, .. } => {
+                            if let Some(s) = interns.str(*vtable) {
+                                reachable_refs.insert(s);
+                            }
+                        }
                         OpKind::Cast { kind, from, to, .. } => {
                             match value::kind(&interns.types, interns.types.peeled(*from)) {
                                 Some(TypeKind::FnDef {

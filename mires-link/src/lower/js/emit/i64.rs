@@ -2,7 +2,7 @@
 
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
-use mires_jsast::jsast::{self, Expr, Stmt};
+use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use mires_object::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use mires_object::jir::types::{AdtKind, FieldKey, TypeKind};
 
@@ -1832,6 +1832,22 @@ impl<'a> JsCx<'a> {
                     .map(Some);
             }
         }
+        if let OpKind::StoreThrough { ptr, v } = &op.kind {
+            if self.ty_of(*v).ok().is_some_and(|t| self.is_i64_ty(t))
+                && self.ptr_world_of_val(Some(*ptr)).is_world2_linear()
+            {
+                return self.emit_world2_i64_pair_store(*ptr, *v).map(Some);
+            }
+        }
+        if let OpKind::Intrinsic { name, args, .. } = &op.kind {
+            if args.len() == 2
+                && self.interns.str(*name) == Some("write_via_move")
+                && self.ty_of(args[1]).ok().is_some_and(|t| self.is_i64_ty(t))
+                && self.ptr_world_of_val(Some(args[0])).is_world2_linear()
+            {
+                return self.emit_world2_i64_pair_store(args[0], args[1]).map(Some);
+            }
+        }
         if let (Some(result), OpKind::Intrinsic { name, args, .. }) = (op.result, &op.kind) {
             if args.len() == 1
                 && matches!(
@@ -2052,6 +2068,16 @@ impl<'a> JsCx<'a> {
                     super::super::i64_pair::unpack_bigint_exprs(expr)
                 }
             }
+            OpKind::Deref(ptr) if self.ptr_world_of_val(Some(*ptr)).is_world2_linear() => {
+                self.emit_world2_i64_pair_load(&mut stmts, result_ty, *ptr)?
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 1
+                    && self.interns.str(*name) == Some("read_via_copy")
+                    && self.ptr_world_of_val(Some(args[0])).is_world2_linear() =>
+            {
+                self.emit_world2_i64_pair_load(&mut stmts, result_ty, args[0])?
+            }
             OpKind::Deref(ptr) if self.opts.is_optimized() => {
                 if let Some(pair) = super::super::intrinsics::try_lower_unscale_scalar_read_pair(
                     self, &mut stmts, result_ty, *ptr,
@@ -2070,6 +2096,172 @@ impl<'a> JsCx<'a> {
             }
         };
         self.bind_i64_pair_result(result, stmts, pair)
+    }
+
+    /// Loads a 64-bit `(lo, hi)` signed-`Int32` pair directly from World-2 linear memory via
+    /// module-level `__rt._w2_i32` (4-byte aligned fast path) or `__rt._w2_dv` (unaligned fallback)
+    /// with zero BigInt allocation.
+    fn emit_world2_i64_pair_load(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        pointee: TypeId,
+        ptr: ValueId,
+    ) -> Res<(Expr, Expr)> {
+        let raw_ptr = self.expr_of(ptr)?;
+        let p = super::super::i64_pair::materialize(self, stmts, raw_ptr);
+        if self.w2_deref_needs_uaf_check(pointee, Some(ptr), &p) {
+            stmts.push(jsast::expr_stmt(super::super::shim_call(
+                mires_runtime::rt_helper::ShimHelper::W2CheckLive,
+                vec![p.clone()],
+            )));
+        }
+        let lo_name = self.alloc_temp();
+        let hi_name = self.alloc_temp();
+        stmts.push(jsast::let_(&lo_name, jsast::num(0)));
+        stmts.push(jsast::let_(&hi_name, jsast::num(0)));
+        let w2_i32 = || {
+            jsast::member(
+                jsast::id("__rt"),
+                mires_runtime::rt_helper::ShimHelper::W2I32.name(),
+            )
+        };
+        let w2_dv = || {
+            jsast::member(
+                jsast::id("__rt"),
+                mires_runtime::rt_helper::ShimHelper::W2Dv.name(),
+            )
+        };
+        let (bind_idx, idx_id) = self.temp(jsast::binary(
+            JsBinOp::UShr,
+            jsast::binary(JsBinOp::Shl, p.clone(), jsast::num(1)),
+            jsast::num(3),
+        ));
+        let aligned_body = vec![
+            bind_idx,
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident(lo_name.clone()),
+                jsast::index(w2_i32(), idx_id.clone()),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident(hi_name.clone()),
+                jsast::index(w2_i32(), jsast::binary(JsBinOp::Add, idx_id, jsast::num(1))),
+            ),
+        ];
+        let (bind_off, off_id) = self.temp(jsast::binary(
+            JsBinOp::BitAnd,
+            p.clone(),
+            jsast::num(0x7fff_ffff_u32),
+        ));
+        let unaligned_body = vec![
+            bind_off,
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident(lo_name.clone()),
+                jsast::method_call(w2_dv(), "getInt32", vec![off_id.clone(), Expr::Bool(true)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident(hi_name.clone()),
+                jsast::method_call(
+                    w2_dv(),
+                    "getInt32",
+                    vec![
+                        jsast::binary(JsBinOp::Add, off_id, jsast::num(4)),
+                        Expr::Bool(true),
+                    ],
+                ),
+            ),
+        ];
+        stmts.push(jsast::if_else(
+            jsast::binary(
+                JsBinOp::StrictEq,
+                jsast::binary(JsBinOp::BitAnd, p, jsast::num(3)),
+                jsast::num(0),
+            ),
+            aligned_body,
+            unaligned_body,
+        ));
+        Ok((jsast::id(lo_name), jsast::id(hi_name)))
+    }
+
+    /// Stores a 64-bit `(lo, hi)` signed-`Int32` pair directly into World-2 linear memory via
+    /// module-level `__rt._w2_i32` (4-byte aligned fast path) or `__rt._w2_dv` (unaligned fallback)
+    /// with zero BigInt allocation.
+    fn emit_world2_i64_pair_store(&mut self, ptr: ValueId, val: ValueId) -> Res<Vec<Stmt>> {
+        let mut stmts = Vec::new();
+        let raw_ptr = self.expr_of(ptr)?;
+        let p = super::super::i64_pair::materialize(self, &mut stmts, raw_ptr);
+        let val_ty = self.ty_of(val)?;
+        if self.w2_deref_needs_uaf_check(val_ty, Some(ptr), &p) {
+            stmts.push(jsast::expr_stmt(super::super::shim_call(
+                mires_runtime::rt_helper::ShimHelper::W2CheckLive,
+                vec![p.clone()],
+            )));
+        }
+        let (raw_lo, raw_hi) = self.pair_of(val)?;
+        let lo = super::super::i64_pair::materialize(self, &mut stmts, raw_lo);
+        let hi = super::super::i64_pair::materialize(self, &mut stmts, raw_hi);
+        let w2_i32 = || {
+            jsast::member(
+                jsast::id("__rt"),
+                mires_runtime::rt_helper::ShimHelper::W2I32.name(),
+            )
+        };
+        let w2_dv = || {
+            jsast::member(
+                jsast::id("__rt"),
+                mires_runtime::rt_helper::ShimHelper::W2Dv.name(),
+            )
+        };
+        let (bind_idx, idx_id) = self.temp(jsast::binary(
+            JsBinOp::UShr,
+            jsast::binary(JsBinOp::Shl, p.clone(), jsast::num(1)),
+            jsast::num(3),
+        ));
+        let aligned_body = vec![
+            bind_idx,
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_i32(), idx_id.clone()),
+                lo.clone(),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(
+                    w2_i32(),
+                    jsast::binary(JsBinOp::Add, idx_id, jsast::num(1)),
+                ),
+                hi.clone(),
+            ),
+        ];
+        let (bind_off, off_id) = self.temp(jsast::binary(
+            JsBinOp::BitAnd,
+            p.clone(),
+            jsast::num(0x7fff_ffff_u32),
+        ));
+        let unaligned_body = vec![
+            bind_off,
+            jsast::expr_stmt(jsast::method_call(
+                w2_dv(),
+                "setInt32",
+                vec![off_id.clone(), lo, Expr::Bool(true)],
+            )),
+            jsast::expr_stmt(jsast::method_call(
+                w2_dv(),
+                "setInt32",
+                vec![
+                    jsast::binary(JsBinOp::Add, off_id, jsast::num(4)),
+                    hi,
+                    Expr::Bool(true),
+                ],
+            )),
+        ];
+        stmts.push(jsast::if_else(
+            jsast::binary(
+                JsBinOp::StrictEq,
+                jsast::binary(JsBinOp::BitAnd, p, jsast::num(3)),
+                jsast::num(0),
+            ),
+            aligned_body,
+            unaligned_body,
+        ));
+        Ok(stmts)
     }
 
     pub(super) fn bind_i64_pair_result(

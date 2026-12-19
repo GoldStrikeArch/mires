@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::cli::OutputFormat;
 use crate::error::{io_err, MiresError, Result};
-use crate::metadata::ResolvedNpmConfig;
+use crate::metadata::{JsonScalar, NpmBinMetadata, ResolvedNpmConfig};
 
 /// One code-split chunk subpath exported from `package.json` (`"./<name>"`).
 #[derive(Clone, Debug)]
@@ -34,6 +34,7 @@ pub struct NpmPackageInput<'a> {
     pub files: &'a [String],
     pub external_imports: &'a [String],
     pub npm_config: Option<&'a ResolvedNpmConfig>,
+    pub local_versions: Option<&'a BTreeMap<String, String>>,
 }
 
 #[derive(Serialize)]
@@ -54,11 +55,20 @@ struct PackageJson<'a> {
     pkg_type: Option<&'a str>,
     #[serde(rename = "sideEffects", skip_serializing_if = "Option::is_none")]
     side_effects: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin: Option<&'a NpmBinMetadata>,
     main: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     types: Option<String>,
-    exports: BTreeMap<String, ExportConditions>,
+    exports: BTreeMap<String, ExportEntry>,
     files: Vec<String>,
+    #[serde(skip_serializing_if = "is_none_or_empty_map")]
+    engines: Option<&'a BTreeMap<String, String>>,
+    #[serde(
+        rename = "publishConfig",
+        skip_serializing_if = "is_none_or_empty_scalar_map"
+    )]
+    publish_config: Option<&'a BTreeMap<String, JsonScalar>>,
     #[serde(skip_serializing_if = "is_none_or_empty_map")]
     dependencies: Option<&'a BTreeMap<String, String>>,
     #[serde(
@@ -74,6 +84,17 @@ fn is_empty_slice(items: &&[String]) -> bool {
 
 fn is_none_or_empty_map(map: &Option<&BTreeMap<String, String>>) -> bool {
     map.is_none_or(BTreeMap::is_empty)
+}
+
+fn is_none_or_empty_scalar_map(map: &Option<&BTreeMap<String, JsonScalar>>) -> bool {
+    map.is_none_or(BTreeMap::is_empty)
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ExportEntry {
+    Conditions(ExportConditions),
+    Path(String),
 }
 
 /// Conditional exports for `"."` and `"./<chunk>"` subpaths.
@@ -107,7 +128,11 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
     let mut exports = BTreeMap::new();
     exports.insert(
         ".".to_owned(),
-        conditions_for(entry_rel.clone(), dts_rel.clone()),
+        ExportEntry::Conditions(conditions_for(entry_rel.clone(), dts_rel.clone())),
+    );
+    exports.insert(
+        "./package.json".to_owned(),
+        ExportEntry::Path("./package.json".to_owned()),
     );
 
     let mut files_set: BTreeSet<String> = input
@@ -129,7 +154,10 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         if let Some(dts) = chunk.dts_file {
             files_set.insert(dts.trim_start_matches("./").to_owned());
         }
-        exports.insert(subpath, conditions_for(chunk_entry, chunk_dts));
+        exports.insert(
+            subpath,
+            ExportEntry::Conditions(conditions_for(chunk_entry, chunk_dts)),
+        );
     }
 
     let name = input
@@ -146,9 +174,17 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         .filter(|cfg| !cfg.keywords.is_empty())
         .map_or(input.keywords, |cfg| cfg.keywords.as_slice());
     let side_effects = input.npm_config.and_then(|cfg| cfg.side_effects);
+    let bin = input.npm_config.and_then(|cfg| cfg.bin.as_ref());
+    let engines = input.npm_config.map(|cfg| &cfg.engines);
+    let publish_config = input.npm_config.map(|cfg| &cfg.publish_config);
     let dependencies = input.npm_config.map(|cfg| &cfg.dependencies);
-    let merged_peers =
-        resolve_peer_dependencies(name, input.external_imports, dependencies, input.npm_config);
+    let merged_peers = resolve_peer_dependencies(
+        name,
+        input.external_imports,
+        dependencies,
+        input.npm_config,
+        input.local_versions,
+    );
     let peer_dependencies = (!merged_peers.is_empty()).then_some(&merged_peers);
 
     let manifest = PackageJson {
@@ -161,10 +197,13 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
         keywords,
         pkg_type,
         side_effects,
+        bin,
         main: entry_rel,
         types: dts_rel,
         exports,
         files: files_set.into_iter().collect(),
+        engines,
+        publish_config,
         dependencies,
         peer_dependencies,
     };
@@ -192,11 +231,47 @@ fn dot_slash(path: &str) -> String {
     format!("./{stripped}")
 }
 
+/// Read dependency version ranges from candidate local `package.json` directories (earliest dir wins;
+/// within a file `peerDependencies` > `dependencies` > `devDependencies`) for smarter peer inference.
+pub fn read_local_package_versions(dirs: &[&Path]) -> BTreeMap<String, String> {
+    let mut versions = BTreeMap::new();
+    for dir in dirs {
+        let pkg_path = dir.join("package.json");
+        let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        for section in ["peerDependencies", "dependencies", "devDependencies"] {
+            let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            for (pkg, ver) in map {
+                if let Some(ver_str) = ver.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    // Skip workspace/file/link protocols that are not valid published npm ranges.
+                    if ver_str.starts_with("file:")
+                        || ver_str.starts_with("link:")
+                        || ver_str.starts_with("workspace:")
+                    {
+                        continue;
+                    }
+                    versions
+                        .entry(pkg.clone())
+                        .or_insert_with(|| ver_str.to_owned());
+                }
+            }
+        }
+    }
+    versions
+}
+
 fn resolve_peer_dependencies(
     package_name: &str,
     external_imports: &[String],
     explicit_deps: Option<&BTreeMap<String, String>>,
     npm_config: Option<&ResolvedNpmConfig>,
+    local_versions: Option<&BTreeMap<String, String>>,
 ) -> BTreeMap<String, String> {
     let mut peers = npm_config
         .map(|cfg| cfg.peer_dependencies.clone())
@@ -216,9 +291,12 @@ fn resolve_peer_dependencies(
         if explicit_deps.is_some_and(|deps| deps.contains_key(&pkg)) {
             continue;
         }
-        peers
-            .entry(pkg.clone())
-            .or_insert_with(|| default_inferred_peer_version(&pkg).to_owned());
+        peers.entry(pkg.clone()).or_insert_with(|| {
+            local_versions
+                .and_then(|map| map.get(&pkg))
+                .cloned()
+                .unwrap_or_else(|| default_inferred_peer_version(&pkg).to_owned())
+        });
     }
 
     peers
@@ -347,6 +425,7 @@ mod tests {
             files: &files,
             external_imports: &[],
             npm_config: None,
+            local_versions: None,
         })
         .unwrap();
 
@@ -364,6 +443,7 @@ mod tests {
         assert_eq!(parsed["exports"]["."]["types"], "./my_lib.d.ts");
         assert_eq!(parsed["exports"]["."]["import"], "./my_lib.mjs");
         assert_eq!(parsed["exports"]["."]["default"], "./my_lib.mjs");
+        assert_eq!(parsed["exports"]["./package.json"], "./package.json");
         assert_eq!(parsed["exports"]["./counter"]["types"], "./counter.d.mts");
         assert_eq!(parsed["exports"]["./counter"]["import"], "./counter.mjs");
         assert_eq!(parsed["exports"]["./counter"]["default"], "./counter.mjs");
@@ -402,6 +482,7 @@ mod tests {
             files: &files,
             external_imports: &[],
             npm_config: None,
+            local_versions: None,
         })
         .unwrap();
 
@@ -413,10 +494,14 @@ mod tests {
         assert!(parsed.get("repository").is_none());
         assert!(parsed.get("keywords").is_none());
         assert!(parsed.get("sideEffects").is_none());
+        assert!(parsed.get("bin").is_none());
+        assert!(parsed.get("engines").is_none());
+        assert!(parsed.get("publishConfig").is_none());
         assert!(parsed.get("dependencies").is_none());
         assert!(parsed.get("peerDependencies").is_none());
         assert_eq!(parsed["main"], "./app.mjs");
         assert_eq!(parsed["exports"]["."]["import"], "./app.mjs");
+        assert_eq!(parsed["exports"]["./package.json"], "./package.json");
     }
 
     #[test]
@@ -433,6 +518,15 @@ mod tests {
             side_effects: Some(false),
             keywords: vec!["rust".to_owned(), "mires".to_owned()],
             repository: Some("https://github.com/org/pkg".to_owned()),
+            publish_config: BTreeMap::from([
+                ("access".to_owned(), JsonScalar::String("public".to_owned())),
+                ("provenance".to_owned(), JsonScalar::Bool(true)),
+            ]),
+            bin: Some(NpmBinMetadata::Map(BTreeMap::from([(
+                "pkg-cli".to_owned(),
+                "./my_lib.mjs".to_owned(),
+            )]))),
+            engines: BTreeMap::from([("node".to_owned(), ">=18".to_owned())]),
         };
 
         let rendered = render_package_json(&NpmPackageInput {
@@ -450,6 +544,7 @@ mod tests {
             files: &files,
             external_imports: &[],
             npm_config: Some(&npm_config),
+            local_versions: None,
         })
         .unwrap();
 
@@ -462,6 +557,15 @@ mod tests {
         assert_eq!(parsed["keywords"], serde_json::json!(["rust", "mires"]));
         assert_eq!(parsed["type"], "module");
         assert_eq!(parsed["sideEffects"], false);
+        assert_eq!(
+            parsed["bin"],
+            serde_json::json!({ "pkg-cli": "./my_lib.mjs" })
+        );
+        assert_eq!(parsed["engines"], serde_json::json!({ "node": ">=18" }));
+        assert_eq!(
+            parsed["publishConfig"],
+            serde_json::json!({ "access": "public", "provenance": true })
+        );
         assert_eq!(parsed["main"], "./my_lib.mjs");
         assert_eq!(parsed["types"], "./my_lib.d.mts");
         assert_eq!(
@@ -494,6 +598,7 @@ mod tests {
             files: &files,
             external_imports: &[],
             npm_config: None,
+            local_versions: None,
         })
         .unwrap();
 
@@ -512,6 +617,7 @@ mod tests {
             files: &files,
             external_imports: &[],
             npm_config: Some(&empty),
+            local_versions: None,
         })
         .unwrap();
 
@@ -542,6 +648,7 @@ mod tests {
             files: &files,
             external_imports: &[],
             npm_config: Some(&with_side_effects_true),
+            local_versions: None,
         })
         .unwrap();
         let parsed_true: serde_json::Value = serde_json::from_str(&rendered_true).unwrap();
@@ -562,6 +669,7 @@ mod tests {
             "react-dom/client".to_owned(),
             "react-dom/server".to_owned(),
             "@mui/material/Button".to_owned(),
+            "zod/v3".to_owned(),
             "lodash-es/debounce".to_owned(),
             "@org/widget".to_owned(),
         ];
@@ -571,6 +679,10 @@ mod tests {
             peer_dependencies: BTreeMap::from([("react".to_owned(), "^19.0.0".to_owned())]),
             ..Default::default()
         };
+        let local_versions = BTreeMap::from([
+            ("zod".to_owned(), "^3.23.0".to_owned()),
+            ("react".to_owned(), "^18.0.0".to_owned()),
+        ]);
 
         let rendered = render_package_json(&NpmPackageInput {
             name: "widget",
@@ -587,17 +699,19 @@ mod tests {
             files: &files,
             external_imports: &external_imports,
             npm_config: Some(&npm_config),
+            local_versions: Some(&local_versions),
         })
         .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        // Explicit peer version wins (`react: ^19.0.0`); `react-dom` gets `>=19`; `@mui/material`
-        // gets `*`; `lodash-es` stays only in `dependencies`; self/builtins/relative/virtual skipped.
+        // Explicit peer wins (`react: ^19.0.0`); local package.json wins for `zod` (`^3.23.0`);
+        // `react-dom` gets `>=19`; `@mui/material` gets `*`; `lodash-es` stays only in `dependencies`.
         assert_eq!(
             parsed["peerDependencies"],
             serde_json::json!({
                 "@mui/material": "*",
                 "react": "^19.0.0",
-                "react-dom": ">=19"
+                "react-dom": ">=19",
+                "zod": "^3.23.0"
             })
         );
 
@@ -620,6 +734,7 @@ mod tests {
             files: &files,
             external_imports: &external_imports,
             npm_config: Some(&opt_out),
+            local_versions: Some(&local_versions),
         })
         .unwrap();
         let parsed_opt_out: serde_json::Value = serde_json::from_str(&rendered_opt_out).unwrap();

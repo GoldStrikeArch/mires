@@ -343,7 +343,7 @@ pub(super) fn expand_export_struct(
             "`tag` is only supported on enums",
         ));
     }
-    let rename_all = match (spec.rename_all, js_container.rename_all) {
+    let explicit_rename_all = match (spec.rename_all, js_container.rename_all) {
         (Some((_, a)), Some((span, b))) if a != b => {
             return Err(syn::Error::new(
                 span,
@@ -353,10 +353,11 @@ pub(super) fn expand_export_struct(
         (Some(pair), _) | (None, Some(pair)) => Some(pair),
         (None, None) => None,
     };
+    let effective_rename_all = explicit_rename_all.map_or(RenameRule::CamelCase, |(_, rule)| rule);
     let ident = &item_struct.ident;
     let self_ty: Type = syn::parse_quote!(#ident);
     let cx = FieldCollectCx {
-        rename_all: rename_all.map(|(_, rule)| rule),
+        rename_all: Some(effective_rename_all),
         enum_tag: None,
         keep_js_attrs,
         self_ty: &self_ty,
@@ -369,7 +370,7 @@ pub(super) fn expand_export_struct(
         |f| fields.push(f),
         &mut default_check_tys,
     )?;
-    if let (Some((rename_span, _)), false) = (rename_all, had_named) {
+    if let (Some((rename_span, _)), false) = (explicit_rename_all, had_named) {
         return Err(syn::Error::new(
             rename_span,
             "`rename_all` on a `struct` requires named fields",
@@ -407,8 +408,17 @@ pub(super) fn expand_export_enum(
         (None, Some((_, b))) => Some(b),
         (None, None) => None,
     };
-    let container_field_rename = spec.rename_all.map(|(_, rule)| rule);
-    let container_variant_rename = js_container.rename_all.map(|(_, rule)| rule);
+    let container_variant_rename = match (spec.rename_all, js_container.rename_all) {
+        (Some((_, a)), Some((span, b))) if a != b => {
+            return Err(syn::Error::new(
+                span,
+                "conflicting `rename_all` between `#[js_export]` and `#[js]`",
+            ));
+        }
+        (Some((_, a)), _) => Some(a),
+        (None, Some((_, b))) => Some(b),
+        (None, None) => None,
+    };
     let ident = &item_enum.ident;
     let self_ty: Type = syn::parse_quote!(#ident);
 
@@ -416,7 +426,6 @@ pub(super) fn expand_export_enum(
     let mut fields = Vec::new();
     let mut default_check_tys = Vec::new();
     let mut seen_variant_names = BTreeSet::new();
-    let mut had_named = false;
 
     for variant in &mut item_enum.variants {
         let vopts = take_variant_export_attr(&mut variant.attrs, keep_js_attrs)?;
@@ -441,10 +450,11 @@ pub(super) fn expand_export_enum(
             });
         }
         let cx = FieldCollectCx {
-            rename_all: vopts
-                .rename_all
-                .map(|(_, rule)| rule)
-                .or(container_field_rename),
+            rename_all: Some(
+                vopts
+                    .rename_all
+                    .map_or(RenameRule::CamelCase, |(_, rule)| rule),
+            ),
             enum_tag: tag.as_deref(),
             keep_js_attrs,
             self_ty: &self_ty,
@@ -466,13 +476,6 @@ pub(super) fn expand_export_enum(
                 "`rename_all` on an enum variant requires named fields",
             ));
         }
-        had_named |= variant_had_named;
-    }
-    if let (Some((rename_span, _)), false) = (&spec.rename_all, had_named) {
-        return Err(syn::Error::new(
-            *rename_span,
-            "`rename_all` on an `enum` requires at least one struct variant with named fields",
-        ));
     }
     let schema = ExportSchemaWire::for_enum_named(spec.name, tag, variants, fields);
     let schema_consts = emit_export_schema_const(&item_enum.ident, &item_enum.generics, &schema);

@@ -1216,6 +1216,108 @@ pub fn ty_effectively_needs_drop_with_rcfree(
     )
 }
 
+/// Like [`ty_effectively_needs_drop_with_rcfree`], consulting per-`TypeId`
+/// [`super::HeapPlan::is_native_vec_ty`] on every `Vec<T, Global>` so disqualified `Vec`s always
+/// retain their drop glue while qualified `Vec`s recurse into their element type.
+pub fn ty_effectively_needs_drop_for_heap(
+    table: &TypeTable,
+    ty: TypeId,
+    heap: &super::HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> bool {
+    fn go(
+        table: &TypeTable,
+        ty: TypeId,
+        heap: &super::HeapPlan,
+        committed_rcfree: &BTreeSet<TypeId>,
+        visiting: &mut BTreeSet<TypeId>,
+        known_no_drop: &mut BTreeSet<TypeId>,
+    ) -> bool {
+        let Some(desc) = table.get(ty) else {
+            return true;
+        };
+        if !desc.layout.needs_drop()
+            || known_no_drop.contains(&ty)
+            || (!committed_rcfree.is_empty()
+                && (committed_rcfree.contains(&ty) || committed_rcfree.contains(&table.peeled(ty))))
+        {
+            return false;
+        }
+        if !visiting.insert(ty) {
+            return true;
+        }
+        let res = if desc.candidate() == RepresentationCandidate::String {
+            !heap.native_string_enabled
+        } else if desc.candidate() == RepresentationCandidate::Vec {
+            if desc.allocator() == AllocatorIdentity::Global && heap.is_native_vec_ty(table, ty) {
+                match &desc.kind {
+                    TypeKind::Adt { args, .. } => args.first().is_none_or(|&elem| {
+                        go(table, elem, heap, committed_rcfree, visiting, known_no_drop)
+                    }),
+                    _ => true,
+                }
+            } else {
+                true
+            }
+        } else if desc.layout.has_own_drop() {
+            true
+        } else {
+            match &desc.kind {
+                TypeKind::Tuple(elems) => {
+                    elems.is_empty()
+                        || elems
+                            .iter()
+                            .any(|&e| go(table, e, heap, committed_rcfree, visiting, known_no_drop))
+                }
+                TypeKind::Array { element, .. } | TypeKind::Slice(element) => go(
+                    table,
+                    *element,
+                    heap,
+                    committed_rcfree,
+                    visiting,
+                    known_no_drop,
+                ),
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } => {
+                    fields.is_empty()
+                        || fields.iter().any(|f| {
+                            go(table, f.ty, heap, committed_rcfree, visiting, known_no_drop)
+                        })
+                }
+                TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } => {
+                    variants.iter().all(|v| v.fields.is_empty())
+                        || variants.iter().any(|v| {
+                            v.fields.iter().any(|f| {
+                                go(table, f.ty, heap, committed_rcfree, visiting, known_no_drop)
+                            })
+                        })
+                }
+                _ => true,
+            }
+        };
+        visiting.remove(&ty);
+        if !res {
+            known_no_drop.insert(ty);
+        }
+        res
+    }
+    let mut visiting = BTreeSet::new();
+    let mut known_no_drop = BTreeSet::new();
+    go(
+        table,
+        ty,
+        heap,
+        committed_rcfree,
+        &mut visiting,
+        &mut known_no_drop,
+    )
+}
+
 pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
@@ -1364,28 +1466,9 @@ pub fn drop_targets_noop_native_vec_for_heap(
     let Some(t) = ty else {
         return false;
     };
-    if !is_direct_global_vec_ty(table, t) || !heap.is_native_vec_ty(table, t) {
-        return false;
-    }
-    if !heap.has_disqualified_vecs() {
-        return !ty_effectively_needs_drop_with_rcfree(
-            table,
-            t,
-            heap.native_string_enabled,
-            true,
-            &BTreeSet::new(),
-        );
-    }
-    let Some(elem_ty) = global_vec_elem_ty(table, t) else {
-        return false;
-    };
-    !ty_effectively_needs_drop_with_rcfree(
-        table,
-        elem_ty,
-        heap.native_string_enabled,
-        false,
-        &BTreeSet::new(),
-    )
+    is_direct_global_vec_ty(table, t)
+        && heap.is_native_vec_ty(table, t)
+        && !ty_effectively_needs_drop_for_heap(table, t, heap, &BTreeSet::new())
 }
 
 pub(super) fn collect_vec_internals_uses(
@@ -1544,6 +1627,7 @@ pub(super) fn collect_unowned_vec_consumers(
         item.jir.semantic(),
         Some(
             BodySemantic::JsExport
+                | BodySemantic::JsExportUnchecked
                 | BodySemantic::JsExportOut
                 | BodySemantic::JsMarshalToJs
                 | BodySemantic::JsMarshalFromJs

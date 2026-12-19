@@ -255,7 +255,7 @@ All linked outputs are ES modules wrapped by:
 
 ### Chunks (`js-chunk=<name>:<entry>`)
 
-Writes `<name>.js` (plus `.map`) per entry and a `<shared>.js` chunk when shared items exist, while leaving the primary whole-program output path unchanged:
+Writes `<name>.js` (plus `.map`) per entry and a `<shared>.js` chunk when shared items exist, while the primary entry output reaches and exports only unchunked roots (excluding chunk-only exports and their exclusive external imports such as `react-dom/server`):
 
 1. **Ownership:** Each entry belongs to its own chunk; items reached by one chunk belong to it; items reached by ≥ 2 chunks belong to the shared chunk; `ItemKind::Import` is replicated into every chunk that uses it.
 2. **Import-cycle safety:** Module-level value/static bindings cannot form cross-chunk initialization cycles (refused at link time; function declarations are hoisted and cycle-safe). Static cycles stay owned by a single chunk and cannot be split.
@@ -306,19 +306,19 @@ mires.ext.3.<shape><flags>.<slots>.<module-len>,<name-len>.<module><name>
 Shared by `mires-marker-abi/src/descriptor.rs`, `mires-macro`, and the compiler. Calls are intercepted ahead of `is_foreign_item` so marker bodies are dead-code eliminated.
 
 - **Shapes & roots:** `call`/`new` default to the global scope unless `module = "..."` is set; `method`/`get`/`set`/`index`/`index_set` root at argument 0 unless `module` or `#[js(global)]` overrides. Dotted paths import only the first segment and walk step by step.
-- **Pass-through arguments:** Numbers, `&str`, `#[repr(C)]` structs, and `#[repr(transparent)]` one-word host handles cross without padding, preserving `arguments.length`.
+- **Pass-through arguments:** Numbers, `&str`, `#[repr(C)]` structs, and `#[repr(transparent)]` one-word host handles cross without padding, preserving `arguments.length`. `Option<T>` parameters unwrap across all `EnumRepr` layouts (`None` → `undefined`, `Some(v)` → lowered inner value).
 - **`#[js(nullable)]`:** Evaluates the call once into a temporary and tests `$t == null` (treating both `null` and `undefined` as `None`) via `value::enum_value`.
-- **Byte buffers cross by copy (`mires::JsUint8Array`):**
-  - `from_slice` (`mires.host.u8arrayfrombytes` → `__rt.u8array_from_bytes`), `len` (`u8arraylength` → `__rt.u8array_length`), and `copy_to_slice` / `to_vec` (`u8arrayintobytes` → `__rt.u8array_into_bytes`) transfer bulk bytes by copy, never aliasing.
+- **Byte buffers cross by copy (`mires::JsUint8Array`, `Vec<u8>`, `&[u8]`):**
+  - `from_slice` (`mires.host.u8arrayfrombytes` → `__rt.u8array_from_bytes`), `len` (`u8arraylength` → `__rt.u8array_length`), and `copy_to_slice` / `to_vec` (`u8arrayintobytes` → `__rt.u8array_into_bytes`) transfer bulk bytes by copy, never aliasing. TypedArray/buffer handles (`JsUint8Array`, `JsUint8ClampedArray`, `JsFloat32Array`, `JsFloat64Array`, `JsInt32Array`, `JsUint32Array`, `JsUint16Array`, `JsArrayBuffer`, `JsDataView`) live in `mires`.
   - Lengths are read through captured `%TypedArray%.prototype` internal-slot getters (immune to shadowed own `length` properties); detached views report length `0`.
   - `u8array_from_bytes` raises only registered compiler aborts (`HostOperation::may_throw == false`); mistyped `JsUint8Array` views in `len`/`into_bytes` throw `TypeError` (running destructors), and mismatched slice lengths panic/abort fail-closed.
-- **`#[js_export]` FFI marshaling (`mires-link/src/lower/js/export_boundary/`):** Marshals structs, enums, sized global `Box<T>` (supporting recursive ADTs via deduplicated `$m_in_N`/`$m_out_N` helpers with no recursion depth cap), `Vec<T>`, `HashSet`/`BTreeSet` ↔ `Set<T>`, and `HashMap`/`BTreeMap` ↔ `Map`/`Object`.
+- **`#[js_export]` FFI marshaling (`mires-link/src/lower/js/export_boundary/`):** Marshals structs (defaulting annotated `#[js_export]` functions, methods, and struct fields to `camelCase`; opt out with `rename_all = "none"` or `name = "..."`), enums, tuple structs as JS arrays `[T0, T1]` (1-field newtypes unwrapped), `char` as 1-char JS `string`, `Vec<u8>`/`&[u8]` as detached `Uint8Array` (accepting `Uint8Array | number[]` on input; JSON-safe `marshal_to_json*` emits plain arrays `[1, 2]`), sized global `Box<T>` (supporting recursive ADTs via deduplicated `$m_in_N`/`$m_out_N` helpers with no recursion depth cap), `Vec<T>`, `HashSet`/`BTreeSet` ↔ `Set<T>`, and `HashMap`/`BTreeMap` ↔ `Map`/`Object`. Runtime input type-validation guards (`js-boundary-checks=on`) are enabled by default in both `dev` and `release` profiles (opt out globally via `js-boundary-checks=off` / `--no-boundary-checks` or per item via `#[js_export(unchecked)]`), and unsupported Rust-only types (`Rc`, `Arc`, `RefCell`, `Mutex`, `RwLock`, raw pointers, unions) fail closed at link time.
 
 ### Written JavaScript Expressions (`js!{}`)
 
-`mires::js!` (backed by `mires-macro`) accepts a single JS expression (rejecting top-level `;`, statement keywords, unbalanced delimiters, and capture-slot collisions at compile time) without embedding a full JS parser.
+`mires::js!` (backed by `mires-macro`) accepts a single JS expression with explicit `#{expr}` Rust interpolation holes (rejecting top-level `;`, statement keywords, unbalanced delimiters, and capture-slot collisions at compile time) without embedding a full JS parser.
 
-- **Capture analysis (`mires-macro/src/js_block/lexer.rs`):** Lexes strings, nested template literals, comments, regex vs. division, and lexical bindings (`let`/`const`/`var`, params, `catch`, `for`). Free identifiers (excluding reserved words, `globalThis`/`undefined`/`NaN`/`Infinity`, member properties, and object keys) become Rust captures; `{ x }` shorthand rewrites to `{ x: _$jsN }`. Raw string literals (`js! { r#"..."# }`) support backticks and JS comments.
+- **Hole extraction (`mires-macro/src/js_block/lexer.rs`):** Extracts explicit `#{expr}` Rust holes (supporting both token streams and raw string literals `js! { r#"..."# }` for backticks and JS comments), leaving surrounding JS identifiers, reserved keys (`class`), strings, comments, and template literals untouched. Pure repeated variable/path holes (`#{x} + #{x}`) deduplicate into a single capture slot, while side-effecting expressions (`#{next()} + #{next()}`) evaluate once per hole.
 - **Descriptor & emission (`mires-marker-abi/src/block.rs`):** Encodes `mires.js.<version>.<slots>.<text>` in `link_section`, intercepted and emitted as `((_$js0, ...) => <expr>)(cap0, ...)` (or bare `<expr>` when zero captures) inside `jsast::Expr::Raw`. Local minification skips functions containing `Expr::Raw`; whole-program item renaming still runs against the item table.
 
 ---

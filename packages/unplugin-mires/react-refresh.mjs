@@ -1,5 +1,6 @@
 export const DEFAULT_REFRESH_RUNTIME_ID = "/@react-refresh";
 export const REACT_JSX_RUNTIMES = new Set(["react/jsx-runtime", "react/jsx-dev-runtime"]);
+const DEV_ESM_PARTS_SPECIFIER_RE = /^\.\/(?:[^/]+\.)?parts\/.+\.(?:m?js)$/;
 
 const REGEX_PREFIX_KEYWORDS = new Set([
   "return",
@@ -130,8 +131,12 @@ function tokenizeJs(code) {
   let braceDepth = 0;
   let hadNewline = false;
 
-  const pushToken = (type, value) => {
-    tokens.push({ type, value, hadNewlineBefore: hadNewline });
+  const pushToken = (type, value, stringValue = undefined) => {
+    const tok = { type, value, hadNewlineBefore: hadNewline };
+    if (stringValue !== undefined) {
+      tok.stringValue = stringValue;
+    }
+    tokens.push(tok);
     hadNewline = false;
   };
 
@@ -201,10 +206,15 @@ function tokenizeJs(code) {
     if (ch === '"' || ch === "'") {
       const quote = ch;
       i += 1;
+      let strVal = "";
       while (i < len) {
         if (code[i] === "\\") {
-          i += 2;
-          continue;
+          if (i + 1 < len) {
+            strVal += code[i + 1];
+            i += 2;
+            continue;
+          }
+          break;
         }
         if (code[i] === quote) {
           i += 1;
@@ -213,9 +223,10 @@ function tokenizeJs(code) {
         if (code[i] === "\n" || code[i] === "\r") {
           break;
         }
+        strVal += code[i];
         i += 1;
       }
-      pushToken("literal", "string");
+      pushToken("literal", "string", strVal);
       continue;
     }
 
@@ -325,6 +336,11 @@ function tokenizeJs(code) {
 
 /**
  * Extracts top-level exported PascalCase React component bindings from emitted ESM code.
+ *
+ * Plain non-extending ES6 classes (`export class User {}`, `class User {} export { User }`) and
+ * TypeScript `export declare ...` forms are excluded because they are never React components.
+ * `--dev-esm` partition re-exports (`export { Foo } from "./...parts/..."`) are included with
+ * their `from` specifier so Fast Refresh can import and register them cleanly.
  */
 export function extractReactComponentExports(code) {
   if (typeof code !== "string" || code.length === 0) {
@@ -335,14 +351,57 @@ export function extractReactComponentExports(code) {
   const results = [];
   const seen = new Set();
 
-  const addComponent = (localName, exportName) => {
+  // First pass: collect top-level plain (non-extending) class declarations so `class User {}`
+  // exported via `export { User }` or `export default User` is not misclassified as a component.
+  const plainClassNames = new Set();
+  {
+    let bDepth = 0;
+    let pDepth = 0;
+    let kDepth = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.type === "punct") {
+        if (tok.value === "{") bDepth += 1;
+        else if (tok.value === "}") bDepth = Math.max(0, bDepth - 1);
+        else if (tok.value === "(") pDepth += 1;
+        else if (tok.value === ")") pDepth = Math.max(0, pDepth - 1);
+        else if (tok.value === "[") kDepth += 1;
+        else if (tok.value === "]") kDepth = Math.max(0, kDepth - 1);
+        continue;
+      }
+      if (bDepth === 0 && pDepth === 0 && kDepth === 0 && tok.type === "ident" && tok.value === "class") {
+        const prev = i > 0 ? tokens[i - 1] : null;
+        if (prev && prev.type === "punct" && prev.value === ".") {
+          continue;
+        }
+        const nameTok = tokens[i + 1];
+        const afterName = tokens[i + 2];
+        if (
+          nameTok &&
+          nameTok.type === "ident" &&
+          !(afterName && afterName.type === "ident" && afterName.value === "extends")
+        ) {
+          plainClassNames.add(nameTok.value);
+        }
+      }
+    }
+  }
+
+  const addComponent = (localName, exportName, fromSpecifier = undefined) => {
     if (!isValidIdentifier(localName)) {
       return;
     }
-    const key = `${localName}\0${exportName}`;
+    if (!fromSpecifier && plainClassNames.has(localName)) {
+      return;
+    }
+    const key = `${localName}\0${exportName}\0${fromSpecifier ?? ""}`;
     if (!seen.has(key)) {
       seen.add(key);
-      results.push({ localName, exportName });
+      results.push(
+        fromSpecifier
+          ? { localName, exportName, from: fromSpecifier }
+          : { localName, exportName }
+      );
     }
   };
 
@@ -383,6 +442,11 @@ export function extractReactComponentExports(code) {
       break;
     }
 
+    // Never register TypeScript ambient declarations (`export declare class/function/const ...`).
+    if (t1.type === "ident" && t1.value === "declare") {
+      continue;
+    }
+
     if (t1.type === "punct" && t1.value === "{") {
       let closeIdx = i + 2;
       while (closeIdx < tokens.length && !(tokens[closeIdx].type === "punct" && tokens[closeIdx].value === "}")) {
@@ -392,7 +456,19 @@ export function extractReactComponentExports(code) {
         break;
       }
       const afterClose = tokens[closeIdx + 1];
-      if (!afterClose || !(afterClose.type === "ident" && afterClose.value === "from")) {
+      const isReexport = Boolean(afterClose && afterClose.type === "ident" && afterClose.value === "from");
+      const fromTok = isReexport ? tokens[closeIdx + 2] : null;
+      const devEsmFrom =
+        isReexport &&
+        fromTok &&
+        fromTok.type === "literal" &&
+        fromTok.value === "string" &&
+        typeof fromTok.stringValue === "string" &&
+        DEV_ESM_PARTS_SPECIFIER_RE.test(fromTok.stringValue)
+          ? fromTok.stringValue
+          : null;
+
+      if (!isReexport || devEsmFrom) {
         let k = i + 2;
         while (k < closeIdx) {
           const item = tokens[k];
@@ -424,10 +500,10 @@ export function extractReactComponentExports(code) {
                 (localName.startsWith("__mires_default$") &&
                   isPascalCaseIdentifier(localName.slice("__mires_default$".length)))
               ) {
-                addComponent(localName, "default");
+                addComponent(localName, "default", devEsmFrom ?? undefined);
               }
             } else if (isPascalCaseIdentifier(exportName)) {
-              addComponent(localName, exportName);
+              addComponent(localName, exportName, devEsmFrom ?? undefined);
             }
             continue;
           }
@@ -450,9 +526,24 @@ export function extractReactComponentExports(code) {
         k += 1;
       }
       const declTok = tokens[k];
-      if (declTok && declTok.type === "ident" && (declTok.value === "function" || declTok.value === "class")) {
+      if (declTok && declTok.type === "ident" && declTok.value === "function") {
         const nameTok = tokens[k + 1];
         if (nameTok && nameTok.type === "ident" && isPascalCaseIdentifier(nameTok.value)) {
+          addComponent(nameTok.value, nameTok.value);
+        }
+        continue;
+      }
+      if (declTok && declTok.type === "ident" && declTok.value === "class") {
+        const nameTok = tokens[k + 1];
+        const extendsTok = tokens[k + 2];
+        if (
+          nameTok &&
+          nameTok.type === "ident" &&
+          isPascalCaseIdentifier(nameTok.value) &&
+          extendsTok &&
+          extendsTok.type === "ident" &&
+          extendsTok.value === "extends"
+        ) {
           addComponent(nameTok.value, nameTok.value);
         }
         continue;
@@ -489,9 +580,25 @@ export function extractReactComponentExports(code) {
       continue;
     }
 
-    if (t1.type === "ident" && (t1.value === "function" || t1.value === "class")) {
+    if (t1.type === "ident" && t1.value === "function") {
       const nameTok = tokens[i + 2];
       if (nameTok && nameTok.type === "ident" && isPascalCaseIdentifier(nameTok.value)) {
+        addComponent(nameTok.value, nameTok.value);
+      }
+      continue;
+    }
+
+    if (t1.type === "ident" && t1.value === "class") {
+      const nameTok = tokens[i + 2];
+      const extendsTok = tokens[i + 3];
+      if (
+        nameTok &&
+        nameTok.type === "ident" &&
+        isPascalCaseIdentifier(nameTok.value) &&
+        extendsTok &&
+        extendsTok.type === "ident" &&
+        extendsTok.value === "extends"
+      ) {
         addComponent(nameTok.value, nameTok.value);
       }
       continue;
@@ -661,15 +768,47 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
     : extractMiresComponentFactories(code);
   const hookSignatures = extractMiresHookSignatures(code);
 
+  const reexportImports = [];
+  const resolvedComponents = [];
+  let reexpCounter = 0;
+
+  for (const comp of components) {
+    if (!comp || !isValidIdentifier(comp.localName)) {
+      continue;
+    }
+    if (typeof comp.from === "string" && comp.from.length > 0) {
+      const binding = `__miresReexp_${reexpCounter}`;
+      reexpCounter += 1;
+      reexportImports.push(
+        `import { ${comp.localName} as ${binding} } from ${JSON.stringify(comp.from)};`
+      );
+      resolvedComponents.push({
+        binding,
+        localName: comp.localName,
+        exportName: comp.exportName,
+      });
+    } else {
+      resolvedComponents.push({
+        binding: comp.localName,
+        localName: comp.localName,
+        exportName: comp.exportName,
+      });
+    }
+  }
+
   const lines = [
     `import * as __miresRefreshNs from ${JSON.stringify(refreshRuntimeId)};`,
+    ...reexportImports,
     "if (import.meta.hot) {",
     "  const __miresRefreshRuntime = typeof __miresRefreshNs.register === \"function\" || typeof __miresRefreshNs.getRefreshReg === \"function\" ? __miresRefreshNs : __miresRefreshNs.default;",
     "  const __miresDirectReg = typeof __miresRefreshRuntime?.register === \"function\" ? __miresRefreshRuntime.register.bind(__miresRefreshRuntime) : null;",
     `  const __miresScopedReg = !__miresDirectReg && typeof __miresRefreshRuntime?.getRefreshReg === "function" ? __miresRefreshRuntime.getRefreshReg(${JSON.stringify(moduleId)}) : null;`,
     "  const __miresCreateSig = typeof __miresRefreshRuntime?.createSignatureFunctionForTransform === \"function\" ? __miresRefreshRuntime.createSignatureFunctionForTransform.bind(__miresRefreshRuntime) : null;",
+    "  const __miresIsReactComponent = (v) => typeof v === \"function\" && (Boolean(v.prototype?.isReactComponent) || !/^\\s*class(?:\\s|\\{)/.test(Function.prototype.toString.call(v)));",
     "  const __miresPrevComps = {};",
     "  let __miresRegisteredAny = false;",
+    "  const __miresPrevReg = globalThis.__miresRefreshRegister;",
+    "  const __miresPrevSig = globalThis.__miresRefreshSig;",
     "  globalThis.__miresRefreshRegister = (type, id) => {",
     "    __miresRegisteredAny = true;",
     "    if (__miresDirectReg) __miresDirectReg(type, id);",
@@ -683,37 +822,42 @@ export function wrapWithReactRefresh(code, moduleId, options = {}) {
     "    }",
     "    return type;",
     "  };",
+    "  try {",
   ];
 
   for (const factoryName of componentFactories) {
     if (!isValidIdentifier(factoryName)) {
       continue;
     }
-    lines.push(`  if (typeof ${factoryName} === "function") ${factoryName}();`);
+    lines.push(`    if (typeof ${factoryName} === "function") ${factoryName}();`);
   }
 
-  for (const { localName, exportName } of components) {
-    if (!isValidIdentifier(localName)) {
-      continue;
-    }
+  for (const { binding, localName, exportName } of resolvedComponents) {
     const refreshId = `${moduleId} ${exportName}`;
     const hookSig = hookSignatures.get(exportName) ?? hookSignatures.get(localName);
     lines.push(
-      `  if (typeof ${localName} === "function") {`,
-      `    __miresRegisteredAny = true;`,
-      `    __miresPrevComps[${JSON.stringify(exportName)}] = ${localName};`,
-      `    if (__miresDirectReg) __miresDirectReg(${localName}, ${JSON.stringify(refreshId)});`,
-      `    else if (__miresScopedReg) __miresScopedReg(${localName}, ${JSON.stringify(exportName)});`,
+      `    if (__miresIsReactComponent(${binding})) {`,
+      `      __miresRegisteredAny = true;`,
+      `      __miresPrevComps[${JSON.stringify(exportName)}] = ${binding};`,
+      `      if (__miresDirectReg) __miresDirectReg(${binding}, ${JSON.stringify(refreshId)});`,
+      `      else if (__miresScopedReg) __miresScopedReg(${binding}, ${JSON.stringify(exportName)});`,
       ...(hookSig
         ? [
-            `    if (typeof globalThis.__miresRefreshSig === "function") globalThis.__miresRefreshSig(${localName}, ${JSON.stringify(hookSig)});`,
+            `      if (typeof globalThis.__miresRefreshSig === "function") globalThis.__miresRefreshSig(${binding}, ${JSON.stringify(hookSig)});`,
           ]
         : []),
-      "  }"
+      "    }"
     );
   }
 
   lines.push(
+    "  } finally {",
+    "    globalThis.__miresRefreshRegister = __miresPrevReg !== undefined ? __miresPrevReg : (type, id) => {",
+    "      if (__miresDirectReg) __miresDirectReg(type, id);",
+    "      else if (typeof __miresRefreshRuntime?.getRefreshReg === \"function\") __miresRefreshRuntime.getRefreshReg(\"mires\")(type, id);",
+    "    };",
+    "    if (__miresPrevSig !== undefined) globalThis.__miresRefreshSig = __miresPrevSig;",
+    "  }",
     "  import.meta.hot.accept((__nextExports) => {",
     "    if (!__nextExports) return;",
     "    if (typeof __miresRefreshRuntime?.performReactRefresh === \"function\") {",

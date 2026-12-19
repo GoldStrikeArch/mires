@@ -9,6 +9,7 @@ export type MiresReactRefreshMode = "auto" | boolean;
 export interface MiresReactComponentExport {
   readonly localName: string;
   readonly exportName: string;
+  readonly from?: string;
 }
 
 /**
@@ -30,6 +31,7 @@ export function normalizeReactRefreshOption(raw?: MiresReactRefreshMode, label?:
 export function normalizeRefreshRuntimeId(raw?: string, label?: string): string;
 export function extractReactComponentExports(code: string): MiresReactComponentExport[];
 export function extractMiresComponentFactories(code: string): string[];
+export function extractMiresHookSignatures(code: string): Map<string, string>;
 export function wrapWithReactRefresh(
   code: string,
   moduleId: string,

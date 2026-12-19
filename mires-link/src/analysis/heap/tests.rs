@@ -11708,3 +11708,2698 @@ fn evicted_fn_preserves_rc_alloc_slice_and_vec_item_tys() {
         "EvictedFn RcAllocSlice for a retyped Rc<[u8]> must NOT be skipped"
     );
 }
+
+#[test]
+fn tier_a_isolation_smallvec_union_data_preserves_unregistered_and_fails_closed() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        ValidTryGrow,
+        UnknownPtrIntoUnionHeap,
+        MutableEscapeHeapPtr,
+        InactiveUnionFieldPun,
+    }
+
+    let run = |case: Case| -> HeapPlan {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let usize_ty = TypeId(3);
+        let bool_ty = TypeId(4);
+        let ptr_u8_ty = TypeId(5);
+        let inline_arr_ty = TypeId(6);
+        let heap_tup_ty = TypeId(7);
+        let union_data_ty = TypeId(8);
+        let smallvec_ty = TypeId(9);
+        let ref_mut_sv_ty = TypeId(10);
+        let ref_mut_usize_ty = TypeId(11);
+        let ref_mut_ptr_u8_ty = TypeId(12);
+        let ptr_ptr_u8_ty = TypeId(13);
+
+        let union_def = DefinitionId {
+            crate_id: 11,
+            local_hash: 71,
+        };
+        let sv_def = DefinitionId {
+            crate_id: 11,
+            local_hash: 72,
+        };
+
+        let k_sv_data = interns.intern_str("SmallVecData");
+        let k_sv = interns.intern_str("SmallVec");
+        let k_inline = interns.intern_str("inline");
+        let k_heap = interns.intern_str("heap");
+        let k_capacity = interns.intern_str("capacity");
+        let k_data = interns.intern_str("data");
+
+        let sym_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let sym_realloc = interns.intern_str("_RNvCs1_7___rustc14___rust_realloc");
+        let sym_dealloc = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+        let sym_try_grow = interns.intern_str("smallvec$try_grow");
+        let sym_from_inline = interns.intern_str("smallvec$from_inline");
+        let sym_from_heap = interns.intern_str("smallvec$from_heap");
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(4, TypeKind::Bool, 1, false));
+        interns.types.insert(make_ptr_desc(5, u8_ty, true, true));
+        interns.types.insert(make_desc(
+            6,
+            TypeKind::Array {
+                element: u32_ty,
+                length: 4,
+            },
+            16,
+            true,
+        ));
+        let mut heap_tup_desc = make_desc(7, TypeKind::Tuple(vec![ptr_u8_ty, usize_ty]), 8, true);
+        heap_tup_desc.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: ptr_u8_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: usize_ty,
+                offset: 4,
+            },
+        ];
+        interns.types.insert(heap_tup_desc);
+        interns.types.insert(make_desc(
+            8,
+            TypeKind::Adt {
+                def: union_def,
+                args: Vec::new(),
+                kind: AdtKind::Union {
+                    name: k_sv_data,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_inline),
+                            ty: inline_arr_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_heap),
+                            ty: heap_tup_ty,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            9,
+            TypeKind::Adt {
+                def: sv_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: k_sv,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_capacity),
+                            ty: usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_data),
+                            ty: union_data_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            20,
+            true,
+        ));
+        interns
+            .types
+            .insert(make_ptr_desc(10, smallvec_ty, false, true));
+        interns
+            .types
+            .insert(make_ptr_desc(11, usize_ty, false, true));
+        interns
+            .types
+            .insert(make_ptr_desc(12, ptr_u8_ty, false, true));
+        interns
+            .types
+            .insert(make_ptr_desc(13, ptr_u8_ty, true, true));
+
+        let vd = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            kind,
+            origin: OriginId(0),
+        };
+        let direct_call =
+            |result: Option<u32>, crate_id: u64, local_hash: u64, link_name, args: Vec<ValueId>| {
+                mk_op(
+                    result,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id,
+                                    local_hash,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name,
+                        },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                )
+            };
+        let foreign_call = |result: Option<u32>, local_hash: u64, symbol, args: Vec<ValueId>| {
+            mk_op(
+                result,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash,
+                        },
+                        symbol,
+                    },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+            )
+        };
+
+        // `from_inline(arr: [u32; 4]) -> SmallVec`: constructs SmallVecData with active_field=0.
+        let mut from_inline_ops = vec![
+            mk_op(
+                Some(1),
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            ),
+            mk_op(
+                Some(2),
+                OpKind::Aggregate {
+                    ty: union_data_ty,
+                    variant: 0,
+                    active_field: Some(0),
+                    fields: vec![ValueId(0)],
+                },
+            ),
+            mk_op(
+                Some(3),
+                OpKind::Aggregate {
+                    ty: smallvec_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(1), ValueId(2)],
+                },
+            ),
+        ];
+        let mut from_inline_vals = vec![
+            vd(inline_arr_ty), // 0: param
+            vd(usize_ty),      // 1: cap = 4
+            vd(union_data_ty), // 2: SmallVecData { inline }
+            vd(smallvec_ty),   // 3: SmallVec
+        ];
+        if matches!(case, Case::InactiveUnionFieldPun) {
+            // Read inactive union field 1 (`heap`) off an `inline`-initialized union!
+            from_inline_vals.push(vd(heap_tup_ty)); // 4
+            from_inline_ops.push(mk_op(
+                Some(4),
+                OpKind::Field {
+                    base: ValueId(2),
+                    variant: None,
+                    field: 1,
+                },
+            ));
+        }
+        let mut from_inline_fn = empty_func(1, from_inline_ops, from_inline_vals);
+        *from_inline_fn.params_mut() = vec![ValueId(0)];
+        from_inline_fn.sig.arguments = vec![inline_arr_ty];
+        from_inline_fn.sig.result = smallvec_ty;
+        from_inline_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(3)));
+
+        // `from_heap(ext_ptr: *mut u8) -> SmallVec`: allocates via `__rust_alloc` (or uses untrusted
+        // `ext_ptr` in `UnknownPtrIntoUnionHeap`) and writes `(ptr, cap)` to `active_field = Some(1)`.
+        let mut from_heap_ops = vec![
+            mk_op(
+                Some(1),
+                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            ),
+            mk_op(
+                Some(2),
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            ),
+            foreign_call(Some(3), 1, sym_alloc, vec![ValueId(1), ValueId(2)]),
+        ];
+        let heap_ptr_val = if matches!(case, Case::UnknownPtrIntoUnionHeap) {
+            ValueId(0) // untrusted external pointer parameter!
+        } else {
+            ValueId(3) // fresh __rust_alloc result
+        };
+        from_heap_ops.extend([
+            mk_op(
+                Some(4),
+                OpKind::Aggregate {
+                    ty: heap_tup_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![heap_ptr_val, ValueId(1)],
+                },
+            ),
+            mk_op(
+                Some(5),
+                OpKind::Aggregate {
+                    ty: union_data_ty,
+                    variant: 0,
+                    active_field: Some(1),
+                    fields: vec![ValueId(4)],
+                },
+            ),
+            mk_op(
+                Some(6),
+                OpKind::Aggregate {
+                    ty: smallvec_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(1), ValueId(5)],
+                },
+            ),
+        ]);
+        let mut from_heap_fn = empty_func(
+            2,
+            from_heap_ops,
+            vec![
+                vd(ptr_u8_ty),     // 0: ext_ptr param
+                vd(usize_ty),      // 1: size/cap = 16
+                vd(usize_ty),      // 2: align = 1
+                vd(ptr_u8_ty),     // 3: alloc ptr
+                vd(heap_tup_ty),   // 4: (ptr, cap)
+                vd(union_data_ty), // 5: SmallVecData { heap }
+                vd(smallvec_ty),   // 6: SmallVec
+            ],
+        );
+        *from_heap_fn.params_mut() = vec![ValueId(0)];
+        from_heap_fn.sig.arguments = vec![ptr_u8_ty];
+        from_heap_fn.sig.result = smallvec_ty;
+        from_heap_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(6)));
+
+        // `try_grow(sv: &mut SmallVec, spilled: bool, ext_ptr: *mut u8)`:
+        // - Mirrors `SmallVecData::heap_mut` borrowing `&mut self.data.heap.1` (disjoint `usize` len).
+        // - Correlated `if spilled { realloc + dealloc on self.data.heap.0 } else { inline }`.
+        // - In `MutableEscapeHeapPtr`, also stores `ext_ptr` through `&mut self.data.heap.0`.
+        let mut grow_vals = vec![
+            vd(ref_mut_sv_ty),    // 0: sv: &mut SmallVec
+            vd(bool_ty),          // 1: spilled
+            vd(ptr_u8_ty),        // 2: ext_ptr
+            vd(usize_ty),         // 3: 16
+            vd(usize_ty),         // 4: 1
+            vd(usize_ty),         // 5: 32
+            vd(ref_mut_usize_ty), // 6: &mut (*sv).data.heap.1 (sibling len borrow)
+            vd(smallvec_ty),      // 7: *sv
+            vd(union_data_ty),    // 8: (*sv).data
+            vd(heap_tup_ty),      // 9: data.heap
+            vd(ptr_u8_ty),        // 10: data.heap.0
+            vd(ptr_u8_ty),        // 11: realloc result
+        ];
+        let mut bb0_ops = vec![
+            mk_op(
+                Some(3),
+                OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            ),
+            mk_op(
+                Some(4),
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            ),
+            mk_op(
+                Some(5),
+                OpKind::Const(ConstTree::Scalar { bits: 32, bytes: 4 }),
+            ),
+            // Disjoint sibling borrow `&mut (*sv).data.heap.1` must NOT poison `heap.0`!
+            mk_op(
+                Some(6),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: union_data_ty,
+                        },
+                        Proj::Field {
+                            field: 1,
+                            ty: heap_tup_ty,
+                        },
+                        Proj::Field {
+                            field: 1,
+                            ty: usize_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            ),
+        ];
+        if matches!(case, Case::MutableEscapeHeapPtr) {
+            grow_vals.push(vd(ref_mut_ptr_u8_ty)); // 12
+            grow_vals.push(vd(ptr_ptr_u8_ty)); // 13
+            bb0_ops.extend([
+                mk_op(
+                    Some(12),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: union_data_ty,
+                            },
+                            Proj::Field {
+                                field: 1,
+                                ty: heap_tup_ty,
+                            },
+                            Proj::Field {
+                                field: 0,
+                                ty: ptr_u8_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(13),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(12),
+                        from: ref_mut_ptr_u8_ty,
+                        to: ptr_ptr_u8_ty,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(13),
+                        v: ValueId(2),
+                    },
+                ),
+            ]);
+        }
+        let bb1_ops = vec![
+            mk_op(Some(7), OpKind::Deref(ValueId(0))),
+            mk_op(
+                Some(8),
+                OpKind::Field {
+                    base: ValueId(7),
+                    variant: None,
+                    field: 1,
+                },
+            ),
+            mk_op(
+                Some(9),
+                OpKind::Field {
+                    base: ValueId(8),
+                    variant: None,
+                    field: 1,
+                },
+            ),
+            mk_op(
+                Some(10),
+                OpKind::Field {
+                    base: ValueId(9),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+            foreign_call(
+                Some(11),
+                2,
+                sym_realloc,
+                vec![ValueId(10), ValueId(3), ValueId(4), ValueId(5)],
+            ),
+            foreign_call(
+                None,
+                3,
+                sym_dealloc,
+                vec![ValueId(11), ValueId(5), ValueId(4)],
+            ),
+        ];
+        let mut try_grow_fn = empty_func(3, Vec::new(), grow_vals);
+        try_grow_fn.sig.arguments = vec![ref_mut_sv_ty, bool_ty, ptr_u8_ty];
+        try_grow_fn.blocks = IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: bb0_ops,
+                term: RTerm::Switch {
+                    scrut: ValueId(1),
+                    scrut_ty: bool_ty,
+                    cases: vec![mires_jir_ssa::repr::SwitchCase::bare(1, RBlockId(1))],
+                    default: BlockTarget::bare(RBlockId(2)),
+                },
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: bb1_ops,
+                term: RTerm::Return(None),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            },
+        ]);
+
+        // Entry calls `from_inline`, `from_heap`, and `try_grow`.
+        let mut entry_fn = empty_func(
+            0,
+            vec![
+                direct_call(Some(3), 11, 1, sym_from_inline, vec![ValueId(0)]),
+                direct_call(Some(4), 11, 2, sym_from_heap, vec![ValueId(2)]),
+                mk_op(
+                    Some(5),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(4)),
+                        path: Vec::new(),
+                        mutable: true,
+                    },
+                ),
+                direct_call(
+                    None,
+                    11,
+                    3,
+                    sym_try_grow,
+                    vec![ValueId(5), ValueId(1), ValueId(2)],
+                ),
+            ],
+            vec![
+                vd(inline_arr_ty), // 0
+                vd(bool_ty),       // 1
+                vd(ptr_u8_ty),     // 2
+                vd(smallvec_ty),   // 3: inline sv
+                vd(smallvec_ty),   // 4: heap sv
+                vd(ref_mut_sv_ty), // 5: &mut heap sv
+            ],
+        );
+        *entry_fn.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
+        entry_fn.sig.arguments = vec![inline_arr_ty, bool_ty, ptr_u8_ty];
+        entry_fn.blocks[RBlockId(0)].term = RTerm::Return(None);
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut entry_item = make_item(
+            "entry",
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        );
+        entry_item.refs.extend([
+            JsName::new("smallvec$from_inline".to_owned()),
+            JsName::new("smallvec$from_heap".to_owned()),
+            JsName::new("smallvec$try_grow".to_owned()),
+        ]);
+        table.insert(JsName::new("entry".to_owned()), entry_item);
+        funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
+
+        let mut insert_fn = |name: &str, dp: &str, refs: &[&str], f: Func| {
+            let mut item = make_item(
+                name,
+                dp,
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            );
+            item.refs
+                .extend(refs.iter().map(|r| JsName::new((*r).to_owned())));
+            let js = JsName::new(name.to_owned());
+            table.insert(js.clone(), item);
+            funcs.insert(js, Ok(f));
+        };
+        insert_fn(
+            "smallvec$from_inline",
+            "smallvec::from_inline",
+            &[],
+            from_inline_fn,
+        );
+        insert_fn(
+            "smallvec$from_heap",
+            "smallvec::from_heap",
+            &["_RNvCs1_7___rustc12___rust_alloc"],
+            from_heap_fn,
+        );
+        insert_fn(
+            "smallvec$try_grow",
+            "smallvec::try_grow",
+            &[
+                "_RNvCs1_7___rustc14___rust_realloc",
+                "_RNvCs1_7___rustc14___rust_dealloc",
+            ],
+            try_grow_fn,
+        );
+        for (sym, dp) in [
+            ("_RNvCs1_7___rustc12___rust_alloc", "__rustc::__rust_alloc"),
+            (
+                "_RNvCs1_7___rustc14___rust_realloc",
+                "__rustc::__rust_realloc",
+            ),
+            (
+                "_RNvCs1_7___rustc14___rust_dealloc",
+                "__rustc::__rust_dealloc",
+            ),
+        ] {
+            let item = make_item(
+                sym,
+                dp,
+                ItemKind::Alloc,
+                false,
+                AllocatorProvider::Default,
+                None,
+                BodySemantic::Ordinary,
+            );
+            table.insert(JsName::new(sym.to_owned()), item);
+        }
+
+        let speed_opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &speed_opts,
+            ByteViewPlan::RawByteDerefs,
+        )
+    };
+
+    let ok_plan = run(Case::ValidTryGrow);
+    assert!(
+        ok_plan.typed_heap_enabled
+            && !ok_plan.non_rc_raw_alloc_reachable
+            && ok_plan.native_vec_enabled,
+        "AdtKind::Union SmallVec::try_grow must preserve Unregistered typed_heap and native_vec, got {ok_plan:?}"
+    );
+
+    for bad in [
+        Case::UnknownPtrIntoUnionHeap,
+        Case::MutableEscapeHeapPtr,
+        Case::InactiveUnionFieldPun,
+    ] {
+        let bad_plan = run(bad);
+        assert!(
+            !bad_plan.typed_heap_enabled && bad_plan.non_rc_raw_alloc_reachable,
+            "AdtKind::Union isolation MUST fail closed for {bad:?}, got {bad_plan:?}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "six-case Tier-A isolation fixture testing single-pred params, 0-arg const folding, predicate-correlated callees, and local immutable enum forwarding"
+)]
+fn tier_a_isolation_enum_single_pred_correlated_callee_and_local_enum_forwarding() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Valid,
+        MutationBeforeCall,
+        MutationInsideCalleeBeforeCheck,
+        ImpureSizeCallee,
+        MutatedOptionTemp,
+        ContradictingPredicate,
+    }
+
+    let run = |case: Case| -> HeapPlan {
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(1);
+        let u8_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let usize_ty = TypeId(4);
+        let bool_ty = TypeId(5);
+        let ptr_u8_ty = TypeId(6);
+        let inline_arr_ty = TypeId(7);
+        let enum_data_ty = TypeId(8);
+        let sv_ty = TypeId(9);
+        let ref_mut_sv_ty = TypeId(10);
+        let ref_mut_usize_ty = TypeId(11);
+        let triple_tup_ty = TypeId(12);
+        let opt_ptr_ty = TypeId(13);
+        let res_ptr_ty = TypeId(14);
+        let ptr_arr_ty = TypeId(15);
+
+        let enum_data_def = DefinitionId {
+            crate_id: 12,
+            local_hash: 81,
+        };
+        let sv_def = DefinitionId {
+            crate_id: 12,
+            local_hash: 82,
+        };
+        let opt_def = DefinitionId {
+            crate_id: 12,
+            local_hash: 83,
+        };
+        let res_def = DefinitionId {
+            crate_id: 12,
+            local_hash: 84,
+        };
+
+        let k_sv_data = interns.intern_str("SmallVecData");
+        let k_inline = interns.intern_str("Inline");
+        let k_heap = interns.intern_str("Heap");
+        let k_sv = interns.intern_str("SmallVec");
+        let k_cap = interns.intern_str("capacity");
+        let k_data = interns.intern_str("data");
+        let k_none = interns.intern_str("None");
+        let k_some = interns.intern_str("Some");
+        let k_ok = interns.intern_str("Ok");
+        let k_err = interns.intern_str("Err");
+
+        let sym_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let sym_realloc = interns.intern_str("_RNvCs1_7___rustc14___rust_realloc");
+        let sym_dealloc = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+        let sym_size = interns.intern_str("smallvec$array_size");
+        let sym_triple_mut = interns.intern_str("smallvec$triple_mut");
+        let sym_deallocate = interns.intern_str("smallvec$deallocate");
+        let sym_try_grow = interns.intern_str("smallvec$try_grow");
+        let sym_other_opt = interns.intern_str("app$other_option_user");
+        let sym_ext_impure = interns.intern_str("app$impure_hook");
+
+        interns
+            .types
+            .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(5, TypeKind::Bool, 1, false));
+        interns.types.insert(make_ptr_desc(6, u8_ty, true, true));
+        interns.types.insert(make_desc(
+            7,
+            TypeKind::Array {
+                element: u32_ty,
+                length: 8,
+            },
+            32,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            8,
+            TypeKind::Adt {
+                def: enum_data_def,
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: k_inline,
+                            logical_discr: 0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: inline_arr_ty,
+                                offset: 0,
+                            }],
+                        },
+                        VariantDescriptor {
+                            name: k_heap,
+                            logical_discr: 1,
+                            fields: vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: ptr_u8_ty,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Index(1),
+                                    ty: usize_ty,
+                                    offset: 4,
+                                },
+                            ],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: Some(k_sv_data),
+                },
+                meta: AdtMeta::default(),
+            },
+            36,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            9,
+            TypeKind::Adt {
+                def: sv_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: k_sv,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_cap),
+                            ty: usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_data),
+                            ty: enum_data_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            40,
+            true,
+        ));
+        interns.types.insert(make_ptr_desc(10, sv_ty, false, true));
+        interns
+            .types
+            .insert(make_ptr_desc(11, usize_ty, false, true));
+        let mut triple_desc = make_desc(
+            12,
+            TypeKind::Tuple(vec![ptr_u8_ty, ref_mut_usize_ty, usize_ty]),
+            12,
+            true,
+        );
+        triple_desc.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: ptr_u8_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: ref_mut_usize_ty,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(2),
+                ty: usize_ty,
+                offset: 8,
+            },
+        ];
+        interns.types.insert(triple_desc);
+        interns.types.insert(make_desc(
+            13,
+            TypeKind::Adt {
+                def: opt_def,
+                args: vec![ptr_u8_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: k_none,
+                            logical_discr: 0,
+                            fields: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: k_some,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: ptr_u8_ty,
+                                offset: 0,
+                            }],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: Some(k_some),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            14,
+            TypeKind::Adt {
+                def: res_def,
+                args: vec![ptr_u8_ty, unit_ty],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: k_ok,
+                            logical_discr: 0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: ptr_u8_ty,
+                                offset: 0,
+                            }],
+                        },
+                        VariantDescriptor {
+                            name: k_err,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: unit_ty,
+                                offset: 0,
+                            }],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: Some(0),
+                    tag_key: Some(k_ok),
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns
+            .types
+            .insert(make_ptr_desc(15, inline_arr_ty, true, true));
+
+        let vd = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            kind,
+            origin: OriginId(0),
+        };
+        let direct_call =
+            |result: Option<u32>, crate_id: u64, local_hash: u64, link_name, args: Vec<ValueId>| {
+                mk_op(
+                    result,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id,
+                                    local_hash,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name,
+                        },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                )
+            };
+        let foreign_call = |result: Option<u32>, local_hash: u64, symbol, args: Vec<ValueId>| {
+            mk_op(
+                result,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash,
+                        },
+                        symbol,
+                    },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+            )
+        };
+
+        // 1. `smallvec$array_size() -> usize`: returns constant 8 (or executes impure foreign call).
+        let mut size_ops = Vec::new();
+        if matches!(case, Case::ImpureSizeCallee) {
+            size_ops.push(foreign_call(None, 99, sym_ext_impure, Vec::new()));
+        }
+        size_ops.push(mk_op(
+            Some(0),
+            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+        ));
+        let mut size_fn = empty_func(10, size_ops, vec![vd(usize_ty)]);
+        size_fn.sig.result = usize_ty;
+        size_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(0)));
+
+        // 2. `smallvec$deallocate(ptr: *mut u8, cap: usize)`: forwards `ptr` to `__rust_dealloc`.
+        let mut deallocate_fn = empty_func(
+            11,
+            vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                ),
+                foreign_call(
+                    None,
+                    3,
+                    sym_dealloc,
+                    vec![ValueId(0), ValueId(1), ValueId(2)],
+                ),
+            ],
+            vec![vd(ptr_u8_ty), vd(usize_ty), vd(usize_ty)],
+        );
+        *deallocate_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+        deallocate_fn.sig.arguments = vec![ptr_u8_ty, usize_ty];
+
+        // 3. `smallvec$triple_mut(self: &mut SmallVec) -> (*mut u8, &mut usize, usize)`:
+        //    Checks `(*p0).0 > size()`:
+        //      - true (bb1): returns `(Field(Field(*p0, 1), Some(1), 0), &mut len, cap)` -> Heap field!
+        //      - false (bb3): returns `(RawView(*p0.data.Inline.0) as *mut u8, &mut cap, 8)` -> Top!
+        let mut tm_bb0_ops = Vec::new();
+        let mut tm_vals = vec![
+            vd(ref_mut_sv_ty),    // 0: param self
+            vd(sv_ty),            // 1: *p0
+            vd(usize_ty),         // 2: (*p0).0
+            vd(usize_ty),         // 3: Call(size)
+            vd(bool_ty),          // 4: (*p0).0 > 8
+            vd(sv_ty),            // 5: *p0 (heap branch)
+            vd(enum_data_ty),     // 6: (*p0).1
+            vd(ptr_u8_ty),        // 7: Enum(SmallVecData, 1, 0)
+            vd(ref_mut_usize_ty), // 8: &mut heap.1
+            vd(triple_tup_ty),    // 9: heap tuple
+            vd(ptr_arr_ty),       // 10: RawView inline
+            vd(ptr_u8_ty),        // 11: Transmute inline ptr
+            vd(ref_mut_usize_ty), // 12: &mut cap
+            vd(triple_tup_ty),    // 13: inline tuple
+            vd(triple_tup_ty),    // 14: merge param
+        ];
+        if matches!(case, Case::MutationInsideCalleeBeforeCheck) {
+            tm_vals.push(vd(ref_mut_usize_ty)); // 15
+            tm_vals.push(vd(usize_ty)); // 16
+            tm_bb0_ops.extend([
+                mk_op(
+                    Some(15),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: usize_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(16),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(15),
+                        v: ValueId(16),
+                    },
+                ),
+            ]);
+        }
+        tm_bb0_ops.extend([
+            mk_op(Some(1), OpKind::Deref(ValueId(0))),
+            mk_op(
+                Some(2),
+                OpKind::Field {
+                    base: ValueId(1),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+            direct_call(Some(3), 12, 10, sym_size, Vec::new()),
+            mk_op(
+                Some(4),
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: ValueId(2),
+                    r: ValueId(3),
+                    ty: usize_ty,
+                },
+            ),
+        ]);
+        let mut triple_mut_fn = empty_func(12, Vec::new(), tm_vals);
+        triple_mut_fn.sig.arguments = vec![ref_mut_sv_ty];
+        triple_mut_fn.sig.result = triple_tup_ty;
+        triple_mut_fn.blocks = IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: tm_bb0_ops,
+                term: RTerm::Switch {
+                    scrut: ValueId(4),
+                    scrut_ty: bool_ty,
+                    cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, RBlockId(2))],
+                    default: BlockTarget::bare(RBlockId(1)),
+                },
+            },
+            // bb1: spilled == true (Heap branch)
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(Some(5), OpKind::Deref(ValueId(0))),
+                    mk_op(
+                        Some(6),
+                        OpKind::Field {
+                            base: ValueId(5),
+                            variant: None,
+                            field: 1,
+                        },
+                    ),
+                    mk_op(
+                        Some(7),
+                        OpKind::Field {
+                            base: ValueId(6),
+                            variant: Some(1),
+                            field: 0,
+                        },
+                    ),
+                    mk_op(
+                        Some(8),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: enum_data_ty,
+                                },
+                                Proj::Downcast { variant: 1 },
+                                Proj::Field {
+                                    field: 1,
+                                    ty: usize_ty,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(9),
+                        OpKind::Aggregate {
+                            ty: triple_tup_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(7), ValueId(8), ValueId(2)],
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget::new(RBlockId(3), vec![ValueId(9)])),
+            },
+            // bb2: spilled == false (Inline branch -> RawView -> Top)
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(
+                        Some(10),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: enum_data_ty,
+                                },
+                                Proj::Downcast { variant: 0 },
+                                Proj::Field {
+                                    field: 0,
+                                    ty: inline_arr_ty,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(11),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(10),
+                            from: ptr_arr_ty,
+                            to: ptr_u8_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(12),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: usize_ty,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(13),
+                        OpKind::Aggregate {
+                            ty: triple_tup_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(11), ValueId(12), ValueId(3)],
+                        },
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget::new(RBlockId(3), vec![ValueId(13)])),
+            },
+            // bb3: return join
+            RBlock {
+                params: vec![ValueId(14)],
+                plain_ops: Vec::new(),
+                term: RTerm::Return(Some(ValueId(14))),
+            },
+        ]);
+
+        // 4. `smallvec$try_grow(sv: &mut SmallVec, new_cap: usize, ext_ptr: *mut u8)`:
+        //    - bb0: computes `v3 = (*v0).0`, `v4 = Call(size)`, `v5 = v3 > v4`, `v6 = !v5`,
+        //      (optional mutation in `MutationBeforeCall`), `v7 = Call(triple_mut, [v0])`,
+        //      `v8 = Field(v7, 0)`, `Goto(bb1, [v6, v8])`.
+        //    - bb1 (single-pred block params `[v9, v10]`): `Switch(v9) { 0 -> bb2, default -> bb3 }`
+        //      (or inverted in `ContradictingPredicate`).
+        //    - bb2 (heap path): calls BOTH `__rust_realloc(v10, ...)` AND `deallocate(v10, new_cap)`,
+        //      wraps realloc result through local `Option::Some` -> `Field(Some(1), 0)` ->
+        //      `Result::Ok` -> `Field(Some(0), 0)` and stores into `SmallVecData::Heap`.
+        //    - bb3: `__rust_alloc`, wraps through `Option::Some` -> `Result::Ok` -> `SmallVecData::Heap`.
+        let mut tg_bb0_ops = vec![
+            mk_op(Some(3), OpKind::Deref(ValueId(0))),
+            mk_op(
+                Some(4),
+                OpKind::Field {
+                    base: ValueId(3),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+            direct_call(Some(5), 12, 10, sym_size, Vec::new()),
+            mk_op(
+                Some(6),
+                OpKind::Binary {
+                    op: BinaryOp::Gt,
+                    l: ValueId(4),
+                    r: ValueId(5),
+                    ty: usize_ty,
+                },
+            ),
+            mk_op(
+                Some(7),
+                OpKind::Unary {
+                    op: mires_object::jir::semantic::UnaryOp::Not,
+                    v: ValueId(6),
+                    ty: bool_ty,
+                },
+            ),
+        ];
+        let mut tg_vals = vec![
+            vd(ref_mut_sv_ty), // 0: sv
+            vd(usize_ty),      // 1: new_cap
+            vd(ptr_u8_ty),     // 2: ext_ptr (unused in valid case)
+            vd(sv_ty),         // 3: *sv
+            vd(usize_ty),      // 4: (*sv).0
+            vd(usize_ty),      // 5: size()
+            vd(bool_ty),       // 6: (*sv).0 > 8
+            vd(bool_ty),       // 7: !spilled
+            vd(triple_tup_ty), // 8: triple_mut(sv)
+            vd(ptr_u8_ty),     // 9: triple.0
+            vd(bool_ty),       // 10: bb1 param (!spilled)
+            vd(ptr_u8_ty),     // 11: bb1 param (ptr)
+            vd(usize_ty),      // 12: const 4 (align)
+            vd(ptr_u8_ty),     // 13: realloc result
+            vd(opt_ptr_ty),    // 14: Option::Some(realloc)
+            vd(ptr_u8_ty),     // 15: Field(Some, 0)
+            vd(res_ptr_ty),    // 16: Result::Ok(v15)
+            vd(ptr_u8_ty),     // 17: Field(Ok, 0)
+            vd(enum_data_ty),  // 18: SmallVecData::Heap(v17, new_cap)
+            vd(ptr_u8_ty),     // 19: alloc result in bb3
+        ];
+        if matches!(case, Case::MutationBeforeCall) {
+            tg_vals.push(vd(ref_mut_usize_ty)); // 20
+            tg_vals.push(vd(usize_ty)); // 21
+            tg_bb0_ops.extend([
+                mk_op(
+                    Some(20),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: usize_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(21),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(20),
+                        v: ValueId(21),
+                    },
+                ),
+            ]);
+        }
+        tg_bb0_ops.extend([
+            direct_call(Some(8), 12, 12, sym_triple_mut, vec![ValueId(0)]),
+            mk_op(
+                Some(9),
+                OpKind::Field {
+                    base: ValueId(8),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+        ]);
+
+        let mut tg_bb2_ops = vec![
+            mk_op(
+                Some(12),
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            ),
+            foreign_call(
+                Some(13),
+                2,
+                sym_realloc,
+                vec![ValueId(11), ValueId(1), ValueId(12), ValueId(1)],
+            ),
+            direct_call(None, 12, 11, sym_deallocate, vec![ValueId(11), ValueId(1)]),
+            mk_op(
+                Some(14),
+                OpKind::Aggregate {
+                    ty: opt_ptr_ty,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ValueId(13)],
+                },
+            ),
+        ];
+        if matches!(case, Case::MutatedOptionTemp) {
+            // Mutate the local `Option` temporary via `SetField` so forwarding MUST fail closed
+            // and fall back to `Enum(Option, 1, 0)` (which fails audit due to `other_option_user`).
+            tg_bb2_ops.push(mk_op(
+                None,
+                OpKind::SetField {
+                    base: ValueId(14),
+                    variant: Some(1),
+                    field: 0,
+                    v: ValueId(13),
+                },
+            ));
+        }
+        tg_bb2_ops.extend([
+            mk_op(
+                Some(15),
+                OpKind::Field {
+                    base: ValueId(14),
+                    variant: Some(1),
+                    field: 0,
+                },
+            ),
+            mk_op(
+                Some(16),
+                OpKind::Aggregate {
+                    ty: res_ptr_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(15)],
+                },
+            ),
+            mk_op(
+                Some(17),
+                OpKind::Field {
+                    base: ValueId(16),
+                    variant: Some(0),
+                    field: 0,
+                },
+            ),
+            mk_op(
+                Some(18),
+                OpKind::Aggregate {
+                    ty: enum_data_ty,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ValueId(17), ValueId(1)],
+                },
+            ),
+        ]);
+
+        let (case_val, case_target, default_target) =
+            if matches!(case, Case::ContradictingPredicate) {
+                // Branch on `v10 == true` (i.e. `!spilled == true` -> inline!) into realloc sink.
+                (1u128, RBlockId(2), RBlockId(3))
+            } else {
+                // Branch on `v10 == false` (i.e. `spilled == true` -> heap!) into realloc/dealloc sinks.
+                (0u128, RBlockId(2), RBlockId(3))
+            };
+
+        let mut try_grow_fn = empty_func(13, Vec::new(), tg_vals);
+        try_grow_fn.sig.arguments = vec![ref_mut_sv_ty, usize_ty, ptr_u8_ty];
+        try_grow_fn.blocks = IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: tg_bb0_ops,
+                term: RTerm::Goto(BlockTarget::new(RBlockId(1), vec![ValueId(7), ValueId(9)])),
+            },
+            // bb1: single-pred join block carrying `v10 = !spilled`, `v11 = triple.0`.
+            RBlock {
+                params: vec![ValueId(10), ValueId(11)],
+                plain_ops: Vec::new(),
+                term: RTerm::Switch {
+                    scrut: ValueId(10),
+                    scrut_ty: bool_ty,
+                    cases: vec![mires_jir_ssa::repr::SwitchCase::bare(case_val, case_target)],
+                    default: BlockTarget::bare(default_target),
+                },
+            },
+            // bb2: realloc + deallocate wrapper + Option/Result wrap-unwrap into SmallVecData::Heap.
+            RBlock {
+                params: Vec::new(),
+                plain_ops: tg_bb2_ops,
+                term: RTerm::Return(None),
+            },
+            // bb3: fresh __rust_alloc path.
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![foreign_call(
+                    Some(19),
+                    1,
+                    sym_alloc,
+                    vec![ValueId(1), ValueId(1)],
+                )],
+                term: RTerm::Return(None),
+            },
+        ]);
+
+        // 5. Unrelated function putting an untrusted external pointer into `Option::Some` and
+        //    `Result::Ok` — proves local `Option`/`Result` temporaries in `try_grow` did NOT leak
+        //    into `audit_isolated_raw_fields`!
+        let mut other_opt_fn = empty_func(
+            14,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Aggregate {
+                        ty: opt_ptr_ty,
+                        variant: 1,
+                        active_field: None,
+                        fields: vec![ValueId(0)],
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Aggregate {
+                        ty: res_ptr_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(0)],
+                    },
+                ),
+            ],
+            vec![vd(ptr_u8_ty), vd(opt_ptr_ty), vd(res_ptr_ty)],
+        );
+        *other_opt_fn.params_mut() = vec![ValueId(0)];
+        other_opt_fn.sig.arguments = vec![ptr_u8_ty];
+
+        // 6. Entry calls `try_grow` and `other_option_user`.
+        let mut entry_fn = empty_func(
+            0,
+            vec![
+                mk_op(
+                    Some(3),
+                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Aggregate {
+                        ty: enum_data_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(0)],
+                    },
+                ),
+                mk_op(
+                    Some(5),
+                    OpKind::Aggregate {
+                        ty: sv_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(3), ValueId(4)],
+                    },
+                ),
+                mk_op(
+                    Some(6),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(5)),
+                        path: Vec::new(),
+                        mutable: true,
+                    },
+                ),
+                direct_call(
+                    None,
+                    12,
+                    13,
+                    sym_try_grow,
+                    vec![ValueId(6), ValueId(3), ValueId(1)],
+                ),
+                direct_call(None, 12, 14, sym_other_opt, vec![ValueId(1)]),
+            ],
+            vec![
+                vd(inline_arr_ty), // 0
+                vd(ptr_u8_ty),     // 1
+                vd(usize_ty),      // 2
+                vd(usize_ty),      // 3
+                vd(enum_data_ty),  // 4
+                vd(sv_ty),         // 5
+                vd(ref_mut_sv_ty), // 6
+            ],
+        );
+        *entry_fn.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
+        entry_fn.sig.arguments = vec![inline_arr_ty, ptr_u8_ty, usize_ty];
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut entry_item = make_item(
+            "entry",
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        );
+        entry_item.refs.extend([
+            JsName::new("smallvec$try_grow".to_owned()),
+            JsName::new("app$other_option_user".to_owned()),
+        ]);
+        table.insert(JsName::new("entry".to_owned()), entry_item);
+        funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
+
+        let mut insert_fn = |name: &str, dp: &str, refs: &[&str], f: Func| {
+            let mut item = make_item(
+                name,
+                dp,
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            );
+            item.refs
+                .extend(refs.iter().map(|r| JsName::new((*r).to_owned())));
+            let js = JsName::new(name.to_owned());
+            table.insert(js.clone(), item);
+            funcs.insert(js, Ok(f));
+        };
+        insert_fn("smallvec$array_size", "smallvec::Array::size", &[], size_fn);
+        insert_fn(
+            "smallvec$deallocate",
+            "smallvec::deallocate",
+            &["_RNvCs1_7___rustc14___rust_dealloc"],
+            deallocate_fn,
+        );
+        insert_fn(
+            "smallvec$triple_mut",
+            "smallvec::SmallVec::triple_mut",
+            &["smallvec$array_size"],
+            triple_mut_fn,
+        );
+        insert_fn(
+            "smallvec$try_grow",
+            "smallvec::SmallVec::try_grow",
+            &[
+                "smallvec$array_size",
+                "smallvec$triple_mut",
+                "smallvec$deallocate",
+                "_RNvCs1_7___rustc12___rust_alloc",
+                "_RNvCs1_7___rustc14___rust_realloc",
+            ],
+            try_grow_fn,
+        );
+        insert_fn(
+            "app$other_option_user",
+            "app::other_option_user",
+            &[],
+            other_opt_fn,
+        );
+        for (sym, dp) in [
+            ("_RNvCs1_7___rustc12___rust_alloc", "__rustc::__rust_alloc"),
+            (
+                "_RNvCs1_7___rustc14___rust_realloc",
+                "__rustc::__rust_realloc",
+            ),
+            (
+                "_RNvCs1_7___rustc14___rust_dealloc",
+                "__rustc::__rust_dealloc",
+            ),
+        ] {
+            let item = make_item(
+                sym,
+                dp,
+                ItemKind::Alloc,
+                false,
+                AllocatorProvider::Default,
+                None,
+                BodySemantic::Ordinary,
+            );
+            table.insert(JsName::new(sym.to_owned()), item);
+        }
+
+        let speed_opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &speed_opts,
+            ByteViewPlan::RawByteDerefs,
+        )
+    };
+
+    let ok_plan = run(Case::Valid);
+    assert!(
+        ok_plan.typed_heap_enabled
+            && !ok_plan.non_rc_raw_alloc_reachable
+            && ok_plan.native_vec_enabled,
+        "Enum SmallVec::try_grow with single-pred params, 0-arg const size(), correlated triple_mut, and local Option/Result temps must preserve Tier-A, got {ok_plan:?}"
+    );
+
+    for bad in [
+        Case::MutationBeforeCall,
+        Case::MutationInsideCalleeBeforeCheck,
+        Case::ImpureSizeCallee,
+        Case::MutatedOptionTemp,
+        Case::ContradictingPredicate,
+    ] {
+        let bad_plan = run(bad);
+        assert!(
+            !bad_plan.typed_heap_enabled && bad_plan.non_rc_raw_alloc_reachable,
+            "Enum SmallVec isolation MUST fail closed for {bad:?}, got {bad_plan:?}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "models post-inline SmallVec::try_grow with distinct structural predicate ValueIds plus adversarial fail-closed cases"
+)]
+fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        /// Caller loads `(*v0).0 > 8` (`v4`) before inlined `triple_mut` re-loads `(*v0).0 > 8`
+        /// (`v8`) with no mutation in between; sink checks `!v4 == false`.
+        ValidCallerBeforeInlined,
+        /// Inlined `triple_mut` loads `(*v0).0 > 8` first, then outer switch re-loads `(*v0).0 > 8`
+        /// later with no mutation in between.
+        ValidInlinedBeforeCaller,
+        /// Single `Deref(v0)` feeds both `(*v0).0 <= 8` and `(*v0).0 > 8` (distinct `ValueId`s).
+        ValidSameDerefOppositeCmp,
+        /// A `StoreThrough` mutates `*v0` between caller's load and inlined load -> MUST fail closed.
+        MutationBetweenLoads,
+        /// A `StoreThrough` mutates `*v0` between inlined load and caller's later load -> MUST fail closed.
+        MutationBetweenLoadsReverse,
+        /// Caller checks `(*v0).0 > 8` while inlined branch checks `(*v0).0 > 4` -> MUST fail closed.
+        DifferentConstThreshold,
+        /// Caller checks `(*v0).0 > 8` while inlined branch checks `(*v0).2 > 8` -> MUST fail closed.
+        DifferentFieldIndex,
+        /// Loop backedge carries inline ptr from earlier iteration where `(*v0).0 <= 8` -> MUST fail closed.
+        LoopBackedgeNotPruned,
+    }
+
+    let run = |case: Case| -> HeapPlan {
+        let mut interns = Interns::new();
+        let sym_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let sym_realloc = interns.intern_str("_RNvCs1_7___rustc14___rust_realloc");
+        let sym_try_grow = interns.intern_str("smallvec$inlined_try_grow");
+        let k_sv = interns.intern_str("SmallVec");
+        let k_cap = interns.intern_str("capacity");
+        let k_data = interns.intern_str("data");
+        let k_aux = interns.intern_str("aux");
+        let k_sv_data = interns.intern_str("SmallVecData");
+        let k_inline = interns.intern_str("Inline");
+        let k_heap = interns.intern_str("Heap");
+
+        let u8_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let usize_ty = TypeId(4);
+        let bool_ty = TypeId(5);
+        let ptr_u8_ty = TypeId(6);
+        let inline_arr_ty = TypeId(7);
+        let enum_data_ty = TypeId(8);
+        let sv_ty = TypeId(9);
+        let ref_mut_sv_ty = TypeId(10);
+        let ref_mut_usize_ty = TypeId(11);
+        let triple_tup_ty = TypeId(12);
+        let ptr_arr_ty = TypeId(13);
+
+        let sv_def = DefinitionId {
+            crate_id: 12,
+            local_hash: 1001,
+        };
+        let enum_data_def = DefinitionId {
+            crate_id: 12,
+            local_hash: 1002,
+        };
+
+        interns
+            .types
+            .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(5, TypeKind::Bool, 1, false));
+        interns.types.insert(make_ptr_desc(6, u8_ty, true, true));
+        interns.types.insert(make_desc(
+            7,
+            TypeKind::Array {
+                element: u32_ty,
+                length: 8,
+            },
+            32,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            8,
+            TypeKind::Adt {
+                def: enum_data_def,
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: k_inline,
+                            logical_discr: 0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: inline_arr_ty,
+                                offset: 0,
+                            }],
+                        },
+                        VariantDescriptor {
+                            name: k_heap,
+                            logical_discr: 1,
+                            fields: vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: ptr_u8_ty,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Index(1),
+                                    ty: usize_ty,
+                                    offset: 4,
+                                },
+                            ],
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: Some(k_sv_data),
+                },
+                meta: AdtMeta::default(),
+            },
+            36,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            9,
+            TypeKind::Adt {
+                def: sv_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: k_sv,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_cap),
+                            ty: usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_data),
+                            ty: enum_data_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_aux),
+                            ty: usize_ty,
+                            offset: 40,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            44,
+            true,
+        ));
+        interns.types.insert(make_ptr_desc(10, sv_ty, false, true));
+        interns
+            .types
+            .insert(make_ptr_desc(11, usize_ty, false, true));
+        let mut triple_desc = make_desc(
+            12,
+            TypeKind::Tuple(vec![ptr_u8_ty, ref_mut_usize_ty, usize_ty]),
+            12,
+            true,
+        );
+        triple_desc.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: ptr_u8_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: ref_mut_usize_ty,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(2),
+                ty: usize_ty,
+                offset: 8,
+            },
+        ];
+        interns.types.insert(triple_desc);
+        interns
+            .types
+            .insert(make_ptr_desc(13, inline_arr_ty, true, true));
+
+        let vd = |ty| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            kind,
+            origin: OriginId(0),
+        };
+        let direct_call =
+            |result: Option<u32>, crate_id: u64, local_hash: u64, link_name, args: Vec<ValueId>| {
+                mk_op(
+                    result,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id,
+                                    local_hash,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name,
+                        },
+                        args,
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                )
+            };
+        let foreign_call = |result: Option<u32>, local_hash: u64, symbol, args: Vec<ValueId>| {
+            mk_op(
+                result,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash,
+                        },
+                        symbol,
+                    },
+                    args,
+                    semantic: CallSemantic::Ordinary,
+                    track_caller: CallerLocation::None,
+                },
+            )
+        };
+
+        let vals = vec![
+            vd(ref_mut_sv_ty),    // 0: self
+            vd(usize_ty),         // 1: new_cap
+            vd(sv_ty),            // 2: *self (load 1)
+            vd(usize_ty),         // 3: (*self).0 (load 1)
+            vd(usize_ty),         // 4: Const(8) (load 1)
+            vd(bool_ty),          // 5: spilled_1
+            vd(bool_ty),          // 6: !spilled_1
+            vd(sv_ty),            // 7: *self (load 2)
+            vd(usize_ty),         // 8: (*self).field (load 2)
+            vd(usize_ty),         // 9: Const(thresh_2) (load 2)
+            vd(bool_ty),          // 10: spilled_2
+            vd(sv_ty),            // 11: *self (heap branch)
+            vd(enum_data_ty),     // 12: (*self).data
+            vd(ptr_u8_ty),        // 13: (*self).data.Heap.0
+            vd(ref_mut_usize_ty), // 14: &mut (*self).data.Heap.1
+            vd(triple_tup_ty),    // 15: heap triple
+            vd(ptr_arr_ty),       // 16: inline raw ptr
+            vd(ptr_u8_ty),        // 17: inline *mut u8
+            vd(ref_mut_usize_ty), // 18: &mut (*self).cap
+            vd(triple_tup_ty),    // 19: inline triple
+            vd(triple_tup_ty),    // 20: bb_join param (triple)
+            vd(ptr_u8_ty),        // 21: triple.0
+            vd(usize_ty),         // 22: align=4
+            vd(ptr_u8_ty),        // 23: realloc result
+            vd(ptr_u8_ty),        // 24: alloc result
+            vd(ref_mut_usize_ty), // 25: &mut (*self).cap (for mutation)
+            vd(usize_ty),         // 26: Const(16) (for mutation)
+            vd(enum_data_ty),     // 27: Heap(alloc_res, new_cap)
+            vd(ref_mut_sv_ty),    // 28: unused placeholder / loop cond
+            vd(bool_ty),          // 29: loop exit cond
+            vd(ptr_u8_ty),        // 30: loop-carried ptr param
+        ];
+
+        let mut try_grow_fn = empty_func(13, Vec::new(), vals);
+        try_grow_fn.sig.arguments = vec![ref_mut_sv_ty, usize_ty];
+
+        let heap_ops = vec![
+            mk_op(Some(11), OpKind::Deref(ValueId(0))),
+            mk_op(
+                Some(12),
+                OpKind::Field {
+                    base: ValueId(11),
+                    variant: None,
+                    field: 1,
+                },
+            ),
+            mk_op(
+                Some(13),
+                OpKind::Field {
+                    base: ValueId(12),
+                    variant: Some(1),
+                    field: 0,
+                },
+            ),
+            mk_op(
+                Some(14),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: enum_data_ty,
+                        },
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field {
+                            field: 1,
+                            ty: usize_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            ),
+            mk_op(
+                Some(15),
+                OpKind::Aggregate {
+                    ty: triple_tup_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(13), ValueId(14), ValueId(1)],
+                },
+            ),
+        ];
+        let inline_ops = vec![
+            mk_op(
+                Some(16),
+                OpKind::RawView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: enum_data_ty,
+                        },
+                        Proj::Downcast { variant: 0 },
+                        Proj::Field {
+                            field: 0,
+                            ty: inline_arr_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            ),
+            mk_op(
+                Some(17),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(16),
+                    from: ptr_arr_ty,
+                    to: ptr_u8_ty,
+                },
+            ),
+            mk_op(
+                Some(18),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: usize_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            ),
+            mk_op(
+                Some(19),
+                OpKind::Aggregate {
+                    ty: triple_tup_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(17), ValueId(18), ValueId(1)],
+                },
+            ),
+        ];
+        let mutate_cap_ops = || {
+            vec![
+                mk_op(
+                    Some(25),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: usize_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(26),
+                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(25),
+                        v: ValueId(26),
+                    },
+                ),
+            ]
+        };
+
+        if matches!(case, Case::LoopBackedgeNotPruned) {
+            // bb0: seed loop header bb1 with heap ptr `v13`
+            // bb1(v30): load `v5 = (*v0).0 > 8`, `v10 = (*v0).0 > 8` (identical!).
+            //   Switch(v10): 0 -> bb2 (sets v30_next = inline_ptr, mutates cap=16, loops to bb1!),
+            //                default -> bb3 (realloc(v30)!).
+            // Because bb2 -> bb1 is a loop backedge (`bb1` dominates `bb2`), `edge_infeasible`
+            // MUST NOT prune bb2 -> bb1 using current-iteration `v5 == true`!
+            let bb0_ops = vec![
+                mk_op(Some(11), OpKind::Deref(ValueId(0))),
+                mk_op(
+                    Some(12),
+                    OpKind::Field {
+                        base: ValueId(11),
+                        variant: None,
+                        field: 1,
+                    },
+                ),
+                mk_op(
+                    Some(13),
+                    OpKind::Field {
+                        base: ValueId(12),
+                        variant: Some(1),
+                        field: 0,
+                    },
+                ),
+            ];
+            let bb1_ops = vec![
+                mk_op(Some(2), OpKind::Deref(ValueId(0))),
+                mk_op(
+                    Some(3),
+                    OpKind::Field {
+                        base: ValueId(2),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(5),
+                    OpKind::Binary {
+                        op: BinaryOp::Gt,
+                        l: ValueId(3),
+                        r: ValueId(4),
+                        ty: usize_ty,
+                    },
+                ),
+                mk_op(Some(7), OpKind::Deref(ValueId(0))),
+                mk_op(
+                    Some(8),
+                    OpKind::Field {
+                        base: ValueId(7),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(9),
+                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(10),
+                    OpKind::Binary {
+                        op: BinaryOp::Gt,
+                        l: ValueId(8),
+                        r: ValueId(9),
+                        ty: usize_ty,
+                    },
+                ),
+            ];
+            let mut bb2_ops = vec![
+                mk_op(
+                    Some(16),
+                    OpKind::RawView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 1,
+                                ty: enum_data_ty,
+                            },
+                            Proj::Downcast { variant: 0 },
+                            Proj::Field {
+                                field: 0,
+                                ty: inline_arr_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(17),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(16),
+                        from: ptr_arr_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+            ];
+            bb2_ops.extend(mutate_cap_ops());
+            let bb3_ops = vec![
+                mk_op(
+                    Some(22),
+                    OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                ),
+                foreign_call(
+                    Some(23),
+                    2,
+                    sym_realloc,
+                    vec![ValueId(30), ValueId(1), ValueId(22), ValueId(1)],
+                ),
+            ];
+            try_grow_fn.blocks = IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: bb0_ops,
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(1), vec![ValueId(13)])),
+                },
+                RBlock {
+                    params: vec![ValueId(30)],
+                    plain_ops: bb1_ops,
+                    term: RTerm::Switch {
+                        scrut: ValueId(10),
+                        scrut_ty: bool_ty,
+                        cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(4)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: bb2_ops,
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(1), vec![ValueId(17)])),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: bb3_ops,
+                    term: RTerm::Return(None),
+                },
+                // bb4: Switch(v5): default (v5==true) -> bb3 (realloc sink!)
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Switch {
+                        scrut: ValueId(5),
+                        scrut_ty: bool_ty,
+                        cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(3)),
+                    },
+                },
+            ]);
+        } else if matches!(
+            case,
+            Case::ValidInlinedBeforeCaller | Case::MutationBetweenLoadsReverse
+        ) {
+            // Inlined load (`v10 = (*v0).0 > 8`) happens FIRST in bb0 -> (optional mutation in bb0)
+            // -> caller load (`v5 = (*v0).0 > 8`, `v6 = !v5`) happens in bb1 -> Switch(v10) ->
+            // bb2 (heap) / bb3 (inline) -> bb4(v20) -> Switch(v6): 0 -> bb5 (realloc), default -> bb6 (alloc).
+            let mut bb0_ops = vec![
+                mk_op(Some(7), OpKind::Deref(ValueId(0))),
+                mk_op(
+                    Some(8),
+                    OpKind::Field {
+                        base: ValueId(7),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(9),
+                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(10),
+                    OpKind::Binary {
+                        op: BinaryOp::Gt,
+                        l: ValueId(8),
+                        r: ValueId(9),
+                        ty: usize_ty,
+                    },
+                ),
+            ];
+            if matches!(case, Case::MutationBetweenLoadsReverse) {
+                bb0_ops.extend(mutate_cap_ops());
+            }
+            let bb1_ops = vec![
+                mk_op(Some(2), OpKind::Deref(ValueId(0))),
+                mk_op(
+                    Some(3),
+                    OpKind::Field {
+                        base: ValueId(2),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(5),
+                    OpKind::Binary {
+                        op: BinaryOp::Gt,
+                        l: ValueId(3),
+                        r: ValueId(4),
+                        ty: usize_ty,
+                    },
+                ),
+                mk_op(
+                    Some(6),
+                    OpKind::Unary {
+                        op: mires_object::jir::semantic::UnaryOp::Not,
+                        v: ValueId(5),
+                        ty: bool_ty,
+                    },
+                ),
+            ];
+            try_grow_fn.blocks = IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: bb0_ops,
+                    term: RTerm::Goto(BlockTarget::bare(RBlockId(1))),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: bb1_ops,
+                    term: RTerm::Switch {
+                        scrut: ValueId(10),
+                        scrut_ty: bool_ty,
+                        cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, RBlockId(3))],
+                        default: BlockTarget::bare(RBlockId(2)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: heap_ops,
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(4), vec![ValueId(15)])),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: inline_ops,
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(4), vec![ValueId(19)])),
+                },
+                RBlock {
+                    params: vec![ValueId(20)],
+                    plain_ops: vec![mk_op(
+                        Some(21),
+                        OpKind::Field {
+                            base: ValueId(20),
+                            variant: None,
+                            field: 0,
+                        },
+                    )],
+                    term: RTerm::Switch {
+                        scrut: ValueId(6),
+                        scrut_ty: bool_ty,
+                        cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, RBlockId(5))],
+                        default: BlockTarget::bare(RBlockId(6)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![
+                        mk_op(
+                            Some(22),
+                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                        ),
+                        foreign_call(
+                            Some(23),
+                            2,
+                            sym_realloc,
+                            vec![ValueId(21), ValueId(1), ValueId(22), ValueId(1)],
+                        ),
+                    ],
+                    term: RTerm::Return(None),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![
+                        foreign_call(Some(24), 1, sym_alloc, vec![ValueId(1), ValueId(1)]),
+                        mk_op(
+                            Some(27),
+                            OpKind::Aggregate {
+                                ty: enum_data_ty,
+                                variant: 1,
+                                active_field: None,
+                                fields: vec![ValueId(24), ValueId(1)],
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(None),
+                },
+            ]);
+        } else {
+            // Caller loads `v5 = (*v0).0 > 8`, `v6 = !v5` in bb0 -> Goto bb1 (inlined triple_mut)
+            // -> bb1 computes `v10` -> Switch(v10) -> bb2 (heap) / bb3 (inline) -> bb4(v20) ->
+            // Switch(v6): 0 -> bb5 (realloc), default -> bb6 (alloc).
+            let mut bb0_ops = vec![
+                mk_op(Some(2), OpKind::Deref(ValueId(0))),
+                mk_op(
+                    Some(3),
+                    OpKind::Field {
+                        base: ValueId(2),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(5),
+                    OpKind::Binary {
+                        op: BinaryOp::Gt,
+                        l: ValueId(3),
+                        r: ValueId(4),
+                        ty: usize_ty,
+                    },
+                ),
+                mk_op(
+                    Some(6),
+                    OpKind::Unary {
+                        op: mires_object::jir::semantic::UnaryOp::Not,
+                        v: ValueId(5),
+                        ty: bool_ty,
+                    },
+                ),
+            ];
+            if matches!(case, Case::MutationBetweenLoads) {
+                bb0_ops.extend(mutate_cap_ops());
+            }
+            let (bb1_ops, inline_on_zero) = if matches!(case, Case::ValidSameDerefOppositeCmp) {
+                // Same `Deref` (`v2`), opposite comparison (`(*v0).0 <= 8`): true -> inline!
+                (
+                    vec![
+                        mk_op(
+                            Some(8),
+                            OpKind::Field {
+                                base: ValueId(2),
+                                variant: None,
+                                field: 0,
+                            },
+                        ),
+                        mk_op(
+                            Some(9),
+                            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                        ),
+                        mk_op(
+                            Some(10),
+                            OpKind::Binary {
+                                op: BinaryOp::Le,
+                                l: ValueId(8),
+                                r: ValueId(9),
+                                ty: usize_ty,
+                            },
+                        ),
+                    ],
+                    false,
+                )
+            } else {
+                let field_idx = if matches!(case, Case::DifferentFieldIndex) {
+                    2
+                } else {
+                    0
+                };
+                let thresh = if matches!(case, Case::DifferentConstThreshold) {
+                    4
+                } else {
+                    8
+                };
+                (
+                    vec![
+                        mk_op(Some(7), OpKind::Deref(ValueId(0))),
+                        mk_op(
+                            Some(8),
+                            OpKind::Field {
+                                base: ValueId(7),
+                                variant: None,
+                                field: field_idx,
+                            },
+                        ),
+                        mk_op(
+                            Some(9),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: thresh,
+                                bytes: 4,
+                            }),
+                        ),
+                        mk_op(
+                            Some(10),
+                            OpKind::Binary {
+                                op: BinaryOp::Gt,
+                                l: ValueId(8),
+                                r: ValueId(9),
+                                ty: usize_ty,
+                            },
+                        ),
+                    ],
+                    true,
+                )
+            };
+            let (case0_blk, def_blk) = if inline_on_zero {
+                (RBlockId(3), RBlockId(2))
+            } else {
+                (RBlockId(2), RBlockId(3))
+            };
+            try_grow_fn.blocks = IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: bb0_ops,
+                    term: RTerm::Goto(BlockTarget::bare(RBlockId(1))),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: bb1_ops,
+                    term: RTerm::Switch {
+                        scrut: ValueId(10),
+                        scrut_ty: bool_ty,
+                        cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, case0_blk)],
+                        default: BlockTarget::bare(def_blk),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: heap_ops,
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(4), vec![ValueId(15)])),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: inline_ops,
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(4), vec![ValueId(19)])),
+                },
+                RBlock {
+                    params: vec![ValueId(20)],
+                    plain_ops: vec![mk_op(
+                        Some(21),
+                        OpKind::Field {
+                            base: ValueId(20),
+                            variant: None,
+                            field: 0,
+                        },
+                    )],
+                    term: RTerm::Switch {
+                        scrut: ValueId(6),
+                        scrut_ty: bool_ty,
+                        cases: vec![mires_jir_ssa::repr::SwitchCase::bare(0, RBlockId(5))],
+                        default: BlockTarget::bare(RBlockId(6)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![
+                        mk_op(
+                            Some(22),
+                            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                        ),
+                        foreign_call(
+                            Some(23),
+                            2,
+                            sym_realloc,
+                            vec![ValueId(21), ValueId(1), ValueId(22), ValueId(1)],
+                        ),
+                    ],
+                    term: RTerm::Return(None),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![
+                        foreign_call(Some(24), 1, sym_alloc, vec![ValueId(1), ValueId(1)]),
+                        mk_op(
+                            Some(27),
+                            OpKind::Aggregate {
+                                ty: enum_data_ty,
+                                variant: 1,
+                                active_field: None,
+                                fields: vec![ValueId(24), ValueId(1)],
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(None),
+                },
+            ]);
+        }
+
+        let mut entry_fn = empty_func(
+            0,
+            vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Aggregate {
+                        ty: enum_data_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(0)],
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Aggregate {
+                        ty: sv_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(2), ValueId(3), ValueId(1)],
+                    },
+                ),
+                mk_op(
+                    Some(5),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(4)),
+                        path: Vec::new(),
+                        mutable: true,
+                    },
+                ),
+                direct_call(None, 12, 13, sym_try_grow, vec![ValueId(5), ValueId(2)]),
+            ],
+            vec![
+                vd(inline_arr_ty), // 0
+                vd(usize_ty),      // 1
+                vd(usize_ty),      // 2
+                vd(enum_data_ty),  // 3
+                vd(sv_ty),         // 4
+                vd(ref_mut_sv_ty), // 5
+            ],
+        );
+        *entry_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+        entry_fn.sig.arguments = vec![inline_arr_ty, usize_ty];
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut entry_item = make_item(
+            "entry",
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        );
+        entry_item
+            .refs
+            .insert(JsName::new("smallvec$inlined_try_grow".to_owned()));
+        table.insert(JsName::new("entry".to_owned()), entry_item);
+        funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
+
+        let mut tg_item = make_item(
+            "smallvec$inlined_try_grow",
+            "smallvec::SmallVec::try_grow",
+            ItemKind::Fn,
+            false,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        );
+        tg_item.refs.extend([
+            JsName::new("_RNvCs1_7___rustc12___rust_alloc".to_owned()),
+            JsName::new("_RNvCs1_7___rustc14___rust_realloc".to_owned()),
+        ]);
+        table.insert(JsName::new("smallvec$inlined_try_grow".to_owned()), tg_item);
+        funcs.insert(
+            JsName::new("smallvec$inlined_try_grow".to_owned()),
+            Ok(try_grow_fn),
+        );
+
+        for (sym, dp) in [
+            ("_RNvCs1_7___rustc12___rust_alloc", "__rustc::__rust_alloc"),
+            (
+                "_RNvCs1_7___rustc14___rust_realloc",
+                "__rustc::__rust_realloc",
+            ),
+        ] {
+            table.insert(
+                JsName::new(sym.to_owned()),
+                make_item(
+                    sym,
+                    dp,
+                    ItemKind::Alloc,
+                    false,
+                    AllocatorProvider::Default,
+                    None,
+                    BodySemantic::Ordinary,
+                ),
+            );
+        }
+
+        let speed_opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &speed_opts,
+            ByteViewPlan::RawByteDerefs,
+        )
+    };
+
+    for ok in [
+        Case::ValidCallerBeforeInlined,
+        Case::ValidInlinedBeforeCaller,
+        Case::ValidSameDerefOppositeCmp,
+    ] {
+        let plan = run(ok);
+        assert!(
+            plan.typed_heap_enabled && !plan.non_rc_raw_alloc_reachable && plan.native_vec_enabled,
+            "post-inline structural predicate equivalence MUST preserve Tier-A for {ok:?}, got {plan:?}"
+        );
+    }
+
+    for bad in [
+        Case::MutationBetweenLoads,
+        Case::MutationBetweenLoadsReverse,
+        Case::DifferentConstThreshold,
+        Case::DifferentFieldIndex,
+        Case::LoopBackedgeNotPruned,
+    ] {
+        let plan = run(bad);
+        assert!(
+            !plan.typed_heap_enabled && plan.non_rc_raw_alloc_reachable,
+            "structural predicate equivalence MUST fail closed for {bad:?}, got {plan:?}"
+        );
+    }
+}

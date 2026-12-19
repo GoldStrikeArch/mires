@@ -50,6 +50,8 @@ impl Intrinsic<'_, '_> {
                 vec![base, off, dst, count],
             ))]));
         }
+        let src_val = self.args.get(source).copied();
+        let dst_val = self.args.get(target).copied();
         let count_is_one = self.args.get(2).is_some_and(|v| {
             self.cx.def_of(*v).is_some_and(|op| {
                 matches!(
@@ -58,6 +60,21 @@ impl Intrinsic<'_, '_> {
                 )
             })
         });
+        let both_w2 = self.cx.ptr_world_of_val(dst_val).is_world2_linear()
+            && self.cx.ptr_world_of_val(src_val).is_world2_linear();
+        if both_w2 {
+            let (dst, src, count) = (self.arg(target)?, self.arg(source)?, self.arg(2)?);
+            return Ok(Outcome::Done(self.cx.ptr_copy_val(
+                pointee,
+                dst,
+                src,
+                dst_val,
+                src_val,
+                count,
+                overlapping,
+                count_is_one,
+            )));
+        }
         if !volatile
             && count_is_one
             && self
@@ -80,10 +97,12 @@ impl Intrinsic<'_, '_> {
             return self.inline_guarded_byte_copy(source, target, pointee, dst, src, overlapping);
         }
         let count = self.arg(2)?;
-        Ok(Outcome::Done(self.cx.ptr_copy(
+        Ok(Outcome::Done(self.cx.ptr_copy_val(
             pointee,
             dst,
             src,
+            dst_val,
+            src_val,
             count,
             overlapping,
             count_is_one,
@@ -94,6 +113,15 @@ impl Intrinsic<'_, '_> {
     /// can emit an inline Tier-A same-type `TypedArray` fast path (avoiding `{ buf, off }` slot
     /// allocations and `$rt_copy` / `$rt_copy_nonoverlapping` dispatch on small copies).
     fn can_inline_ta_copy(&self, source: usize, target: usize, pointee: TypeId) -> bool {
+        let src_w = self.cx.ptr_world_of_val(self.args.get(source).copied());
+        let dst_w = self.cx.ptr_world_of_val(self.args.get(target).copied());
+        if src_w.is_world2_linear()
+            || dst_w.is_world2_linear()
+            || src_w.needs_w2_guard()
+            || dst_w.needs_w2_guard()
+        {
+            return false;
+        }
         let table = self.cx.table;
         let heap = self.cx.heap();
         if !(heap.has_typed_heap()
@@ -470,6 +498,15 @@ impl Intrinsic<'_, '_> {
     /// Whether a 1-byte (`u8`/`i8`) `copy` / `copy_nonoverlapping` that could not use the
     /// proxy-free Tier-A fast path can emit a fail-closed runtime-guarded inline byte-buffer copy.
     fn can_inline_guarded_byte_copy(&self, source: usize, target: usize, pointee: TypeId) -> bool {
+        let src_w = self.cx.ptr_world_of_val(self.args.get(source).copied());
+        let dst_w = self.cx.ptr_world_of_val(self.args.get(target).copied());
+        if src_w.is_world2_linear()
+            || dst_w.is_world2_linear()
+            || src_w.needs_w2_guard()
+            || dst_w.needs_w2_guard()
+        {
+            return false;
+        }
         let table = self.cx.table;
         if !self.cx.opts.is_optimized() {
             return false;
@@ -3461,9 +3498,10 @@ fn is_plain_unscaled_slot_val(
                         | mires_object::jir::semantic::StandardOperation::VecAsSlice
                         | mires_object::jir::semantic::StandardOperation::VecAsMutSlice,
                     ),
+                args,
                 ..
             } => {
-                if !cx.heap().native_vec_enabled {
+                if !super::call_receiver_is_native_vec(cx, args) {
                     return false;
                 }
                 return value::pointee_of(table, table.peeled(cur_ty)).is_some_and(|pt| {

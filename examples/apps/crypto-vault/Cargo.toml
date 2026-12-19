@@ -28,3 +28,6 @@ format = "esm"
 runtime = "inline"
 dts = true
 npm = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }

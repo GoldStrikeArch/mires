@@ -45,7 +45,7 @@ use crate::lower::bstr::FatStrOptCtx;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
 use crate::lower::js::ptr::ErasedCastFacts;
 use crate::lower::js::unsize::VtableIndex;
-use crate::opt::devirtualize::{DevirtStats, WorldClosure};
+use crate::opt::devirtualize::{DevirtConfig, DevirtStats, WorldClosure};
 use crate::opt::inline::{InlineConfig, InlineStats, Metadata};
 use crate::opt::pass_config::{PassConfig, PassGroup};
 use crate::opt::OptStats;
@@ -99,6 +99,7 @@ pub(crate) struct ThinLtoRunResult {
     pub(crate) heap: HeapPlan,
     pub(crate) needs_box_sym_non_enum: bool,
     pub(crate) host_str_mode: crate::link::compile::LaneHostStrMode,
+    pub(crate) react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
 }
 
 /// Read-only lowering parameters shared across `build_funcs` and Phase C in [`ThinLtoLowerer`].
@@ -584,6 +585,7 @@ pub(crate) fn run_thin_lto_with_cgu(
             heap,
             needs_box_sym_non_enum: spliced.any_needs_box_sym_non_enum,
             host_str_mode,
+            react_report: stats.react_report,
         }
     })
 }
@@ -598,6 +600,7 @@ struct ThinLtoAccumulatedStats {
     witnesses_recorded: u64,
     witnesses_failed: u64,
     abi_json: Option<String>,
+    react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
 }
 
 struct ThinLtoMissCtx<'a> {
@@ -1938,13 +1941,16 @@ fn run_whole_program_post_o_refresh(
     }
 
     let post_pruned_drops = crate::profile::time("thin_lto.b1_post_prune_drops", || {
-        let prune_heap = eff_heap.heap.for_prune_drops();
-        crate::opt::prune_drops::run_with_extra_noops_and_rcfree(
+        let noop_dyn_drops =
+            crate::opt::devirtualize::WorldClosure::from_cha_targets(plan.cha_targets.clone())
+                .noop_dyn_drop_traits(table);
+        crate::opt::prune_drops::run_with_extra_noops_rcfree_and_dyn_noops(
             table,
             &mut all_funcs,
-            prune_heap.as_ref(),
+            &eff_heap.heap,
             &repr.noop_drop_glues,
             &repr.committed_rcfree_types,
+            &noop_dyn_drops,
         )
     });
     let mut witnesses_failed = 0u32;
@@ -1961,11 +1967,12 @@ fn run_whole_program_post_o_refresh(
     }
 
     if opts.is_optimized() {
-        let memo_touched = crate::profile::time("thin_lto.b1_react_memo", || {
+        let memo_out = crate::profile::time("thin_lto.b1_react_memo", || {
             crate::opt::react_memo::run(table, &mut all_funcs, live, item_index, &eff_heap.heap)
         });
-        if !memo_touched.is_empty() {
-            repr.touched.extend(memo_touched);
+        stats.react_report = memo_out.report;
+        if !memo_out.touched.is_empty() {
+            repr.touched.extend(memo_out.touched);
         }
     }
 
@@ -2776,10 +2783,15 @@ fn decode_for_miss_partitions(
                 queue_if_undecoded(dep, dep_item);
             }
         }
-        for vtable_name in slice.relevant_cha.values() {
-            if let Some(vt_item) = table.get(vtable_name) {
-                cha_vtable_names.insert(vtable_name.clone());
-                queue_if_undecoded(vtable_name, vt_item);
+        for target in slice.relevant_cha.values() {
+            let Some((vtables, _)) = target.vtables() else {
+                continue;
+            };
+            for vtable_name in vtables {
+                if let Some(vt_item) = table.get(vtable_name) {
+                    cha_vtable_names.insert(vtable_name.clone());
+                    queue_if_undecoded(vtable_name, vt_item);
+                }
             }
         }
     }
@@ -2810,6 +2822,17 @@ fn decode_for_miss_partitions(
                         cha_target_methods.insert(method.clone());
                         queue_if_undecoded(method, method_item);
                         for dep in &method_item.refs {
+                            if let Some(dep_item) = table.get(dep) {
+                                queue_if_undecoded(dep, dep_item);
+                            }
+                        }
+                    }
+                }
+                if let Some(dg_name) = plan.drop_glue_from_summary.get(&vfact.concrete) {
+                    if let Some(dg_item) = table.get(dg_name) {
+                        cha_target_methods.insert(dg_name.clone());
+                        queue_if_undecoded(dg_name, dg_item);
+                        for dep in &dg_item.refs {
                             if let Some(dep_item) = table.get(dep) {
                                 queue_if_undecoded(dep, dep_item);
                             }
@@ -3097,50 +3120,85 @@ fn run_one_partition_phase_o(
 
     // 2. Partition-local no-op drop-glue pruning under active `native_string` / `native_vec` /
     //    `typed_heap` flags (depends strictly on `part_funcs` and `env.heap`).
+    //    When Stage 1 needed exact Tier-A isolation (`plan.heap_iso_override.is_some()`), Stage 1
+    //    facts do not record per-type `vec_from_raw_disqualified_types`; fail closed here and let
+    //    whole-program `run_whole_program_post_o_refresh` prune with the exact post-O `HeapPlan`.
     if run_dce {
-        let prune_heap = env.heap.for_prune_drops();
-        let pruned_drops =
-            crate::opt::prune_drops::run(table, &mut part_funcs, prune_heap.as_ref());
+        let prune_heap = if plan.heap_iso_override.is_some()
+            && (env.heap.native_vec_enabled || env.heap.has_typed_heap())
+        {
+            let mut cloned = env.heap.clone();
+            cloned.native_vec_enabled = false;
+            cloned.typed_heap_enabled = false;
+            cloned.typed_heap_mode = crate::analysis::heap::TypedHeapMode::Off;
+            Cow::Owned(cloned)
+        } else {
+            Cow::Borrowed(env.heap)
+        };
+        let noop_dyn_drops =
+            crate::opt::devirtualize::WorldClosure::from_cha_targets(slice.relevant_cha.clone())
+                .noop_dyn_drop_traits(table);
+        let pruned_drops = crate::opt::prune_drops::run_with_extra_noops_rcfree_and_dyn_noops(
+            table,
+            &mut part_funcs,
+            prune_heap.as_ref(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &noop_dyn_drops,
+        );
         for name in pruned_drops {
             if own_fn_set.contains(&name) {
                 dce_items.insert(name);
             }
         }
     }
-    if run_inline && env.opts.is_optimized() {
-        let drop_inlined = crate::opt::drop_inline::run_with_interns(
-            table,
-            &mut part_interns,
-            &mut part_funcs,
-            Some(&own_fn_set),
-            matches!(env.opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
-        );
-        dce_items.extend(drop_inlined);
-    }
 
-    // 3. Pre-inline `prune_invoke` with conservative open-world sentinels.
-    if run_dce
-        && own_fn_set.iter().any(|n| {
+    // 3. Pre-inline `prune_invoke` and single-threaded atomic `Ordering` switch collapse on
+    //    `part_scope` (matching monolithic `o_group.rs` so imported `Arc`/`Weak` helpers shrink
+    //    before inlining into `own_fn_set`).
+    if run_dce {
+        if own_fn_set.iter().any(|n| {
             part_funcs
                 .get(n)
                 .and_then(|r| r.as_ref().ok())
                 .is_some_and(|f| f.has_invoke())
-        })
-    {
-        let pruned = run_partition_prune_invoke(
-            table,
-            &part_scope,
-            &part_interns,
-            &mut part_funcs,
-            plan.track_panic_unwind,
-            has_custom_allocator,
-            &env.opts.roots,
-        );
-        witnesses_recorded += pruned.witnesses_recorded;
-        witnesses_failed += pruned.witnesses_failed;
+        }) {
+            let pruned = run_partition_prune_invoke(
+                table,
+                &part_scope,
+                &part_interns,
+                &mut part_funcs,
+                plan.track_panic_unwind,
+                has_custom_allocator,
+                &env.opts.roots,
+            );
+            witnesses_recorded += pruned.witnesses_recorded;
+            witnesses_failed += pruned.witnesses_failed;
+        }
+        if env.opts.is_optimized() {
+            let (atomic_modified, rec, fail) = run_partition_pre_atomic_switch_collapse(
+                &part_scope,
+                table,
+                &part_interns,
+                &mut part_funcs,
+            );
+            witnesses_recorded += rec;
+            witnesses_failed += fail;
+            for name in atomic_modified {
+                if own_fn_set.contains(&name) {
+                    dce_items.insert(name);
+                }
+            }
+        }
     }
 
-    // 4. Pre-inline `devirtualize::run_with_world` using Stage 1 `slice.relevant_cha`.
+    let devirt_config = DevirtConfig {
+        ssa_pic: matches!(env.opts.profile, Some(crate::opts::Profile::ReleaseSpeed)),
+    };
+    let speed_profile = matches!(env.opts.profile, Some(crate::opts::Profile::ReleaseSpeed));
+
+    // 4. Pre-inline `devirtualize::run_with_world_and_config` using Stage 1 `slice.relevant_cha`,
+    //    followed by pre-inline `drop_inline` (matching monolithic `o_group.rs`).
     if run_devirt {
         let pre_devirt = run_partition_devirt(
             slice,
@@ -3149,58 +3207,65 @@ fn run_one_partition_phase_o(
             table,
             built_funcs,
             env.vtables,
+            devirt_config,
             &mut part_funcs,
             &mut part_interns,
         );
         devirt_stats.applied += pre_devirt.applied;
         devirt_stats.items.extend(pre_devirt.items);
+        witnesses_recorded += pre_devirt.witnesses_recorded;
+        witnesses_failed += pre_devirt.witnesses_failed;
+    }
+    if run_inline && env.opts.is_optimized() {
+        let drop_inlined = crate::opt::drop_inline::run_with_interns(
+            table,
+            &mut part_interns,
+            &mut part_funcs,
+            Some(&own_fn_set),
+            speed_profile,
+        );
+        dce_items.extend(drop_inlined);
     }
 
-    // 5. Partition-local cost-guided inlining (`eligible_callers = Some(own_fn_set)`,
-    //    `sole_referrer` restricted to `slice.local_only_callees`, `estimate_inline_cost`).
-    if run_inline {
-        let inline_fat_str = if plan.str_prov.is_fat_decoupled() && env.opts.is_optimized() {
-            false
+    // 5–7. Multi-round partition-local cost-guided inlining + post-inline `prune_invoke` +
+    //      post-inline `devirtualize` + post-inline `drop_inline` + `projection` (matching
+    //      monolithic `o_group.rs`'s 2-round speed loop).
+    let max_rounds = if env.opts.is_optimized() && run_inline {
+        2
+    } else {
+        1
+    };
+    let inline_fat_str = if plan.str_prov.is_fat_decoupled() && env.opts.is_optimized() {
+        false
+    } else {
+        env.fat_str
+    };
+    for round in 0..max_rounds {
+        let round_inline_applied = if run_inline {
+            let round_inline = run_partition_inline(
+                slice,
+                &own_fn_set,
+                &part_scope,
+                table,
+                env,
+                inline_fat_str,
+                &mut part_funcs,
+                &mut part_interns,
+                &mut part_origins,
+                &mut part_summaries,
+            );
+            witnesses_recorded += round_inline.witnesses_recorded;
+            witnesses_failed += round_inline.witnesses_failed;
+            let applied = round_inline.applied;
+            inline_stats.merge(round_inline);
+            applied
         } else {
-            env.fat_str
+            0
         };
-        let round_inline = run_partition_inline(
-            slice,
-            &own_fn_set,
-            &part_scope,
-            table,
-            env,
-            inline_fat_str,
-            &mut part_funcs,
-            &mut part_interns,
-            &mut part_origins,
-            &mut part_summaries,
-        );
-        witnesses_recorded += round_inline.witnesses_recorded;
-        witnesses_failed += round_inline.witnesses_failed;
-        inline_stats.merge(round_inline);
-    }
 
-    // 6. Post-inline `devirtualize` (inlining can expose concrete unsizing casts / fn pointers).
-    if run_devirt && inline_stats.applied > 0 {
-        let post_devirt = run_partition_devirt(
-            slice,
-            &own_fn_set,
-            &part_scope,
-            table,
-            built_funcs,
-            env.vtables,
-            &mut part_funcs,
-            &mut part_interns,
-        );
-        devirt_stats.applied += post_devirt.applied;
-        devirt_stats.items.extend(post_devirt.items);
-    }
-
-    // 7. Post-inline `prune_invoke` and `projection` (still seeing `import_fn_set` for empty
-    //    unwind callees and forwarded aggregate contracts), then discard `import_fn_set`.
-    if run_dce {
-        if (inline_stats.applied > 0 || devirt_stats.applied > 0)
+        let mut pruned_post_inline = false;
+        if run_dce
+            && (round_inline_applied > 0 || (round == 0 && devirt_stats.applied > 0))
             && own_fn_set.iter().any(|n| {
                 part_funcs
                     .get(n)
@@ -3219,14 +3284,66 @@ fn run_one_partition_phase_o(
             );
             witnesses_recorded += pruned.witnesses_recorded;
             witnesses_failed += pruned.witnesses_failed;
+            pruned_post_inline = pruned.modified > 0;
         }
-        let interns_map = build_part_interns_map(&part_scope, table, &part_interns);
-        let projection = crate::opt::projection::run(&mut part_funcs, &interns_map);
-        for name in projection.items {
-            if own_fn_set.contains(&name) {
-                dce_items.insert(name);
+
+        let mut round_devirt_applied = 0u32;
+        if run_devirt && round_inline_applied > 0 {
+            let post_devirt = run_partition_devirt(
+                slice,
+                &own_fn_set,
+                &part_scope,
+                table,
+                built_funcs,
+                env.vtables,
+                devirt_config,
+                &mut part_funcs,
+                &mut part_interns,
+            );
+            round_devirt_applied = post_devirt.applied;
+            devirt_stats.applied += post_devirt.applied;
+            devirt_stats.items.extend(post_devirt.items);
+            witnesses_recorded += post_devirt.witnesses_recorded;
+            witnesses_failed += post_devirt.witnesses_failed;
+        }
+
+        let mut post_drop_inlined = false;
+        if run_inline
+            && env.opts.is_optimized()
+            && (round_inline_applied > 0 || round_devirt_applied > 0)
+        {
+            let drop_inlined = crate::opt::drop_inline::run_with_interns(
+                table,
+                &mut part_interns,
+                &mut part_funcs,
+                Some(&own_fn_set),
+                speed_profile,
+            );
+            if !drop_inlined.is_empty() {
+                post_drop_inlined = true;
+                dce_items.extend(drop_inlined);
             }
         }
+
+        if run_dce {
+            let interns_map = build_part_interns_map(&part_scope, table, &part_interns);
+            let projection = crate::opt::projection::run(&mut part_funcs, &interns_map);
+            for name in projection.items {
+                if own_fn_set.contains(&name) {
+                    dce_items.insert(name);
+                }
+            }
+        }
+
+        if round + 1 < max_rounds
+            && (round_inline_applied > 0
+                || round_devirt_applied > 0
+                || pruned_post_inline
+                || post_drop_inlined)
+        {
+            continue;
+        }
+        break;
     }
 
     // 8. Partition-local `fmt_kernel` (under `native_string_enabled && !fat_str`; when
@@ -3549,9 +3666,68 @@ fn run_partition_prune_invoke(
     crate::opt::prune_invoke::run_checked(&prune_table, part_funcs, &prune_live, roots)
 }
 
-/// Runs `devirtualize::run_with_world` strictly on `own_fn_set` using `slice.relevant_cha`,
-/// temporarily exposing CHA target method signatures and removing non-scope methods immediately
-/// afterwards so downstream inlining never touches targets outside `slice.inline_imports`.
+/// Collapses single-threaded atomic `Ordering` switches across `part_scope` before inlining
+/// (matching monolithic `o_group.rs::run_pre_inline_atomic_switch_collapse`).
+fn run_partition_pre_atomic_switch_collapse(
+    part_scope: &BTreeSet<JsName>,
+    table: &BTreeMap<JsName, LinkItem>,
+    part_interns: &BTreeMap<JsName, Arc<Interns>>,
+    part_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+) -> (BTreeSet<JsName>, u32, u32) {
+    let check_witnesses = crate::opt::witness::enabled();
+    let mut modified = BTreeSet::new();
+    let mut witnesses_recorded = 0u32;
+    let mut witnesses_failed = 0u32;
+    for name in part_scope {
+        let Some(Ok(func)) = part_funcs.get(name) else {
+            continue;
+        };
+        let Some(interns) = part_interns
+            .get(name)
+            .map(Arc::as_ref)
+            .or_else(|| table.get(name).and_then(|it| it.jir.interns()))
+        else {
+            continue;
+        };
+        if !crate::opt::dce::func_has_switch_and_atomic_intrinsic(func.as_func(), interns) {
+            continue;
+        }
+        let mut rewritten = func.as_func().clone();
+        let mut witnesses = Vec::new();
+        if !crate::opt::dce::pre_inline_collapse_atomic_switches(
+            &mut rewritten,
+            &interns.types,
+            interns,
+            &mut witnesses,
+        ) {
+            continue;
+        }
+        witnesses_recorded += witnesses.len() as u32;
+        let carriers = crate::opt::observed_carriers(&rewritten);
+        let Ok(verified) = rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
+        else {
+            continue;
+        };
+        if check_witnesses && !witnesses.is_empty() {
+            if let Err(err) = crate::opt::witness::check_all(&witnesses, &verified, &interns.types)
+            {
+                if crate::opt::witness::strict_zero_failures() {
+                    eprintln!("[witness] failure ({}): {err:?}", name.as_str());
+                }
+                witnesses_failed += 1;
+                continue;
+            }
+        }
+        modified.insert(name.clone());
+        part_funcs.insert(name.clone(), Ok(verified));
+    }
+    (modified, witnesses_recorded, witnesses_failed)
+}
+
+/// Runs `devirtualize::run_with_world_and_config` strictly on `own_fn_set` using
+/// `slice.relevant_cha`, temporarily exposing CHA/PIC target method and drop-glue signatures and
+/// removing non-scope targets immediately afterwards so downstream inlining never touches targets
+/// outside `slice.inline_imports`.
 #[expect(
     clippy::too_many_arguments,
     reason = "isolates partition devirtualization state without mutating global table"
@@ -3563,6 +3739,7 @@ fn run_partition_devirt(
     table: &BTreeMap<JsName, LinkItem>,
     built_funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     vtables: &VtableIndex,
+    config: DevirtConfig,
     part_funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     part_interns: &mut BTreeMap<JsName, Arc<Interns>>,
 ) -> DevirtStats {
@@ -3576,13 +3753,21 @@ fn run_partition_devirt(
         }
     }
 
+    let relevant_vtables = || {
+        slice
+            .relevant_cha
+            .values()
+            .filter_map(|t| t.vtables().map(|(vts, _)| vts))
+            .flatten()
+    };
+
     // Include decoded vtables from `slice.items`, `slice.external_deps`, direct refs of
     // `slice.inline_imports` (post-inline devirt), and `slice.relevant_cha`.
     for vname in slice
         .items
         .iter()
         .chain(slice.external_deps.iter())
-        .chain(slice.relevant_cha.values())
+        .chain(relevant_vtables())
     {
         if devirt_items.contains_key(vname) {
             continue;
@@ -3609,10 +3794,11 @@ fn run_partition_devirt(
         }
     }
 
-    // Temporarily expose CHA vtable method `Func`s (for signature alignment checks only) and
-    // record which ones are outside `part_scope` so we remove them immediately after devirt.
+    // Temporarily expose CHA/PIC vtable method and drop-glue `Func`s (for signature alignment
+    // checks only) and record which ones are outside `part_scope` so we remove them immediately
+    // after devirt.
     let mut temp_cha_targets: Vec<JsName> = Vec::new();
-    for vtable_name in slice.relevant_cha.values() {
+    for vtable_name in relevant_vtables() {
         let Some(vtable_item) = devirt_items.get(vtable_name) else {
             continue;
         };
@@ -3622,39 +3808,45 @@ fn run_partition_devirt(
         let Some(vtable_interns) = vtable_item.jir.interns() else {
             continue;
         };
-        let mut method_names: Vec<JsName> = Vec::new();
+        let mut target_names: Vec<JsName> = Vec::new();
         for method in &vtable_body.methods {
             if let mires_object::jir::semantic::VtableMethod::Method(target) = method {
                 if let Some(sym) = vtable_interns.str(target.link_name) {
-                    method_names.push(JsName::new(sym.to_owned()));
+                    target_names.push(JsName::new(sym.to_owned()));
                 }
             }
         }
-        for method_name in method_names {
-            if !devirt_items.contains_key(&method_name) {
-                if let Some(item) = table.get(&method_name) {
+        if let Some(drop_ref) = vtable_body.drop_in_place {
+            if let Some(sym) = vtable_interns.str(drop_ref.link_name) {
+                target_names.push(JsName::new(sym.to_owned()));
+            }
+        }
+        for target_name in target_names {
+            if !devirt_items.contains_key(&target_name) {
+                if let Some(item) = table.get(&target_name) {
                     devirt_items.insert(
-                        method_name.clone(),
-                        light_interns_shell(item, part_interns.get(&method_name)),
+                        target_name.clone(),
+                        light_interns_shell(item, part_interns.get(&target_name)),
                     );
                 }
             }
-            if !part_funcs.contains_key(&method_name) {
-                if let Some(Ok(func)) = built_funcs.get(&method_name) {
-                    part_funcs.insert(method_name.clone(), Ok(func.clone()));
-                    temp_cha_targets.push(method_name);
+            if !part_funcs.contains_key(&target_name) {
+                if let Some(Ok(func)) = built_funcs.get(&target_name) {
+                    part_funcs.insert(target_name.clone(), Ok(func.clone()));
+                    temp_cha_targets.push(target_name);
                 }
             }
         }
     }
 
-    let world = WorldClosure::from_cha_vtables(slice.relevant_cha.clone());
-    let stats = crate::opt::devirtualize::run_with_world(
+    let world = WorldClosure::from_cha_targets(slice.relevant_cha.clone());
+    let stats = crate::opt::devirtualize::run_with_world_and_config(
         part_funcs,
         &mut devirt_items,
         vtables,
         &world,
         Some(own_fn_set),
+        config,
     );
 
     // Strip temporary CHA targets immediately so they can never be inlined if not in `inline_imports`.

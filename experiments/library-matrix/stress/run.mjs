@@ -1,3 +1,4 @@
+import { invoke } from './ipc.mjs'
 import { fork } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -23,7 +24,7 @@ if (!Number.isSafeInteger(samples) || samples < 4 || samples % 4 ||
 const registry = loadRegistry()
 const paths = receiptPaths(receiptsRoot({}))
 const hashFile = path => sha256(readFileSync(path))
-const sources = () => Object.fromEntries(['run.mjs', 'build.mjs', 'worker.mjs', 'data.mjs', 'session.rs',
+const sources = () => Object.fromEntries(['run.mjs', 'ipc.mjs', 'build.mjs', 'worker.mjs', 'data.mjs', 'session.rs',
   'session.mjs', 'pack.rs', 'pack.mjs', '../tools/lib/canonical.mjs'].map(n => [n, hashFile(resolve(source, n))]))
 const inputs = sources()
 const root = resolve(output, 'runs', new Date().toISOString().replaceAll(':', '-'))
@@ -60,22 +61,6 @@ async function artifacts(id) {
     compiler, binding: binding.digest, portHash: artifact.sha256, version: lib.npm.version }
   builds.set(id, record)
   return record
-}
-
-function invoke(child, round) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => finish(Error('Worker timeout')), 120000)
-    const exit = (code, signal) => finish(Error('Worker exited ' + (signal ?? code)))
-    const done = value => finish(null, value)
-    function finish(error, value) {
-      clearTimeout(timer)
-      child.off('message', done).off('exit', exit).off('error', finish)
-      if (error) reject(error)
-      else resolve(value)
-    }
-    child.once('message', done).once('exit', exit).once('error', finish)
-    child.send(round)
-  })
 }
 
 const orders = [

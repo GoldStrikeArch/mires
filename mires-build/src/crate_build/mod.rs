@@ -15,7 +15,10 @@ use crate::{
     AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
 };
 
-use toolchain::{locate_cargo_mires, resolve_toolchain_root, watched_toolchain_binaries};
+use toolchain::{
+    env_var_enabled, locate_cargo_mires, parse_env_bool, resolve_toolchain_root,
+    watched_toolchain_binaries, wrapper_contains, wrapper_matches, SkipEnv,
+};
 
 /// Returns `true` if a `cargo-mires` executable can currently be located via the local checkout,
 /// `MIRES_ROOT`, `CARGO_HOME/bin`, or `PATH`.
@@ -93,14 +96,19 @@ pub(super) struct CommonBuildSpec {
     pub(super) runtime: Option<RuntimeMode>,
     pub(super) dts: Option<bool>,
     pub(super) source_map: Option<bool>,
+    pub(super) embed_source_map: Option<bool>,
+    pub(super) boundary_checks: Option<bool>,
     pub(super) panic_mode: Option<PanicMode>,
     pub(super) panic_fmt: Option<PanicFmt>,
     pub(super) out_dir: Option<PathBuf>,
     pub(super) toolchain_root: Option<PathBuf>,
     pub(super) auto_install: bool,
     pub(super) optional: bool,
+    pub(super) skip_on_clippy: bool,
+    pub(super) skip_on_rust_analyzer: bool,
     pub(super) cfgs: Vec<String>,
     pub(super) shim_module: Option<String>,
+    pub(super) extra_args: Vec<OsString>,
 }
 
 impl Default for CommonBuildSpec {
@@ -113,14 +121,19 @@ impl Default for CommonBuildSpec {
             runtime: None,
             dts: None,
             source_map: None,
+            embed_source_map: None,
+            boundary_checks: None,
             panic_mode: None,
             panic_fmt: None,
             out_dir: None,
             toolchain_root: None,
             auto_install: false,
             optional: false,
+            skip_on_clippy: false,
+            skip_on_rust_analyzer: false,
             cfgs: Vec::new(),
             shim_module: None,
+            extra_args: Vec::new(),
         }
     }
 }
@@ -135,6 +148,48 @@ impl CommonBuildSpec {
 
     pub(super) fn resolve_profile(&self) -> Profile {
         self.profile.unwrap_or_else(profile_from_cargo)
+    }
+
+    pub(super) fn resolved_embed_source_map(&self, profile: Profile) -> bool {
+        self.embed_source_map.unwrap_or(!profile.is_release())
+    }
+
+    fn should_skip_build(&self, skip_env: &SkipEnv) -> bool {
+        if let Some(explicit) = parse_env_bool(skip_env.skip_build.as_deref()) {
+            return explicit;
+        }
+        if self.skip_on_clippy
+            && (skip_env.cargo_cfg_clippy.is_some()
+                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "clippy-driver")
+                || wrapper_matches(skip_env.rustc_wrapper.as_deref(), "clippy-driver"))
+        {
+            return true;
+        }
+        if self.skip_on_rust_analyzer
+            && (env_var_enabled(skip_env.rust_analyzer_internals.as_deref())
+                || env_var_enabled(skip_env.ra_proc_macro_client.as_deref())
+                || wrapper_contains(skip_env.rustc_wrapper.as_deref(), "rust-analyzer")
+                || wrapper_contains(skip_env.rustc_workspace_wrapper.as_deref(), "rust-analyzer"))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn skip_env_rerun_directives(&self) -> Vec<String> {
+        let mut directives = vec![format!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}")];
+        if self.skip_on_clippy {
+            directives.push("cargo:rerun-if-env-changed=CARGO_CFG_CLIPPY".to_owned());
+        }
+        if self.skip_on_rust_analyzer {
+            directives.push("cargo:rerun-if-env-changed=RUST_ANALYZER_INTERNALS".to_owned());
+            directives.push("cargo:rerun-if-env-changed=RA_PROC_MACRO_CLIENT".to_owned());
+        }
+        if self.skip_on_clippy || self.skip_on_rust_analyzer {
+            directives.push("cargo:rerun-if-env-changed=RUSTC_WRAPPER".to_owned());
+            directives.push("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER".to_owned());
+        }
+        directives
     }
 
     pub(super) fn resolve_toolchain_root(&self) -> Option<PathBuf> {
@@ -237,10 +292,22 @@ impl CommonBuildSpec {
         } else {
             "--no-source-map"
         }));
+
+        if let Some(boundary_checks) = self.boundary_checks {
+            args.push(OsString::from(if boundary_checks {
+                "--boundary-checks"
+            } else {
+                "--no-boundary-checks"
+            }));
+        }
     }
 
     /// Emit only explicitly configured overrides for `Crate::build` so `[package.metadata.mires]`
     /// inside the target crate's `Cargo.toml` is respected rather than silently clobbered.
+    ///
+    /// When host `PROFILE != "release"` and `.profile(...)` was not set explicitly, passes
+    /// `--profile dev` so host `cargo check` / `cargo test` builds do not run slow release
+    /// optimization passes configured in client crate metadata.
     pub(super) fn push_crate_emit_args(
         &self,
         args: &mut Vec<OsString>,
@@ -252,6 +319,9 @@ impl CommonBuildSpec {
             args.push(OsString::from(profile.as_str()));
         } else if resolved_profile.is_release() {
             args.push(OsString::from("--release"));
+        } else {
+            args.push(OsString::from("--profile"));
+            args.push(OsString::from(Profile::Dev.as_str()));
         }
 
         if let Some(ecma) = self.ecma_target {
@@ -287,6 +357,18 @@ impl CommonBuildSpec {
                 "--no-source-map"
             }));
         }
+
+        if let Some(boundary_checks) = self.boundary_checks {
+            args.push(OsString::from(if boundary_checks {
+                "--boundary-checks"
+            } else {
+                "--no-boundary-checks"
+            }));
+        }
+    }
+
+    pub(super) fn push_extra_args(&self, args: &mut Vec<OsString>) {
+        args.extend(self.extra_args.iter().cloned());
     }
 
     pub(super) fn is_missing_toolchain_error(err: &BuildError) -> bool {
@@ -340,12 +422,7 @@ impl CommonBuildSpec {
         command
     }
 
-    pub(super) fn run_cargo_mires(
-        &self,
-        cargo_mires: &Path,
-        args: &[OsString],
-        failure_context: &str,
-    ) -> Result<String> {
+    pub(super) fn run_cargo_mires(&self, cargo_mires: &Path, args: &[OsString]) -> Result<String> {
         let mut command = self.build_command(cargo_mires, args);
         let output = command.output().map_err(|source| BuildError::Io {
             path: cargo_mires.to_path_buf(),
@@ -354,8 +431,6 @@ impl CommonBuildSpec {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            eprint!("{stderr}");
-            println!("cargo::error=mires-build: {failure_context}");
             return Err(BuildError::CargoMires {
                 status: output.status,
                 stderr,
@@ -421,6 +496,57 @@ macro_rules! delegate_common_setters {
         #[must_use]
         pub fn source_map(mut self, on: bool) -> Self {
             self.common.source_map = Some(on);
+            self
+        }
+
+        /// Control whether `.map` source maps are embedded into the generated Rust module's `FILES`
+        /// slice (`SOURCE_MAP` remains available whenever source maps are emitted).
+        ///
+        /// Defaults to `true` for `dev` builds and `false` for release profiles so host release
+        /// binaries do not embed large source maps unless explicitly requested.
+        #[must_use]
+        pub fn embed_source_map(mut self, on: bool) -> Self {
+            self.common.embed_source_map = Some(on);
+            self
+        }
+
+        /// Control runtime JS-boundary argument validation (`--boundary-checks` /
+        /// `--no-boundary-checks`).
+        #[must_use]
+        pub fn boundary_checks(mut self, on: bool) -> Self {
+            self.common.boundary_checks = Some(on);
+            self
+        }
+
+        /// Skip invoking `cargo-mires` and emit minimal stub artifacts when running under
+        /// `cargo clippy` (`CARGO_CFG_CLIPPY` or a `clippy-driver` rustc wrapper is detected).
+        /// Defaults to `false`.
+        ///
+        /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
+        /// `1`/`true` always skips, while `0`/`false` forces a full build.
+        #[must_use]
+        pub fn skip_on_clippy(mut self, on: bool) -> Self {
+            self.common.skip_on_clippy = on;
+            self
+        }
+
+        /// Skip invoking `cargo-mires` and emit minimal stub artifacts when running under
+        /// `rust-analyzer` (`RUST_ANALYZER_INTERNALS`, `RA_PROC_MACRO_CLIENT`, or
+        /// `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` containing `rust-analyzer`).
+        /// Defaults to `false`.
+        ///
+        /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
+        /// `1`/`true` always skips, while `0`/`false` forces a full build.
+        #[must_use]
+        pub fn skip_on_rust_analyzer(mut self, on: bool) -> Self {
+            self.common.skip_on_rust_analyzer = on;
+            self
+        }
+
+        /// Append an extra raw CLI argument passed through to `cargo-mires`. Calls accumulate in order.
+        #[must_use]
+        pub fn extra_arg(mut self, arg: impl Into<OsString>) -> Self {
+            self.common.extra_args.push(arg.into());
             self
         }
 

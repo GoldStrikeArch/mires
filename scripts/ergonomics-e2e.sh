@@ -194,11 +194,11 @@ for (const mode of ['v3-dev', 'v3-rel']) {
   const c = new mod.Counter(10, 'hits');
   assert.equal(c.increment(5), 15, mode);
   assert.equal(c.describe(), 'hits:15', mode);
-  assert.equal(mod.Counter.max_value(3, 9), 9, mode);
-  assert.equal(c.into_value(), 15, mode);
+  assert.equal(mod.Counter.maxValue(3, 9), 9, mode);
+  assert.equal(c.intoValue(), 15, mode);
   assert.throws(() => c.describe(), /already freed/, mode);
 
-  const z = mod.Counter.from_zero('zero');
+  const z = mod.Counter.fromZero('zero');
   assert.equal(z.describe(), 'zero:0', mode);
   z.free();
   z.free(); // idempotent
@@ -241,11 +241,11 @@ const map: Map<number, string> = invertIds(new Map([[1, "a"]]));
 const p: Promise<string> = asyncGreet("ts");
 const p2: Promise<string> = asyncGreet("ts", true);
 const c = new Counter(1, "lbl");
-const n: number = c.increment(2) + Counter.max_value(1, 2);
+const n: number = c.increment(2) + Counter.maxValue(1, 2);
 const d: string = c.describe();
-const z: Counter = Counter.from_zero("z");
+const z: Counter = Counter.fromZero("z");
 z.free();
-const moved: number = c.into_value();
+const moved: number = c.intoValue();
 console.log(b.length, s.total, v, m1.html, m2.word_count, total, map.size, p, p2, n, d, moved);
 EOF
 	"$tsc_bin" --noEmit --strict --module nodenext --moduleResolution nodenext "$tmp/check.mts"

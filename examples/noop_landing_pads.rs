@@ -31,7 +31,7 @@ pub fn mixed() {
 }
 
 /// Every landing pad only resumes: the one local is `Copy`.
-#[js_export]
+#[js_export(name = "copy_only")]
 pub fn copy_only(value: u32) -> u32 {
     let next = value + 1;
     note(20.0);
@@ -40,7 +40,7 @@ pub fn copy_only(value: u32) -> u32 {
 
 /// Drop elaboration removes the moved guard's drop from the second call's landing pad. MIR
 /// inlining copies `inner` into rustc's optimized body for this function.
-#[js_export]
+#[js_export(name = "moved_then_inner")]
 pub fn moved_then_inner() {
     let guard = Guard(3);
     consume(guard);

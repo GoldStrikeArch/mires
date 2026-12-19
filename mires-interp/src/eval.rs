@@ -1,6 +1,6 @@
 //! Operator, cast, and constant evaluation shared by the two interpreters.
 
-use mires_object::jir::interns::Interns;
+use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     AssertMessage, BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp,
 };
@@ -776,6 +776,7 @@ fn unsize_or_identity(
             })
         }
         (TypeKind::Slice(_), Value::Slice { .. }) => Ok(v.clone()),
+        (TypeKind::Dynamic { .. }, Value::Dyn { .. }) => Ok(v.clone()),
         (TypeKind::Dynamic { .. }, _) => Err(Trap::Unsupported("unsize to dyn")),
         // Thinning a slice pointer (`&[T]` / `*const [T]`) to `*const T` (`slice.as_ptr()`)
         // yields a pointer to element `off` of the backing array.
@@ -1038,6 +1039,15 @@ pub fn intrinsic(
             Ok(Value::Unit)
         }
         _ => Err(Trap::Unsupported("intrinsic")),
+    }
+}
+
+/// Evaluates [`mires_jir_ssa::repr::OpKind::VtableEq`]: returns `true` iff `fat` is a
+/// [`Value::Dyn`] whose vtable symbol equals `expected`.
+pub fn vtable_eq(fat: &Value, expected: StrId) -> Result<Value, Trap> {
+    match fat {
+        Value::Dyn { vtable, .. } => Ok(Value::Bool(*vtable == expected)),
+        _ => Err(Trap::Ub("vtable equality on a non-dyn value")),
     }
 }
 

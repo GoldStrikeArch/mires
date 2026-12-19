@@ -646,6 +646,13 @@ fn is_exact_byte_pointee_or_container(
     }
 }
 
+pub(super) fn call_receiver_is_native_vec(cx: &JsCx<'_>, args: &[ValueId]) -> bool {
+    args.first()
+        .and_then(|&a| cx.ty_of(a).ok())
+        .and_then(|t| value::pointee_of(cx.table, t))
+        .is_some_and(|vt| cx.heap().is_native_vec_ty(cx.table, vt))
+}
+
 /// Returns `true` only when `val` is statically guaranteed to be a plain unscaled byte-buffer slot
 /// (no `$s` scale, no `$es` element-size tag, no `_view_sym` proxy, no `_unscale_refuse_of`, no
 /// numeric address, and no string field key), making `__rt.slice_from_parts` and
@@ -720,9 +727,10 @@ fn is_provably_unscaled_byte_slot(cx: &JsCx<'_>, val: ValueId, expected_signed: 
                         | StandardOperation::VecAsSlice
                         | StandardOperation::VecAsMutSlice,
                     ),
+                args,
                 ..
             } => {
-                return cx.heap().native_vec_enabled
+                return call_receiver_is_native_vec(cx, args)
                     && is_exact_byte_pointee_or_container(
                         table,
                         cx.func.values[cur].ty,
@@ -922,10 +930,14 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                         }) = cx.def_of(*inner_val)
                         {
                             if let [vec_arg] = args.as_slice() {
-                                if !cx.is_inline(*vec_arg)
-                                    && cx.ty_of(*vec_arg).ok().and_then(|ty| {
-                                        table.pointer_form(ty)
-                                    }) == Some(mires_object::jir::types::PointerForm::Thin)
+                                let arg_ty = cx.ty_of(*vec_arg).ok();
+                                let is_nvec = arg_ty
+                                    .and_then(|ty| value::pointee_of(table, ty))
+                                    .is_some_and(|vt| cx.heap().is_native_vec_ty(table, vt));
+                                if is_nvec
+                                    && !cx.is_inline(*vec_arg)
+                                    && arg_ty.and_then(|ty| table.pointer_form(ty))
+                                        == Some(mires_object::jir::types::PointerForm::Thin)
                                 {
                                     if let Some(vec_name) = cx.env.plan.names.get(vec_arg) {
                                         if cx.unique_ssa_ident_value(vec_name) == Some(*vec_arg) {

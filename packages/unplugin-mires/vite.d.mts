@@ -17,8 +17,12 @@ export type {
   MiresBundlerOptions,
   MiresChunkArtifact,
   MiresDiscoverChunksMode,
+  MiresEcmaTarget,
+  MiresPanicFmt,
+  MiresPanicMode,
   MiresRuntimeMode,
   MiresSourceMap,
+  MiresUseClientMode,
   MiresVirtualDtsShimOptions,
 } from "./core.mjs";
 export type {
@@ -41,9 +45,37 @@ export interface MiresLoadResult {
   map: MiresSourceMap | null;
 }
 
+export interface MiresViteLoadOptions {
+  readonly ssr?: boolean;
+}
+
+export interface MiresViteUserConfig {
+  readonly root?: string;
+  readonly server?: {
+    readonly fs?: {
+      readonly allow?: readonly string[];
+    };
+  };
+}
+
+export interface MiresViteConfigPatch {
+  server: {
+    fs: {
+      allow: string[];
+    };
+  };
+}
+
+export interface MiresViteErrorLocation {
+  readonly file: string;
+  readonly line: number;
+  readonly column: number;
+}
+
 export interface MiresViteResolvedConfig {
   readonly command: "serve" | "build";
   readonly root?: string;
+  readonly plugins?: readonly { readonly name?: string }[];
 }
 
 export interface MiresViteModuleNode {
@@ -67,7 +99,8 @@ export interface MiresViteDevServer {
   };
   readonly config?: {
     readonly logger?: {
-      error(msg: string): void;
+      error?(msg: string): void;
+      warn?(msg: string): void;
     };
   };
   readonly httpServer?: {
@@ -77,19 +110,34 @@ export interface MiresViteDevServer {
 
 export interface MiresPluginContext {
   addWatchFile?(id: string): void;
+  readonly environment?: {
+    readonly config?: {
+      readonly consumer?: "client" | "server";
+    };
+  };
 }
 
 export interface MiresVitePlugin {
   readonly name: "vite-plugin-mires";
+  config(userConfig?: MiresViteUserConfig): MiresViteConfigPatch | undefined;
   configResolved(config: MiresViteResolvedConfig): void;
   transformIndexHtml(html: string): string;
   buildStart(this: MiresPluginContext): Promise<void>;
   resolveId(source: string, importer?: string): Promise<string | null>;
-  load(id: string): Promise<MiresLoadResult | null>;
+  load(
+    this: MiresPluginContext | void,
+    id: string,
+    options?: MiresViteLoadOptions
+  ): Promise<MiresLoadResult | string | null>;
   configureServer(server: MiresViteDevServer): void;
+  closeWatcher(): void;
   closeBundle(): void;
 }
 
+export function extractErrorLocation(
+  message: string,
+  baseDir?: string
+): MiresViteErrorLocation | null;
 export function renderVirtualDtsShim(options: MiresVirtualDtsShimOptions): string | null;
 export function extractReactComponentExports(code: string): MiresReactComponentExport[];
 export function extractMiresComponentFactories(code: string): string[];

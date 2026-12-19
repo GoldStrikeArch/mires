@@ -109,6 +109,7 @@ pub(crate) struct HtmlElement {
 
 pub(crate) struct ComponentElement {
     pub(crate) path: Path,
+    pub(crate) turbofish: Option<syn::AngleBracketedGenericArguments>,
     pub(crate) attrs: Vec<ComponentAttr>,
     pub(crate) key: Option<KeyValue>,
     pub(crate) children: Vec<RsxChild>,
@@ -122,8 +123,26 @@ pub(crate) enum RsxChild {
     Node(RsxNode),
     Expr(Expr),
     Text(LitStr),
+    InterpolatedText(Vec<TextSegment>),
     If(RsxIf),
     For(RsxFor),
+    Match(RsxMatch),
+}
+
+pub(crate) enum TextSegment {
+    Static(String),
+    Expr(Expr),
+}
+
+pub(crate) struct RsxMatch {
+    pub(crate) expr: Expr,
+    pub(crate) arms: Vec<RsxMatchArm>,
+}
+
+pub(crate) struct RsxMatchArm {
+    pub(crate) pat: syn::Pat,
+    pub(crate) guard: Option<Expr>,
+    pub(crate) body: Vec<RsxChild>,
 }
 
 pub(crate) struct RsxIf {
@@ -208,6 +227,7 @@ pub(crate) enum HtmlAttr {
 
 pub(crate) enum ComponentAttr {
     Prop(ComponentProp),
+    DataOrAria { js_name: String, value: AttrValue },
     Spread(Expr),
 }
 
@@ -224,6 +244,7 @@ enum TagHead {
     },
     Component {
         path: Path,
+        turbofish: Option<syn::AngleBracketedGenericArguments>,
         display: String,
         span: Span,
     },
@@ -299,6 +320,11 @@ fn parse_node(input: ParseStream<'_>) -> syn::Result<RsxNode> {
     }
 }
 
+fn peek_turbofish(input: ParseStream<'_>) -> bool {
+    let fork = input.fork();
+    fork.parse::<Token![::]>().is_ok() && fork.peek(Token![<])
+}
+
 /// Parses either a Rust component path (`Counter`, `ui::TodoRow`, `crate::Card`, `::foo::Bar`)
 /// or an HTML tag name (`div`, `svg`, `linearGradient`, `use`, `my-widget`).
 fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn::Result<TagHead> {
@@ -308,10 +334,10 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
         .as_ref()
         .map_or_else(|| first.span(), Spanned::span);
 
-    if leading_colon.is_some() || input.peek(Token![::]) {
+    if leading_colon.is_some() || (input.peek(Token![::]) && !peek_turbofish(input)) {
         let mut segments = syn::punctuated::Punctuated::new();
         segments.push_value(PathSegment::from(first));
-        while input.peek(Token![::]) {
+        while input.peek(Token![::]) && !peek_turbofish(input) {
             let colon2: Token![::] = input.parse()?;
             segments.push_punct(colon2);
             let seg_ident = Ident::parse_any(input)?;
@@ -338,9 +364,15 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
                 ),
             ));
         }
+        let turbofish = if peek_turbofish(input) {
+            Some(syn::AngleBracketedGenericArguments::parse_turbofish(input)?)
+        } else {
+            None
+        };
         return Ok(TagHead::Component {
             span: path.span(),
             path,
+            turbofish,
             display,
         });
     }
@@ -358,11 +390,17 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
                 format!("custom component name `{first_name}` cannot contain `-`"),
             ));
         }
+        let turbofish = if peek_turbofish(input) {
+            Some(syn::AngleBracketedGenericArguments::parse_turbofish(input)?)
+        } else {
+            None
+        };
         let path = Path::from(first);
         let display = format_path_display(&path);
         return Ok(TagHead::Component {
             span: start_span,
             path,
+            turbofish,
             display,
         });
     }
@@ -547,35 +585,48 @@ fn parse_component_element(input: ParseStream<'_>, head: TagHead) -> syn::Result
             continue;
         }
 
-        let prop_ident = parse_component_prop_ident(input)?;
-        let prop_span = prop_ident.span();
-        let value = parse_attr_value(input, prop_span)?;
+        match parse_component_prop_name(input)? {
+            ComponentPropName::Ident(prop_ident) => {
+                let prop_span = prop_ident.span();
+                let value = parse_attr_value(input, prop_span)?;
 
-        if prop_ident == "key" {
-            if key.is_some() {
-                return Err(syn::Error::new(
-                    prop_span,
-                    format!("duplicate `key` attribute on `<{}>`", head.display()),
-                ));
+                if prop_ident == "key" {
+                    if key.is_some() {
+                        return Err(syn::Error::new(
+                            prop_span,
+                            format!("duplicate `key` attribute on `<{}>`", head.display()),
+                        ));
+                    }
+                    key = Some(attr_value_to_key(value, prop_span)?);
+                    continue;
+                }
+
+                let prop_name = prop_ident.to_string();
+                if !seen_props.insert(prop_name.clone()) {
+                    return Err(syn::Error::new(
+                        prop_span,
+                        format!("duplicate prop `{prop_name}` on `<{}>`", head.display()),
+                    ));
+                }
+                if prop_ident == "children" {
+                    has_children_prop = Some(prop_span);
+                }
+                attrs.push(ComponentAttr::Prop(ComponentProp {
+                    ident: prop_ident,
+                    value,
+                }));
             }
-            key = Some(attr_value_to_key(value, prop_span)?);
-            continue;
+            ComponentPropName::DataOrAria { js_name, span } => {
+                let value = parse_attr_value(input, span)?;
+                if !seen_props.insert(js_name.clone()) {
+                    return Err(syn::Error::new(
+                        span,
+                        format!("duplicate prop `{js_name}` on `<{}>`", head.display()),
+                    ));
+                }
+                attrs.push(ComponentAttr::DataOrAria { js_name, value });
+            }
         }
-
-        let prop_name = prop_ident.to_string();
-        if !seen_props.insert(prop_name.clone()) {
-            return Err(syn::Error::new(
-                prop_span,
-                format!("duplicate prop `{prop_name}` on `<{}>`", head.display()),
-            ));
-        }
-        if prop_ident == "children" {
-            has_children_prop = Some(prop_span);
-        }
-        attrs.push(ComponentAttr::Prop(ComponentProp {
-            ident: prop_ident,
-            value,
-        }));
     };
 
     let children = match end {
@@ -583,7 +634,13 @@ fn parse_component_element(input: ParseStream<'_>, head: TagHead) -> syn::Result
         TagEnd::Open => parse_element_children(input, &head)?,
     };
 
-    let TagHead::Component { path, display, .. } = head else {
+    let TagHead::Component {
+        path,
+        turbofish,
+        display,
+        ..
+    } = head
+    else {
         unreachable!("parse_component_element called with TagHead::Component");
     };
 
@@ -596,6 +653,7 @@ fn parse_component_element(input: ParseStream<'_>, head: TagHead) -> syn::Result
 
     Ok(RsxNode::Component(ComponentElement {
         path,
+        turbofish,
         attrs,
         key,
         children,
@@ -646,7 +704,12 @@ fn parse_html_attr_name(input: ParseStream<'_>) -> syn::Result<(String, Span)> {
     Ok((name, span))
 }
 
-fn parse_component_prop_ident(input: ParseStream<'_>) -> syn::Result<Ident> {
+enum ComponentPropName {
+    Ident(Ident),
+    DataOrAria { js_name: String, span: Span },
+}
+
+fn parse_component_prop_name(input: ParseStream<'_>) -> syn::Result<ComponentPropName> {
     let ident = match input.parse::<Ident>() {
         Ok(id) => id,
         Err(err) => {
@@ -663,16 +726,30 @@ fn parse_component_prop_ident(input: ParseStream<'_>) -> syn::Result<Ident> {
         }
     };
     if input.peek(Token![-]) {
+        if ident == "data" || ident == "aria" {
+            let start_span = ident.span();
+            let mut end_span = start_span;
+            let mut js_name = ident.to_string();
+            while input.peek(Token![-]) {
+                input.parse::<Token![-]>()?;
+                let seg = Ident::parse_any(input)?;
+                end_span = seg.span();
+                js_name.push('-');
+                js_name.push_str(&strip_raw_ident(&seg));
+            }
+            let span = start_span.join(end_span).unwrap_or(start_span);
+            return Ok(ComponentPropName::DataOrAria { js_name, span });
+        }
         let hyphen: Token![-] = input.parse()?;
         return Err(syn::Error::new(
             hyphen.span(),
             format!(
                 "custom component prop `{ident}-...` cannot contain `-`; \
-                 component prop names must be valid Rust identifiers"
+                 component prop names must be valid Rust identifiers (except `data-*` and `aria-*`)"
             ),
         ));
     }
-    Ok(ident)
+    Ok(ComponentPropName::Ident(ident))
 }
 
 fn parse_attr_value(input: ParseStream<'_>, attr_span: Span) -> syn::Result<AttrValue> {
@@ -821,19 +898,156 @@ fn parse_child(input: ParseStream<'_>) -> syn::Result<RsxChild> {
     if input.peek(Token![for]) {
         return Ok(RsxChild::For(parse_rsx_for(input)?));
     }
+    if input.peek(Token![match]) {
+        return Ok(RsxChild::Match(parse_rsx_match(input)?));
+    }
     if input.peek(syn::token::Brace) {
         return Ok(RsxChild::Expr(parse_braced_expr(input)?));
     }
     if input.peek(LitStr) {
         let lit: LitStr = input.parse()?;
-        return Ok(RsxChild::Text(lit));
+        return parse_text_child(lit);
     }
     Err(syn::Error::new(
         input.span(),
         "unexpected token in `rsx!` children; expected a child element, fragment `<>...</>`, \
-         `if ... { ... }`, `for ... in ... { ... }`, string literal `\"...\"`, or braced Rust \
-         expression `{ ... }`",
+         `if ... { ... }`, `for ... in ... { ... }`, `match ... { ... }`, string literal `\"...\"`, \
+         or braced Rust expression `{ ... }`",
     ))
+}
+
+fn parse_rsx_match(input: ParseStream<'_>) -> syn::Result<RsxMatch> {
+    input.parse::<Token![match]>()?;
+    let expr = Expr::parse_without_eager_brace(input)?;
+    let content;
+    syn::braced!(content in input);
+    let mut arms = Vec::new();
+    while !content.is_empty() {
+        let pat = syn::Pat::parse_multi_with_leading_vert(&content)?;
+        let guard = if content.peek(Token![if]) {
+            content.parse::<Token![if]>()?;
+            Some(content.parse::<Expr>()?)
+        } else {
+            None
+        };
+        content.parse::<Token![=>]>()?;
+        let (body, is_braced) = if content.peek(syn::token::Brace) {
+            (parse_braced_children(&content)?, true)
+        } else {
+            (vec![parse_child(&content)?], false)
+        };
+        if content.peek(Token![,]) {
+            content.parse::<Token![,]>()?;
+        } else if !is_braced && !content.is_empty() {
+            return Err(syn::Error::new(
+                content.span(),
+                "expected `,` after non-braced `match` arm in `rsx!`",
+            ));
+        }
+        arms.push(RsxMatchArm { pat, guard, body });
+    }
+    Ok(RsxMatch { expr, arms })
+}
+
+fn parse_text_child(lit: LitStr) -> syn::Result<RsxChild> {
+    let raw = lit.value();
+    if !raw.contains('{') && !raw.contains('}') {
+        return Ok(RsxChild::Text(lit));
+    }
+    let span = lit.span();
+    let mut segments: Vec<TextSegment> = Vec::new();
+    let mut static_buf = String::new();
+    let mut chars = raw.char_indices().peekable();
+    let mut has_expr = false;
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '{' => {
+                if let Some(&(_, '{')) = chars.peek() {
+                    chars.next();
+                    static_buf.push('{');
+                    continue;
+                }
+                if !static_buf.is_empty() {
+                    segments.push(TextSegment::Static(core::mem::take(&mut static_buf)));
+                }
+                let expr_start = idx + 1;
+                let mut depth = 1_usize;
+                let mut in_str = false;
+                let mut escape = false;
+                let mut expr_end = None;
+                for (j, c) in chars.by_ref() {
+                    if in_str {
+                        if escape {
+                            escape = false;
+                        } else if c == '\\' {
+                            escape = true;
+                        } else if c == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                expr_end = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(end_idx) = expr_end else {
+                    return Err(syn::Error::new(
+                        span,
+                        "unclosed `{` in `rsx!` text literal; use `{{` for a literal `{`",
+                    ));
+                };
+                let inner = raw[expr_start..end_idx].trim();
+                if inner.is_empty() {
+                    return Err(syn::Error::new(
+                        span,
+                        "empty `{}` interpolation in `rsx!` text literal; provide a Rust \
+                         expression like `{count}` or escape with `{{}}`",
+                    ));
+                }
+                let expr: Expr = syn::parse_str(inner).map_err(|err| {
+                    syn::Error::new(
+                        span,
+                        format!(
+                            "invalid Rust expression `{inner}` inside `rsx!` text interpolation: \
+                             {err}"
+                        ),
+                    )
+                })?;
+                has_expr = true;
+                segments.push(TextSegment::Expr(expr));
+            }
+            '}' => {
+                if let Some(&(_, '}')) = chars.peek() {
+                    chars.next();
+                    static_buf.push('}');
+                    continue;
+                }
+                return Err(syn::Error::new(
+                    span,
+                    "unmatched `}` in `rsx!` text literal; use `}}` for a literal `}`",
+                ));
+            }
+            other => static_buf.push(other),
+        }
+    }
+
+    if !has_expr {
+        return Ok(RsxChild::Text(LitStr::new(&static_buf, span)));
+    }
+    if !static_buf.is_empty() {
+        segments.push(TextSegment::Static(static_buf));
+    }
+    Ok(RsxChild::InterpolatedText(segments))
 }
 
 fn parse_braced_children(input: ParseStream<'_>) -> syn::Result<Vec<RsxChild>> {
@@ -1301,6 +1515,7 @@ fn expand_component_props_inner<E: NodeExpander>(
     expander: &mut E,
 ) -> TokenStream {
     let path = &comp.path;
+    let turbofish = comp.turbofish.as_ref();
     let prop_calls: Vec<TokenStream> = comp
         .attrs
         .iter()
@@ -1319,6 +1534,10 @@ fn expand_component_props_inner<E: NodeExpander>(
                     }
                     AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
                 }
+            }
+            ComponentAttr::DataOrAria { js_name, value } => {
+                let val_tokens = expand_html_attr_value(value, expander);
+                quote! { .__mires_attr(#js_name, ::mires_react::__private::prop_val(#val_tokens)) }
             }
             ComponentAttr::Spread(expr) => {
                 let expr_tokens = expander.expand_expr(expr);
@@ -1339,7 +1558,7 @@ fn expand_component_props_inner<E: NodeExpander>(
 
     let build_call = quote_spanned! { path.span() => .build() };
     quote! {
-        #path::__mires_props_builder()
+        #path::__mires_props_builder #turbofish()
             #(#prop_calls)*
             #children_call
             #build_call
@@ -1526,6 +1745,49 @@ pub(crate) fn expand_rsx_for_default<E: NodeExpander>(
     }}
 }
 
+fn expand_rsx_match_react_node<E: NodeExpander>(
+    rsx_match: &RsxMatch,
+    expander: &mut E,
+) -> TokenStream {
+    let expr = expander.expand_expr(&rsx_match.expr);
+    let mut plain = PlainExpander {
+        defer: expander.defer_components(),
+    };
+    let arms = rsx_match.arms.iter().map(|arm| {
+        let pat = &arm.pat;
+        let guard = arm.guard.as_ref().map(|g| {
+            let g_tokens = plain.expand_expr(g);
+            quote! { if #g_tokens }
+        });
+        let body = expand_children_to_react_node(&arm.body, &mut plain);
+        quote! { #pat #guard => { #body } }
+    });
+    quote! {
+        match #expr {
+            #(#arms)*
+        }
+    }
+}
+
+fn expand_interpolated_text_js<E: NodeExpander>(
+    segments: &[TextSegment],
+    expander: &mut E,
+) -> TokenStream {
+    let mut iter = segments.iter().map(|seg| match seg {
+        TextSegment::Static(s) => quote! { ::mires_react::__private::text_static(#s) },
+        TextSegment::Expr(expr) => {
+            let expr_tokens = expander.expand_expr(expr);
+            quote! { ::mires_react::__private::text_part_js(&(#expr_tokens)) }
+        }
+    });
+    let Some(first) = iter.next() else {
+        return quote! { ::mires_react::__private::text_static("") };
+    };
+    iter.fold(first, |acc, next| {
+        quote! { ::mires_react::__private::text_add(#acc, #next) }
+    })
+}
+
 fn expand_child_node_val<E: NodeExpander>(child: &RsxChild, expander: &mut E) -> TokenStream {
     match child {
         RsxChild::Node(node) => {
@@ -1539,12 +1801,17 @@ fn expand_child_node_val<E: NodeExpander>(child: &RsxChild, expander: &mut E) ->
         RsxChild::Text(lit) => {
             quote! { ::mires_react::__private::node_val(#lit) }
         }
+        RsxChild::InterpolatedText(segments) => expand_interpolated_text_js(segments, expander),
         RsxChild::If(rsx_if) => {
             let node = expand_rsx_if_react_node(rsx_if, expander);
             quote! { (#node).as_value() }
         }
         RsxChild::For(rsx_for) => {
             let node = expander.expand_for(rsx_for);
+            quote! { (#node).as_value() }
+        }
+        RsxChild::Match(rsx_match) => {
+            let node = expand_rsx_match_react_node(rsx_match, expander);
             quote! { (#node).as_value() }
         }
     }
@@ -1566,8 +1833,13 @@ fn expand_child_into_react_node<E: NodeExpander>(
         RsxChild::Text(lit) => {
             quote! { ::mires_react::__private::into_react_node(#lit) }
         }
+        RsxChild::InterpolatedText(segments) => {
+            let js_str = expand_interpolated_text_js(segments, expander);
+            quote! { ::mires_react::__private::ReactNode::from_value(#js_str) }
+        }
         RsxChild::If(rsx_if) => expand_rsx_if_react_node(rsx_if, expander),
         RsxChild::For(rsx_for) => expander.expand_for(rsx_for),
+        RsxChild::Match(rsx_match) => expand_rsx_match_react_node(rsx_match, expander),
     }
 }
 
@@ -1968,7 +2240,9 @@ mod tests {
         assert!(expand_err("<div id=123 />").contains("expected a string literal"));
         assert!(expand_err("<div>bare text</div>").contains("unexpected token in `rsx!` children"));
         assert!(expand_err("<ui::button />").contains("must end with an uppercase identifier"));
-        assert!(expand_err(r#"<Counter data-id="1" />"#).contains("cannot contain `-`"));
+        assert!(expand_err(r#"<Counter foo-bar="1" />"#).contains("cannot contain `-`"));
+        assert!(expand_err(r#"<Counter data-id="1" data-id="2" />"#)
+            .contains("duplicate prop `data-id`"));
         assert!(expand_err(r#"<Counter type="x" />"#).contains("use `r#type`"));
         assert!(expand_err("<Counter a={1} a={2} />").contains("duplicate prop `a`"));
         assert!(expand_err(r#"<Card children={x}><p>"hi"</p></Card>"#)
@@ -2063,5 +2337,75 @@ mod tests {
             many_keyed.contains("__mires_render_many_keyed"),
             "{many_keyed}"
         );
+    }
+
+    #[test]
+    fn component_turbofish_data_aria_match_and_text_interpolation() {
+        let generic = expand_ok(
+            r#"<ui::Table::<Row, 4> items={rows} data-testid="tbl" aria-label={lbl} aria-busy />"#,
+        );
+        assert!(
+            generic.contains("ui :: Table :: __mires_props_builder :: < Row , 4 > ()"),
+            "{generic}"
+        );
+        assert!(
+            generic.contains(r#". __mires_attr ("data-testid" , :: mires_react :: __private :: prop_val ("tbl"))"#),
+            "{generic}"
+        );
+        assert!(
+            generic.contains(
+                r#". __mires_attr ("aria-label" , :: mires_react :: __private :: prop_val (lbl))"#
+            ),
+            "{generic}"
+        );
+        assert!(
+            generic.contains(
+                r#". __mires_attr ("aria-busy" , :: mires_react :: __private :: prop_val (true))"#
+            ),
+            "{generic}"
+        );
+
+        let matched = expand_ok(
+            r#"<div>
+                match status {
+                    Status::Loading => { <span>"Loading"</span> }
+                    Status::Ready(msg) if !msg.is_empty() => <p>{msg}</p>,
+                    Status::Empty | Status::Ready(_) => "None",
+                }
+            </div>"#,
+        );
+        assert!(matched.contains("match status"), "{matched}");
+        assert!(matched.contains("if ! msg . is_empty ()"), "{matched}");
+        assert!(
+            matched.contains("Status :: Empty | Status :: Ready (_)"),
+            "{matched}"
+        );
+
+        let interp = expand_ok(r#"<p>"Count: {count} ({user.name}) — literal {{ok}}"</p>"#);
+        assert!(interp.contains(r#"text_static ("Count: ")"#), "{interp}");
+        assert!(interp.contains("text_part_js (& (count))"), "{interp}");
+        assert!(
+            interp.contains("text_part_js (& (user . name))"),
+            "{interp}"
+        );
+        assert!(
+            interp.contains(r#"text_static (") — literal {ok}")"#),
+            "{interp}"
+        );
+        assert!(interp.contains("text_add"), "{interp}");
+
+        // Escaped braces with no expressions collapse to a pure static literal.
+        let escaped_only = expand_ok(r#"<p>"Literal {{braces}}"</p>"#);
+        assert!(
+            escaped_only.contains(r#"node_val ("Literal {braces}")"#),
+            "{escaped_only}"
+        );
+        assert!(!escaped_only.contains("text_add"), "{escaped_only}");
+
+        // Invalid interpolation syntax produces clear compile errors.
+        assert!(expand_err(r#"<p>"Unclosed {count"</p>"#).contains("unclosed `{`"));
+        assert!(expand_err(r#"<p>"Stray }"</p>"#).contains("unmatched `}`"));
+        assert!(expand_err(r#"<p>"Empty {}"</p>"#).contains("empty `{}`"));
+        assert!(expand_err(r#"<p>"Bad {1 + }"</p>"#).contains("invalid Rust expression"));
     }
 }

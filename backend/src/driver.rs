@@ -146,12 +146,46 @@ fn requires_cleanup_lowering<'tcx>(
             .any(|block| block.is_cleanup)
 }
 
+/// Resolves the most specific MIR statement or terminator source span for an encoding decline,
+/// falling back to the item's `def_span` when no MIR body is available or the span is dummy.
+fn decline_span<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+    mir: Option<&rustc_middle::mir::Body<'tcx>>,
+    decline: &mires_object::jir::decline::EncodeDecline,
+) -> rustc_span::Span {
+    use mires_object::jir::decline::EncodeDecline;
+    if let Some(body) = mir {
+        let candidate = match decline {
+            EncodeDecline::AtStatement { block, index, .. } => {
+                let bb = rustc_middle::mir::BasicBlock::from_u32(*block);
+                body.basic_blocks
+                    .get(bb)
+                    .and_then(|bb_data| bb_data.statements.get(*index as usize))
+                    .map(|stmt| stmt.source_info.span)
+            }
+            EncodeDecline::AtTerminator { block, .. } => {
+                let bb = rustc_middle::mir::BasicBlock::from_u32(*block);
+                body.basic_blocks
+                    .get(bb)
+                    .map(|bb_data| bb_data.terminator.source_info.span)
+            }
+            _ => None,
+        };
+        if let Some(span) = candidate.filter(|span| !span.is_dummy()) {
+            return span;
+        }
+    }
+    tcx.def_span(def_id)
+}
+
 /// Collects link-level dependencies from a JIR encoding result, or records the decline as an
 /// `Unsupported` zombie when encoding failed.
 fn collect_jir_outcome<'tcx>(
     cx: &CguCx<'tcx>,
     name: &JsName,
     def_id: rustc_hir::def_id::DefId,
+    mir: Option<&rustc_middle::mir::Body<'tcx>>,
     encoded: Result<crate::jir::encode::EncodedJir, mires_object::jir::decline::EncodeDecline>,
     on_decline: impl FnOnce(
         &mires_object::jir::decline::EncodeDecline,
@@ -173,11 +207,8 @@ fn collect_jir_outcome<'tcx>(
             (JsItemPayload::encoded(encoded.item), refs, Vec::new())
         }
         Err(decline) => {
-            let loc = cx
-                .tcx
-                .sess
-                .source_map()
-                .span_to_diagnostic_string(cx.tcx.def_span(def_id));
+            let span = decline_span(cx.tcx, def_id, mir, &decline);
+            let loc = cx.tcx.sess.source_map().span_to_diagnostic_string(span);
             let (item, message) = on_decline(&decline);
             let zombies = vec![Zombie { loc, message }];
             (
@@ -209,8 +240,13 @@ fn codegen_jir_fn<'tcx>(
     };
 
     let encoded = crate::jir::encode::function(cx, instance, mir);
-    let (jir, refs, zombies) =
-        collect_jir_outcome(cx, &name, instance.def_id(), encoded, |decline| {
+    let (jir, refs, zombies) = collect_jir_outcome(
+        cx,
+        &name,
+        instance.def_id(),
+        Some(mir),
+        encoded,
+        |decline| {
             let message = if requires_cleanup_lowering(cx, instance) {
                 format!(
                     "{} (encoding: {decline})",
@@ -220,7 +256,8 @@ fn codegen_jir_fn<'tcx>(
                 format!("JIR encoding declined: {decline}")
             };
             (Some(crate::jir::encode::item_id(tcx, instance)), message)
-        });
+        },
+    );
     JsItem::new_jir(name, ItemKind::Fn, refs, zombies, linkage, debug_path, jir).with_dts(dts)
 }
 
@@ -234,7 +271,7 @@ fn codegen_jir_static<'tcx>(cx: &mut CguCx<'tcx>, def_id: rustc_hir::def_id::Def
     let debug_path = with_no_trimmed_paths!(tcx.def_path_str(def_id));
 
     let encoded = crate::jir::encode::static_item(cx, def_id);
-    let (jir, refs, zombies) = collect_jir_outcome(cx, &name, def_id, encoded, |decline| {
+    let (jir, refs, zombies) = collect_jir_outcome(cx, &name, def_id, None, encoded, |decline| {
         (None, format!("JIR encoding declined: {decline}"))
     });
     JsItem::new_jir(

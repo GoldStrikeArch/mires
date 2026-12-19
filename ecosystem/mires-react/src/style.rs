@@ -13,9 +13,10 @@
 //! }
 //! ```
 
+use alloc::string::String;
 use mires::{js_opaque, HostHandle, JsObject, JsValue};
 
-use crate::element::IntoPropValue;
+use crate::element::{IntoOptionalString, IntoPropValue, OptStrOption, OptStrSome};
 
 /// Type-safe inline CSS style object (`React.CSSProperties`).
 ///
@@ -236,5 +237,254 @@ impl IntoStyle for Option<JsObject> {
             Some(obj) => obj.as_value(),
             None => JsValue::undefined(),
         }
+    }
+}
+
+/// Composable CSS class list builder backing [`crate::classes!`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Classes {
+    buf: String,
+}
+
+impl Classes {
+    /// Creates an empty class list.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { buf: String::new() }
+    }
+
+    /// Appends one class part (ignoring empty strings, `None`, and `(false, _)`).
+    #[inline]
+    pub fn push(&mut self, part: impl IntoClassPart) -> &mut Self {
+        part.push_classes(&mut self.buf);
+        self
+    }
+
+    /// Appends `part` only when `condition` is `true`.
+    #[inline]
+    pub fn push_if(&mut self, condition: bool, part: impl IntoClassPart) -> &mut Self {
+        if condition {
+            part.push_classes(&mut self.buf);
+        }
+        self
+    }
+
+    /// Consumes the builder and returns the space-joined class string.
+    #[inline]
+    #[must_use]
+    pub fn finish(self) -> String {
+        self.buf
+    }
+
+    /// Returns the assembled class list as a string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.buf.as_str()
+    }
+}
+
+fn push_non_empty_class(buf: &mut String, class: &str) {
+    let trimmed = class.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(' ');
+    }
+    buf.push_str(trimmed);
+}
+
+/// Converts a value into zero or more space-separated CSS classes for [`Classes`] / [`crate::classes!`].
+pub trait IntoClassPart {
+    /// Appends any active classes from `self` into `buf`.
+    fn push_classes(self, buf: &mut String);
+}
+
+impl IntoClassPart for &str {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        push_non_empty_class(buf, self);
+    }
+}
+
+impl IntoClassPart for String {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        push_non_empty_class(buf, &self);
+    }
+}
+
+impl IntoClassPart for &String {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        push_non_empty_class(buf, self.as_str());
+    }
+}
+
+impl IntoClassPart for Classes {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        push_non_empty_class(buf, self.as_str());
+    }
+}
+
+impl IntoClassPart for &Classes {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        push_non_empty_class(buf, self.as_str());
+    }
+}
+
+impl<T: IntoClassPart> IntoClassPart for Option<T> {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        if let Some(part) = self {
+            part.push_classes(buf);
+        }
+    }
+}
+
+impl<T: IntoClassPart> IntoClassPart for (bool, T) {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        if self.0 {
+            self.1.push_classes(buf);
+        }
+    }
+}
+
+impl IntoClassPart for &[&str] {
+    #[inline]
+    fn push_classes(self, buf: &mut String) {
+        for item in self {
+            push_non_empty_class(buf, item);
+        }
+    }
+}
+
+impl From<Classes> for String {
+    #[inline]
+    fn from(classes: Classes) -> Self {
+        classes.finish()
+    }
+}
+
+impl IntoPropValue for Classes {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoOptionalString<OptStrSome> for Classes {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        Some(JsValue::erase(self.as_str()))
+    }
+}
+
+impl IntoOptionalString<OptStrSome> for &Classes {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        Some(JsValue::erase(self.as_str()))
+    }
+}
+
+impl IntoOptionalString<OptStrOption> for Option<Classes> {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        self.map(|c| JsValue::erase(c.as_str()))
+    }
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __classes_push {
+    ($cls:ident;) => {};
+    ($cls:ident; , $($rest:tt)*) => {
+        $crate::__classes_push!($cls; $($rest)*);
+    };
+    ($cls:ident; $cond:expr => $part:expr $(, $($rest:tt)*)?) => {
+        if $cond {
+            $cls.push($part);
+        }
+        $($crate::__classes_push!($cls; $($rest)*);)?
+    };
+    ($cls:ident; $part:expr $(, $($rest:tt)*)?) => {
+        $cls.push($part);
+        $($crate::__classes_push!($cls; $($rest)*);)?
+    };
+}
+
+/// Composes conditional and unconditional CSS/Tailwind classes into a space-joined `String`.
+///
+/// Supports string slices, owned `String`s, `Option<T>`, `(bool, T)` tuples, and conditional
+/// `condition => class` entries:
+///
+/// ```
+/// use mires_react::classes;
+///
+/// let active = true;
+/// let disabled = false;
+/// let cls = classes!(
+///     "btn",
+///     active.then_some("is-active"),
+///     disabled => "is-disabled",
+///     active => "ring-2",
+/// );
+/// assert_eq!(cls, "btn is-active ring-2");
+/// ```
+#[macro_export]
+macro_rules! classes {
+    () => {
+        $crate::__private::Classes::new().finish()
+    };
+    ($($tt:tt)+) => {{
+        let mut __mires_cls = $crate::__private::Classes::new();
+        $crate::__classes_push!(__mires_cls; $($tt)+);
+        __mires_cls.finish()
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use super::Classes;
+
+    #[test]
+    fn classes_macro_joins_unconditional_optional_and_conditional_parts() {
+        assert_eq!(classes!(), "");
+        assert_eq!(classes!("btn"), "btn");
+        assert_eq!(classes!("btn", "", "  ", "p-4"), "btn p-4");
+
+        let active = true;
+        let done = false;
+        let opt_some: Option<&str> = Some("rounded");
+        let opt_none: Option<String> = None;
+        let owned = String::from("font-bold");
+        assert_eq!(
+            classes![
+                "btn",
+                active.then_some("is-active"),
+                done => "is-done",
+                active => "is-live",
+                opt_some,
+                opt_none,
+                &owned,
+                (active, "shadow"),
+                (done, "hidden"),
+            ],
+            "btn is-active is-live rounded font-bold shadow"
+        );
+
+        let mut builder = Classes::new();
+        builder
+            .push("card")
+            .push_if(true, "open")
+            .push_if(false, "closed");
+        assert_eq!(builder.finish(), "card open");
     }
 }

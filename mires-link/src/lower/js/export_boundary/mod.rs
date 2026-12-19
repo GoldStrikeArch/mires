@@ -154,6 +154,7 @@ pub fn needs_js_export_wrapper_with_checks(
         || ret_needs
 }
 
+#[cfg(test)]
 pub(super) fn build_export_wrapper_in_pool(
     cx: &BoundaryCx<'_>,
     export_name: &str,
@@ -164,6 +165,32 @@ pub(super) fn build_export_wrapper_in_pool(
     pool: &mut FinalizedMarshalPool,
 ) -> Option<Stmt> {
     let boundary_checks = pool.boundary_checks();
+    build_export_wrapper_in_pool_with_checks(
+        cx,
+        export_name,
+        inner_name,
+        sig,
+        param_names,
+        loc_arg,
+        pool,
+        boundary_checks,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synthesizes one wrapper function with per-export boundary_checks override"
+)]
+pub(super) fn build_export_wrapper_in_pool_with_checks(
+    cx: &BoundaryCx<'_>,
+    export_name: &str,
+    inner_name: &str,
+    sig: &Signature,
+    param_names: Option<&[String]>,
+    loc_arg: Option<(String, Expr)>,
+    pool: &mut FinalizedMarshalPool,
+    boundary_checks: bool,
+) -> Option<Stmt> {
     if !needs_js_export_wrapper_with_checks(cx, sig, boundary_checks) {
         return None;
     }
@@ -313,9 +340,15 @@ pub fn lower_marshal_to_js_body(
     param_name: &str,
     value_ty: TypeId,
 ) -> Vec<Stmt> {
-    let Some((raw_expr, target_ty)) =
-        unwrap_shared_ref_for_marshal(cx, param_name, value_ty, OutputStyle::Export)
-    else {
+    if let Some((inner_expr, inner_ref_ty)) = unwrap_json_marshal_ref(cx, param_name, value_ty) {
+        return lower_marshal_to_json_expr(cx, param_name, inner_expr, inner_ref_ty);
+    }
+    let Some((raw_expr, target_ty)) = unwrap_shared_ref_expr_for_marshal(
+        cx,
+        jsast::id(param_name),
+        value_ty,
+        OutputStyle::Export,
+    ) else {
         return vec![jsast::ret(jsast::undefined())];
     };
     let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
@@ -333,27 +366,117 @@ pub fn lower_marshal_to_js_body(
     prepend_helpers(pool, stmts)
 }
 
+/// Lowers a JSON-safe `Rust -> JsValue` marshal helper (using [`OutputStyle::JsonCodec`] so
+/// `Vec<u8>` emits a plain JSON array, `Option::None` emits `null`, `i64`/`u64` emits finite JS
+/// numbers, `char` emits a 1-char string, and tuple structs emit arrays).
+#[cfg(test)]
+pub fn lower_marshal_to_json_body(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    value_ty: TypeId,
+) -> Vec<Stmt> {
+    lower_marshal_to_json_expr(cx, param_name, jsast::id(param_name), value_ty)
+}
+
+fn lower_marshal_to_json_expr(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    start_expr: Expr,
+    value_ty: TypeId,
+) -> Vec<Stmt> {
+    let Some((raw_expr, target_ty)) =
+        unwrap_shared_ref_expr_for_marshal(cx, start_expr, value_ty, OutputStyle::JsonCodec)
+    else {
+        return vec![jsast::ret(jsast::null())];
+    };
+    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
+    recorder.record_type(cx, target_ty, ConvertMode::json_codec_out());
+    let mut pool = recorder.finalize();
+    let stmts = {
+        let mut emitter = MarshalEmitter::new_json_codec(cx, &mut pool);
+        let expr = if emitter.needs_rust_to_js_value(target_ty) {
+            emitter.rust_to_js(raw_expr, target_ty)
+        } else {
+            raw_expr
+        };
+        vec![jsast::ret(expr)]
+    };
+    prepend_helpers(pool, stmts)
+}
+
+/// Lowers a JSON-safe `JsValue -> Rust` marshal helper using [`InputStyle::JsonCodec`].
+#[cfg(test)]
+pub fn lower_marshal_from_json_body(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    ret_ty: TypeId,
+) -> Vec<Stmt> {
+    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
+    recorder.record_type(cx, ret_ty, ConvertMode::json_codec_in());
+    let mut pool = recorder.finalize();
+    let stmts = {
+        let mut emitter = MarshalEmitter::new_json_codec(cx, &mut pool);
+        let expr = if emitter.needs_js_to_rust_value(ret_ty) {
+            emitter.js_to_rust(jsast::id(param_name), ret_ty)
+        } else {
+            jsast::id(param_name)
+        };
+        vec![jsast::ret(expr)]
+    };
+    prepend_helpers(pool, stmts)
+}
+
 /// Lowers the complete body of an internal `BodySemantic::JsMarshalFromJs` intrinsic
 /// (`link_section = "mires.export.fromjs.v1"`, `fn __mires_marshal_from_js<T>(value: JsValue) -> T`).
 ///
-/// - ZST return types (`()`) emit `return undefined;`.
-/// - Identity types emit bare `return $p0;`.
-/// - All other types (structs, enums, `Result`, `Option`, `Vec`, `String`, `Box`, cyclic ADTs,
-///   host maps/sets, tuples, arrays) convert `param_name` via [`FinalizedMarshalPool`] in
-///   `Dir::JsToRust`, hoisting any cyclic or shared `$m_in_N` helpers at the top of the body.
+/// Validates JS inputs by default (`boundary_checks = true`) so `#[component(export)]` prop
+/// decoders (`export_decode_prop`) and `mires::marshal_from_js` reject malformed JS inputs with
+/// clear field-path `TypeError`s.
+#[cfg(test)]
 pub fn lower_marshal_from_js_body(
     cx: &BoundaryCx<'_>,
     param_name: &str,
     ret_ty: TypeId,
 ) -> Vec<Stmt> {
+    lower_marshal_from_js_body_with_checks(cx, param_name, ret_ty, true)
+}
+
+/// Like [`lower_marshal_from_js_body`], with an explicit `boundary_checks` flag matching
+/// `opts.boundary_checks`.
+pub fn lower_marshal_from_js_body_with_checks(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    ret_ty: TypeId,
+    boundary_checks: bool,
+) -> Vec<Stmt> {
+    if let Some((inner_ty, wrap_key)) = unwrap_json_marshal_owned(cx, ret_ty) {
+        let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
+        recorder.record_type(cx, inner_ty, ConvertMode::json_codec_in());
+        let mut pool = recorder.finalize();
+        let stmts = {
+            let mut emitter = MarshalEmitter::new_json_codec(cx, &mut pool);
+            let decoded = if emitter.needs_js_to_rust_value(inner_ty) {
+                emitter.js_to_rust(jsast::id(param_name), inner_ty)
+            } else {
+                jsast::id(param_name)
+            };
+            let out = match wrap_key {
+                Some(key) => jsast::object(vec![(key, decoded)]),
+                None => decoded,
+            };
+            vec![jsast::ret(out)]
+        };
+        return prepend_helpers(pool, stmts);
+    }
     if cx.table.is_zst(ret_ty) {
         return vec![jsast::ret(jsast::undefined())];
     }
-    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
-    recorder.record_type(cx, ret_ty, ConvertMode::export_in(false));
+    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()])
+        .with_boundary_checks(boundary_checks);
+    recorder.record_type(cx, ret_ty, ConvertMode::export_in(boundary_checks));
     let mut pool = recorder.finalize();
     let stmts = {
-        let mut emitter = MarshalEmitter::new_wrapper(cx, &mut pool);
+        let mut emitter = MarshalEmitter::new_wrapper_with_checks(cx, &mut pool, boundary_checks);
         let expr = if emitter.needs_js_to_rust_value(ret_ty) {
             emitter.js_to_rust(jsast::id(param_name), ret_ty)
         } else {
@@ -453,6 +576,78 @@ pub fn lower_codec_from_js_body(
     Some(prepend_helpers(pool, stmts))
 }
 
+/// Detects `mires::marshal::__MiresJsonRef<'a, T>` passed by reference to
+/// `mires.export.tojs.v1`, returning the extracted inner `&T` expression and its `TypeId`.
+fn unwrap_json_marshal_ref(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    value_ty: TypeId,
+) -> Option<(Expr, TypeId)> {
+    let ref_desc = cx.table.get(value_ty)?;
+    let TypeKind::Reference {
+        pointee,
+        mutable: false,
+    } = ref_desc.kind
+    else {
+        return None;
+    };
+    let form = cx.table.pointer_form(value_ty)?;
+    if !matches!(form, PointerForm::Slot | PointerForm::Thin) {
+        return None;
+    }
+    let pointee_desc = cx.table.get(pointee)?;
+    let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Struct { name, fields },
+        ..
+    } = &pointee_desc.kind
+    else {
+        return None;
+    };
+    if cx.interns.str(*name) != Some("__MiresJsonRef") || fields.len() != 1 {
+        return None;
+    }
+    let param_expr = jsast::id(param_name);
+    let wrapper_expr = if form == PointerForm::Slot {
+        mires_jsast::ptr::slot_element(param_expr)
+    } else {
+        param_expr
+    };
+    let f0 = &fields[0];
+    let inner_expr = if pointee_desc.js.transparent.is_some() {
+        wrapper_expr
+    } else {
+        crate::lower::js::value::field_expr(cx.interns, wrapper_expr, f0.key)
+    };
+    Some((inner_expr, f0.ty))
+}
+
+/// Detects `mires::marshal::__MiresJsonOwned<T>` returned from `mires.export.fromjs.v1`,
+/// returning `(inner_ty, Some(field_key))` for non-transparent wrapper structs or
+/// `(inner_ty, None)` when transparent/ZST.
+fn unwrap_json_marshal_owned(
+    cx: &BoundaryCx<'_>,
+    ret_ty: TypeId,
+) -> Option<(TypeId, Option<String>)> {
+    let desc = cx.table.get(ret_ty)?;
+    let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Struct { name, fields },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if cx.interns.str(*name) != Some("__MiresJsonOwned") || fields.len() != 1 {
+        return None;
+    }
+    let f0 = &fields[0];
+    let wrap_key = if desc.js.transparent.is_some() || cx.table.is_zst(ret_ty) {
+        None
+    } else {
+        Some(classify::field_key_str(cx.interns, f0.key).unwrap_or_else(|| "_0".to_owned()))
+    };
+    Some((f0.ty, wrap_key))
+}
+
 /// Unwraps outer shared reference layers (`&T`, `&&T`, ...) passed to `marshal_to_js` or
 /// `ToJs::to_js` into the underlying value expression and target Rust type.
 fn unwrap_shared_ref_for_marshal(
@@ -461,8 +656,16 @@ fn unwrap_shared_ref_for_marshal(
     value_ty: TypeId,
     style: OutputStyle,
 ) -> Option<(Expr, TypeId)> {
+    unwrap_shared_ref_expr_for_marshal(cx, jsast::id(param_name), value_ty, style)
+}
+
+fn unwrap_shared_ref_expr_for_marshal(
+    cx: &BoundaryCx<'_>,
+    mut expr: Expr,
+    value_ty: TypeId,
+    style: OutputStyle,
+) -> Option<(Expr, TypeId)> {
     let is_json_codec = style == OutputStyle::JsonCodec;
-    let mut expr = jsast::id(param_name);
     let mut ty = value_ty;
     let mut seen = BTreeSet::new();
     let mut slot_depth = 0usize;

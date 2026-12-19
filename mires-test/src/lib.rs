@@ -355,6 +355,10 @@ pub fn __mires_test_main_static(tests: &[&TestDescAndFn]) -> ExitCode {
 }
 
 /// Runs a list of tests using `libtest`-compatible filtering, reporting, and exit codes.
+///
+/// Supports both synchronous tests and async / Promise-returning tests that register a
+/// pending JS `Promise` on `globalThis.__mires_test_pending_promise` (chaining continuations
+/// onto `globalThis.__mires_test_promise` for the JS test runner to await).
 pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
     let opts = parse_harness_args(args);
 
@@ -388,20 +392,50 @@ pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
     std::println!();
     std::println!("running {total} {noun}");
 
-    let mut passed: usize = 0;
-    let mut failed: usize = 0;
-    let mut ignored: usize = 0;
-    let mut failures: Vec<(String, String)> = Vec::new();
+    selected.reverse();
+    let state = Box::new(RunnerState {
+        remaining: selected,
+        run_ignored: opts.run_ignored,
+        started,
+        filtered_out,
+        passed: 0,
+        failed: 0,
+        ignored: 0,
+        failures: Vec::new(),
+        active_async: None,
+    });
+    drive_runner(state)
+}
 
-    for test in selected {
+struct ActiveAsyncTest {
+    name: String,
+    suffix: String,
+    should_panic: ShouldPanic,
+}
+
+struct RunnerState {
+    remaining: Vec<TestDescAndFn>,
+    run_ignored: RunIgnored,
+    started: Instant,
+    filtered_out: usize,
+    passed: usize,
+    failed: usize,
+    ignored: usize,
+    failures: Vec<(String, String)>,
+    active_async: Option<ActiveAsyncTest>,
+}
+
+fn drive_runner(mut state: Box<RunnerState>) -> ExitCode {
+    let run_this_ignored = match state.run_ignored {
+        RunIgnored::No => false,
+        RunIgnored::Yes | RunIgnored::Only => true,
+    };
+
+    while let Some(test) = state.remaining.pop() {
         let name = String::from(test.desc.name.as_slice());
-        let run_this_ignored = match opts.run_ignored {
-            RunIgnored::No => false,
-            RunIgnored::Yes | RunIgnored::Only => true,
-        };
 
         if test.desc.ignore && !run_this_ignored {
-            ignored += 1;
+            state.ignored += 1;
             if let Some(reason) = test.desc.ignore_message {
                 std::println!("test {name} ... ignored, {reason}");
             } else {
@@ -415,48 +449,106 @@ pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
             None => String::new(),
         };
 
-        let outcome = execute_single_test(test.desc.should_panic, test.testfn);
-        // Flush any partial stdout/stderr line written by the test (e.g. `print!` without `\n`)
-        // so the `test <name> ... ok` / `FAILED` summary always starts on its own line.
-        flush_all();
-        match outcome {
-            Outcome::Passed => {
-                passed += 1;
-                std::println!("test {name}{suffix} ... ok");
+        let _ = host_clear_pending_promise();
+        match execute_single_test(test.desc.should_panic, test.testfn) {
+            TestExecStep::Done(outcome) => {
+                // Flush any partial stdout/stderr line written by the test (e.g. `print!` without `\n`)
+                // so the `test <name> ... ok` / `FAILED` summary always starts on its own line.
+                flush_all();
+                record_outcome(&mut state, name, &suffix, outcome);
             }
-            Outcome::Failed(detail) => {
-                failed += 1;
-                std::println!("test {name}{suffix} ... FAILED");
-                failures.push((name, detail));
+            TestExecStep::PendingPromise => {
+                state.active_async = Some(ActiveAsyncTest {
+                    name,
+                    suffix,
+                    should_panic: test.desc.should_panic,
+                });
+                let raw = Box::into_raw(state).cast::<u8>();
+                host_await_pending_promise(resume_async_test, raw);
+                return ExitCode::SUCCESS;
             }
         }
     }
 
-    if !failures.is_empty() {
+    finish_runner(&state)
+}
+
+fn resume_async_test(raw: *mut u8, resolved: i32) {
+    // SAFETY: `raw` was created via `Box::into_raw` in `drive_runner` and handed to a single
+    // JS `Promise.then(onFulfilled, onRejected)` pair that invokes this callback at most once.
+    let mut state = unsafe { Box::from_raw(raw.cast::<RunnerState>()) };
+    flush_all();
+    if let Some(active) = state.active_async.take() {
+        let err_msg = host_take_async_err();
+        let outcome = match (active.should_panic, resolved != 0) {
+            (ShouldPanic::No, true) => Outcome::Passed,
+            (ShouldPanic::No, false) => Outcome::Failed(format!("async test failed:\n{err_msg}")),
+            (ShouldPanic::Yes, true) => {
+                Outcome::Failed(String::from("note: test did not panic as expected"))
+            }
+            (ShouldPanic::Yes, false) => Outcome::Passed,
+            (ShouldPanic::YesWithMessage(expected), true) => Outcome::Failed(format!(
+                "note: test did not panic as expected (expected substring: {expected:?})"
+            )),
+            (ShouldPanic::YesWithMessage(expected), false) => {
+                if err_msg.contains(expected) {
+                    Outcome::Passed
+                } else {
+                    Outcome::Failed(format!(
+                        "panic did not contain expected string\n      panic message: {err_msg:?},\n expected substring: {expected:?}"
+                    ))
+                }
+            }
+        };
+        record_outcome(&mut state, active.name, &active.suffix, outcome);
+    }
+    let _ = drive_runner(state);
+}
+
+fn record_outcome(state: &mut RunnerState, name: String, suffix: &str, outcome: Outcome) {
+    match outcome {
+        Outcome::Passed => {
+            state.passed += 1;
+            std::println!("test {name}{suffix} ... ok");
+        }
+        Outcome::Failed(detail) => {
+            state.failed += 1;
+            std::println!("test {name}{suffix} ... FAILED");
+            state.failures.push((name, detail));
+        }
+    }
+}
+
+fn finish_runner(state: &RunnerState) -> ExitCode {
+    if !state.failures.is_empty() {
         std::println!();
         std::println!("failures:");
         std::println!();
-        for (name, detail) in &failures {
+        for (name, detail) in &state.failures {
             std::println!("---- {name} stdout ----");
             std::println!("{detail}");
         }
         std::println!();
         std::println!("failures:");
-        for (name, _) in &failures {
+        for (name, _) in &state.failures {
             std::println!("    {name}");
         }
     }
 
-    let elapsed = started.elapsed().as_secs_f64();
-    let status = if failed == 0 { "ok" } else { "FAILED" };
+    let elapsed = state.started.elapsed().as_secs_f64();
+    let status = if state.failed == 0 { "ok" } else { "FAILED" };
     std::println!();
     std::println!(
-        "test result: {status}. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; {filtered_out} filtered out; finished in {elapsed:.2}s"
+        "test result: {status}. {} passed; {} failed; {} ignored; 0 measured; {} filtered out; finished in {elapsed:.2}s",
+        state.passed,
+        state.failed,
+        state.ignored,
+        state.filtered_out,
     );
     std::println!();
     flush_all();
 
-    if failed > 0 {
+    if state.failed > 0 {
         if !host_set_exit_code(i32::from(ERROR_EXIT_CODE)) {
             std::process::exit(i32::from(ERROR_EXIT_CODE));
         }
@@ -591,7 +683,12 @@ enum Outcome {
     Failed(String),
 }
 
-fn execute_single_test(should_panic: ShouldPanic, testfn: TestFn) -> Outcome {
+enum TestExecStep {
+    Done(Outcome),
+    PendingPromise,
+}
+
+fn execute_single_test(should_panic: ShouldPanic, testfn: TestFn) -> TestExecStep {
     struct TestRun {
         testfn: Option<TestFn>,
         caught: Option<Result<Result<(), String>, Box<dyn Any + Send>>>,
@@ -622,12 +719,16 @@ fn execute_single_test(should_panic: ShouldPanic, testfn: TestFn) -> Outcome {
         // `#[should_panic]` when unwinding and `Drop` did not run.
         let _ = std::rt::take_panic_payload(prev_depth);
         if let Some(abort_msg) = escaped_msg.strip_prefix("rust abort: ") {
-            return Outcome::Failed(format!("runtime error: {abort_msg}"));
+            return TestExecStep::Done(Outcome::Failed(format!("runtime error: {abort_msg}")));
         }
-        return Outcome::Failed(format!("runtime error: {escaped_msg}"));
+        return TestExecStep::Done(Outcome::Failed(format!("runtime error: {escaped_msg}")));
     };
 
-    match (should_panic, caught) {
+    if matches!(caught, Ok(Ok(()))) && host_has_pending_promise() {
+        return TestExecStep::PendingPromise;
+    }
+
+    let outcome = match (should_panic, caught) {
         (ShouldPanic::No, Ok(Ok(()))) => Outcome::Passed,
         (ShouldPanic::No, Ok(Err(msg))) => Outcome::Failed(format!("Error: {msg}")),
         (ShouldPanic::No, Err(payload)) => {
@@ -658,7 +759,8 @@ fn execute_single_test(should_panic: ShouldPanic, testfn: TestFn) -> Outcome {
                 )),
             }
         }
-    }
+    };
+    TestExecStep::Done(outcome)
 }
 
 fn invoke_test_fn(testfn: TestFn) -> Result<(), String> {
@@ -710,7 +812,7 @@ fn host_test_args_raw() -> &'static str {
     ""
 }
 
-#[unsafe(link_section = r#"mires.js.1.1.(typeof process !== "undefined" ? (process.exitCode = _$js0, true) : false)"#)]
+#[unsafe(link_section = r#"mires.js.1.1.(globalThis.__mires_test_exit_code = _$js0, typeof process !== "undefined" ? (process.exitCode = _$js0, true) : (typeof Deno !== "undefined" ? (Deno.exitCode = _$js0, true) : false))"#)]
 #[inline(never)]
 fn host_set_exit_code(code: i32) -> bool {
     let _ = code;
@@ -722,4 +824,28 @@ fn host_set_exit_code(code: i32) -> bool {
 fn host_try_catch_all(f: fn(*mut u8), arg: *mut u8) -> &'static str {
     f(arg);
     ""
+}
+
+#[unsafe(link_section = r#"mires.js.1.0.(globalThis.__mires_test_pending_promise = null, 0)"#)]
+#[inline(never)]
+fn host_clear_pending_promise() -> i32 {
+    0
+}
+
+#[unsafe(link_section = r#"mires.js.1.0.(globalThis.__mires_test_pending_promise != null && typeof globalThis.__mires_test_pending_promise.then === "function")"#)]
+#[inline(never)]
+fn host_has_pending_promise() -> bool {
+    false
+}
+
+#[unsafe(link_section = r#"mires.js.1.0.((() => { const s = typeof globalThis.__mires_test_async_err === "string" ? globalThis.__mires_test_async_err : ""; globalThis.__mires_test_async_err = ""; return s; })())"#)]
+#[inline(never)]
+fn host_take_async_err() -> &'static str {
+    ""
+}
+
+#[unsafe(link_section = r#"mires.js.1.2.((resume, statePtr) => { const p = globalThis.__mires_test_pending_promise; globalThis.__mires_test_pending_promise = null; globalThis.__mires_test_promise = Promise.resolve(p).then(() => { globalThis.__mires_test_async_err = ""; resume(statePtr, 1); }, (e) => { globalThis.__mires_test_async_err = String(e && typeof e === "object" && "message" in e ? e.message : e); resume(statePtr, 0); }); })(_$js0, _$js1)"#)]
+#[inline(never)]
+fn host_await_pending_promise(resume: fn(*mut u8, i32), state: *mut u8) {
+    resume(state, 1);
 }

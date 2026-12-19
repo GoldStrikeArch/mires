@@ -367,6 +367,11 @@ fn collect_func_region_refs<'a, 'n>(
                             &mut fn_ptrs,
                         );
                     }
+                    OpKind::VtableEq { vtable, .. } => {
+                        if let Some(name) = af.interns.str(*vtable) {
+                            vtables.insert(name);
+                        }
+                    }
                     OpKind::Cast {
                         kind: CastKind::PointerCoercion,
                         v,

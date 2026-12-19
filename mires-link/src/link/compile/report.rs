@@ -9,7 +9,7 @@ use crate::jir::summary::ItemClass;
 use mires_object::ident::push_json_string as push_string;
 
 /// The schema of the `jir_lane` telemetry payload embedded in `js-opt-report`.
-const LANE_TELEMETRY_SCHEMA: u32 = 18;
+const LANE_TELEMETRY_SCHEMA: u32 = 19;
 
 /// Whether the JIR lowering succeeded or was declined.
 #[derive(Clone, Debug)]
@@ -394,6 +394,8 @@ pub(crate) struct LaneRun {
     pub(super) heap: crate::analysis::heap::HeapPlan,
     /// Whole-program or partitioned `HostUtf16` string scope for link-time boundary facades.
     pub(super) host_str_mode: LaneHostStrMode,
+    /// Whole-program React memoization & Direct-DOM island report, when React passes ran.
+    pub(super) react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
 }
 
 impl LaneRun {
@@ -451,6 +453,11 @@ impl LaneRun {
     #[cfg(test)]
     pub(crate) fn outcome(&self, name: &JsName) -> Option<&LaneOutcome> {
         self.outcomes.get(name)
+    }
+
+    /// Whole-program React optimization report, when React memoization/island passes ran.
+    pub(crate) fn react_report(&self) -> Option<&mires_jsast::artifact::ReactArtifactReport> {
+        self.react_report.as_ref()
     }
 
     /// Representation-plan accounting, when native-type lowering ran.
@@ -563,6 +570,11 @@ impl LaneRun {
         );
         match &self.repr {
             Some(repr) => repr.render(&mut out),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"react\":");
+        match self.react_report.as_ref().and_then(|r| r.to_json_string()) {
+            Some(json) => out.push_str(&json),
             None => out.push_str("null"),
         }
         out.push_str(",\"items\":[");

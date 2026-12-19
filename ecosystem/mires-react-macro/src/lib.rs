@@ -32,6 +32,12 @@ pub fn rsx(input: TokenStream) -> TokenStream {
 /// - `rename_props = "camelCase" | "snake_case" | "none"` — JS props key casing when exporting
 ///   (defaults to `"camelCase"`)
 /// - `chunk = "..."` — forwarded to `#[mires::js_export]` when exporting
+/// - `island` / `render = "island"` / `render = "auto"` — opts an exported component into
+///   release Direct-DOM island reconciliation (also enabled crate-wide via the `direct-dom` or
+///   `browser-dom-only` feature on `mires-react`)
+/// - `render = "react"` — standard React VDOM rendering with full linker SSA auto-memoization
+///   (the default when `direct-dom` is not enabled, or an explicit per-component opt-out when
+///   `direct-dom` is enabled)
 /// - `no_memo` — opts out of compile-time `c(N)` (`useMemoCache`) auto-memoization
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {

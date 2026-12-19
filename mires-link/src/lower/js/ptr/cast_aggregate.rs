@@ -245,6 +245,40 @@ impl<'a> JsCx<'a> {
 
         let make_fallback = |this: &mut Self, slot: Expr| -> Expr {
             if mode == Offset0CastMode::ReadWrite {
+                if from_size == 1
+                    && to_size == 1
+                    && !this.table.is_indirect(to)
+                    && this.pod_flat_layout(from).is_none()
+                {
+                    if !this.byte_views.elide_scale_scalar() {
+                        if let Some(TypeKind::Integer {
+                            signed,
+                            width: IntWidth::W8,
+                        }) = value::kind(this.table, to)
+                        {
+                            if let Some((
+                                super::super::pod_codec::PodByteKind::HomogeneousBytes,
+                                size,
+                                dag,
+                            )) = this.classify_pod_byte_dag(from)
+                            {
+                                let mut arguments = vec![slot, jsast::num(size as f64), dag];
+                                if *signed {
+                                    arguments.push(Expr::Bool(true));
+                                }
+                                return shim_call(ShimHelper::PodByteView, arguments);
+                            }
+                        }
+                    }
+                    if let Some(read_arrow) =
+                        super::super::pod_codec::pod_transmute_arrow(this, from, to, true)
+                    {
+                        let write_arrow =
+                            super::super::pod_codec::pod_transmute_arrow(this, to, from, true)
+                                .unwrap_or_else(jsast::null);
+                        return shim_call(ShimHelper::PodView, vec![slot, read_arrow, write_arrow]);
+                    }
+                }
                 if let Some(fb) =
                     this.cast_pod_elem_aggregate_ptr(from, to, from_size, to_size, &slot, false)
                 {
@@ -255,48 +289,37 @@ impl<'a> JsCx<'a> {
         };
 
         let (mut prefix, tail) = peel_seq(value);
-        if let Some(slot) = parse_slot_literal(&tail) {
-            let valid_kind = match slot.kind {
-                SlotLiteralKind::Plain => Some(false),
-                SlotLiteralKind::OwnedField { flag } if is_one_num(flag) => Some(true),
-                _ => None,
-            };
-            if let Some(has_f) = valid_kind {
-                if !is_non_object_literal(slot.buf) {
-                    let base = slot.buf.clone();
-                    let off = slot.off.clone();
-                    let base_ref = if matches!(&base, Expr::Ident(_))
-                        && !super::super::ast_util::expr_has_side_effect(&off)
-                    {
-                        base
-                    } else {
-                        let tb = self.alloc_temp();
-                        prefix.push(jsast::assign(jsast::AssignTarget::ident(tb.clone()), base));
-                        jsast::id(tb)
-                    };
-                    let off_ref = if matches!(&off, Expr::Ident(_) | Expr::Num(_) | Expr::Str(_)) {
-                        off
-                    } else {
-                        let to_var = self.alloc_temp();
-                        prefix.push(jsast::assign(
-                            jsast::AssignTarget::ident(to_var.clone()),
-                            off,
-                        ));
-                        jsast::id(to_var)
-                    };
-                    let first_read = match &off_ref {
-                        Expr::Str(field) => prop_access(base_ref.clone(), field),
-                        _ => jsast::index(base_ref.clone(), off_ref.clone()),
-                    };
-                    let rebuilt_slot = if has_f {
-                        ptr::owned_field_slot(base_ref.clone(), off_ref)
-                    } else {
-                        ptr::slot(base_ref.clone(), off_ref)
-                    };
-                    let (cond, fast) = build_chain(self, is_obj_expr(&base_ref), first_read);
-                    let fb = make_fallback(self, rebuilt_slot);
-                    return sequenced_vec(prefix, jsast::cond(cond, fast, fb));
-                }
+        if let Some(slot) = parse_plain_or_owned_field_slot(&tail) {
+            if !is_non_object_literal(slot.buf) {
+                let base = slot.buf.clone();
+                let off = slot.off.clone();
+                let base_ref = if matches!(&base, Expr::Ident(_))
+                    && !super::super::ast_util::expr_has_side_effect(&off)
+                {
+                    base
+                } else {
+                    let tb = self.alloc_temp();
+                    prefix.push(jsast::assign(jsast::AssignTarget::ident(tb.clone()), base));
+                    jsast::id(tb)
+                };
+                let off_ref = if matches!(&off, Expr::Ident(_) | Expr::Num(_) | Expr::Str(_)) {
+                    off
+                } else {
+                    let to_var = self.alloc_temp();
+                    prefix.push(jsast::assign(
+                        jsast::AssignTarget::ident(to_var.clone()),
+                        off,
+                    ));
+                    jsast::id(to_var)
+                };
+                let first_read = match &off_ref {
+                    Expr::Str(field) => prop_access(base_ref.clone(), field),
+                    _ => jsast::index(base_ref.clone(), off_ref.clone()),
+                };
+                let rebuilt_slot = slot.rebuild(base_ref.clone(), off_ref);
+                let (cond, fast) = build_chain(self, is_obj_expr(&base_ref), first_read);
+                let fb = make_fallback(self, rebuilt_slot);
+                return sequenced_vec(prefix, jsast::cond(cond, fast, fb));
             }
         }
 
@@ -382,7 +405,8 @@ impl<'a> JsCx<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors PointerCast fields plus precomputed pointee sizes"
+        clippy::too_many_lines,
+        reason = "mirrors PointerCast fields plus precomputed pointee sizes and ordered cast-matrix dispatch"
     )]
     pub(super) fn cast_initialized_aggregate_ptr(
         &mut self,
@@ -406,6 +430,13 @@ impl<'a> JsCx<'a> {
             return Some(value);
         }
         if is_erased_tail_struct_pair(table, self.interns, self.pod_flat, from, to) {
+            return Some(value);
+        }
+        if to_size == 1
+            && !table.is_indirect(to)
+            && self.opts.is_optimized()
+            && self.all_scale_casts_flow_only_to_dealloc(from, to)
+        {
             return Some(value);
         }
         // Homogeneous-byte aggregate -> homogeneous-byte aggregate of distinct layout (e.g.
@@ -435,6 +466,22 @@ impl<'a> JsCx<'a> {
                 ));
             }
         }
+        if self.opts.is_optimized()
+            && allow_temp
+            && !table.crosses_transparent_union(from_pointee)
+            && self.pod_flat_layout(from).is_none()
+            && self.pod_flat_layout(to).is_none()
+            && (to_size > 1 || table.is_indirect(to) || (from_size == 1 && to_size == 1))
+        {
+            if let Some(keys) = self.offset0_struct_field_chain(from, to) {
+                let mode = self.offset0_cast_mode(from, to);
+                if mode != Offset0CastMode::None {
+                    return Some(self.emit_non_arithmetic_offset0_cast(
+                        from, to, from_size, to_size, &keys, mode, value,
+                    ));
+                }
+            }
+        }
         // Homogeneous-byte aggregate -> byte pointer (`GenericArray<u8, N> -> *const/mut u8`,
         // `#[repr(C)] struct Bytes { a: u8, b: u8 } -> *const/mut u8`) must precede
         // `reproject_to_field` / `zero_offset_field` so 1-byte and multi-byte homogeneous structs
@@ -452,27 +499,32 @@ impl<'a> JsCx<'a> {
                 if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
                     self.classify_pod_byte_dag(from)
                 {
+                    if size == 1 && allow_temp {
+                        let interns = self.interns;
+                        let signed = *signed;
+                        if let Some(folded) = fold_single_field_pod_view_with(
+                            table,
+                            interns,
+                            from,
+                            to,
+                            &value,
+                            &mut || self.alloc_temp(),
+                            |slot| {
+                                let mut arguments = vec![slot, jsast::num(1.0), dag.clone()];
+                                if signed {
+                                    arguments.push(Expr::Bool(true));
+                                }
+                                shim_call(ShimHelper::PodByteView, arguments)
+                            },
+                        ) {
+                            return Some(folded);
+                        }
+                    }
                     let mut arguments = vec![value, jsast::num(size as f64), dag];
                     if *signed {
                         arguments.push(Expr::Bool(true));
                     }
                     return Some(shim_call(ShimHelper::PodByteView, arguments));
-                }
-            }
-        }
-        if self.opts.is_optimized()
-            && allow_temp
-            && !table.crosses_transparent_union(from_pointee)
-            && self.pod_flat_layout(from).is_none()
-            && self.pod_flat_layout(to).is_none()
-            && (to_size > 1 || table.is_indirect(to))
-        {
-            if let Some(keys) = self.offset0_struct_field_chain(from, to) {
-                let mode = self.offset0_cast_mode(from, to);
-                if mode != Offset0CastMode::None {
-                    return Some(self.emit_non_arithmetic_offset0_cast(
-                        from, to, from_size, to_size, &keys, mode, value,
-                    ));
                 }
             }
         }
@@ -508,10 +560,14 @@ impl<'a> JsCx<'a> {
                 value,
             ));
         }
-        // Multi-level offset-0 layout-prefix cast (structs/tuples and nested arrays) for non-byte
-        // or indirect targets, keeping `*mut StructWithByteArray -> *mut u8` on `__rt.scale` so
-        // allocator/dealloc provenance on heap blocks stays intact.
-        if to_size > 1 || table.is_indirect(to) {
+        // Multi-level offset-0 layout-prefix cast (structs/tuples and nested arrays) for non-byte,
+        // indirect, or 1-byte single-field wrapper targets (`from_size == 1 && to_size == 1`, where
+        // `.add(1)` cannot address another field inside `from`), keeping multi-byte structs like
+        // `struct S { a: u8, b: u8 }` and `*mut StructWithByteArray -> *mut u8` on byte views/scale.
+        if to_size > 1
+            || table.is_indirect(to)
+            || (from_size == 1 && to_size == 1 && self.pod_flat_layout(from).is_none())
+        {
             if let Some(projected) = self.cast_offset0_prefix(from, to, &value, depth) {
                 return Some(projected);
             }
@@ -1727,6 +1783,82 @@ pub(super) fn single_field_struct_chain_for(
     None
 }
 
+struct PlainOrFieldSlot<'a> {
+    buf: &'a Expr,
+    off: &'a Expr,
+    owned_field: bool,
+    byte_off: Option<f64>,
+    prefix_stride: Option<f64>,
+}
+
+impl PlainOrFieldSlot<'_> {
+    fn rebuild(&self, buf: Expr, off: Expr) -> Expr {
+        let mut entries = vec![(BUF, buf), (OFF, off)];
+        if self.owned_field {
+            entries.push((ptr::FIELD_OWNED, jsast::num(1.0)));
+        }
+        if let Some(bo) = self.byte_off {
+            entries.push((PtrProp::ByteOff.as_str(), jsast::num(bo)));
+        }
+        if let Some(ps) = self.prefix_stride {
+            entries.push((PtrProp::PrefixStride.as_str(), jsast::num(ps)));
+        }
+        jsast::object_of(entries)
+    }
+}
+
+/// Parses a plain or owned-field slot literal `{ $b, $o[, $f: 1][, $bo: num][, $ps: num] }`,
+/// rejecting scaled/windowed/provenance/extended slots so field-projection fast paths never
+/// bypass view/scale/window semantics.
+fn parse_plain_or_owned_field_slot(expr: &Expr) -> Option<PlainOrFieldSlot<'_>> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    let mut buf = None;
+    let mut off = None;
+    let mut owned_field = false;
+    let mut byte_off = None;
+    let mut prefix_stride = None;
+    for (k, v) in entries {
+        match k.as_str() {
+            k if k == BUF && buf.is_none() => buf = Some(v),
+            k if k == OFF && off.is_none() => off = Some(v),
+            k if k == ptr::FIELD_OWNED && !owned_field => {
+                if !is_one_num(v) {
+                    return None;
+                }
+                owned_field = true;
+            }
+            k if k == PtrProp::ByteOff.as_str() && byte_off.is_none() => {
+                let Expr::Num(n) = v else {
+                    return None;
+                };
+                if !n.is_finite() || *n < 0.0 || n.fract() != 0.0 {
+                    return None;
+                }
+                byte_off = Some(*n);
+            }
+            k if k == PtrProp::PrefixStride.as_str() && prefix_stride.is_none() => {
+                let Expr::Num(n) = v else {
+                    return None;
+                };
+                if !n.is_finite() || *n <= 0.0 || n.fract() != 0.0 {
+                    return None;
+                }
+                prefix_stride = Some(*n);
+            }
+            _ => return None,
+        }
+    }
+    Some(PlainOrFieldSlot {
+        buf: buf?,
+        off: off?,
+        owned_field,
+        byte_off,
+        prefix_stride,
+    })
+}
+
 pub(super) fn fold_single_field_pod_elem_view_with(
     table: &TypeTable,
     interns: &mires_object::jir::Interns,
@@ -1735,6 +1867,23 @@ pub(super) fn fold_single_field_pod_elem_view_with(
     value: &Expr,
     dag: &Expr,
     alloc_temp: &mut impl FnMut() -> String,
+) -> Option<Expr> {
+    fold_single_field_pod_view_with(table, interns, from, to, value, alloc_temp, |slot| {
+        shim_call(
+            ShimHelper::PodElemView,
+            vec![slot, jsast::num(1.0), dag.clone()],
+        )
+    })
+}
+
+fn fold_single_field_pod_view_with(
+    table: &TypeTable,
+    interns: &mires_object::jir::Interns,
+    from: TypeId,
+    to: TypeId,
+    value: &Expr,
+    alloc_temp: &mut impl FnMut() -> String,
+    make_fallback: impl FnOnce(Expr) -> Expr,
 ) -> Option<Expr> {
     let keys = single_field_struct_chain_for(table, interns, from, to)?;
     let is_obj_expr = |e: &Expr| {
@@ -1787,15 +1936,10 @@ pub(super) fn fold_single_field_pod_elem_view_with(
         (cond, result)
     };
 
-    // Shape A: syntactic field slot `{ $b: base, $o: "field"[, $f: 1] }`.
+    // Shape A: syntactic field slot `{ $b: base, $o: "field"[, $f: 1][, $bo: N][, $ps: M] }`.
     let (mut prefix, tail) = peel_seq(value.clone());
-    if let Some(slot) = parse_slot_literal(&tail) {
-        let has_f = match slot.kind {
-            SlotLiteralKind::Plain => Some(false),
-            SlotLiteralKind::OwnedField { flag } if is_one_num(flag) => Some(true),
-            _ => None,
-        };
-        if let (Some(has_f), Expr::Str(field)) = (has_f, slot.off) {
+    if let Some(slot) = parse_plain_or_owned_field_slot(&tail) {
+        if let Expr::Str(field) = slot.off {
             if !is_non_object_literal(slot.buf) {
                 let base = slot.buf.clone();
                 let field = field.clone();
@@ -1809,22 +1953,15 @@ pub(super) fn fold_single_field_pod_elem_view_with(
                     ));
                     jsast::id(tb_name)
                 };
-                let slot = if has_f {
-                    ptr::owned_field_slot(base_ref.clone(), jsast::string(field.as_str()))
-                } else {
-                    ptr::slot(base_ref.clone(), jsast::string(field.as_str()))
-                };
+                let rebuilt = slot.rebuild(base_ref.clone(), jsast::string(field.as_str()));
                 let first_read = prop_access(base_ref.clone(), &field);
                 let (cond, fast) = build_chain_cond_and_result(
                     alloc_temp,
                     is_obj_expr(&base_ref),
                     first_read,
-                    slot.clone(),
+                    rebuilt.clone(),
                 );
-                let fallback = shim_call(
-                    ShimHelper::PodElemView,
-                    vec![slot, jsast::num(1.0), dag.clone()],
-                );
+                let fallback = make_fallback(rebuilt);
                 return Some(sequenced_vec(prefix, jsast::cond(cond, fast, fallback)));
             }
         }
@@ -1866,10 +2003,7 @@ pub(super) fn fold_single_field_pod_elem_view_with(
         let first_read = jsast::index(ptr::slot_buf(p.clone()), ptr::slot_off(p.clone()));
         let (cond, fast) =
             build_chain_cond_and_result(alloc_temp, base_guard, first_read, p.clone());
-        let fallback = shim_call(
-            ShimHelper::PodElemView,
-            vec![p, jsast::num(1.0), dag.clone()],
-        );
+        let fallback = make_fallback(p);
         return Some(jsast::cond(cond, fast, fallback));
     }
 
@@ -2083,4 +2217,582 @@ fn is_repr_c_layout_prefix_struct(table: &TypeTable, from: TypeId, to: TypeId) -
         matched += 1;
     }
     matched > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::item::JsName;
+    use crate::jir::summary::ItemSummary;
+    use crate::lower::js::ProgramPlans;
+    use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef, ValueId};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor, TypeId, TypeKind,
+    };
+    use mires_object::jir::Interns;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds JIR type table and checks both positive and adversarial cast matrix cases"
+    )]
+    fn fold_owned_field_bo_ps_and_one_byte_wrapper_casts() {
+        const T_U8: TypeId = TypeId(0);
+        const T_USIZE: TypeId = TypeId(1);
+        const T_UC_USIZE: TypeId = TypeId(2);
+        const T_ATOMIC_USIZE: TypeId = TypeId(3);
+        const T_UC_U8: TypeId = TypeId(4);
+        const T_ARR1_UC_U8: TypeId = TypeId(5);
+        const T_WRAP_ARR1: TypeId = TypeId(6);
+        const T_PAIR_U8: TypeId = TypeId(7);
+        const T_PTR_UC_U8: TypeId = TypeId(8);
+        const T_PTR_U8: TypeId = TypeId(9);
+        const T_PTR_PAIR_U8: TypeId = TypeId(10);
+
+        let mut interns = Interns::default();
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_atomic = interns.intern_str("AtomicUsize");
+        let s_wrap = interns.intern_str("WrapArr1");
+        let s_pair = interns.intern_str("PairU8");
+        let s_value = interns.intern_str("value");
+        let s_v = interns.intern_str("v");
+        let s_inner = interns.intern_str("inner");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        let s_load = interns.intern_str("atomic_load_acquire");
+
+        let mk =
+            |id: TypeId, kind: TypeKind, size: u64, is_indirect: bool, pf: Option<PointerForm>| {
+                let int = match &kind {
+                    TypeKind::Integer { signed, width } => Some(IntFacts {
+                        signed: *signed,
+                        width: *width,
+                    }),
+                    _ => None,
+                };
+                let byte_element = size == 1
+                    && matches!(
+                        kind,
+                        TypeKind::Integer {
+                            width: IntWidth::W8,
+                            ..
+                        }
+                    );
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(
+                        size,
+                        std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                    ),
+                    js: JsFacts {
+                        int,
+                        is_indirect,
+                        needs_clone: is_indirect,
+                        crosses_transparent_union: false,
+                        transparent: None,
+                        peeled: id,
+                        unsized_tail: None,
+                        enum_repr: None,
+                        pointer_form: pf,
+                        byte_element,
+                        fields: Vec::new(),
+                    },
+                }
+            };
+
+        interns.intern_type(mk(
+            T_U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_USIZE,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+
+        let mk_struct = |id: TypeId, hash: u64, name, fields: Vec<FieldDescriptor>, size: u64| {
+            let mut d = mk(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 8,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: fields.clone(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+                size,
+                true,
+                None,
+            );
+            d.js.fields = fields;
+            d
+        };
+
+        interns.intern_type(mk_struct(
+            T_UC_USIZE,
+            1,
+            s_uc,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_value),
+                ty: T_USIZE,
+                offset: 0,
+            }],
+            4,
+        ));
+        interns.intern_type(mk_struct(
+            T_ATOMIC_USIZE,
+            2,
+            s_atomic,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_v),
+                ty: T_UC_USIZE,
+                offset: 0,
+            }],
+            4,
+        ));
+        interns.intern_type(mk_struct(
+            T_UC_U8,
+            3,
+            s_uc,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_value),
+                ty: T_U8,
+                offset: 0,
+            }],
+            1,
+        ));
+        interns.intern_type(mk(
+            T_ARR1_UC_U8,
+            TypeKind::Array {
+                element: T_UC_U8,
+                length: 1,
+            },
+            1,
+            true,
+            None,
+        ));
+        interns.intern_type(mk_struct(
+            T_WRAP_ARR1,
+            4,
+            s_wrap,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_inner),
+                ty: T_ARR1_UC_U8,
+                offset: 0,
+            }],
+            1,
+        ));
+        interns.intern_type(mk_struct(
+            T_PAIR_U8,
+            5,
+            s_pair,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_a),
+                    ty: T_U8,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_b),
+                    ty: T_U8,
+                    offset: 1,
+                },
+            ],
+            2,
+        ));
+        interns.intern_type(mk(
+            T_PTR_UC_U8,
+            TypeKind::RawPointer {
+                pointee: T_UC_U8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_PTR_U8,
+            TypeKind::RawPointer {
+                pointee: T_U8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_PTR_PAIR_U8,
+            TypeKind::RawPointer {
+                pointee: T_PAIR_U8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        // --- Task 5: fold_single_field_pod_elem_view_with on $bo: 0 and $bo + $ps slots ---
+        let dag = jsast::array(vec![jsast::num(0.0)]);
+        let mut next_t = 0usize;
+        let mut alloc_t = || {
+            let n = format!("$t{next_t}");
+            next_t += 1;
+            n
+        };
+
+        let slot_bo0 = jsast::object_of(vec![
+            (BUF, jsast::id("a")),
+            (OFF, jsast::string("v")),
+            (ptr::FIELD_OWNED, jsast::num(1.0)),
+            (PtrProp::ByteOff.as_str(), jsast::num(0.0)),
+        ]);
+        let folded_bo0 = fold_single_field_pod_elem_view_with(
+            &interns.types,
+            &interns,
+            T_ATOMIC_USIZE,
+            T_USIZE,
+            &slot_bo0,
+            &dag,
+            &mut alloc_t,
+        )
+        .expect("4-field { $b, $o, $f: 1, $bo: 0 } must fold");
+        let js_bo0 = jsast::expr_to_string(&folded_bo0);
+        assert!(
+            js_bo0.contains("$bo: 0") && js_bo0.contains("$f: 1") && js_bo0.contains("$pr:"),
+            "4-field fold must preserve $f and $bo on $pr and fallback: {js_bo0}"
+        );
+
+        let slot_bo_ps = jsast::object_of(vec![
+            (BUF, jsast::id("a")),
+            (OFF, jsast::string("w")),
+            (ptr::FIELD_OWNED, jsast::num(1.0)),
+            (PtrProp::ByteOff.as_str(), jsast::num(8.0)),
+            (PtrProp::PrefixStride.as_str(), jsast::num(32.0)),
+        ]);
+        let folded_bo_ps = fold_single_field_pod_elem_view_with(
+            &interns.types,
+            &interns,
+            T_UC_USIZE,
+            T_USIZE,
+            &slot_bo_ps,
+            &dag,
+            &mut alloc_t,
+        )
+        .expect("5-field { $b, $o, $f: 1, $bo: 8, $ps: 32 } must fold");
+        let js_bo_ps = jsast::expr_to_string(&folded_bo_ps);
+        assert!(
+            js_bo_ps.contains("$bo: 8") && js_bo_ps.contains("$ps: 32"),
+            "5-field fold must preserve $bo and $ps: {js_bo_ps}"
+        );
+
+        // Scaled/windowed slots must NEVER fold!
+        let slot_scaled = jsast::object_of(vec![
+            (BUF, jsast::id("a")),
+            (OFF, jsast::string("v")),
+            (ptr::SCALE, jsast::num(4.0)),
+        ]);
+        assert!(
+            fold_single_field_pod_elem_view_with(
+                &interns.types,
+                &interns,
+                T_UC_USIZE,
+                T_USIZE,
+                &slot_scaled,
+                &dag,
+                &mut alloc_t,
+            )
+            .is_none(),
+            "scaled slot must NOT fold"
+        );
+        let slot_windowed = jsast::object_of(vec![
+            (BUF, jsast::id("a")),
+            (OFF, jsast::string("v")),
+            (ptr::WINDOW, jsast::num(4.0)),
+        ]);
+        assert!(
+            fold_single_field_pod_elem_view_with(
+                &interns.types,
+                &interns,
+                T_UC_USIZE,
+                T_USIZE,
+                &slot_windowed,
+                &dag,
+                &mut alloc_t,
+            )
+            .is_none(),
+            "windowed slot must NOT fold"
+        );
+
+        // --- Task 6: 1-byte UnsafeCell<u8> -> u8 and Wrap([UnsafeCell<u8>; 1]) -> u8 vs Pair(u8, u8) ---
+        let func_non_arith = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_PTR_UC_U8],
+                result: T_U8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_PTR_UC_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: T_PTR_UC_U8,
+                            to: T_PTR_U8,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Intrinsic {
+                            name: s_load,
+                            types: vec![T_U8],
+                            args: vec![ValueId(1)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let summary = ItemSummary::synthetic_available(JsName::from("cast_u8_test"), None);
+        let plan_na =
+            crate::lower::fuse::plan(&func_non_arith, None, &interns.types, &interns, &opts);
+        let mut cx_raw_bytes = super::super::JsCx::with_plans(
+            &func_non_arith,
+            &plan_na,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::RawByteDerefs,
+                ..ProgramPlans::default()
+            },
+        );
+
+        // 6a. Non-arithmetic `*mut UnsafeCell<u8> -> *mut u8` with `__rt.box(self)` unwraps directly
+        //     to `{ $b: self, $o: "value" }` even under RawByteDerefs (zero PodByteView / PodView).
+        let boxed_self = shim_call(ShimHelper::Box, vec![jsast::id("self")]);
+        let res_boxed = cx_raw_bytes
+            .cast_initialized_aggregate_ptr(T_UC_U8, T_U8, T_UC_U8, T_U8, 1, 1, boxed_self, 0, true)
+            .expect("non-arithmetic UnsafeCell<u8> -> u8 cast");
+        let js_boxed = jsast::expr_to_string(&res_boxed);
+        assert!(
+            !js_boxed.contains("pod_byte_view")
+                && !js_boxed.contains("pod_view")
+                && js_boxed.contains("$o: \"value\""),
+            "non-arithmetic UnsafeCell<u8> -> u8 must unwrap __rt.box directly: {js_boxed}"
+        );
+
+        // 6b. Escaping `*mut UnsafeCell<u8> -> *mut u8` (no non-arith cast in func):
+        //     - On `{ $b: m, $o: "state", $f: 1, $bo: 0 }`: emits inline fast path (conditional PodByteView fallback).
+        //     - On numeric array slot `{ $b: arr, $o: 0 }`: emits eager PodByteView so `.add(1)` works!
+        let func_escape = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 11,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_PTR_PAIR_U8],
+                result: T_PTR_U8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_PTR_PAIR_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op::value(
+                    ValueId(1),
+                    OriginId(0),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: T_PTR_PAIR_U8,
+                        to: T_PTR_U8,
+                    },
+                )],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let plan_esc =
+            crate::lower::fuse::plan(&func_escape, None, &interns.types, &interns, &opts);
+        let mut cx_esc_raw = super::super::JsCx::with_plans(
+            &func_escape,
+            &plan_esc,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::RawByteDerefs,
+                ..ProgramPlans::default()
+            },
+        );
+        let field_slot = jsast::object_of(vec![
+            (BUF, jsast::id("m")),
+            (OFF, jsast::string("state")),
+            (ptr::FIELD_OWNED, jsast::num(1.0)),
+            (PtrProp::ByteOff.as_str(), jsast::num(0.0)),
+        ]);
+        let res_esc_field = cx_esc_raw
+            .cast_initialized_aggregate_ptr(T_UC_U8, T_U8, T_UC_U8, T_U8, 1, 1, field_slot, 0, true)
+            .expect("escaping field UnsafeCell<u8> -> u8");
+        let js_esc_field = jsast::expr_to_string(&res_esc_field);
+        assert!(
+            js_esc_field.contains("$o: \"value\"") && js_esc_field.contains("? "),
+            "escaping field UnsafeCell<u8> -> u8 must use inline fast path: {js_esc_field}"
+        );
+
+        let arr_slot = ptr::slot(jsast::id("arr"), jsast::num(0.0));
+        let res_esc_arr = cx_esc_raw
+            .cast_initialized_aggregate_ptr(T_UC_U8, T_U8, T_UC_U8, T_U8, 1, 1, arr_slot, 0, true)
+            .expect("escaping array UnsafeCell<u8> -> u8");
+        let js_esc_arr = jsast::expr_to_string(&res_esc_arr);
+        assert!(
+            js_esc_arr.starts_with("__rt.pod_byte_view("),
+            "numeric array slot UnsafeCell<u8> -> u8 MUST keep eager PodByteView for .add(1): {js_esc_arr}"
+        );
+
+        // 6c. 1-byte nested wrapper `Wrap([UnsafeCell<u8>; 1]) -> u8` under elide_scale_scalar()
+        //     must hit `cast_offset0_prefix` instead of falling through to `ShimHelper::PodView`!
+        let mut cx_esc_clean = super::super::JsCx::with_plans(
+            &func_escape,
+            &plan_esc,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                ..ProgramPlans::default()
+            },
+        );
+        let res_wrap = cx_esc_clean
+            .cast_initialized_aggregate_ptr(
+                T_WRAP_ARR1,
+                T_U8,
+                T_WRAP_ARR1,
+                T_U8,
+                1,
+                1,
+                jsast::id("p"),
+                0,
+                true,
+            )
+            .expect("1-byte Wrap([UnsafeCell<u8>; 1]) -> u8");
+        let js_wrap = jsast::expr_to_string(&res_wrap);
+        assert!(
+            !js_wrap.contains("pod_view") && js_wrap.contains("$o: \"value\""),
+            "1-byte single-field wrapper must hit cast_offset0_prefix instead of PodView: {js_wrap}"
+        );
+
+        // 6d. Adversarial multi-byte `struct Pair { a: u8, b: u8 }` (`from_size == 2, to_size == 1`):
+        //     MUST keep PodByteView (under RawByteDerefs) and scale (under ByteViewPlan::None)
+        //     so `.add(1)` reaching `b` stays 100% sound!
+        let res_pair_raw = cx_esc_raw
+            .cast_initialized_aggregate_ptr(
+                T_PAIR_U8,
+                T_U8,
+                T_PAIR_U8,
+                T_U8,
+                2,
+                1,
+                jsast::id("p"),
+                0,
+                true,
+            )
+            .expect("Pair -> u8 under RawByteDerefs");
+        let js_pair_raw = jsast::expr_to_string(&res_pair_raw);
+        assert!(
+            js_pair_raw.starts_with("__rt.pod_byte_view("),
+            "multi-byte Pair(u8, u8) -> u8 MUST keep PodByteView under RawByteDerefs: {js_pair_raw}"
+        );
+
+        let res_pair_clean = cx_esc_clean
+            .cast_initialized_aggregate_ptr(
+                T_PAIR_U8,
+                T_U8,
+                T_PAIR_U8,
+                T_U8,
+                2,
+                1,
+                jsast::id("p"),
+                0,
+                true,
+            )
+            .expect("Pair -> u8 under ByteViewPlan::None");
+        let js_pair_clean = jsast::expr_to_string(&res_pair_clean);
+        assert!(
+            js_pair_clean.contains("__rt.scale(") && !js_pair_clean.contains("$o: \"a\""),
+            "multi-byte Pair(u8, u8) -> u8 MUST NOT hit cast_offset0_prefix: {js_pair_clean}"
+        );
+    }
 }

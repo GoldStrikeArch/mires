@@ -9,7 +9,8 @@ keywords = ["react", "jsx", "rsx", "javascript", "mires"]
 categories = ["web-programming", "gui", "no-std"]
 
 [features]
-browser-dom-only = []
+direct-dom = ["mires-react-macro/direct-dom"]
+browser-dom-only = ["direct-dom"]
 
 [dependencies]
 mires = { version = "0.1.0", path = "../../mires" }

@@ -1226,7 +1226,13 @@ impl CallerWorker<'_, '_, '_> {
                 }
                 continue;
             }
-            if !splice_boundary_compatible(&trial_spliced, site.block, site.op, &prepared) {
+            if !splice_boundary_compatible(
+                &trial_spliced,
+                site.block,
+                site.op,
+                &prepared,
+                site_table,
+            ) {
                 return;
             }
             all_in_place = false;
@@ -2065,7 +2071,13 @@ impl CallerWorker<'_, '_, '_> {
                 }
                 continue;
             }
-            if !splice_boundary_compatible(&trial_spliced, site.block, site.op, &prepared) {
+            if !splice_boundary_compatible(
+                &trial_spliced,
+                site.block,
+                site.op,
+                &prepared,
+                site_table,
+            ) {
                 return SpeedBatchOutcome::Failed;
             }
             all_in_place = false;
@@ -2460,7 +2472,13 @@ impl CallerWorker<'_, '_, '_> {
                 }
                 continue;
             }
-            if !splice_boundary_compatible(&trial_spliced, site.block, site.op, &prepared) {
+            if !splice_boundary_compatible(
+                &trial_spliced,
+                site.block,
+                site.op,
+                &prepared,
+                site_table,
+            ) {
                 batch_failed_callees.insert(callee.clone());
                 return false;
             }
@@ -3043,7 +3061,13 @@ impl CallerWorker<'_, '_, '_> {
                 }
             };
         let table = &self.backend.caller_interns(&imported).types;
-        if !splice_boundary_compatible(state.current(), site.block, site.op, &prepared_callee) {
+        if !splice_boundary_compatible(
+            state.current(),
+            site.block,
+            site.op,
+            &prepared_callee,
+            table,
+        ) {
             self.stats.decline(InlineDecline::SpliceInvalid);
             return false;
         }
@@ -3323,7 +3347,9 @@ impl CallerWorker<'_, '_, '_> {
                 site_abi,
                 remaining.len() >= 2,
             )?;
-            if !splice_boundary_compatible(&trial_func, site.block, site.op, &prepared) {
+            let site_table = &self.backend.caller_interns(&trial_meta).types;
+            if !splice_boundary_compatible(&trial_func, site.block, site.op, &prepared, site_table)
+            {
                 return Err(InlineDecline::SpliceInvalid);
             }
             batch_used_pool |= site_cross || self.committed_universes.contains(&caller_uk);

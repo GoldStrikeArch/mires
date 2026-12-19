@@ -619,7 +619,7 @@ impl<'a> JsCx<'a> {
                 ("cap", jsast::num(0)),
             ]));
         }
-        if self.heap().native_vec_enabled
+        if self.heap().is_native_vec_ty(table, ty)
             && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
         {
             if let Some(empty) =

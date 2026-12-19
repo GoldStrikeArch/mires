@@ -1,9 +1,15 @@
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
 import {
   createMiresBuildSession,
+  isExistingDirectory,
+  isExistingFile,
+  isPathInsideDir,
   renderVirtualDtsShim,
+  resolveEffectiveOutDir,
+  resolveFrom,
   runCargoMiresBuild,
   stripQuery,
 } from "./core.mjs";
@@ -50,6 +56,175 @@ function canResolveReactRefreshRuntime(searchDirs) {
     }
   }
   return false;
+}
+
+function searchForWorkspaceRoot(currentDir) {
+  let dir = path.resolve(currentDir);
+  while (true) {
+    if (
+      isExistingFile(path.join(dir, "pnpm-workspace.yaml")) ||
+      isExistingFile(path.join(dir, "lerna.json")) ||
+      isExistingDirectory(path.join(dir, ".git")) ||
+      isExistingFile(path.join(dir, ".git"))
+    ) {
+      return dir;
+    }
+    const pkgPath = path.join(dir, "package.json");
+    if (isExistingFile(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (pkg && pkg.workspaces) {
+          return dir;
+        }
+      } catch {
+        // ignore invalid package.json
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return path.resolve(currentDir);
+    }
+    dir = parent;
+  }
+}
+
+function resolveDiagnosticFile(fileRaw, baseDir) {
+  const trimmed = fileRaw.trim();
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || path.isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  return path.resolve(baseDir, trimmed);
+}
+
+function extractLocFromJsonObject(obj, baseDir) {
+  if (!obj || typeof obj !== "object") {
+    return null;
+  }
+  // rustc `--message-format=json` / compiler-message format
+  if (Array.isArray(obj.spans) && obj.spans.length > 0) {
+    const primary = obj.spans.find((s) => s && s.is_primary) ?? obj.spans[0];
+    if (
+      primary &&
+      typeof primary.file_name === "string" &&
+      primary.file_name.length > 0 &&
+      typeof primary.line_start === "number"
+    ) {
+      return {
+        file: resolveDiagnosticFile(primary.file_name, baseDir),
+        line: primary.line_start,
+        column: typeof primary.column_start === "number" ? primary.column_start : 1,
+      };
+    }
+  }
+  if (obj.message && typeof obj.message === "object") {
+    const nested = extractLocFromJsonObject(obj.message, baseDir);
+    if (nested) {
+      return nested;
+    }
+  }
+  // mires-link structured JSON diagnostics: { file|path, line, column|col } or nested { location|span }
+  for (const candidate of [obj, obj.location, obj.span]) {
+    if (!candidate || typeof candidate !== "object") {
+      continue;
+    }
+    const fileField =
+      typeof candidate.file === "string"
+        ? candidate.file
+        : typeof candidate.path === "string"
+          ? candidate.path
+          : typeof candidate.file_name === "string"
+            ? candidate.file_name
+            : null;
+    const lineField =
+      typeof candidate.line === "number"
+        ? candidate.line
+        : typeof candidate.line_start === "number"
+          ? candidate.line_start
+          : null;
+    if (fileField && fileField.trim().length > 0 && lineField !== null) {
+      const colField =
+        typeof candidate.column === "number"
+          ? candidate.column
+          : typeof candidate.col === "number"
+            ? candidate.col
+            : typeof candidate.column_start === "number"
+              ? candidate.column_start
+              : 1;
+      return {
+        file: resolveDiagnosticFile(fileField, baseDir),
+        line: lineField,
+        column: colField,
+      };
+    }
+  }
+  if (Array.isArray(obj.diagnostics)) {
+    for (const diag of obj.diagnostics) {
+      const found = extractLocFromJsonObject(diag, baseDir);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractErrorLocation(message, baseDir = process.cwd()) {
+  if (typeof message !== "string" || message.length === 0) {
+    return null;
+  }
+
+  // 1. Structured JSON lines (rustc JSON or mires-link JSON diagnostics).
+  for (const rawLine of message.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const loc = extractLocFromJsonObject(parsed, baseDir);
+        if (loc) {
+          return loc;
+        }
+      } catch {
+        // not valid JSON; continue
+      }
+    }
+  }
+
+  // 2. rustc span arrow (`--> path/to/file.rs:12:5`, Windows drive letters supported).
+  const rustcMatch = /-->\s+(.+?):(\d+):(\d+)/.exec(message);
+  if (rustcMatch) {
+    return {
+      file: resolveDiagnosticFile(rustcMatch[1], baseDir),
+      line: Number(rustcMatch[2]),
+      column: Number(rustcMatch[3]),
+    };
+  }
+
+  // 3. mires-link / generic `file.rs:line[:col]` diagnostic location.
+  const genericMatch =
+    /(?:^|[\s(`'"])((?:[A-Za-z]:[\\/])?[^\s:`'"<>|]+?\.(?:rs|toml|mjs|js|ts|tsx|jsx)):(\d+)(?::(\d+))?(?=$|[\s:),`'"])/.exec(
+      message
+    );
+  if (genericMatch) {
+    return {
+      file: resolveDiagnosticFile(genericMatch[1], baseDir),
+      line: Number(genericMatch[2]),
+      column: genericMatch[3] ? Number(genericMatch[3]) : 1,
+    };
+  }
+
+  return null;
+}
+
+function buildViteErrorPayload(err, baseDir) {
+  const message = err instanceof Error ? err.message : String(err);
+  const stack = err instanceof Error && err.stack ? err.stack : "";
+  const loc = extractErrorLocation(message, baseDir);
+  return {
+    message,
+    stack,
+    plugin: "vite-plugin-mires",
+    ...(loc ? { loc } : {}),
+  };
 }
 
 export {
@@ -270,27 +445,12 @@ export function miresPlugin(options = {}) {
             }
           }
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          const stack = err instanceof Error && err.stack ? err.stack : "";
-          const locMatch = /-->\s+([^:\n]+):(\d+):(\d+)/.exec(message);
-          const errPayload = {
-            message,
-            stack,
-            plugin: "vite-plugin-mires",
-            ...(locMatch
-              ? {
-                  loc: {
-                    file: path.resolve(options.crateDir ? path.resolve(options.crateDir) : process.cwd(), locMatch[1].trim()),
-                    line: Number(locMatch[2]),
-                    column: Number(locMatch[3]),
-                  },
-                }
-              : {}),
-          };
+          const baseDir = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
+          const errPayload = buildViteErrorPayload(err, baseDir);
           if (devServer.config?.logger?.error) {
-            devServer.config.logger.error(`[vite-plugin-mires] ${message}`);
+            devServer.config.logger.error(`[vite-plugin-mires] ${errPayload.message}`);
           } else {
-            console.error(`[vite-plugin-mires] ${message}`);
+            console.error(`[vite-plugin-mires] ${errPayload.message}`);
           }
           if (devServer.ws && typeof devServer.ws.send === "function") {
             devServer.ws.send({
@@ -320,10 +480,18 @@ export function miresPlugin(options = {}) {
     name: "vite-plugin-mires",
 
     config(userConfig) {
-      const crateDirAbs = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
+      const viteRoot =
+        typeof userConfig?.root === "string" && userConfig.root.trim().length > 0
+          ? path.resolve(userConfig.root)
+          : process.cwd();
+      const crateDirAbs = options.crateDir ? path.resolve(options.crateDir) : viteRoot;
       const extraAllow = [crateDirAbs, path.join(crateDirAbs, "target")];
-      if (options.outDir) {
-        extraAllow.push(path.resolve(crateDirAbs, options.outDir));
+      const effectiveOutDir = resolveEffectiveOutDir(options, crateDirAbs);
+      if (effectiveOutDir) {
+        extraAllow.push(effectiveOutDir);
+      }
+      if (typeof options.targetDir === "string" && options.targetDir.trim().length > 0) {
+        extraAllow.push(resolveFrom(crateDirAbs, options.targetDir.trim()));
       }
       const existingAllow = userConfig?.server?.fs?.allow;
       if (Array.isArray(existingAllow)) {
@@ -331,6 +499,16 @@ export function miresPlugin(options = {}) {
           server: {
             fs: {
               allow: Array.from(new Set([...existingAllow, ...extraAllow])),
+            },
+          },
+        };
+      }
+      if (extraAllow.some((dir) => !isPathInsideDir(dir, viteRoot))) {
+        const workspaceRoot = searchForWorkspaceRoot(viteRoot);
+        return {
+          server: {
+            fs: {
+              allow: Array.from(new Set([workspaceRoot, viteRoot, ...extraAllow])),
             },
           },
         };
@@ -408,16 +586,17 @@ export function miresPlugin(options = {}) {
         // instead of leaving the dev server permanently stuck.
         session.seedFallbackWatchPaths();
         syncServerWatcher();
-        const message = err instanceof Error ? err.message : String(err);
+        const baseDir = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
+        const errPayload = buildViteErrorPayload(err, baseDir);
         if (devServer.config?.logger?.error) {
-          devServer.config.logger.error(`[vite-plugin-mires] ${message}`);
+          devServer.config.logger.error(`[vite-plugin-mires] ${errPayload.message}`);
         } else {
-          console.error(`[vite-plugin-mires] ${message}`);
+          console.error(`[vite-plugin-mires] ${errPayload.message}`);
         }
         if (devServer.ws && typeof devServer.ws.send === "function") {
           devServer.ws.send({
             type: "error",
-            err: { message, stack: err instanceof Error && err.stack ? err.stack : "", plugin: "vite-plugin-mires" },
+            err: errPayload,
           });
         }
       }
@@ -430,13 +609,14 @@ export function miresPlugin(options = {}) {
       return session.resolveId(source, importer);
     },
 
-    async load(id) {
+    async load(id, loadOptions) {
       if (refreshProvider === "builtin" && id === VIRTUAL_BUILTIN_REFRESH_ID) {
         return [
           'import RefreshRuntime from "react-refresh/runtime";',
           "export const injectIntoGlobalHook = RefreshRuntime.injectIntoGlobalHook;",
           "export const register = RefreshRuntime.register;",
           "export const performReactRefresh = RefreshRuntime.performReactRefresh;",
+          "export const createSignatureFunctionForTransform = RefreshRuntime.createSignatureFunctionForTransform;",
           "export default RefreshRuntime;",
           "",
         ].join("\n");
@@ -446,8 +626,10 @@ export function miresPlugin(options = {}) {
         return null;
       }
 
+      const isSsr =
+        loadOptions?.ssr === true || this?.environment?.config?.consumer === "server";
       let code = loaded.code;
-      if (isReactRefreshActive() && loaded.entry.refreshEligible === true) {
+      if (!isSsr && isReactRefreshActive() && loaded.entry.refreshEligible === true) {
         code = wrapWithReactRefresh(code, loaded.entry.path, { refreshRuntimeId });
       }
       return { code, map: loaded.map };
@@ -478,8 +660,16 @@ export function miresPlugin(options = {}) {
       }
     },
 
+    closeWatcher() {
+      clearDebounceTimer();
+      session.stopDevDaemon();
+    },
+
     closeBundle() {
       clearDebounceTimer();
+      if (!isServe) {
+        session.stopDevDaemon();
+      }
     },
   };
 }

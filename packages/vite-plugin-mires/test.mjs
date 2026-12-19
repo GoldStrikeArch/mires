@@ -7,6 +7,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 import defaultMiresPlugin, {
+  extractErrorLocation,
   extractMiresComponentFactories,
   extractReactComponentExports,
   miresPlugin,
@@ -1385,6 +1386,439 @@ test("wrapWithReactRefresh wires exported component hook signatures to __miresRe
     wrapped.includes('globalThis.__miresRefreshSig(Counter, "h:0123456789abcdef")'),
     wrapped
   );
+});
+
+test("Vite load skips React Fast Refresh during SSR (loadOptions.ssr and Vite 6 server environment)", async (t) => {
+  const fx = createFixtureDir(t);
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export function App() { return jsx('div', {}); }",
+      "",
+    ].join("\n")
+  );
+  const reactReport = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  plugin.configResolved({ command: "serve", root: fx.root });
+  await plugin.buildStart.call({});
+
+  // Client load gets wrapped with Fast Refresh.
+  const clientLoaded = await plugin.load(fx.entryPath, { ssr: false });
+  assert.ok(clientLoaded.code.includes("/@react-refresh"));
+  assert.ok(clientLoaded.code.includes("import.meta.hot"));
+
+  // SSR load (`loadOptions.ssr === true`) must NEVER be wrapped with Fast Refresh!
+  const ssrLoaded = await plugin.load(fx.entryPath, { ssr: true });
+  assert.ok(!ssrLoaded.code.includes("/@react-refresh"));
+  assert.ok(!ssrLoaded.code.includes("import.meta.hot"));
+
+  // Vite 6 Environment API server consumer must ALSO never be wrapped with Fast Refresh!
+  const envSsrLoaded = await plugin.load.call(
+    { environment: { config: { consumer: "server" } } },
+    fx.entryPath
+  );
+  assert.ok(!envSsrLoaded.code.includes("/@react-refresh"));
+  assert.ok(!envSsrLoaded.code.includes("import.meta.hot"));
+});
+
+test("builtin refresh runtime exports createSignatureFunctionForTransform without @vitejs/plugin-react", async (t) => {
+  const fx = createFixtureDir(t);
+  // Install a local stub `node_modules/react-refresh/runtime.js` inside the temp fixture.
+  const rrDir = path.join(fx.root, "node_modules", "react-refresh");
+  fs.mkdirSync(rrDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rrDir, "package.json"),
+    JSON.stringify({ name: "react-refresh", main: "runtime.js" }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(rrDir, "runtime.js"),
+    "module.exports = { injectIntoGlobalHook() {}, register() {}, performReactRefresh() {}, createSignatureFunctionForTransform() { return () => {}; } };\n",
+    "utf8"
+  );
+
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => ({
+      ...fx.report,
+      external_imports: ["react", "react/jsx-runtime"],
+    }),
+  });
+  plugin.configResolved({
+    command: "serve",
+    root: fx.root,
+    plugins: [{ name: "vite-plugin-mires" }],
+  });
+
+  const resolvedId = await plugin.resolveId("/@react-refresh");
+  assert.equal(resolvedId, "\0mires:react-refresh-runtime");
+
+  const virtualCode = await plugin.load(resolvedId);
+  assert.equal(typeof virtualCode, "string");
+  assert.ok(virtualCode.includes("export const injectIntoGlobalHook = RefreshRuntime.injectIntoGlobalHook;"));
+  assert.ok(virtualCode.includes("export const register = RefreshRuntime.register;"));
+  assert.ok(virtualCode.includes("export const performReactRefresh = RefreshRuntime.performReactRefresh;"));
+  assert.ok(
+    virtualCode.includes(
+      "export const createSignatureFunctionForTransform = RefreshRuntime.createSignatureFunctionForTransform;"
+    ),
+    `builtin refresh runtime must export createSignatureFunctionForTransform:\n${virtualCode}`
+  );
+});
+
+test("config() automatically allows out-of-root crateDir, target, and outDir in server.fs.allow", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-fs-allow-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(workspace, "package.json"),
+    JSON.stringify({ name: "mono", workspaces: ["web"] }),
+    "utf8"
+  );
+  const webRoot = path.join(workspace, "web");
+  const rustCrate = path.join(workspace, "rust-crate");
+  const customOut = path.join(workspace, "artifacts", "mires");
+  fs.mkdirSync(webRoot, { recursive: true });
+  fs.mkdirSync(rustCrate, { recursive: true });
+
+  // 1. Out-of-root crateDir without existing `server.fs.allow` populates workspace root, vite root, crateDir, target, and outDir.
+  const plugin = miresPlugin({
+    crateDir: rustCrate,
+    outDir: customOut,
+  });
+  const patch = plugin.config({ root: webRoot });
+  assert.ok(patch && patch.server && patch.server.fs && Array.isArray(patch.server.fs.allow));
+  const allowed = patch.server.fs.allow;
+  assert.ok(allowed.includes(workspace), "workspace root should remain allowed");
+  assert.ok(allowed.includes(webRoot), "Vite root should remain allowed");
+  assert.ok(allowed.includes(rustCrate), "crateDir should be allowed");
+  assert.ok(allowed.includes(path.join(rustCrate, "target")), "crateDir/target should be allowed");
+  assert.ok(allowed.includes(customOut), "outDir should be allowed");
+
+  // 2. Existing `server.fs.allow` is preserved and merged.
+  const existingExtra = path.join(workspace, "shared");
+  const merged = plugin.config({ root: webRoot, server: { fs: { allow: [existingExtra] } } });
+  assert.ok(merged.server.fs.allow.includes(existingExtra));
+  assert.ok(merged.server.fs.allow.includes(rustCrate));
+
+  // 3. Crate inside Vite root with no custom `server.fs.allow` returns undefined.
+  const insidePlugin = miresPlugin({ crateDir: webRoot });
+  assert.equal(insidePlugin.config({ root: webRoot }), undefined);
+});
+
+test("React Fast Refresh skips non-component PascalCase classes and registers only functions and React class components", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-classes-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const sample = [
+    "export class User { constructor(name) { this.name = name; } }",
+    "export default class AppConfig {}",
+    "class InternalModel {}",
+    "export { InternalModel };",
+    "export declare class DeclaredWidget {}",
+    "export declare function DeclaredComp(): unknown;",
+    "class FakeReactBase {}",
+    "FakeReactBase.prototype.isReactComponent = {};",
+    "class NonReactBase {}",
+    "export class ClassComponent extends FakeReactBase { render() { return null; } }",
+    "export class PlainSubClass extends NonReactBase {}",
+    "export const DynamicPlainClass = class HiddenModel {};",
+    "export function RealFuncComponent() { return null; }",
+    "",
+  ].join("\n");
+
+  const extracted = extractReactComponentExports(sample);
+  const extractedNames = extracted.map((e) => e.exportName);
+  assert.ok(!extractedNames.includes("User"), "plain export class User must not be extracted");
+  assert.ok(!extractedNames.includes("AppConfig"), "plain export default class must not be extracted");
+  assert.ok(!extractedNames.includes("InternalModel"), "plain class exported via export {} must not be extracted");
+  assert.ok(!extractedNames.includes("DeclaredWidget"), "export declare class must not be extracted");
+  assert.ok(!extractedNames.includes("DeclaredComp"), "export declare function must not be extracted");
+  assert.ok(extractedNames.includes("ClassComponent"));
+  assert.ok(extractedNames.includes("RealFuncComponent"));
+
+  // Runtime check: even classes with `extends` or assigned to `const` without `prototype.isReactComponent`
+  // are filtered out at runtime so they never poison `validateRefreshBoundaryAndEnqueueUpdate`!
+  const runtimePath = path.join(dir, "mock-rt.mjs");
+  fs.writeFileSync(
+    runtimePath,
+    [
+      "export const state = { registrations: [], updates: [] };",
+      "export function getRefreshReg(filename) { return (type, id) => state.registrations.push({ type, id: `${filename} ${id}` }); }",
+      "export function validateRefreshBoundaryAndEnqueueUpdate(id, prev, next) { state.updates.push({ prevKeys: Object.keys(prev), nextKeys: Object.keys(next) }); return undefined; }",
+      "",
+    ].join("\n")
+  );
+
+  const validJsSample = sample
+    .split("\n")
+    .filter((l) => !l.startsWith("export declare "))
+    .join("\n");
+  const wrapped = wrapWithReactRefresh(validJsSample, "/dist/models.mjs", {
+    refreshRuntimeId: "./mock-rt.mjs",
+  });
+  const simPath = path.join(dir, "sim-classes.mjs");
+  fs.writeFileSync(
+    simPath,
+    [
+      "let __acceptCb = null;",
+      "const __mockHot = { accept(cb) { __acceptCb = cb; } };",
+      "export function __triggerAccept(next) { if (__acceptCb) __acceptCb(next); }",
+      wrapped.replaceAll("import.meta.hot", "__mockHot"),
+    ].join("\n")
+  );
+
+  const prevReg = globalThis.__miresRefreshRegister;
+  const prevSig = globalThis.__miresRefreshSig;
+  t.after(() => {
+    if (prevReg === undefined) delete globalThis.__miresRefreshRegister;
+    else globalThis.__miresRefreshRegister = prevReg;
+    if (prevSig === undefined) delete globalThis.__miresRefreshSig;
+    else globalThis.__miresRefreshSig = prevSig;
+  });
+
+  const rt = await import(pathToFileURL(runtimePath).href);
+  const mod = await import(pathToFileURL(simPath).href);
+  assert.deepEqual(
+    rt.state.registrations.map((r) => r.id),
+    [
+      "/dist/models.mjs ClassComponent",
+      "/dist/models.mjs RealFuncComponent",
+    ]
+  );
+
+  mod.__triggerAccept({
+    ClassComponent: mod.ClassComponent,
+    RealFuncComponent: mod.RealFuncComponent,
+    User: mod.User,
+    PlainSubClass: mod.PlainSubClass,
+    DynamicPlainClass: mod.DynamicPlainClass,
+  });
+  assert.deepEqual(rt.state.updates[0].prevKeys, ["ClassComponent", "RealFuncComponent"]);
+});
+
+test("React Fast Refresh supports --dev-esm .parts re-exports and indexes .parts/*.mjs modules", async (t) => {
+  const fx = createFixtureDir(t);
+  const partsDir = path.join(fx.outDir, "demo.parts");
+  fs.mkdirSync(partsDir, { recursive: true });
+
+  const partRuntimePath = path.join(partsDir, "runtime.mjs");
+  const partCompPath = path.join(partsDir, "p_demo_00.mjs");
+  const partCompMapPath = path.join(partsDir, "p_demo_00.mjs.map");
+  fs.writeFileSync(partRuntimePath, "export const __rt = {};\n", "utf8");
+  fs.writeFileSync(
+    partCompPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export function DevPanel() {",
+      '  void "__mires_hook_sig:DevPanel:h:deadbeef";',
+      "  return jsx('div', {});",
+      "}",
+      "//# sourceMappingURL=p_demo_00.mjs.map",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+  fs.writeFileSync(
+    partCompMapPath,
+    JSON.stringify({ version: 3, file: "p_demo_00.mjs", sources: ["src/lib.rs"], names: ["DevPanel"], mappings: "AAAA" }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'export { DevPanel } from "./demo.parts/p_demo_00.mjs";',
+      'export { RemoteWidget } from "./remote.mjs";',
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+
+  // 1. Static extractor picks up `.parts/` re-exports with `from`, while still ignoring `./remote.mjs`.
+  const extracted = extractReactComponentExports(fs.readFileSync(fx.entryPath, "utf8"));
+  assert.deepEqual(extracted, [
+    { localName: "DevPanel", exportName: "DevPanel", from: "./demo.parts/p_demo_00.mjs" },
+  ]);
+
+  // 2. Vite plugin indexes `demo.parts/p_demo_00.mjs` (refresh-eligible + map) and `demo.parts/runtime.mjs` (NOT refresh-eligible).
+  const reactReport = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  plugin.configResolved({ command: "serve", root: fx.root });
+  await plugin.buildStart.call({});
+
+  assert.equal(await plugin.resolveId("./demo.parts/p_demo_00.mjs", fx.entryPath), partCompPath);
+  assert.equal(await plugin.resolveId("./demo.parts/runtime.mjs", fx.entryPath), partRuntimePath);
+
+  const loadedEntry = await plugin.load(fx.entryPath);
+  assert.ok(loadedEntry.code.includes('import { DevPanel as __miresReexp_0 } from "./demo.parts/p_demo_00.mjs";'));
+  assert.ok(loadedEntry.code.includes(`__miresDirectReg(__miresReexp_0, ${JSON.stringify(`${fx.entryPath} DevPanel`)})`));
+
+  const loadedPart = await plugin.load(partCompPath);
+  assert.ok(loadedPart.code.includes(`__miresDirectReg(DevPanel, ${JSON.stringify(`${partCompPath} DevPanel`)})`));
+  assert.ok(loadedPart.code.includes('globalThis.__miresRefreshSig(DevPanel, "h:deadbeef")'));
+  assert.deepEqual(loadedPart.map.names, ["DevPanel"]);
+
+  const loadedRuntimePart = await plugin.load(partRuntimePath);
+  assert.ok(!loadedRuntimePart.code.includes("/@react-refresh"), ".parts/runtime.mjs must never be wrapped");
+});
+
+test("wrapWithReactRefresh scopes and restores globalThis.__miresRefreshRegister and __miresRefreshSig across multi-module loads", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-scope-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const rtPath = path.join(dir, "scoped-rt.mjs");
+  fs.writeFileSync(
+    rtPath,
+    [
+      "export const events = [];",
+      "export function getRefreshReg(filename) {",
+      "  return (type, id) => events.push({ filename, id, name: type.name });",
+      "}",
+      "export function createSignatureFunctionForTransform() { return () => {}; }",
+      "",
+    ].join("\n")
+  );
+
+  const modACode = wrapWithReactRefresh(
+    "export function Alpha() { return null; }\n",
+    "/crate-a/alpha.mjs",
+    { refreshRuntimeId: "./scoped-rt.mjs" }
+  );
+  const modBCode = wrapWithReactRefresh(
+    "export function Beta() { return null; }\n",
+    "/crate-b/beta.mjs",
+    { refreshRuntimeId: "./scoped-rt.mjs" }
+  );
+
+  const simAPath = path.join(dir, "sim-a.mjs");
+  const simBPath = path.join(dir, "sim-b.mjs");
+  fs.writeFileSync(simAPath, `const __h = { accept() {} };\n${modACode.replaceAll("import.meta.hot", "__h")}`);
+  fs.writeFileSync(simBPath, `const __h = { accept() {} };\n${modBCode.replaceAll("import.meta.hot", "__h")}`);
+
+  const prevReg = globalThis.__miresRefreshRegister;
+  const prevSig = globalThis.__miresRefreshSig;
+  const sentinelReg = () => {};
+  const sentinelSig = (t) => t;
+  globalThis.__miresRefreshRegister = sentinelReg;
+  globalThis.__miresRefreshSig = sentinelSig;
+  t.after(() => {
+    if (prevReg === undefined) delete globalThis.__miresRefreshRegister;
+    else globalThis.__miresRefreshRegister = prevReg;
+    if (prevSig === undefined) delete globalThis.__miresRefreshSig;
+    else globalThis.__miresRefreshSig = prevSig;
+  });
+
+  const rt = await import(pathToFileURL(rtPath).href);
+  await import(pathToFileURL(simAPath).href);
+  assert.strictEqual(globalThis.__miresRefreshRegister, sentinelReg, "must restore prior __miresRefreshRegister after module A");
+  assert.strictEqual(globalThis.__miresRefreshSig, sentinelSig, "must restore prior __miresRefreshSig after module A");
+
+  await import(pathToFileURL(simBPath).href);
+  assert.strictEqual(globalThis.__miresRefreshRegister, sentinelReg, "must restore prior __miresRefreshRegister after module B");
+  assert.strictEqual(globalThis.__miresRefreshSig, sentinelSig, "must restore prior __miresRefreshSig after module B");
+
+  assert.deepEqual(rt.events, [
+    { filename: "/crate-a/alpha.mjs", id: "Alpha", name: "Alpha" },
+    { filename: "/crate-b/beta.mjs", id: "Beta", name: "Beta" },
+  ]);
+});
+
+test("Vite error overlay parses rustc spans, Windows paths, structured JSON, and mires-link file:line diagnostics", async (t) => {
+  const fx = createFixtureDir(t);
+
+  // 1. rustc caret arrow
+  const rustcLoc = extractErrorLocation(
+    "error[E0308]: mismatched types\n  --> src/lib.rs:14:9\n   |\n14 |     let x: i32 = \"hi\";",
+    fx.root
+  );
+  assert.deepEqual(rustcLoc, {
+    file: path.resolve(fx.root, "src/lib.rs"),
+    line: 14,
+    column: 9,
+  });
+
+  // 2. Windows drive-letter rustc span
+  const winLoc = extractErrorLocation("  --> C:\\proj\\src\\lib.rs:22:5\n", fx.root);
+  assert.deepEqual(winLoc, {
+    file: "C:\\proj\\src\\lib.rs",
+    line: 22,
+    column: 5,
+  });
+
+  // 3. mires-link structured JSON diagnostic
+  const jsonDiag = JSON.stringify({
+    level: "error",
+    message: "unsupported FFI export",
+    file: "src/api.rs",
+    line: 31,
+    column: 4,
+  });
+  const jsonLoc = extractErrorLocation(`mires-link failed:\n${jsonDiag}\n`, fx.root);
+  assert.deepEqual(jsonLoc, {
+    file: path.resolve(fx.root, "src/api.rs"),
+    line: 31,
+    column: 4,
+  });
+
+  // 4. rustc structured JSON diagnostic
+  const rustcJson = JSON.stringify({
+    reason: "compiler-message",
+    message: {
+      spans: [{ file_name: "src/app.rs", line_start: 8, column_start: 12, is_primary: true }],
+    },
+  });
+  assert.deepEqual(extractErrorLocation(rustcJson, fx.root), {
+    file: path.resolve(fx.root, "src/app.rs"),
+    line: 8,
+    column: 12,
+  });
+
+  // 5. plain `file:line` diagnostic
+  const plainLoc = extractErrorLocation("error: failed lowering at src/widget.rs:55", fx.root);
+  assert.deepEqual(plainLoc, {
+    file: path.resolve(fx.root, "src/widget.rs"),
+    line: 55,
+    column: 1,
+  });
+
+  // 6. Verify buildStart dev startup error also populates `err.loc` on the Vite WebSocket overlay.
+  const wsPayloads = [];
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => {
+      throw new Error(`error: invalid export at src/lib.rs:9:3`);
+    },
+  });
+  plugin.configResolved({ command: "serve", root: fx.root });
+  plugin.configureServer({
+    watcher: { add() {}, on() {} },
+    moduleGraph: {},
+    ws: { send: (p) => wsPayloads.push(p) },
+    config: { logger: { error() {} } },
+  });
+  await plugin.buildStart.call({});
+  assert.equal(wsPayloads.length, 1);
+  assert.equal(wsPayloads[0].type, "error");
+  assert.deepEqual(wsPayloads[0].err.loc, {
+    file: path.resolve(fx.root, "src/lib.rs"),
+    line: 9,
+    column: 3,
+  });
+  plugin.closeWatcher();
 });
 
 

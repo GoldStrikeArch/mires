@@ -80,8 +80,19 @@ globalThis.__rt.host_add = (left, right) => {
 
 globalThis.__rt.host_is_error = (value) => value instanceof Error;
 
-globalThis.__rt.host_bad_read = () => {
-  throw new TypeError("host value does not match its Rust representation");
+globalThis.__rt.host_bad_read = (val, expected) => {
+  let actual = val === null ? "null" : typeof val;
+  if (val !== null && typeof val === "object") {
+    try {
+      const c = val.constructor;
+      if (c && typeof c.name === "string" && c.name) actual = c.name;
+    } catch (_) {}
+  }
+  throw new TypeError(
+    expected !== undefined
+      ? "host value does not match expected " + expected + " (got " + actual + ")"
+      : "host value does not match its Rust representation (got " + actual + ")"
+  );
 };
 
 globalThis.__rt.host_local_waker = (f) => ({

@@ -2801,6 +2801,7 @@ fn func_needs_delta_remap(body: &Func, m: &DeltaIdMapper<'_>) -> Res<bool> {
                     }
                 },
                 OpKind::Host { payload, .. } => host_payload_needs_delta_remap(payload, m)?,
+                OpKind::VtableEq { vtable, .. } => m.str_changes(*vtable)?,
                 OpKind::Aggregate { .. }
                 | OpKind::Binary { .. }
                 | OpKind::Unary { .. }
@@ -4041,6 +4042,9 @@ fn remap_func<M: IdRemapper>(m: &mut M, body: &mut Func) -> Res<()> {
                     } else {
                         match &mut op.kind {
                             OpKind::Const(value) => remap_constant(m, value)?,
+                            OpKind::VtableEq { vtable, .. } => {
+                                *vtable = m.map_str(*vtable)?;
+                            }
                             OpKind::Aggregate { ty, .. }
                             | OpKind::Binary { ty, .. }
                             | OpKind::Unary { ty, .. } => m.need_type(*ty),

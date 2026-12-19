@@ -130,6 +130,7 @@ pub(crate) fn is_pure_op_no_memory_write(op: &OpKind) -> bool {
             | OpKind::Copy(_)
             | OpKind::Move(_)
             | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. }
             | OpKind::Binary { .. }
             | OpKind::Cast { .. }
             | OpKind::Field { .. }

@@ -515,6 +515,9 @@ fn catch_unwind_payload<F, R>(f: F) -> Result<R, Option<PanicPayload>>
 where
     F: FnOnce() -> R,
 {
+    if cfg!(panic = "abort") {
+        return Ok(f());
+    }
     struct CatchData<F, R> {
         f: Option<F>,
         out: Option<R>,

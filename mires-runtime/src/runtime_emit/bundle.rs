@@ -672,7 +672,13 @@ fn render_lexical_shim(
             let bindings: Vec<String> = names
                 .iter()
                 .filter(|name| direct.contains(*name))
-                .map(|name| format!("{name}: $rt_{name}"))
+                .map(|name| {
+                    if reassigned.contains(name) {
+                        format!("get {name}() {{ return $rt_{name}; }}")
+                    } else {
+                        format!("{name}: $rt_{name}")
+                    }
+                })
                 .collect();
             output.push(format!("const __rt = {{ {} }};", bindings.join(", ")));
             output.push(String::new());

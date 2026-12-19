@@ -2085,7 +2085,10 @@ fn verify_fmt_write_vtable_slots(
 
 fn boundary_exposes_dyn_trait(table: &BTreeMap<JsName, LinkItem>, trait_def: DefinitionId) -> bool {
     for link_item in table.values() {
-        let is_export = link_item.jir.semantic() == Some(BodySemantic::JsExport);
+        let is_export = link_item
+            .jir
+            .semantic()
+            .is_some_and(BodySemantic::is_js_export);
         if !is_export && link_item.kind != ItemKind::Import {
             continue;
         }
@@ -2794,7 +2797,7 @@ fn commit_universal_native_string_sites_impl<S>(
         };
         if !matches!(
             link_item.jir.semantic(),
-            Some(BodySemantic::Ordinary | BodySemantic::JsExport)
+            Some(BodySemantic::Ordinary | BodySemantic::JsExport | BodySemantic::JsExportUnchecked)
         ) {
             continue;
         }

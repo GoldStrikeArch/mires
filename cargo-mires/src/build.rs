@@ -65,6 +65,7 @@ struct PublishedArtifacts {
     package_json: Option<PathBuf>,
     manifest: Option<PublishedManifest>,
     local_assets: Vec<PathBuf>,
+    extra_files: Vec<PathBuf>,
 }
 
 /// Minimal artifact summary returned to `cargo mires types`.
@@ -226,12 +227,21 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
                 opts.verbose,
                 elapsed_secs,
             );
+            if opts.react_report {
+                let react = published
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.doc.react.as_ref());
+                print_react_report(react, ctx.config.profile);
+            }
         }
         MessageFormat::Json => {
-            let dep_files = merge_dep_files(
-                metadata::collect_dep_files(&ctx, opts),
-                &published.local_assets,
-            );
+            let base_deps = if ctx.dep_files.is_empty() {
+                metadata::collect_dep_files(&ctx, opts)
+            } else {
+                ctx.dep_files.clone()
+            };
+            let dep_files = merge_dep_files(base_deps, &published.local_assets);
             let (manifest_path, manifest, chunks, external_imports) = match published.manifest {
                 Some(m) => (
                     Some(m.manifest_path),
@@ -257,6 +267,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
                 manifest,
                 chunks,
                 external_imports,
+                extra_files: published.extra_files,
                 dep_files,
                 elapsed_secs,
             };
@@ -364,11 +375,7 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         ),
         format!(
             "js-boundary-checks={}",
-            if config.profile.is_release() {
-                "off"
-            } else {
-                "on"
-            }
+            if config.boundary_checks { "on" } else { "off" }
         ),
         format!("js-discover-chunks={}", config.discover_chunks.as_str()),
         format!("js-chunk-ext={}", config.format.extension()),
@@ -804,6 +811,9 @@ fn run_cargo_rustc(
         .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    if opts.react_report && env::var_os("MIRES_REACT_REPORT").is_none() {
+        cmd.env("MIRES_REACT_REPORT", "manifest");
+    }
 
     let target_dir = opts.target_dir.as_deref().unwrap_or(&ctx.target_directory);
     apply_default_cargo_env(&mut cmd, ctx.config.profile, Some(target_dir));
@@ -959,6 +969,7 @@ fn publish_artifacts(
                 js_text = rewrite_dev_parts_dir_imports(&js_text, from_dir, &out_parts_name);
             }
             if ctx.config.use_client
+                && !js_imports_react_server(&js_text)
                 && !js_text.starts_with("\"use client\"")
                 && !js_text.starts_with("'use client'")
             {
@@ -981,10 +992,12 @@ fn publish_artifacts(
         relative_name: out_js_name.clone(),
         bytes: final_js_bytes.len() as u64,
     }];
+    let mut extra_files = Vec::new();
 
     if let Some(src_parts) = src_parts_dir {
         let out_parts_dir = out_dir.join(&out_parts_name);
-        let parts_bytes = publish_parts_dir(&src_parts, &out_parts_dir)?;
+        let (parts_bytes, part_paths) = publish_parts_dir(&src_parts, &out_parts_dir)?;
+        extra_files.extend(part_paths);
         emitted.push(EmittedFile {
             path: out_parts_dir,
             relative_name: out_parts_name,
@@ -1085,6 +1098,7 @@ fn publish_artifacts(
     // deployment manifest itself are published to `out_dir`.
     let published_manifest = match manifest_src.as_deref() {
         Some(src_manifest) => Some(publish_manifest_and_chunks(
+            ctx,
             src_manifest,
             &raw_artifact,
             stem,
@@ -1095,7 +1109,7 @@ fn publish_artifacts(
         None => None,
     };
 
-    let local_assets = if let Some(ref published) = published_manifest {
+    let (local_assets, local_asset_outputs) = if let Some(ref published) = published_manifest {
         publish_local_js_assets(
             &published.doc,
             &ctx.package.manifest_dir,
@@ -1103,8 +1117,11 @@ fn publish_artifacts(
             &mut emitted,
         )?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    extra_files.extend(local_asset_outputs);
+    extra_files.sort();
+    extra_files.dedup();
 
     let package_json = if let Some(npm_config) = &ctx.config.npm {
         let chunks = published_manifest
@@ -1136,6 +1153,7 @@ fn publish_artifacts(
         package_json,
         manifest: published_manifest,
         local_assets,
+        extra_files,
     })
 }
 
@@ -1186,6 +1204,8 @@ fn publish_npm_package_json(
             dts_file: dts_file.as_deref(),
         })
         .collect();
+    let local_versions =
+        npm::read_local_package_versions(&[&ctx.package.manifest_dir, &ctx.workspace_root]);
     let pkg_path = npm::write_package_json(
         out_dir,
         &NpmPackageInput {
@@ -1203,6 +1223,7 @@ fn publish_npm_package_json(
             files: &rel_files,
             external_imports,
             npm_config: Some(npm_config),
+            local_versions: (!local_versions.is_empty()).then_some(&local_versions),
         },
     )?;
     let pkg_bytes = fs::metadata(&pkg_path).map(|m| m.len()).unwrap_or(0);
@@ -1501,7 +1522,7 @@ fn find_parts_dir(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
     None
 }
 
-fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<u64> {
+fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<(u64, Vec<PathBuf>)> {
     let mut src_files: BTreeMap<OsString, PathBuf> = BTreeMap::new();
     let entries = fs::read_dir(src_dir).map_err(|err| {
         io_err(
@@ -1532,10 +1553,12 @@ fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<u64> {
 
     if same_existing_file(src_dir, dst_dir) {
         let mut total_bytes = 0u64;
+        let mut paths = Vec::with_capacity(src_files.len());
         for src_path in src_files.values() {
             total_bytes += fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
+            paths.push(src_path.clone());
         }
-        return Ok(total_bytes);
+        return Ok((total_bytes, paths));
     }
 
     fs::create_dir_all(dst_dir).map_err(|err| {
@@ -1549,9 +1572,11 @@ fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<u64> {
     })?;
 
     let mut total_bytes = 0u64;
+    let mut published_paths = Vec::with_capacity(src_files.len());
     for (name, src_path) in &src_files {
         let dst_path = dst_dir.join(name);
         total_bytes += copy_if_changed_file(src_path, &dst_path)?;
+        published_paths.push(dst_path);
     }
 
     let existing = fs::read_dir(dst_dir).map_err(|err| {
@@ -1594,7 +1619,7 @@ fn publish_parts_dir(src_dir: &Path, dst_dir: &Path) -> Result<u64> {
         }
     }
 
-    Ok(total_bytes)
+    Ok((total_bytes, published_paths))
 }
 
 fn copy_if_changed_file(src: &Path, dst: &Path) -> Result<u64> {
@@ -1652,6 +1677,71 @@ pub struct ArtifactManifestDoc {
     pub entries: BTreeMap<String, ArtifactEntryDoc>,
     #[serde(default)]
     pub artifacts: BTreeMap<String, ArtifactFileDoc>,
+    #[serde(default)]
+    pub react: Option<ArtifactReactReportDoc>,
+}
+
+/// React optimization report embedded in `.artifacts.json` when `react_memo` ran.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ArtifactReactReportDoc {
+    #[serde(default)]
+    pub browser_dom_only: bool,
+    #[serde(default)]
+    pub templates_synthesized: u32,
+    #[serde(default)]
+    pub custom_hooks_memoized: u32,
+    #[serde(default)]
+    pub callbacks_stabilized: u32,
+    #[serde(default)]
+    pub zero_copy_slots: u32,
+    #[serde(default)]
+    pub scalar_states_unboxed: u32,
+    #[serde(default)]
+    pub plugins: ArtifactReactPluginUsageDoc,
+    #[serde(default)]
+    pub components: Vec<ArtifactReactComponentDoc>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ArtifactReactPluginUsageDoc {
+    #[serde(default)]
+    pub ctx: bool,
+    #[serde(default)]
+    pub portal: bool,
+    #[serde(default)]
+    pub extra_hooks: bool,
+    #[serde(default)]
+    pub child: bool,
+    #[serde(default)]
+    pub svg: bool,
+    #[serde(default)]
+    pub style: bool,
+    #[serde(default)]
+    pub bool_attr: bool,
+    #[serde(default)]
+    pub templates: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ArtifactReactComponentDoc {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub renderer: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub memo_scopes: u32,
+    #[serde(default)]
+    pub keyed_lists: u32,
+    #[serde(default)]
+    pub templates: u32,
+    #[serde(default)]
+    pub callbacks_stabilized: u32,
+    #[serde(default)]
+    pub direct_hooks: bool,
 }
 
 /// Entry descriptor inside [`ArtifactManifestDoc::entries`].
@@ -1743,13 +1833,14 @@ fn publish_local_js_assets(
     manifest_dir: &Path,
     out_dir: &Path,
     emitted: &mut Vec<EmittedFile>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let known_emitted: BTreeSet<String> = emitted
         .iter()
         .map(|file| file.relative_name.clone())
         .collect();
     let candidates = extract_local_asset_candidates(doc, &known_emitted);
     let mut local_assets = Vec::new();
+    let mut published_outputs = Vec::new();
 
     for rel in candidates {
         let root_candidate = manifest_dir.join(&rel);
@@ -1781,6 +1872,7 @@ fn publish_local_js_assets(
             })?;
         }
         let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        published_outputs.push(dst.clone());
         emitted.push(EmittedFile {
             path: dst,
             relative_name: rel,
@@ -1789,7 +1881,7 @@ fn publish_local_js_assets(
         local_assets.push(src);
     }
 
-    Ok(local_assets)
+    Ok((local_assets, published_outputs))
 }
 
 fn merge_dep_files(base: Vec<PathBuf>, local_assets: &[PathBuf]) -> Vec<PathBuf> {
@@ -1798,7 +1890,55 @@ fn merge_dep_files(base: Vec<PathBuf>, local_assets: &[PathBuf]) -> Vec<PathBuf>
     merged.into_iter().collect()
 }
 
+fn is_react_server_specifier(spec: &str) -> bool {
+    spec == "react-dom/server"
+        || spec.starts_with("react-dom/server.")
+        || spec.starts_with("react-dom/server/")
+}
+
+fn is_react_client_specifier(spec: &str) -> bool {
+    spec == "react"
+        || spec.starts_with("react/")
+        || spec == "react-dom"
+        || spec == "react-dom/client"
+}
+
+fn js_imports_react_server(js_text: &str) -> bool {
+    js_text.contains("\"react-dom/server") || js_text.contains("'react-dom/server")
+}
+
+/// Returns `true` if a code-split chunk should receive a `"use client";` directive when
+/// `--use-client` is enabled: only chunks importing React client APIs, never `ssr` chunks.
+pub(crate) fn chunk_should_emit_use_client(
+    chunk_name: Option<&str>,
+    artifact_doc: &ArtifactFileDoc,
+    js_text: &str,
+) -> bool {
+    if chunk_name.is_some_and(|name| name.eq_ignore_ascii_case("ssr")) {
+        return false;
+    }
+    if artifact_doc
+        .imports
+        .keys()
+        .any(|spec| is_react_server_specifier(spec))
+        || js_imports_react_server(js_text)
+    {
+        return false;
+    }
+    artifact_doc
+        .imports
+        .keys()
+        .any(|spec| is_react_client_specifier(spec))
+        || js_text.contains("\"react\"")
+        || js_text.contains("'react'")
+        || js_text.contains("\"react/")
+        || js_text.contains("'react/")
+        || js_text.contains("\"react-dom/client\"")
+        || js_text.contains("'react-dom/client'")
+}
+
 fn publish_manifest_and_chunks(
+    ctx: &PackageContext,
     manifest_src: &Path,
     raw_artifact: &Path,
     stem: &str,
@@ -1856,7 +1996,20 @@ fn publish_manifest_and_chunks(
         .and_then(|n| n.to_str())
         .map(str::to_owned);
 
+    let entry_name_by_program: BTreeMap<&str, &str> = doc
+        .entries
+        .iter()
+        .filter_map(|(entry_name, entry)| {
+            entry
+                .program
+                .as_deref()
+                .map(|prog| (prog, entry_name.as_str()))
+        })
+        .collect();
+
     let mut copied: BTreeSet<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
+    let mut shifted_maps: BTreeSet<String> = BTreeSet::new();
+    let mut rewritten_chunks: BTreeMap<String, (u64, Sha256Hex)> = BTreeMap::new();
 
     for (name, artifact_doc) in &doc.artifacts {
         if Some(name.as_str()) == raw_name
@@ -1866,17 +2019,55 @@ fn publish_manifest_and_chunks(
         {
             continue;
         }
-        copy_extra_artifact(src_dir, out_dir, name, &mut copied, emitted)?;
+        let is_js_chunk = Path::new(name)
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| matches!(ext, "js" | "mjs"));
+
+        if is_js_chunk {
+            let chunk_name = entry_name_by_program.get(name.as_str()).copied();
+            if let Some((prepended, bytes_len, sha)) = publish_chunk_js_artifact(
+                ctx,
+                src_dir,
+                out_dir,
+                name,
+                chunk_name,
+                artifact_doc,
+                &mut copied,
+                emitted,
+            )? {
+                if prepended {
+                    if let Some(map_name) = artifact_doc.source_map.as_deref() {
+                        shifted_maps.insert(map_name.to_owned());
+                    }
+                    rewritten_chunks.insert(name.clone(), (bytes_len, sha));
+                }
+            }
+        } else {
+            copy_extra_artifact(src_dir, out_dir, name, &mut copied, emitted)?;
+        }
 
         if let Some(map_name) = artifact_doc.source_map.as_deref() {
-            copy_extra_artifact(src_dir, out_dir, map_name, &mut copied, emitted)?;
+            if ctx.config.source_map {
+                let shift_lines = usize::from(shifted_maps.contains(map_name));
+                publish_chunk_source_map(
+                    ctx,
+                    src_dir,
+                    out_dir,
+                    map_name,
+                    name,
+                    shift_lines,
+                    &mut copied,
+                    emitted,
+                )?;
+            }
         }
         if let Some(dts_name) = artifact_doc.declarations.as_deref() {
             copy_extra_artifact(src_dir, out_dir, dts_name, &mut copied, emitted)?;
         }
     }
 
-    let chunks = extract_published_chunks(&doc, raw_name, out_dir)?;
+    let chunks = extract_published_chunks(&doc, raw_name, out_dir, &rewritten_chunks)?;
     Ok(PublishedManifest {
         manifest_path: out_manifest_path,
         manifest: parsed,
@@ -1884,6 +2075,123 @@ fn publish_manifest_and_chunks(
         chunks,
         external_imports,
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chunk publishing coordinates source dir, out dir, chunk metadata, use-client rules, and emitted file tracking"
+)]
+fn publish_chunk_js_artifact(
+    ctx: &PackageContext,
+    src_dir: &Path,
+    out_dir: &Path,
+    rel_name: &str,
+    chunk_name: Option<&str>,
+    artifact_doc: &ArtifactFileDoc,
+    copied: &mut BTreeSet<String>,
+    emitted: &mut Vec<EmittedFile>,
+) -> Result<Option<(bool, u64, Sha256Hex)>> {
+    if !copied.insert(rel_name.to_owned()) {
+        return Ok(None);
+    }
+    let src = src_dir.join(rel_name);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let dst = out_dir.join(rel_name);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
+    }
+    let raw_bytes =
+        fs::read(&src).map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
+
+    let mut prepended = false;
+    let final_bytes = if ctx.config.use_client {
+        if let Ok(mut text) = String::from_utf8(raw_bytes.clone()) {
+            if chunk_should_emit_use_client(chunk_name, artifact_doc, &text)
+                && !text.starts_with("\"use client\"")
+                && !text.starts_with("'use client'")
+            {
+                text = format!("\"use client\";\n{text}");
+                prepended = true;
+            }
+            text.into_bytes()
+        } else {
+            raw_bytes
+        }
+    } else {
+        raw_bytes
+    };
+
+    if prepended || !same_existing_file(&src, &dst) {
+        fs::write(&dst, &final_bytes)
+            .map_err(|err| io_err(format!("failed to write `{}`", dst.display()), err))?;
+    }
+    let bytes_len = final_bytes.len() as u64;
+    let sha = mires_config::sha256_bytes(&final_bytes);
+    emitted.push(EmittedFile {
+        path: dst,
+        relative_name: rel_name.to_owned(),
+        bytes: bytes_len,
+    });
+    Ok(Some((prepended, bytes_len, sha)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chunk source map publication rewrites file paths, redacts local paths, and shifts lines when use-client is prepended"
+)]
+fn publish_chunk_source_map(
+    ctx: &PackageContext,
+    src_dir: &Path,
+    out_dir: &Path,
+    map_rel_name: &str,
+    chunk_js_name: &str,
+    shift_lines: usize,
+    copied: &mut BTreeSet<String>,
+    emitted: &mut Vec<EmittedFile>,
+) -> Result<()> {
+    if !copied.insert(map_rel_name.to_owned()) {
+        return Ok(());
+    }
+    let src = src_dir.join(map_rel_name);
+    if !src.is_file() {
+        return Ok(());
+    }
+    let dst = out_dir.join(map_rel_name);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
+    }
+    let map_text = fs::read_to_string(&src).map_err(|err| {
+        io_err(
+            format!("failed to read source map `{}`", src.display()),
+            err,
+        )
+    })?;
+    let mut rewritten = rewrite_source_map_for_publish(
+        &map_text,
+        chunk_js_name,
+        out_dir,
+        &ctx.workspace_root,
+        ctx.config.npm.is_some(),
+    )?;
+    if shift_lines > 0 {
+        rewritten = shift_source_map_lines(&rewritten, shift_lines)?;
+    }
+    fs::write(&dst, rewritten.as_bytes()).map_err(|err| {
+        io_err(
+            format!("failed to write source map `{}`", dst.display()),
+            err,
+        )
+    })?;
+    emitted.push(EmittedFile {
+        path: dst,
+        relative_name: map_rel_name.to_owned(),
+        bytes: rewritten.len() as u64,
+    });
+    Ok(())
 }
 
 fn copy_extra_artifact(
@@ -1923,6 +2231,7 @@ fn extract_published_chunks(
     doc: &ArtifactManifestDoc,
     raw_name: Option<&str>,
     out_dir: &Path,
+    rewritten_chunks: &BTreeMap<String, (u64, Sha256Hex)>,
 ) -> Result<Vec<JsonChunkInfo>> {
     let mut chunks = Vec::new();
     for (name, entry_doc) in &doc.entries {
@@ -1961,16 +2270,20 @@ fn extract_published_chunks(
                 dts.is_file().then_some(dts)
             });
 
-        let (bytes, sha256) = match (
-            art.and_then(|a| a.bytes),
-            art.and_then(|a| a.sha256.clone()),
-        ) {
-            (Some(b), Some(h)) => (b, h),
-            _ => {
-                let raw = fs::read(&path).map_err(|err| {
-                    io_err(format!("failed to read chunk `{}`", path.display()), err)
-                })?;
-                (raw.len() as u64, mires_config::sha256_bytes(&raw))
+        let (bytes, sha256) = if let Some((b, h)) = rewritten_chunks.get(prog_rel) {
+            (*b, h.clone())
+        } else {
+            match (
+                art.and_then(|a| a.bytes),
+                art.and_then(|a| a.sha256.clone()),
+            ) {
+                (Some(b), Some(h)) => (b, h),
+                _ => {
+                    let raw = fs::read(&path).map_err(|err| {
+                        io_err(format!("failed to read chunk `{}`", path.display()), err)
+                    })?;
+                    (raw.len() as u64, mires_config::sha256_bytes(&raw))
+                }
             }
         };
 
@@ -2196,6 +2509,88 @@ fn print_build_summary(
     }
 }
 
+fn format_react_report_doc(report: &ArtifactReactReportDoc) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let active_plugins: Vec<&'static str> = [
+        (report.plugins.ctx, "ctx"),
+        (report.plugins.portal, "portal"),
+        (report.plugins.extra_hooks, "extra-hooks"),
+        (report.plugins.child, "child"),
+        (report.plugins.svg, "svg"),
+        (report.plugins.style, "style"),
+        (report.plugins.bool_attr, "bool-attr"),
+        (report.plugins.templates, "templates"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, name)| enabled.then_some(name))
+    .collect();
+    let plugins_str = if active_plugins.is_empty() {
+        "none".to_owned()
+    } else {
+        active_plugins.join(", ")
+    };
+    let _ = writeln!(
+        out,
+        "React optimization report (browser_dom_only={}, templates={}, custom_hooks={}, callbacks={}, zero_copy={}, scalar_unboxed={}, plugins=[{}]):",
+        report.browser_dom_only,
+        report.templates_synthesized,
+        report.custom_hooks_memoized,
+        report.callbacks_stabilized,
+        report.zero_copy_slots,
+        report.scalar_states_unboxed,
+        plugins_str,
+    );
+    if report.components.is_empty() {
+        out.push_str("  (no React components discovered)\n");
+        return out;
+    }
+    let name_width = report
+        .components
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(9)
+        .max(9);
+    let _ = writeln!(
+        out,
+        "  {:<name_width$}  {:<14}  {:<10}  {:>6}  {:>5}  {:>4}  {:>4}  {:>6}  reason",
+        "component", "role", "renderer", "scopes", "keyed", "tpls", "cbs", "direct"
+    );
+    for c in &report.components {
+        let reason = c.reason.as_deref().unwrap_or("-");
+        let direct = if c.direct_hooks { "yes" } else { "no" };
+        let _ = writeln!(
+            out,
+            "  {:<name_width$}  {:<14}  {:<10}  {:>6}  {:>5}  {:>4}  {:>4}  {:>6}  {reason}",
+            c.name,
+            c.role,
+            c.renderer,
+            c.memo_scopes,
+            c.keyed_lists,
+            c.templates,
+            c.callbacks_stabilized,
+            direct,
+        );
+    }
+    out
+}
+
+fn print_react_report(report: Option<&ArtifactReactReportDoc>, profile: Profile) {
+    match report {
+        Some(rep) => print!("{}", format_react_report_doc(rep)),
+        None if !profile.is_release() => {
+            println!(
+                "React optimization report: none (profile={profile} does not run React SSA optimization; rebuild with `--profile release` or `--profile release-size`)"
+            );
+        }
+        None => {
+            println!("React optimization report: none (no React components optimized)");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2392,6 +2787,7 @@ export function add(a, b) { return a + b; }
                 runtime: ResolvedRuntime::Inline,
                 dts: true,
                 source_map: true,
+                boundary_checks: true,
                 use_client: false,
                 npm: None,
                 panic: PanicMode::Unwind,
@@ -2404,6 +2800,7 @@ export function add(a, b) { return a + b; }
                 reexport: Vec::new(),
                 message_format: MessageFormat::Human,
             },
+            dep_files: Vec::new(),
         }
     }
 
@@ -2458,7 +2855,7 @@ export function add(a, b) { return a + b; }
     }
 
     #[test]
-    fn build_link_args_emits_boundary_checks_by_profile_and_reexport_crates() {
+    fn build_link_args_emits_boundary_checks_by_config_and_reexport_crates() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
         ctx.config.profile = crate::cli::Profile::Dev;
         ctx.config.reexport = vec!["shared_models".to_owned(), "ui_kit".to_owned()];
@@ -2469,24 +2866,28 @@ export function add(a, b) { return a + b; }
         assert!(dev_args.contains(&"js-reexport-crate=shared_models".to_owned()));
         assert!(dev_args.contains(&"js-reexport-crate=ui_kit".to_owned()));
 
-        ctx.config.profile = crate::cli::Profile::ReleaseFast;
-        assert_eq!(
-            build_emit_args(&ctx.config),
-            vec!["js-profile=release-fast".to_owned()]
-        );
-        let fast_args = build_link_args(&ctx);
-        assert!(fast_args.contains(&"js-boundary-checks=off".to_owned()));
-        assert!(!fast_args.contains(&"js-boundary-checks=on".to_owned()));
+        // Defaults to `on` in release profiles as well unless explicitly disabled.
+        for profile in [
+            crate::cli::Profile::ReleaseFast,
+            crate::cli::Profile::ReleaseSpeed,
+            crate::cli::Profile::ReleaseSize,
+        ] {
+            ctx.config.profile = profile;
+            let rel_args = build_link_args(&ctx);
+            assert!(
+                rel_args.contains(&"js-boundary-checks=on".to_owned()),
+                "{profile}"
+            );
+            assert!(
+                !rel_args.contains(&"js-boundary-checks=off".to_owned()),
+                "{profile}"
+            );
+        }
 
-        ctx.config.profile = crate::cli::Profile::ReleaseSpeed;
-        let speed_args = build_link_args(&ctx);
-        assert!(speed_args.contains(&"js-boundary-checks=off".to_owned()));
-        assert!(!speed_args.contains(&"js-boundary-checks=on".to_owned()));
-
-        ctx.config.profile = crate::cli::Profile::ReleaseSize;
-        let size_args = build_link_args(&ctx);
-        assert!(size_args.contains(&"js-boundary-checks=off".to_owned()));
-        assert!(!size_args.contains(&"js-boundary-checks=on".to_owned()));
+        ctx.config.boundary_checks = false;
+        let disabled_args = build_link_args(&ctx);
+        assert!(disabled_args.contains(&"js-boundary-checks=off".to_owned()));
+        assert!(!disabled_args.contains(&"js-boundary-checks=on".to_owned()));
     }
 
     #[test]
@@ -3135,6 +3536,7 @@ export function add(a, b) { return a + b; }
             side_effects: Some(false),
             keywords: vec!["mires".to_owned()],
             repository: Some("https://github.com/org/demo".to_owned()),
+            ..Default::default()
         });
 
         let toolchain = sample_toolchain("dylib-1", "mires-link-1");
@@ -3179,6 +3581,7 @@ export function add(a, b) { return a + b; }
             manifest: Some(pub_manifest.manifest),
             chunks: pub_manifest.chunks,
             external_imports: pub_manifest.external_imports,
+            extra_files: Vec::new(),
             dep_files: Vec::new(),
             elapsed_secs: 0.1,
         };
@@ -3490,6 +3893,209 @@ export function add(a, b) { return a + b; }
         );
         assert!(out_parts.join("p_new_00.mjs").is_file());
         assert!(!out_parts.join("p_old_00.mjs").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decodes_and_formats_react_report_from_artifact_manifest() {
+        let json = serde_json::json!({
+            "entries": {},
+            "artifacts": {},
+            "react": {
+                "schema": 1,
+                "browser_dom_only": true,
+                "templates_synthesized": 3,
+                "custom_hooks_memoized": 1,
+                "callbacks_stabilized": 2,
+                "zero_copy_slots": 4,
+                "scalar_states_unboxed": 1,
+                "plugins": {
+                    "ctx": false,
+                    "portal": false,
+                    "extra_hooks": false,
+                    "child": true,
+                    "svg": false,
+                    "style": true,
+                    "bool_attr": false,
+                    "templates": true
+                },
+                "components": [
+                    {
+                        "name": "TradingTable",
+                        "role": "exported-root",
+                        "renderer": "direct-dom",
+                        "memo_scopes": 2,
+                        "keyed_lists": 1,
+                        "templates": 1,
+                        "callbacks_stabilized": 2,
+                        "direct_hooks": true
+                    },
+                    {
+                        "name": "InteropPanel",
+                        "role": "exported-root",
+                        "renderer": "react-vdom",
+                        "reason": "forced-react-attr",
+                        "memo_scopes": 1,
+                        "keyed_lists": 0,
+                        "templates": 0,
+                        "callbacks_stabilized": 0,
+                        "direct_hooks": false
+                    }
+                ]
+            }
+        });
+        let doc: ArtifactManifestDoc = serde_json::from_value(json).expect("decode manifest");
+        let report = doc.react.as_ref().expect("react report present");
+        let table = format_react_report_doc(report);
+        assert!(table.contains("browser_dom_only=true"), "{table}");
+        assert!(
+            table.contains("plugins=[child, style, templates]"),
+            "{table}"
+        );
+        assert!(
+            table.contains("TradingTable") && table.contains("direct-dom"),
+            "{table}"
+        );
+        assert!(
+            table.contains("InteropPanel") && table.contains("forced-react-attr"),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn publishes_per_chunk_use_client_and_rewritten_npm_source_maps() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "cargo-mires-chunk-use-client-{}-{nanos}",
+            std::process::id()
+        ));
+        let deps = root.join("deps");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&deps).unwrap();
+
+        let primary_js = b"import { useState } from \"react\";\nexport function App() {}\n";
+        let widget_js =
+            b"import { jsx } from \"react/jsx-runtime\";\nexport function Widget() {}\n";
+        let ssr_js =
+            b"import { renderToString } from \"react-dom/server\";\nexport function render() {}\n";
+        let util_js = b"export function add(a, b) { return a + b; }\n";
+
+        let raw_artifact = deps.join("demo-7777");
+        let uplifted = root.join("demo.wasm");
+        fs::write(&raw_artifact, primary_js).unwrap();
+        fs::write(&uplifted, primary_js).unwrap();
+        fs::write(deps.join("widget.mjs"), widget_js).unwrap();
+        fs::write(
+            deps.join("widget.mjs.map"),
+            r#"{"version":3,"file":"widget.wasm","sources":["/Users/alice/.cargo/registry/src/idx/foo-1.0/src/lib.rs"],"sourcesContent":["fn x() {}"],"mappings":"AAAA"}"#,
+        )
+        .unwrap();
+        fs::write(deps.join("ssr.mjs"), ssr_js).unwrap();
+        fs::write(
+            deps.join("ssr.mjs.map"),
+            r#"{"version":3,"file":"ssr.wasm","sources":["/Users/alice/secret/src/ssr.rs"],"sourcesContent":["fn ssr() {}"],"mappings":"AAAA"}"#,
+        )
+        .unwrap();
+        fs::write(deps.join("util.mjs"), util_js).unwrap();
+
+        let manifest_json = serde_json::json!({
+            "schema": 3,
+            "entries": {
+                "demo": { "kind": "entry", "program": "demo-7777" },
+                "widget": { "kind": "entry", "program": "widget.mjs" },
+                "ssr": { "kind": "entry", "program": "ssr.mjs" },
+                "util": { "kind": "entry", "program": "util.mjs" }
+            },
+            "artifacts": {
+                "demo-7777": {
+                    "kind": "program",
+                    "imports": { "react": null }
+                },
+                "widget.mjs": {
+                    "kind": "program",
+                    "source_map": "widget.mjs.map",
+                    "imports": { "react/jsx-runtime": null }
+                },
+                "ssr.mjs": {
+                    "kind": "program",
+                    "source_map": "ssr.mjs.map",
+                    "imports": { "react-dom/server": null, "react": null }
+                },
+                "util.mjs": {
+                    "kind": "program",
+                    "imports": {}
+                }
+            }
+        });
+        fs::write(
+            deps.join("demo-7777.artifacts.json"),
+            serde_json::to_vec_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut ctx = sample_context(out_dir.clone());
+        ctx.workspace_root = root.clone();
+        ctx.config.use_client = true;
+        ctx.config.source_map = true;
+        ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+        let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+        let published =
+            publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+        // Primary and React client chunk get `"use client";\n`.
+        assert!(fs::read_to_string(out_dir.join("demo.mjs"))
+            .unwrap()
+            .starts_with("\"use client\";\n"));
+        assert!(fs::read_to_string(out_dir.join("widget.mjs"))
+            .unwrap()
+            .starts_with("\"use client\";\n"));
+
+        // SSR chunk and non-React utility chunk must NOT get `"use client"`.
+        assert!(!fs::read_to_string(out_dir.join("ssr.mjs"))
+            .unwrap()
+            .contains("use client"));
+        assert!(!fs::read_to_string(out_dir.join("util.mjs"))
+            .unwrap()
+            .contains("use client"));
+
+        // Chunk source maps are rewritten for publish (`file`, redacted paths, stripped sourcesContent)
+        // and shifted by 1 line only when `"use client"` was prepended.
+        let widget_map: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("widget.mjs.map")).unwrap())
+                .unwrap();
+        assert_eq!(widget_map["file"], "widget.mjs");
+        assert_eq!(
+            widget_map["sources"],
+            serde_json::json!(["cargo://foo-1.0/src/lib.rs"])
+        );
+        assert!(widget_map.get("sourcesContent").is_none());
+        assert_eq!(widget_map["mappings"], ";AAAA");
+
+        let ssr_map: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("ssr.mjs.map")).unwrap())
+                .unwrap();
+        assert_eq!(ssr_map["file"], "ssr.mjs");
+        assert_eq!(ssr_map["sources"], serde_json::json!(["<external>/ssr.rs"]));
+        assert!(ssr_map.get("sourcesContent").is_none());
+        assert_eq!(ssr_map["mappings"], "AAAA");
+
+        // Chunk sha256 matches actual bytes written on disk.
+        let widget_chunk = published
+            .manifest
+            .as_ref()
+            .unwrap()
+            .chunks
+            .iter()
+            .find(|c| c.name == "widget")
+            .unwrap();
+        let disk_bytes = fs::read(out_dir.join("widget.mjs")).unwrap();
+        assert_eq!(widget_chunk.bytes, disk_bytes.len() as u64);
+        assert_eq!(widget_chunk.sha256, mires_config::sha256_bytes(&disk_bytes));
 
         let _ = fs::remove_dir_all(&root);
     }

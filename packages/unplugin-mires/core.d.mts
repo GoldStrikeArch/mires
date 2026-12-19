@@ -1,7 +1,12 @@
 /**
  * Build profile accepted by `cargo mires build --profile`.
  */
-export type MiresBuildProfile = "dev" | "release" | "release-speed" | "release-size";
+export type MiresBuildProfile =
+  | "dev"
+  | "release"
+  | "release-fast"
+  | "release-speed"
+  | "release-size";
 
 /**
  * Runtime shim embedding mode accepted by `cargo mires build --runtime`.
@@ -12,6 +17,39 @@ export type MiresRuntimeMode = "inline" | "external" | "none";
  * Chunk discovery mode accepted by `cargo mires build --discover-chunks`.
  */
 export type MiresDiscoverChunksMode = "auto" | "on" | "off";
+
+/**
+ * `"use client";` directive injection mode for React Server Components / Next.js.
+ * - `false` (default in non-Next bundlers): never inject `"use client";`.
+ * - `true`: inject `"use client";` into all emitted entry/chunk modules.
+ * - `"auto"` (default in Next.js): inject `"use client";` per module/chunk when that module
+ *   imports client React (`react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom/client`)
+ *   and does not import `react-dom/server`.
+ */
+export type MiresUseClientMode = boolean | "auto";
+
+/**
+ * Panic strategy accepted by `cargo mires build --panic`.
+ */
+export type MiresPanicMode = "unwind" | "abort";
+
+/**
+ * Panic formatting mode accepted by `cargo mires build --panic-fmt`.
+ */
+export type MiresPanicFmt = "minimal" | "full";
+
+/**
+ * ECMAScript syntax ceiling accepted by `cargo mires build --ecma-target`.
+ */
+export type MiresEcmaTarget = "2018" | "2020" | "latest";
+
+/**
+ * Snapshot of tracked `dep_files` modification times and sizes used to skip redundant builds.
+ */
+export interface MiresDepSnapshot {
+  readonly files: Record<string, { readonly mtimeMs: number; readonly size: number } | null>;
+  readonly dirs: Record<string, readonly string[]>;
+}
 
 /**
  * Structured chunk artifact metadata emitted in `cargo mires build --message-format=json`
@@ -136,6 +174,45 @@ export interface MiresBundlerOptions {
   targetDir?: string;
   /** Optional Mires workspace root override (`--mires-root`). */
   miresRoot?: string;
+  /**
+   * Controls `"use client";` directive injection per emitted module/chunk
+   * (`"auto"` inspects each chunk's own imports so SSR chunks are never tagged).
+   */
+  useClient?: MiresUseClientMode;
+  /**
+   * Enable or disable the persistent `mires-link --daemon` process during dev/watch sessions
+   * (defaults to enabled in watch/dev sessions when `mires-link` is available; pass `false` to disable).
+   */
+  daemon?: boolean;
+  /** Additional environment variables merged when spawning `cargo-mires`. */
+  env?: Record<string, string | undefined>;
+  /** Cargo feature(s) to activate (`--features`). */
+  features?: string | readonly string[];
+  /** Activate all available Cargo features (`--all-features`). */
+  allFeatures?: boolean;
+  /** Do not activate the `default` Cargo feature (`--no-default-features`). */
+  noDefaultFeatures?: boolean;
+  /** Build only the package's library target (`--lib`). Mutually exclusive with `bin`. */
+  lib?: boolean;
+  /** Build only the specified binary target (`--bin <NAME>`). Mutually exclusive with `lib`. */
+  bin?: string;
+  /**
+   * Explicit code-split chunk definitions (`--chunk <name>:<entry>`), given as `"name:entry"`
+   * strings or a `{ [name]: entry }` record.
+   */
+  chunks?: readonly string[] | Record<string, string>;
+  /** Dependency crate name(s) whose `#[js_export]` items are re-exported (`--reexport <CRATE>`). */
+  reexport?: string | readonly string[];
+  /** Panic strategy (`--panic unwind|abort`). */
+  panic?: MiresPanicMode;
+  /** Panic message formatting mode (`--panic-fmt minimal|full`). */
+  panicFmt?: MiresPanicFmt;
+  /** Emitted JavaScript syntax ceiling (`--ecma-target 2018|2020|latest`). */
+  ecmaTarget?: MiresEcmaTarget;
+  /** Enable (`--dev-esm`) or disable (`--no-dev-esm`) incremental partitioned dev ESM emission. */
+  devEsm?: boolean;
+  /** Enable (`--boundary-checks`) or disable (`--no-boundary-checks`) JS->Rust runtime boundary checks. */
+  boundaryChecks?: boolean;
 }
 
 /**
@@ -191,6 +268,9 @@ export interface MiresBuildSession {
   build(): Promise<{ report: MiresBuildReport; prevEmitted: Set<string> }>;
   buildSync(): { report: MiresBuildReport; prevEmitted: Set<string> };
   ensureBuilt(): Promise<MiresBuildReport>;
+  seedFallbackWatchPaths(): void;
+  startDevDaemon(): string | null;
+  stopDevDaemon(): void;
   resolveId(source: string, importer?: string): Promise<string | null>;
   resolveVirtualOnly(source: string): string | null;
   resolveRelativeLocalAsset(source: string, importer?: string): string | null;
@@ -207,6 +287,8 @@ export interface MiresBuildSession {
   getChunksByName(): Map<string, MiresChunkArtifact>;
   getExternalImports(): Set<string>;
   getDepFiles(): readonly string[];
+  getDepSnapshot(): MiresDepSnapshot | null;
+  hasTrackedInputsChanged(): boolean;
   getWatchedExactPaths(): Set<string>;
   getWatchedDirPaths(): Set<string>;
   getGeneratedDtsShimPath(): string | null;
@@ -218,6 +300,28 @@ export const DTS_SHIM_HEADER: string;
 
 export function stripQuery(id: string): string;
 export function normalizeVirtualId(raw?: string, label?: string): string;
+export function defaultDtsShimFilename(virtualId?: string): string;
+export function extractModuleImportSpecifiers(code: string): Set<string>;
+export function shouldPrependUseClient(
+  code: string,
+  useClientMode?: MiresUseClientMode,
+  modulePath?: string | null
+): boolean;
+export function resolveEffectiveOutDir(
+  options?: MiresBundlerOptions,
+  crateDir?: string | null
+): string | null;
+export function buildCargoMiresArgs(
+  options: MiresBundlerOptions,
+  profile?: MiresBuildProfile
+): string[];
+export function resolveMiresLinkBinary(
+  options?: MiresBundlerOptions,
+  env?: Record<string, string | undefined>,
+  platform?: string
+): string | null;
+export function snapshotDepFiles(depFiles: readonly string[]): MiresDepSnapshot;
+export function hasDepSnapshotChanged(snapshot: MiresDepSnapshot | null): boolean;
 export function stripSourceMappingUrl(code: string): string;
 export function isPathInsideDir(filePath: string, dirPath: string | null): boolean;
 export function toPosixRelativeImport(fromDir: string, targetPath: string): string;

@@ -11,8 +11,8 @@ use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, ConstTree, DirectItemRef, HostPayload, ItemId, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, IntWidth, JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeKind,
-    TypeTable,
+    AdtKind, FloatWidth, IntWidth, JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor,
+    TypeKind, TypeTable,
 };
 
 use crate::analysis::heap::HeapPlan;
@@ -37,6 +37,9 @@ pub(super) struct SynthIds {
     pub(super) map_new_bytes: BytesId,
     pub(super) map_get_bytes: BytesId,
     pub(super) map_set_bytes: BytesId,
+    pub(super) map_entries_bytes: BytesId,
+    pub(super) iter_next_bytes: BytesId,
+    pub(super) map_delete_bytes: BytesId,
     pub(super) s_propget: StrId,
     pub(super) s_arrlit: StrId,
     pub(super) s_isundefined: StrId,
@@ -46,9 +49,13 @@ pub(super) struct SynthIds {
     pub(super) s_s: StrId,
     pub(super) s_len: StrId,
     pub(super) s_length: StrId,
+    pub(super) s_size: StrId,
+    pub(super) s_done: StrId,
+    pub(super) s_value: StrId,
     pub(super) s_buf: StrId,
     pub(super) s_box_val: StrId,
     pub(super) str_ref_ty: TypeId,
+    pub(super) f64_ty: TypeId,
     pub(super) array_fndef_ty: TypeId,
 }
 
@@ -108,12 +115,42 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         name: "set".to_owned(),
         slots: BTreeMap::new(),
     });
+    let map_entries_body = encode_desc_body(&Descriptor {
+        op: JsOp::Method {
+            root: MemberRoot::Argument,
+            return_kind: ReturnKind::Plain,
+            variadic: false,
+        },
+        name: "entries".to_owned(),
+        slots: BTreeMap::new(),
+    });
+    let iter_next_body = encode_desc_body(&Descriptor {
+        op: JsOp::Method {
+            root: MemberRoot::Argument,
+            return_kind: ReturnKind::Plain,
+            variadic: false,
+        },
+        name: "next".to_owned(),
+        slots: BTreeMap::new(),
+    });
+    let map_delete_body = encode_desc_body(&Descriptor {
+        op: JsOp::Method {
+            root: MemberRoot::Argument,
+            return_kind: ReturnKind::Plain,
+            variadic: false,
+        },
+        name: "delete".to_owned(),
+        slots: BTreeMap::new(),
+    });
 
     let symbol_for_bytes = interns.intern_bytes(sym_for_body.as_bytes());
     let object_is_bytes = interns.intern_bytes(object_is_body.as_bytes());
     let map_new_bytes = interns.intern_bytes(map_new_body.as_bytes());
     let map_get_bytes = interns.intern_bytes(map_get_body.as_bytes());
     let map_set_bytes = interns.intern_bytes(map_set_body.as_bytes());
+    let map_entries_bytes = interns.intern_bytes(map_entries_body.as_bytes());
+    let iter_next_bytes = interns.intern_bytes(iter_next_body.as_bytes());
+    let map_delete_bytes = interns.intern_bytes(map_delete_body.as_bytes());
 
     let s_propget = interns.intern_str("mires.host.propget");
     let s_arrlit = interns.intern_str("mires.host.arrlit");
@@ -125,17 +162,27 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
     let s_s = interns.intern_str("s");
     let s_len = interns.intern_str("len");
     let s_length = interns.intern_str("length");
+    let s_size = interns.intern_str("size");
+    let s_done = interns.intern_str("done");
+    let s_value = interns.intern_str("value");
     let s_buf = interns.intern_str("buf");
     let s_box_val = interns.intern_str(PtrProp::BoxVal.as_str());
 
-    // Reuse an existing `&str` type in `interns.types` if present; otherwise intern one.
+    // Reuse an existing `&str` and `f64` type in `interns.types` if present; otherwise intern them.
     let mut max_ty_id = 0u128;
     let mut str_ty = None;
     let mut str_ref_ty = None;
+    let mut f64_ty = None;
     for d in interns.types.iter() {
         max_ty_id = max_ty_id.max(d.id.0);
         if str_ty.is_none() && matches!(d.kind, TypeKind::Str) {
             str_ty = Some(d.id);
+        }
+        if f64_ty.is_none()
+            && matches!(d.kind, TypeKind::Float(FloatWidth::F64))
+            && d.js.transparent.is_none()
+        {
+            f64_ty = Some(d.id);
         }
     }
     if let Some(st) = str_ty {
@@ -193,6 +240,18 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         });
         id
     });
+    let f64_ty = f64_ty.unwrap_or_else(|| {
+        max_ty_id = max_ty_id.saturating_add(1);
+        let id = TypeId(max_ty_id);
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).expect("non-zero")),
+            js: plain_js(id),
+        });
+        id
+    });
 
     // Intern a zero-sized `FnDef` resolving to JS global `Array` so `HostIntrinsic::Init` hoists
     // one module-scoped `const $mires_init_<hash> = Array();` active-keyed-list stack cell without
@@ -234,6 +293,9 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         map_new_bytes,
         map_get_bytes,
         map_set_bytes,
+        map_entries_bytes,
+        iter_next_bytes,
+        map_delete_bytes,
         s_propget,
         s_arrlit,
         s_isundefined,
@@ -243,9 +305,13 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         s_s,
         s_len,
         s_length,
+        s_size,
+        s_done,
+        s_value,
         s_buf,
         s_box_val,
         str_ref_ty,
+        f64_ty,
         array_fndef_ty,
     }
 }
@@ -275,6 +341,66 @@ pub(super) fn emit_const_u32(
         }),
     });
     v
+}
+
+pub(super) fn emit_const_bool(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    val: bool,
+    origin: OriginId,
+) -> ValueId {
+    let v = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(Op {
+        result: Some(v),
+        origin,
+        kind: OpKind::Const(ConstTree::Scalar {
+            bits: u128::from(u8::from(val)),
+            bytes: 1,
+        }),
+    });
+    v
+}
+
+pub(super) fn emit_const_f64(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    val: f64,
+    origin: OriginId,
+) -> ValueId {
+    let v = func.push_value(ids.f64_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(Op {
+        result: Some(v),
+        origin,
+        kind: OpKind::Const(ConstTree::Scalar {
+            bits: u128::from(val.to_bits()),
+            bytes: 8,
+        }),
+    });
+    v
+}
+
+pub(super) fn emit_f64_inc(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    val_f64: ValueId,
+    origin: OriginId,
+) -> ValueId {
+    let one = emit_const_f64(func, bb, ids, 1.0, origin);
+    let next = func.push_value(ids.f64_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(Op {
+        result: Some(next),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Add,
+            l: val_f64,
+            r: one,
+            ty: ids.f64_ty,
+        },
+    });
+    next
 }
 
 pub(super) fn emit_const_str(
@@ -664,6 +790,129 @@ pub(super) fn emit_map_set(
         113,
         origin,
     );
+}
+
+pub(super) fn emit_map_entries(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    map: ValueId,
+    origin: OriginId,
+) -> ValueId {
+    emit_extern_call(
+        func,
+        bb,
+        Some(ids.base.js_val_ty),
+        ids.map_entries_bytes,
+        ids.base.s_memo_synth,
+        vec![map],
+        121,
+        origin,
+    )
+    .expect("Map.entries returns iterator JsValue")
+}
+
+pub(super) fn emit_iter_next(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    iter: ValueId,
+    origin: OriginId,
+) -> ValueId {
+    emit_extern_call(
+        func,
+        bb,
+        Some(ids.base.js_val_ty),
+        ids.iter_next_bytes,
+        ids.base.s_memo_synth,
+        vec![iter],
+        122,
+        origin,
+    )
+    .expect("Iterator.next returns result JsValue")
+}
+
+pub(super) fn emit_map_delete(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    map: ValueId,
+    key: ValueId,
+    origin: OriginId,
+) {
+    let _ = emit_extern_call(
+        func,
+        bb,
+        None,
+        ids.map_delete_bytes,
+        ids.base.s_memo_synth,
+        vec![map, key],
+        123,
+        origin,
+    );
+}
+
+/// Emits the O(1) stale-entry check (`map.size === state[2]`) and, only when keys were deleted
+/// (or a prior render unwound), sweeps entries whose trailing `entry[entry.length - 1] !== gen`.
+pub(super) fn emit_sweep_stale_map_entries(
+    func: &mut Func,
+    ids: &SynthIds,
+    bb: RBlockId,
+    state: ValueId,
+    gen_val: ValueId,
+    cont_bb: RBlockId,
+    origin: OriginId,
+) {
+    let map = emit_slot_get(func, bb, ids, state, 0, origin);
+    let map_size = emit_prop_get_str(func, bb, ids, map, ids.s_size, origin);
+    let touched = emit_slot_get(func, bb, ids, state, 2, origin);
+    let all_live = emit_strict_eq(func, bb, ids, map_size, touched, origin);
+
+    let sweep_init_bb = push_empty_block(func);
+    emit_branch_bool(func, bb, ids, all_live, cont_bb, sweep_init_bb);
+
+    let it = emit_map_entries(func, sweep_init_bb, ids, map, origin);
+    let sweep_hdr_bb = push_empty_block(func);
+    func.blocks[sweep_init_bb].term = RTerm::Goto(BlockTarget::bare(sweep_hdr_bb));
+
+    let step = emit_iter_next(func, sweep_hdr_bb, ids, it, origin);
+    let done_raw = emit_prop_get_str(func, sweep_hdr_bb, ids, step, ids.s_done, origin);
+    let is_done = emit_read_typed(func, sweep_hdr_bb, ids, done_raw, ids.base.bool_ty, origin);
+    let sweep_body_bb = push_empty_block(func);
+    emit_branch_bool(func, sweep_hdr_bb, ids, is_done, cont_bb, sweep_body_bb);
+
+    let pair = emit_prop_get_str(func, sweep_body_bb, ids, step, ids.s_value, origin);
+    let entry = emit_slot_get(func, sweep_body_bb, ids, pair, 1, origin);
+    let elen_raw = emit_prop_get_str(func, sweep_body_bb, ids, entry, ids.s_length, origin);
+    let elen_u32 = emit_read_typed(func, sweep_body_bb, ids, elen_raw, ids.base.u32_ty, origin);
+    let one_u32 = emit_const_u32(func, sweep_body_bb, ids, 1, origin);
+    let last_idx = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_body_bb].plain_ops.push(Op {
+        result: Some(last_idx),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: elen_u32,
+            r: one_u32,
+            ty: ids.base.u32_ty,
+        },
+    });
+    let entry_gen = emit_slot_get_val(func, sweep_body_bb, ids, entry, last_idx, origin);
+    let is_live = emit_strict_eq(func, sweep_body_bb, ids, entry_gen, gen_val, origin);
+
+    let sweep_del_bb = push_empty_block(func);
+    emit_branch_bool(
+        func,
+        sweep_body_bb,
+        ids,
+        is_live,
+        sweep_hdr_bb,
+        sweep_del_bb,
+    );
+
+    let key = emit_slot_get(func, sweep_del_bb, ids, pair, 0, origin);
+    emit_map_delete(func, sweep_del_bb, ids, map, key, origin);
+    func.blocks[sweep_del_bb].term = RTerm::Goto(BlockTarget::bare(sweep_hdr_bb));
 }
 
 /// Emits an element-by-element JS `===` equality check over two plain JS arrays (`a.length ===

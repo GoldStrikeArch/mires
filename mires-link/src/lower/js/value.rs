@@ -3599,26 +3599,6 @@ pub fn empty_native_vec_expr_for_heap(
     empty_native_vec_expr(table, interns, vec_ty)
 }
 
-pub(super) fn zero_value_for_heap_with_flat_plans(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-    native_string: bool,
-    native_vec: bool,
-    plans: FlatPlans<'_>,
-) -> Option<Expr> {
-    zero_value_at(
-        table,
-        interns,
-        ty,
-        0,
-        native_string,
-        native_vec,
-        None,
-        plans,
-    )
-}
-
 pub(super) fn zero_value_for_heap_plan_with_flat_plans(
     table: &TypeTable,
     interns: &Interns,
@@ -3757,7 +3737,10 @@ fn zero_value_at(
             ("cap", jsast::num(0)),
         ]));
     }
-    if native_vec && crate::analysis::heap::is_direct_global_vec_ty(table, ty) {
+    if native_vec
+        && heap.is_none_or(|h| h.is_native_vec_ty(table, ty))
+        && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
+    {
         let empty = match heap {
             Some(h) => empty_native_vec_expr_for_heap(table, interns, ty, h),
             None => empty_native_vec_expr(table, interns, ty),

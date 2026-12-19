@@ -1792,6 +1792,7 @@ fn bstr_semantic_allowed(semantic: Option<BodySemantic>) -> bool {
             BodySemantic::DropGlue { .. }
                 | BodySemantic::PanicImpl
                 | BodySemantic::JsExport
+                | BodySemantic::JsExportUnchecked
                 | BodySemantic::JsExportOut
                 | BodySemantic::JsMarshalToJs
                 | BodySemantic::JsMarshalFromJs

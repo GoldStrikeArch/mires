@@ -653,7 +653,7 @@ impl Cart {
 }
 
 /// Enum with unified custom discriminant tag (`tag = "kind"`) and camelCase fields.
-#[js_export(tag = "kind", rename_all = "camelCase")]
+#[js_export(tag = "kind")]
 pub enum UiAction {
     Reset,
     AddItem { item_title: String },
@@ -1242,8 +1242,8 @@ assert.equal(br.tag, "br");
 assert.deepEqual(br.children, []);
 
 // Dynamic chunk loading via import_chunk("lazy_panel")
-const lazyMod = await solidMod.load_panel();
-assert.equal(lazyMod.lazy_panel_answer(), 42);
+const lazyMod = await solidMod.loadPanel();
+assert.equal(lazyMod.lazyPanelAnswer(), 42);
 
 // Fast relink verification
 const relinkMod = await import(relinkPath);
@@ -1251,7 +1251,7 @@ assert.equal(relinkMod.fast_relink_add(19, 23), 42);
 
 // -- Inspect generated `.d.mts` surface ---------------------------------------
 const solidDts = fs.readFileSync(solidBuild.dts, "utf8");
-assert.ok(solidDts.includes("export default function default_greet("), solidDts);
+assert.ok(solidDts.includes("export default function defaultGreet("), solidDts);
 assert.ok(solidDts.includes("Signal<number>"), "Signal<number> substitution missing:\n" + solidDts);
 assert.ok(solidDts.includes("upcastElement(el: Element): Node;"), solidDts);
 assert.ok(solidDts.includes("get itemCount(): number;"), solidDts);
@@ -1407,7 +1407,7 @@ import defaultGreet, {
   echoUiAction,
   inspectCounterPropsLazy,
   inspectListProps,
-  load_panel,
+  loadPanel,
   makeDirectDisposable,
   mergeJsObject,
   normalizeFilterConfig,
@@ -1423,7 +1423,7 @@ import type {
   SharedState,
   UiAction,
 } from "@acme/solid-demo";
-import { lazy_panel_answer } from "@acme/solid-demo/lazy_panel";
+import { lazyPanelAnswer } from "@acme/solid-demo/lazy_panel";
 import DefaultCounter from "./default-cls-out/default_cls_demo.mjs";
 
 const greeting: string = defaultGreet("typescript");
@@ -1456,8 +1456,8 @@ const builtDataId: string = builtProps["data-id"];
 const builtLabel: string | undefined = builtProps.label;
 builtProps.step = 9;
 
-const panelPromise: Promise<unknown> = load_panel();
-const panelAnswer: number = lazy_panel_answer();
+const panelPromise: Promise<unknown> = loadPanel();
+const panelAnswer: number = lazyPanelAnswer();
 
 const dc = new DefaultCounter(5);
 const dcVal: number = dc.value;

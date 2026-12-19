@@ -4,30 +4,32 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ast::{
-    TsConst, TsEnum, TsEnumValue, TsFunction, TsInterface, TsInterfaceMember, TsParam, TsPrimitive,
-    TsType, TsTypeAlias, TsTypeParam, TsTypeRef,
+    ParamKind, TsConst, TsEnum, TsEnumValue, TsFunction, TsInterface, TsInterfaceMember, TsParam,
+    TsPrimitive, TsType, TsTypeAlias, TsTypeParam, TsTypeRef,
 };
 use crate::{BindgenOutput, BindgenStats};
 
 use super::ident::{
     allocate_unique_const_ident, allocate_unique_field_ident, allocate_unique_free_fn_ident,
     class_rust_ident, emit_doc_comment, escape_rust_str, format_extends_attr, format_f64_literal,
-    format_generics, is_js_name, parse_ts_int, qualify_js_name, sanitize_snake_ident,
-    sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel, strip_raw_prefix,
+    format_generics, is_js_name, parse_ts_int, qualify_js_name, sanitize_param_ident,
+    sanitize_snake_ident, sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel,
+    strip_raw_prefix,
 };
 use super::index::{callable_interface_fn_type, IndexedProgram};
-use super::react::{is_react_class_component, DetectedReactComponent};
-use super::rust_type::{RustPrimitive, RustType, TypePos};
+use super::react::{default_type_param_subst, is_react_class_component, DetectedReactComponent};
+use super::rust_type::{MiresBuiltin, RustPrimitive, RustType, TypePos};
 use super::scope::{MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape};
 use super::ts_ops::{
     describe_literal_union, extract_object_interface_parts, string_literal_to_variant_ident,
     substitute_iface_member, substitute_param, substitute_type, substitute_type_ref,
 };
 
-/// Emission-only mutable accumulator (warnings, `JsUint8Array`, referenced types, degradations).
+/// Emission-only mutable accumulator (warnings, `mires::Js*` imports, tuples, referenced types, degradations).
 pub(super) struct EmitSink {
     pub(super) warnings: Vec<String>,
-    pub(super) uses_uint8_array: bool,
+    pub(super) used_mires_imports: BTreeSet<MiresBuiltin>,
+    pub(super) used_tuple_arities: BTreeSet<usize>,
     pub(super) referenced_types: BTreeSet<(Option<String>, String)>,
     pub(super) degraded_types: usize,
 }
@@ -35,7 +37,8 @@ pub(super) struct EmitSink {
 struct PreparedNamespace {
     doc: Option<String>,
     rust_mod: String,
-    sub_uses_u8: bool,
+    sub_mires_imports: BTreeSet<MiresBuiltin>,
+    sub_tuple_arities: BTreeSet<usize>,
     imported_candidates: Vec<String>,
     sub_body: String,
 }
@@ -77,6 +80,10 @@ impl<'a> EmitContext<'a> {
         let mut code = String::new();
         if self.program.options.emit_header {
             self.emit_header(&mut code, effective_banner_module.as_deref());
+        }
+        if !self.sink.used_tuple_arities.is_empty() {
+            let arities: Vec<usize> = self.sink.used_tuple_arities.iter().copied().collect();
+            emit_tuple_helpers(&mut code, &arities);
         }
         code.push_str(&body);
         if !code.is_empty() && !code.ends_with('\n') {
@@ -133,9 +140,7 @@ impl<'a> EmitContext<'a> {
              TypeScript bindings preserve source API shapes\"\n)]\n\n",
         );
         out.push_str("use mires::prelude::*;\n");
-        if self.sink.uses_uint8_array {
-            out.push_str("use mires::JsUint8Array;\n");
-        }
+        write_mires_builtin_imports(out, "", &self.sink.used_mires_imports);
         out.push('\n');
     }
 
@@ -220,6 +225,7 @@ impl<'a> EmitContext<'a> {
         //    first when `--include` pruning is active so `self.sink.referenced_types` records the
         //    exact set of helper types actually referenced by emitted Rust code.
         let mut bindings_body = String::new();
+        let mut fn_wrappers_body = String::new();
         let mut react_components_body = String::new();
         let mut pending_fn_components: Vec<DetectedReactComponent> = Vec::new();
         let mut emitted_value_type_idents = BTreeSet::new();
@@ -273,10 +279,12 @@ impl<'a> EmitContext<'a> {
                     }
                     if self.emit_function(
                         &mut bindings_body,
+                        &mut fn_wrappers_body,
                         f,
                         scope_id,
                         scope.js_prefix.as_deref(),
                         inner_indent,
+                        indent,
                         used_free_fns,
                     ) {
                         self.stats.functions += 1;
@@ -387,6 +395,13 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}}}\n");
         }
 
+        if !fn_wrappers_body.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(&fn_wrappers_body);
+        }
+
         if !react_components_body.is_empty() {
             if !out.is_empty() && !out.ends_with("\n\n") {
                 out.push('\n');
@@ -404,7 +419,7 @@ impl<'a> EmitContext<'a> {
             if !out.is_empty() && !out.ends_with("\n\n") {
                 out.push('\n');
             }
-            let imported: Vec<String> = if prune_unused_types {
+            let mut imported: Vec<String> = if prune_unused_types {
                 ns.imported_candidates
                     .into_iter()
                     .filter(|name| emitted_type_idents.contains(name))
@@ -412,12 +427,17 @@ impl<'a> EmitContext<'a> {
             } else {
                 ns.imported_candidates
             };
+            for arity in &ns.sub_tuple_arities {
+                let name = format!("JsTuple{arity}");
+                if !imported.contains(&name) {
+                    imported.push(name);
+                }
+            }
             emit_doc_comment(out, ns.doc.as_deref(), indent);
             let _ = writeln!(out, "{pad}pub mod {} {{", ns.rust_mod);
             let _ = writeln!(out, "{pad}    use mires::prelude::*;");
-            if ns.sub_uses_u8 {
-                let _ = writeln!(out, "{pad}    use mires::JsUint8Array;");
-            }
+            let sub_pad = format!("{pad}    ");
+            write_mires_builtin_imports(out, &sub_pad, &ns.sub_mires_imports);
             if !imported.is_empty() {
                 let _ = writeln!(out, "{pad}    use super::{{{}}};", imported.join(", "));
             }
@@ -551,7 +571,8 @@ impl<'a> EmitContext<'a> {
                 child_visible.extend(imported_candidates.iter().cloned());
 
                 let mut sub_body = String::new();
-                let prev_u8 = std::mem::replace(&mut self.sink.uses_uint8_array, false);
+                let prev_imports = std::mem::take(&mut self.sink.used_mires_imports);
+                let prev_tuples = std::mem::take(&mut self.sink.used_tuple_arities);
                 let mut ns_fns = BTreeSet::new();
                 self.emit_scope(
                     &mut sub_body,
@@ -561,15 +582,24 @@ impl<'a> EmitContext<'a> {
                     &mut ns_fns,
                     &child_visible,
                 );
-                let sub_uses_u8 = self.sink.uses_uint8_array;
-                self.sink.uses_uint8_array = prev_u8 || sub_uses_u8;
+                let sub_mires_imports =
+                    std::mem::replace(&mut self.sink.used_mires_imports, prev_imports);
+                let sub_tuple_arities =
+                    std::mem::replace(&mut self.sink.used_tuple_arities, prev_tuples);
+                self.sink
+                    .used_mires_imports
+                    .extend(sub_mires_imports.iter().copied());
+                self.sink
+                    .used_tuple_arities
+                    .extend(sub_tuple_arities.iter().copied());
 
                 if !sub_body.trim().is_empty() {
                     emitted_value_type_idents.insert(rust_mod.clone());
                     prepared_namespaces.push(PreparedNamespace {
                         doc: ns.doc.clone(),
                         rust_mod,
-                        sub_uses_u8,
+                        sub_mires_imports,
+                        sub_tuple_arities,
                         imported_candidates,
                         sub_body,
                     });
@@ -930,8 +960,15 @@ impl<'a> EmitContext<'a> {
     ) -> Option<String> {
         let pad = " ".repeat(indent);
 
-        // 1. Object literal alias `type Foo = { a: string; }` or intersection `type Foo = Base & { a: string; }`
-        //    becomes a zero-allocation `#[js_interface]`!
+        // 1. Local utility, mapped, union-of-objects, and non-extendable intersection expansion
+        //    (`Partial<I>`, `Required<I>`, `Readonly<I>`, `Pick<I, K>`, `Omit<I, K>`,
+        //    `OmitKeyof<Base<T>, 'x'> & { extra: bool }`, `SuccessResult<T> | ErrorResult<E>`).
+        if let Some(synthetic) = self.program.expand_utility_alias(alias, scope_id) {
+            return self.emit_interface(out, &synthetic, scope_id, indent);
+        }
+
+        // 2. Object literal alias `type Foo = { a: string; }` or extendable intersection
+        //    `type Foo = Base & { a: string; }` becomes a zero-allocation `#[js_interface]`!
         if let Some((extends, members)) = extract_object_interface_parts(&alias.ty) {
             let synthetic = TsInterface {
                 doc: alias.doc.clone(),
@@ -941,12 +978,6 @@ impl<'a> EmitContext<'a> {
                 extends,
                 members,
             };
-            return self.emit_interface(out, &synthetic, scope_id, indent);
-        }
-
-        // 2. Local utility type expansion (`Partial<I>`, `Required<I>`, `Readonly<I>`,
-        //    `Pick<I, 'a' | 'b'>`, `Omit<I, 'secret'>`, and intersections thereof).
-        if let Some(synthetic) = self.program.expand_utility_alias(alias, scope_id) {
             return self.emit_interface(out, &synthetic, scope_id, indent);
         }
 
@@ -1140,6 +1171,32 @@ impl<'a> EmitContext<'a> {
         let _ = writeln!(out, "{pad}        value.as_str()");
         let _ = writeln!(out, "{pad}    }}");
         let _ = writeln!(out, "{pad}}}\n");
+
+        let string_ty = if self.program.is_ident_shadowed(scope_id, "String") {
+            "::std::string::String"
+        } else {
+            "String"
+        };
+        let _ = writeln!(
+            out,
+            "{pad}impl ::core::convert::From<{rust_name}> for {string_ty} {{"
+        );
+        let _ = writeln!(out, "{pad}    fn from(value: {rust_name}) -> Self {{");
+        let _ = writeln!(out, "{pad}        Self::from(value.as_str())");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "{pad}}}\n");
+
+        if self.program.options.use_mires_react {
+            let _ = writeln!(
+                out,
+                "{pad}impl mires_react::IntoPropValue for {rust_name} {{"
+            );
+            let _ = writeln!(out, "{pad}    #[inline(always)]");
+            let _ = writeln!(out, "{pad}    fn into_prop_value(self) -> {js_value_ty} {{");
+            let _ = writeln!(out, "{pad}        {js_value_ty}::erase(self.as_str())");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}\n");
+        }
     }
 
     pub(super) fn emit_enum(
@@ -1326,13 +1383,19 @@ impl<'a> EmitContext<'a> {
         true
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "function emission requires bindings/wrapper buffers, scope, prefix, and indentation"
+    )]
     pub(super) fn emit_function(
         &mut self,
         out: &mut String,
+        wrappers_out: &mut String,
         f: &TsFunction,
         scope_id: ScopeId<'_>,
         js_prefix: Option<&str>,
         indent: usize,
+        outer_indent: usize,
         used_fns: &mut BTreeSet<String>,
     ) -> bool {
         let js_target = f.export.js_name(&f.name);
@@ -1364,6 +1427,23 @@ impl<'a> EmitContext<'a> {
             }
         });
 
+        let enum_params: Vec<Option<(String, bool)>> = renamed_params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let is_last_rest = idx + 1 == renamed_params.len() && p.kind == ParamKind::Rest;
+                if is_last_rest {
+                    return None;
+                }
+                let (enum_path, owner_scope, ts_name, is_nullable) = self
+                    .program
+                    .lookup_string_union_enum_param(&p.ty, scope_id)?;
+                self.sink.referenced_types.insert((owner_scope, ts_name));
+                Some((enum_path, is_nullable || p.kind.is_optional()))
+            })
+            .collect();
+        let has_enum_param = enum_params.iter().any(Option::is_some);
+
         let (params_str, is_variadic) =
             self.format_fn_params(&renamed_params, scope_id, &type_param_set, None);
         let ret_ty = self.map_return_type(renamed_ret.as_ref(), scope_id, &type_param_set, None);
@@ -1381,21 +1461,185 @@ impl<'a> EmitContext<'a> {
         }
         attr_parts.push(format!("call = \"{}\"", escape_rust_str(&js_path)));
 
-        emit_doc_comment(out, f.doc.as_deref(), indent);
-        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
-        match ret_ty {
-            Some(ret) => {
-                let ret_rendered = self.program.render_type(scope_id, &ret);
-                let _ = writeln!(
-                    out,
-                    "{pad}pub fn {rust_fn}{generics_decl}({params_str}) -> {ret_rendered};\n"
-                );
+        if !has_enum_param {
+            emit_doc_comment(out, f.doc.as_deref(), indent);
+            let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+            match ret_ty {
+                Some(ret) => {
+                    let ret_rendered = self.program.render_type(scope_id, &ret);
+                    let _ = writeln!(
+                        out,
+                        "{pad}pub fn {rust_fn}{generics_decl}({params_str}) -> {ret_rendered};\n"
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "{pad}pub fn {rust_fn}{generics_decl}({params_str});\n");
+                }
             }
-            None => {
-                let _ = writeln!(out, "{pad}pub fn {rust_fn}{generics_decl}({params_str});\n");
+            return true;
+        }
+
+        // Emit a private raw `js_bindings!` marker taking `&str` and a public `#[inline]` typed
+        // wrapper accepting the generated string-literal union enum directly via `.as_str()`.
+        let raw_fn = format!("__mires_raw_{}", strip_raw_prefix(&rust_fn));
+        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+        let ret_suffix = match &ret_ty {
+            Some(ret) => format!(" -> {}", self.program.render_type(scope_id, ret)),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "{pad}fn {raw_fn}{generics_decl}({params_str}){ret_suffix};\n"
+        );
+
+        let mut wrapper_params = Vec::with_capacity(renamed_params.len());
+        let mut call_args = Vec::with_capacity(renamed_params.len());
+        let mut used_names = BTreeSet::new();
+        for (idx, param) in renamed_params.iter().enumerate() {
+            let mut arg_ident = sanitize_param_ident(&param.name, idx);
+            let base = strip_raw_prefix(&arg_ident).to_owned();
+            let mut n = 2usize;
+            while !used_names.insert(arg_ident.clone()) {
+                arg_ident = format!("{base}_{n}");
+                n += 1;
+            }
+            if let Some((enum_path, is_opt)) = &enum_params[idx] {
+                if *is_opt {
+                    let opt_prefix = if self.program.is_ident_shadowed(scope_id, "Option") {
+                        "::core::option::Option"
+                    } else {
+                        "Option"
+                    };
+                    wrapper_params.push(format!("{arg_ident}: {opt_prefix}<{enum_path}>"));
+                    call_args.push(format!("{arg_ident}.map({enum_path}::as_str)"));
+                } else {
+                    wrapper_params.push(format!("{arg_ident}: {enum_path}"));
+                    call_args.push(format!("{arg_ident}.as_str()"));
+                }
+            } else {
+                let is_last = idx + 1 == renamed_params.len();
+                let rust_ty = match param.kind {
+                    ParamKind::Rest if is_last => {
+                        self.map_rest_param_type(&param.ty, scope_id, &type_param_set, None)
+                    }
+                    ParamKind::Optional => self
+                        .program
+                        .map_type(
+                            &param.ty,
+                            TypePos::Param,
+                            scope_id,
+                            &type_param_set,
+                            None,
+                            None,
+                        )
+                        .option_wrap(),
+                    ParamKind::Required | ParamKind::Rest => self.program.map_type(
+                        &param.ty,
+                        TypePos::Param,
+                        scope_id,
+                        &type_param_set,
+                        None,
+                        None,
+                    ),
+                };
+                let ty_rendered = self.program.render_type(scope_id, &rust_ty);
+                wrapper_params.push(format!("{arg_ident}: {ty_rendered}"));
+                call_args.push(arg_ident);
             }
         }
+
+        let outer_pad = " ".repeat(outer_indent);
+        let turbofish = if type_param_list.is_empty() {
+            String::new()
+        } else {
+            format!("::{generics_decl}")
+        };
+        emit_doc_comment(wrappers_out, f.doc.as_deref(), outer_indent);
+        let _ = writeln!(wrappers_out, "{outer_pad}#[inline]");
+        let _ = writeln!(
+            wrappers_out,
+            "{outer_pad}pub fn {rust_fn}{generics_decl}({}){ret_suffix} {{",
+            wrapper_params.join(", ")
+        );
+        let _ = writeln!(
+            wrappers_out,
+            "{outer_pad}    {raw_fn}{turbofish}({})",
+            call_args.join(", ")
+        );
+        let _ = writeln!(wrappers_out, "{outer_pad}}}\n");
         true
+    }
+}
+
+fn write_mires_builtin_imports(out: &mut String, pad: &str, imports: &BTreeSet<MiresBuiltin>) {
+    let explicit: Vec<&'static str> = imports
+        .iter()
+        .copied()
+        .filter(|b| b.needs_explicit_import())
+        .map(MiresBuiltin::ident)
+        .collect();
+    match explicit.as_slice() {
+        [] => {}
+        [single] => {
+            let _ = writeln!(out, "{pad}use mires::{single};");
+        }
+        many => {
+            let _ = writeln!(out, "{pad}use mires::{{{}}};", many.join(", "));
+        }
+    }
+}
+
+fn emit_tuple_helpers(out: &mut String, arities: &[usize]) {
+    if arities.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "js_bindings! {{");
+    for &n in arities {
+        let params: Vec<String> = (0..n).map(|i| format!("T{i}")).collect();
+        let gen = format!("<{}>", params.join(", "));
+        let _ = writeln!(out, "    pub type JsTuple{n}{gen};\n");
+        let _ = writeln!(out, "    impl{gen} JsTuple{n}{gen} {{");
+        for i in 0..n {
+            let _ = writeln!(out, "        #[js(index)]");
+            let _ = writeln!(out, "        fn __raw_get_{i}(&self, idx: u32) -> T{i};\n");
+        }
+        let _ = writeln!(out, "        #[js(getter = \"length\")]");
+        let _ = writeln!(out, "        pub fn len(&self) -> u32;");
+        let _ = writeln!(out, "    }}\n");
+    }
+    let _ = writeln!(out, "}}\n");
+
+    for &n in arities {
+        let params: Vec<String> = (0..n).map(|i| format!("T{i}")).collect();
+        let gen = format!("<{}>", params.join(", "));
+        let _ = writeln!(out, "impl{gen} JsTuple{n}{gen} {{");
+        if n == 2 {
+            let _ = writeln!(out, "    #[inline]");
+            let _ = writeln!(out, "    #[must_use]");
+            let _ = writeln!(out, "    pub fn first(&self) -> T0 {{");
+            let _ = writeln!(out, "        self.__raw_get_0(0)");
+            let _ = writeln!(out, "    }}\n");
+            let _ = writeln!(out, "    #[inline]");
+            let _ = writeln!(out, "    #[must_use]");
+            let _ = writeln!(out, "    pub fn second(&self) -> T1 {{");
+            let _ = writeln!(out, "        self.__raw_get_1(1)");
+            let _ = writeln!(out, "    }}\n");
+        }
+        for i in 0..n {
+            let _ = writeln!(out, "    #[inline]");
+            let _ = writeln!(out, "    #[must_use]");
+            let _ = writeln!(out, "    pub fn get_{i}(&self) -> T{i} {{");
+            let _ = writeln!(out, "        self.__raw_get_{i}({i})");
+            let _ = writeln!(out, "    }}\n");
+        }
+        let tuple_ret = format!("({})", params.join(", "));
+        let tuple_calls: Vec<String> = (0..n).map(|i| format!("self.__raw_get_{i}({i})")).collect();
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(out, "    #[must_use]");
+        let _ = writeln!(out, "    pub fn to_tuple(&self) -> {tuple_ret} {{");
+        let _ = writeln!(out, "        ({})", tuple_calls.join(", "));
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}\n");
     }
 }
 
@@ -1428,7 +1672,7 @@ pub(super) struct MethodEmitSpec<'a> {
 
 fn push_merged_fn_component(
     pending: &mut Vec<DetectedReactComponent>,
-    comp: DetectedReactComponent,
+    mut comp: DetectedReactComponent,
 ) {
     if let Some(existing) = pending
         .iter_mut()
@@ -1436,6 +1680,32 @@ fn push_merged_fn_component(
     {
         if existing.doc.is_none() && comp.doc.is_some() {
             existing.doc = comp.doc;
+        }
+        // Keep shared generic parameters when one overload's type params extend the other's
+        // (e.g. `Subscribe<TSource>` + `Subscribe<TSource, TSelected>`); otherwise fall back to
+        // substituting each overload's params with defaults.
+        let shared_prefix = existing
+            .type_params
+            .iter()
+            .zip(comp.type_params.iter())
+            .all(|(a, b)| a.name == b.name);
+        if shared_prefix {
+            if comp.type_params.len() > existing.type_params.len() {
+                existing.type_params = comp.type_params;
+            }
+        } else {
+            if !existing.type_params.is_empty() {
+                let subst = default_type_param_subst(&existing.type_params);
+                existing.props_ty = existing
+                    .props_ty
+                    .take()
+                    .map(|p| substitute_type(&p, &subst));
+                existing.type_params.clear();
+            }
+            if !comp.type_params.is_empty() {
+                let subst = default_type_param_subst(&comp.type_params);
+                comp.props_ty = comp.props_ty.map(|p| substitute_type(&p, &subst));
+            }
         }
         existing.props_ty = match (existing.props_ty.take(), comp.props_ty) {
             (Some(a), Some(b)) => Some(TsType::Union(vec![a, b])),

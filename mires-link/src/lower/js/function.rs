@@ -303,11 +303,12 @@ fn try_lower_noop_drop_glue(
         let is_noop_vec = heap.native_vec_enabled
             && !heap.non_rc_raw_alloc_reachable
             && crate::analysis::heap::is_direct_global_vec_ty(input.table, ty)
-            && !crate::analysis::heap::ty_effectively_needs_drop(
+            && heap.is_native_vec_ty(input.table, ty)
+            && !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
                 input.table,
                 ty,
-                heap.native_string_enabled,
-                true,
+                heap,
+                &BTreeSet::new(),
             );
         is_noop_str || is_noop_vec
     } else {
@@ -404,7 +405,12 @@ fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lower
     }
     let ret_ty = func.sig.result;
     lower_boundary_helper(input, |boundary, param| {
-        super::export_boundary::lower_marshal_from_js_body(boundary, param, ret_ty)
+        super::export_boundary::lower_marshal_from_js_body_with_checks(
+            boundary,
+            param,
+            ret_ty,
+            input.opts.boundary_checks,
+        )
     })
 }
 
@@ -4337,6 +4343,711 @@ mod tests {
             "node verification of monomorphized slice_sort failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds self-contained drop_glue fixtures across qualified, disqualified, POD, and nested Vec forms"
+    )]
+    fn drop_glue_native_vec_with_disqualified_sibling_intercepts_as_mut_ptr_and_elides_raw_vec_drop(
+    ) {
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{Proj, RCallee, Root};
+        use mires_object::jir::semantic::{DropGlue, DropGlueLoop};
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, AllocatorIdentity, DropKind, IntWidth, PointerForm,
+            RepresentationCandidate,
+        };
+
+        use crate::analysis::heap::{HeapPlan, HeapPlanExt, TypedHeapMode};
+        use crate::lower::LowerPassPlans;
+
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const RAW_VEC: TypeId = TypeId(3);
+        const DROPPABLE: TypeId = TypeId(4);
+        const PTR_DROPPABLE: TypeId = TypeId(5);
+        const VEC_DROPPABLE: TypeId = TypeId(6);
+        const REF_VEC_DROPPABLE: TypeId = TypeId(7);
+        const VEC_U32: TypeId = TypeId(8);
+        const REF_VEC_U32: TypeId = TypeId(9);
+        const DISQ_ELEM: TypeId = TypeId(10);
+        const PTR_DISQ_ELEM: TypeId = TypeId(11);
+        const VEC_DISQ: TypeId = TypeId(12);
+        const REF_VEC_DISQ: TypeId = TypeId(13);
+        const VEC_VEC_DISQ: TypeId = TypeId(14);
+        const REF_VEC_VEC_DISQ: TypeId = TypeId(15);
+        const PTR_VEC_DISQ: TypeId = TypeId(16);
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+        let mut interns = Interns::new();
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_inner = interns.intern_str("inner");
+        let s_val = interns.intern_str("val");
+        let s_vec = interns.intern_str("Vec");
+        let s_raw_vec = interns.intern_str("RawVec");
+        let s_droppable = interns.intern_str("Droppable");
+        let s_disq = interns.intern_str("DisqElem");
+        let s_as_mut_ptr_ok = interns.intern_str("alloc$vec$mires_vec_as_mut_ptr$ok");
+        let s_as_mut_ptr_disq = interns.intern_str("alloc$vec$mires_vec_as_mut_ptr$disq");
+        let s_as_mut_ptr_nested = interns.intern_str("alloc$vec$mires_vec_as_mut_ptr$nested");
+        let s_raw_vec_drop_ok = interns.intern_str("core$ptr$drop_glue$raw_vec_ok");
+        let s_raw_vec_drop_disq = interns.intern_str("core$ptr$drop_glue$raw_vec_disq");
+        let s_raw_vec_drop_nested = interns.intern_str("core$ptr$drop_glue$raw_vec_nested");
+        let s_drop_droppable = interns.intern_str("core$ptr$drop_glue$droppable");
+        let s_drop_disq_vec = interns.intern_str("core$ptr$drop_glue$vec_disq");
+
+        let base_js = |id| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let ind_js = |id| {
+            let mut f = base_js(id);
+            f.is_indirect = true;
+            f.needs_clone = true;
+            f
+        };
+        let thin_ref_js = |id| {
+            let mut f = base_js(id);
+            f.pointer_form = Some(PointerForm::Thin);
+            f
+        };
+        let slot_ptr_js = |id| {
+            let mut f = base_js(id);
+            f.pointer_form = Some(PointerForm::Slot);
+            f
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(UNIT),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(U32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: RAW_VEC,
+            name: Some(s_raw_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_raw_vec,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, align8).with_drop(DropKind::Own),
+            js: ind_js(RAW_VEC),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: DROPPABLE,
+            name: Some(s_droppable),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_droppable,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: ind_js(DROPPABLE),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: PTR_DROPPABLE,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: DROPPABLE,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: slot_ptr_js(PTR_DROPPABLE),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: DISQ_ELEM,
+            name: Some(s_disq),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_disq,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: ind_js(DISQ_ELEM),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: PTR_DISQ_ELEM,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: DISQ_ELEM,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: slot_ptr_js(PTR_DISQ_ELEM),
+        });
+
+        let mk_vec_desc = |id: TypeId, elem: TypeId| TypeDescriptor {
+            id,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![elem],
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: RAW_VEC,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: U32,
+                            offset: 16,
+                        },
+                    ],
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::Vec,
+                    allocator: AllocatorIdentity::Global,
+                    ..AdtMeta::default()
+                },
+            },
+            layout: LayoutFacts::sized(24, align8).with_drop(DropKind::Own),
+            js: ind_js(id),
+        };
+        let mk_ref_desc = |id: TypeId, pointee: TypeId| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: thin_ref_js(id),
+        };
+
+        interns.intern_type(mk_vec_desc(VEC_DROPPABLE, DROPPABLE));
+        interns.intern_type(mk_ref_desc(REF_VEC_DROPPABLE, VEC_DROPPABLE));
+        interns.intern_type(mk_vec_desc(VEC_U32, U32));
+        interns.intern_type(mk_ref_desc(REF_VEC_U32, VEC_U32));
+        interns.intern_type(mk_vec_desc(VEC_DISQ, DISQ_ELEM));
+        interns.intern_type(mk_ref_desc(REF_VEC_DISQ, VEC_DISQ));
+        interns.intern_type(mk_vec_desc(VEC_VEC_DISQ, VEC_DISQ));
+        interns.intern_type(mk_ref_desc(REF_VEC_VEC_DISQ, VEC_VEC_DISQ));
+        interns.intern_type(TypeDescriptor {
+            id: PTR_VEC_DISQ,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: VEC_DISQ,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, align8),
+            js: slot_ptr_js(PTR_VEC_DISQ),
+        });
+
+        let mut heap = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            native_vec_enabled: true,
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let mut ext = HeapPlanExt::default();
+        ext.vec_from_raw_disqualified_types.insert(VEC_DISQ);
+        heap.set_ext(ext);
+
+        let lower_dg = |dg_name: &str, dg_ty: TypeId, func: &Func| -> String {
+            let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let items = ItemIndex::default();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let name = JsName::new(dg_name.to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(func.item))
+                .with_abi(Some(func.sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::DropGlue {
+                    ty: dg_ty,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            });
+            let plan = crate::lower::fuse::plan_with_utf16_str(
+                func,
+                None,
+                &interns.types,
+                &interns,
+                &opts,
+                false,
+            );
+            let structured = crate::lower::structure::structure(func, &plan, &interns.types)
+                .expect("structurize drop_glue");
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                phase: LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
+                call_retargets: &call_retargets,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                heap: Some(&heap),
+                nested_clone: NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let lowered = lower_with_pass_plans(
+                &input,
+                func,
+                &plan,
+                structured.region,
+                LowerPassPlans::default(),
+            )
+            .expect("lower drop_glue");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Qualified `DropGlue(Vec<Droppable>)` with an unrelated disqualified sibling `VEC_DISQ`:
+        //    must intercept `NativeVecAsMutPtr`, preserve element drop, and elide `RawVec::drop`.
+        let dg_droppable = {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    arguments: vec![REF_VEC_DROPPABLE],
+                    result: UNIT,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let v_arg = b.param(REF_VEC_DROPPABLE, OriginId(0));
+            let elem_ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 201,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_as_mut_ptr_ok,
+                    },
+                    args: vec![v_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                PTR_DROPPABLE,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(elem_ptr),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 202,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_drop_droppable,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(v_arg),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RAW_VEC,
+                        },
+                    ],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 203,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_raw_vec_drop_ok,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        let js_droppable = lower_dg(
+            "core$ptr$drop_glue$vec_droppable",
+            VEC_DROPPABLE,
+            &dg_droppable,
+        );
+        assert!(
+            js_droppable.contains("core$ptr$drop_glue$droppable"),
+            "Vec<Droppable> drop_glue must still drop elements:\n{js_droppable}"
+        );
+        assert!(
+            !js_droppable.contains("alloc$vec$mires_vec_as_mut_ptr$ok"),
+            "Vec<Droppable> drop_glue must intercept NativeVecAsMutPtr instead of calling RawVec fallback:\n{js_droppable}"
+        );
+        assert!(
+            js_droppable.contains(".buf"),
+            "Vec<Droppable> drop_glue must read flat NativeVec .buf directly:\n{js_droppable}"
+        );
+        assert!(
+            !js_droppable.contains("core$ptr$drop_glue$raw_vec_ok"),
+            "Vec<Droppable> drop_glue must elide RawVec::drop on qualified NativeVec .buf:\n{js_droppable}"
+        );
+
+        // 2. Disqualified `DropGlue(Vec<DisqElem>)` that also touches a qualified `Vec<Droppable>`:
+        //    must keep fallback `NativeVecAsMutPtr` + `RawVec::drop` for `VEC_DISQ`, while STILL
+        //    intercepting `NativeVecAsMutPtr` on the qualified `VEC_DROPPABLE`!
+        let dg_disq = {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 101,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    arguments: vec![REF_VEC_DISQ, REF_VEC_DROPPABLE],
+                    result: UNIT,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let disq_arg = b.param(REF_VEC_DISQ, OriginId(0));
+            let ok_arg = b.param(REF_VEC_DROPPABLE, OriginId(0));
+            let _disq_ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 211,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_as_mut_ptr_disq,
+                    },
+                    args: vec![disq_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                PTR_DISQ_ELEM,
+                OriginId(0),
+            );
+            let ok_ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 201,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_as_mut_ptr_ok,
+                    },
+                    args: vec![ok_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                PTR_DROPPABLE,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(ok_ptr),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 202,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_drop_droppable,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(disq_arg),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RAW_VEC,
+                        },
+                    ],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 213,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_raw_vec_drop_disq,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        let js_disq = lower_dg("core$ptr$drop_glue$vec_disq", VEC_DISQ, &dg_disq);
+        assert!(
+            js_disq.contains("alloc$vec$mires_vec_as_mut_ptr$disq"),
+            "disqualified Vec drop_glue must keep fallback NativeVecAsMutPtr for disqualified receiver:\n{js_disq}"
+        );
+        assert!(
+            js_disq.contains("core$ptr$drop_glue$raw_vec_disq"),
+            "disqualified Vec drop_glue must preserve RawVec::drop:\n{js_disq}"
+        );
+        assert!(
+            !js_disq.contains("alloc$vec$mires_vec_as_mut_ptr$ok"),
+            "disqualified Vec drop_glue must still intercept NativeVecAsMutPtr on qualified inlined Vec:\n{js_disq}"
+        );
+
+        // 3. Qualified POD `DropGlue(Vec<u32>)` still short-circuits to an empty no-op even while
+        //    `VEC_DISQ` is disqualified.
+        let dg_u32 = {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 102,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    arguments: vec![REF_VEC_U32],
+                    result: UNIT,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let v_arg = b.param(REF_VEC_U32, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(v_arg),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RAW_VEC,
+                        },
+                    ],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 220,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_raw_vec_drop_ok,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        let js_u32 = lower_dg("core$ptr$drop_glue$vec_u32", VEC_U32, &dg_u32);
+        assert_eq!(
+            js_u32.trim(),
+            "function core$ptr$drop_glue$vec_u32($p0) {}",
+            "qualified POD Vec<u32> drop_glue must still lower to an empty no-op"
+        );
+
+        // 4. Nested `DropGlue(Vec<Vec<DisqElem>>)`: outer Vec is qualified, inner Vec is
+        //    disqualified -> must NOT empty the drop glue, must intercept outer `NativeVecAsMutPtr`,
+        //    preserve inner `Vec<DisqElem>` drop, and elide outer `RawVec::drop`.
+        let dg_nested = {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 103,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    arguments: vec![REF_VEC_VEC_DISQ],
+                    result: UNIT,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let v_arg = b.param(REF_VEC_VEC_DISQ, OriginId(0));
+            let inner_ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 231,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_as_mut_ptr_nested,
+                    },
+                    args: vec![v_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                PTR_VEC_DISQ,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(inner_ptr),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 101,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_drop_disq_vec,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(v_arg),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RAW_VEC,
+                        },
+                    ],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 3,
+                                local_hash: 233,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_raw_vec_drop_nested,
+                    }),
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        let js_nested = lower_dg("core$ptr$drop_glue$vec_vec_disq", VEC_VEC_DISQ, &dg_nested);
+        assert!(
+            js_nested.contains("core$ptr$drop_glue$vec_disq"),
+            "Vec<Vec<DisqElem>> drop_glue must NOT be emptied when inner Vec is disqualified:\n{js_nested}"
+        );
+        assert!(
+            !js_nested.contains("alloc$vec$mires_vec_as_mut_ptr$nested"),
+            "Vec<Vec<DisqElem>> drop_glue must still intercept outer qualified NativeVecAsMutPtr:\n{js_nested}"
+        );
+        assert!(
+            !js_nested.contains("core$ptr$drop_glue$raw_vec_nested"),
+            "Vec<Vec<DisqElem>> drop_glue must elide outer qualified RawVec::drop:\n{js_nested}"
         );
     }
 }

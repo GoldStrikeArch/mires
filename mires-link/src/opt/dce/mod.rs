@@ -28,6 +28,7 @@ pub(crate) mod cleanup;
 mod const_fold;
 mod copy_elide;
 pub(crate) mod jump_thread;
+mod switch_collapse;
 #[cfg(test)]
 mod tests;
 
@@ -773,6 +774,45 @@ pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
     changed
 }
 
+pub(crate) use switch_collapse::func_has_switch_and_atomic_intrinsic;
+
+/// Pre-inline single-threaded atomic `Ordering` switch canonicalization and collapse.
+///
+/// Runs only on functions containing both an `RTerm::Switch` and an `atomic_*` intrinsic, folding
+/// nested `Ordering` switches (such as `core::sync::atomic::atomic_compare_exchange_weak`) down
+/// to a single fast arm plus any invalid-ordering panic guards BEFORE `opt::inline` measures and
+/// inlines them.
+pub(crate) fn pre_inline_collapse_atomic_switches(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    witnesses: &mut Vec<Witness>,
+) -> bool {
+    if !switch_collapse::func_has_switch_and_atomic_intrinsic(func, interns) {
+        return false;
+    }
+    let mut changed = switch_collapse::canonicalize_atomic_intrinsics(func, interns);
+    let mut cfg = CfgCache::new();
+    for _ in 0..6 {
+        let mut round = false;
+        let collapsed_enum = const_fold::collapse_exhaustive_enum_switches(func, table);
+        round |= cfg.record(collapsed_enum);
+        let collapsed_ident =
+            switch_collapse::collapse_identical_switches(func, table, Some(interns), &mut cfg);
+        round |= cfg.record(collapsed_ident);
+        if round {
+            let _ = cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
+            changed = true;
+        } else {
+            break;
+        }
+    }
+    if changed {
+        let _ = run_with_interns(func, table, interns, &Options::default(), witnesses);
+    }
+    changed
+}
+
 /// [`run_with`] under default options, discarding witnesses: the tests' spelling.
 #[cfg(test)]
 pub(crate) fn run(func: &mut Func, table: &TypeTable) -> bool {
@@ -1069,6 +1109,14 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
         let mut cfg_mutated = false;
         let mut deleted_any = false;
         if policy.allow_deletions {
+            if let Some(interns) = interns {
+                if cache.presence(func, table).has(OpPresence::INTRINSIC) {
+                    round |= cache.record_ops(
+                        switch_collapse::canonicalize_atomic_intrinsics(func, interns),
+                        0,
+                    );
+                }
+            }
             round |= run_pre_comparison_folds(func, table, interns, &mut cfg, cache, scratch);
         }
         if !prev_only_dead_ops || round {
@@ -1151,6 +1199,15 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
             let p = cache.presence(func, table);
             if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) {
                 let collapsed = const_fold::collapse_exhaustive_enum_switches(func, table);
+                if matches!(collapsed, CfgMutation::CfgChanged) {
+                    cfg_mutated = true;
+                }
+                round |= cache.record_ops(cfg.record(collapsed), 0);
+            }
+            let p = cache.presence(func, table);
+            if p.has(OpPresence::SWITCH) {
+                let collapsed =
+                    switch_collapse::collapse_identical_switches(func, table, interns, &mut cfg);
                 if matches!(collapsed, CfgMutation::CfgChanged) {
                     cfg_mutated = true;
                 }

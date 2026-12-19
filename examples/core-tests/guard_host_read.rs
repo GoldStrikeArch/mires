@@ -16,7 +16,7 @@ js_bindings! {
     fn log(value: &str);
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     log("before invalid host read");
     let _: u32 = JsValue::erase("not a number").read();

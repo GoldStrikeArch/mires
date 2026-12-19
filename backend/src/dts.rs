@@ -59,6 +59,9 @@ struct DtsState<'tcx> {
     type_imports: BTreeSet<String>,
     name_owners: BTreeMap<String, Ty<'tcx>>,
     resolved_names: FxHashMap<Ty<'tcx>, String>,
+    /// True while walking function parameters; false while walking return / `@throws` types so
+    /// return-only structs do not unnecessarily mark `#[js_export(default)]` fields optional.
+    in_input: bool,
 }
 
 impl<'tcx> DtsState<'tcx> {
@@ -69,6 +72,7 @@ impl<'tcx> DtsState<'tcx> {
             type_imports: BTreeSet::new(),
             name_owners: BTreeMap::new(),
             resolved_names: FxHashMap::default(),
+            in_input: true,
         }
     }
 
@@ -139,7 +143,33 @@ pub(crate) fn signature<'tcx>(
         .then(|| parse_class_export(tcx.symbol_name(instance).name).map(|(_, op)| op))
         .flatten();
     if matches!(class_op, Some(ClassExportOp::Drop)) {
-        return None;
+        // Carry class-level `///` docs (from `#[js_export] impl Foo` or fallback `struct Foo`)
+        // on the class drop marker so `mires-jsast::dts::module_dts` renders them on
+        // `export declare class Foo` without emitting any duplicate type alias.
+        let mut docs = extract_doc(tcx, instance);
+        if docs.is_empty() {
+            if let Some(&first_input) = sig.inputs().first() {
+                if let ty::Adt(_, args) = first_input.kind() {
+                    if let Some(self_ty) = args.types().next() {
+                        if let ty::Adt(self_def, _) = self_ty.kind() {
+                            docs = extract_def_docs(tcx, self_def.did());
+                        }
+                    }
+                }
+            }
+        }
+        if docs.is_empty() {
+            return None;
+        }
+        return Some(Dts {
+            params: Vec::new(),
+            ret: "void".to_owned(),
+            types: BTreeMap::new(),
+            type_imports: BTreeSet::new(),
+            rust: String::new(),
+            throws: None,
+            docs,
+        });
     }
     let skip_self_ptr_param = matches!(
         class_op,
@@ -152,7 +182,13 @@ pub(crate) fn signature<'tcx>(
     );
     let skip_ctor_ret = matches!(
         class_op,
-        Some(ClassExportOp::Ctor | ClassExportOp::StaticCtor(_))
+        Some(
+            ClassExportOp::Ctor
+                | ClassExportOp::StaticCtor(_)
+                | ClassExportOp::StaticOptCtor(_)
+                | ClassExportOp::AsyncStaticCtor(_)
+                | ClassExportOp::AsyncStaticOptCtor(_)
+        )
     );
 
     let mut state = DtsState::new(tcx);
@@ -197,6 +233,7 @@ pub(crate) fn signature<'tcx>(
         })
         .collect();
     let rust = format!("{sig}");
+    state.in_input = false;
     let mut throws = None;
     let ret = if skip_ctor_ret {
         // Class constructors and static constructors return `HostBox<Self>` (or
@@ -287,15 +324,19 @@ fn is_mires_js_error<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         || path.ends_with("::mires::error::JsError")
 }
 
-/// Extracts raw `///` doc comment lines from an exported function item, if any.
-///
-/// Comment-closing `*/` sequences are left unescaped here and escaped once on render in
-/// [`mires_object::dts`].
+/// Extracts cleaned `///` doc comment lines from an exported function item, if any.
 fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String> {
     let ty::InstanceKind::Item(def_id) = instance.def else {
         return Vec::new();
     };
+    extract_def_docs(tcx, def_id)
+}
+
+/// Extracts `///` doc comment lines from any Rust item, field, or enum variant `DefId`,
+/// preserving paragraph breaks (single empty line) and cleaning Rust intra-doc links.
+fn extract_def_docs(tcx: TyCtxt<'_>, def_id: DefId) -> Vec<String> {
     let mut lines = Vec::new();
+    let mut prev_blank = true;
     #[expect(
         deprecated,
         reason = "collects all doc attributes on a DefId in declaration order"
@@ -309,14 +350,167 @@ fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String>
         else {
             continue;
         };
-        for line in comment.as_str().lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_owned());
+        for raw_line in comment.as_str().lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                if !prev_blank {
+                    lines.push(String::new());
+                    prev_blank = true;
+                }
+            } else {
+                lines.push(clean_rust_doc_links(trimmed));
+                prev_blank = false;
             }
         }
     }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
     lines
+}
+
+/// Simplifies Rust intra-doc links in a doc line into plain Markdown/JSDoc:
+/// - `[`crate::foo::Bar`]` -> `` `Bar` `` (or `` `Type::item` ``)
+/// - `[`Bar`]` -> `` `Bar` ``
+/// - `[label](crate::foo::Bar)` (non-URL target) -> `label`
+/// - `[label][`Bar`]` -> `label`
+fn clean_rust_doc_links(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            // Pattern 1: `[`path`]` (optionally followed by `(...)` or `[...]`)
+            if bytes.get(i + 1) == Some(&b'`') {
+                if let Some(close_tick) = line[i + 2..].find("`]") {
+                    let raw_target = &line[i + 2..i + 2 + close_tick];
+                    let after_bracket = i + 2 + close_tick + 2;
+                    let cleaned = shorten_rust_doc_path(raw_target);
+                    out.push('`');
+                    out.push_str(cleaned);
+                    out.push('`');
+                    // Skip trailing Rust intra-doc destination `(...)` or `[...]` when non-URL.
+                    if let Some(rest) = line.get(after_bracket..) {
+                        if let Some(skip_len) = trailing_rust_link_dest(rest) {
+                            i = after_bracket + skip_len;
+                            continue;
+                        }
+                    }
+                    i = after_bracket;
+                    continue;
+                }
+            }
+            // Pattern 2: `[label](rust::path)` or `[label][`target`]`
+            if let Some(close_label) = line[i + 1..].find(']') {
+                let label = &line[i + 1..i + 1 + close_label];
+                let after_label = i + 1 + close_label + 1;
+                if let Some(rest) = line.get(after_label..) {
+                    if let Some(skip_len) = trailing_rust_link_dest(rest) {
+                        out.push_str(label);
+                        i = after_label + skip_len;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Shortens a Rust path inside `[`...`]` to its readable trailing item (preserving `Type::method`
+/// when the penultimate segment is an uppercase type name).
+fn shorten_rust_doc_path(path: &str) -> &str {
+    let trimmed = path.trim();
+    let parts: Vec<&str> = trimmed.split("::").filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [] => trimmed,
+        [single] => single,
+        [.., prev, last] if prev.chars().next().is_some_and(|c| c.is_ascii_uppercase()) => {
+            let suffix_len = prev.len() + 2 + last.len();
+            &trimmed[trimmed.len() - suffix_len..]
+        }
+        [.., last] => last,
+    }
+}
+
+/// If `rest` begins with a non-URL Markdown link target `(...)` or reference `[...]` pointing at
+/// a Rust item path, returns its byte length to strip. Real URLs (`http://`, `https://`, `/`, `#`)
+/// are preserved untouched.
+fn trailing_rust_link_dest(rest: &str) -> Option<usize> {
+    if let Some(after_open) = rest.strip_prefix('(') {
+        let close = after_open.find(')')?;
+        let dest = after_open[..close].trim();
+        let is_url = dest.starts_with("http://")
+            || dest.starts_with("https://")
+            || dest.starts_with("mailto:")
+            || dest.starts_with('/')
+            || dest.starts_with('#');
+        if !is_url && !dest.is_empty() {
+            return Some(1 + close + 1);
+        }
+    } else if let Some(after_open) = rest.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let dest = after_open[..close].trim();
+        if dest.starts_with('`') || dest.contains("::") {
+            return Some(1 + close + 1);
+        }
+    }
+    None
+}
+
+/// Renders a slice of cleaned doc lines as a single-line or multi-line JSDoc block with `indent`,
+/// escaping `*/` so it cannot terminate the block early.
+fn format_jsdoc_block(docs: &[String], indent: &str) -> Option<String> {
+    if !docs.iter().any(|l| !l.is_empty()) {
+        return None;
+    }
+    if docs.len() == 1 {
+        let safe = docs[0].replace("*/", "*\\/");
+        return Some(format!("{indent}/** {safe} */"));
+    }
+    let mut out = format!("{indent}/**\n");
+    for line in docs {
+        if line.is_empty() {
+            let _ = writeln!(out, "{indent} *");
+        } else {
+            let safe = line.replace("*/", "*\\/");
+            let _ = writeln!(out, "{indent} * {safe}");
+        }
+    }
+    let _ = write!(out, "{indent} */");
+    Some(out)
+}
+
+/// Formats an integer enum variant discriminant for `.d.mts` numeric / bigint literal unions.
+fn format_int_discriminant(
+    raw: u128,
+    width: mires_object::jir::types::IntWidth,
+    signed: bool,
+) -> String {
+    let bits = width.bits();
+    if bits >= 64 {
+        if bits == 64 {
+            if signed {
+                format!("{}n", raw as i64)
+            } else {
+                format!("{}n", raw as u64)
+            }
+        } else if signed {
+            format!("{}n", raw as i128)
+        } else {
+            format!("{raw}n")
+        }
+    } else if signed {
+        let shift = 128 - bits;
+        let val = ((raw as i128) << shift) >> shift;
+        val.to_string()
+    } else {
+        let mask = (1u128 << bits) - 1;
+        (raw & mask).to_string()
+    }
 }
 
 /// Formats `inner` as a TypeScript array type, parenthesizing unions, intersections, and function
@@ -519,12 +713,14 @@ fn boundary_adt_ts<'tcx>(
             if has_custom_allocator(tcx, args, 1) {
                 return None;
             }
-            let elem = args
-                .types()
-                .next()
-                .map(|inner| ts_type(state, inner, depth + 1, true))
-                .unwrap_or_else(|| "unknown".to_owned());
-            Some(ts_array_type(elem))
+            if let Some(inner) = args.types().next() {
+                if matches!(inner.kind(), ty::Uint(ty::UintTy::U8)) {
+                    return Some("Uint8Array".to_owned());
+                }
+                let elem = ts_type(state, inner, depth + 1, true);
+                return Some(ts_array_type(elem));
+            }
+            Some(ts_array_type("unknown".to_owned()))
         }
         BoundaryKind::Box => {
             if has_custom_allocator(tcx, args, 1) {
@@ -615,8 +811,15 @@ fn ts_type<'tcx>(
     let tcx = state.tcx;
     match ty.kind() {
         ty::Bool => "boolean".to_owned(),
-        // A `char` is a code POINT in the value model, not a one-character string.
-        ty::Char => "number".to_owned(),
+        // Across `#[js_export]` boundaries `char` marshals as a single-character JS string;
+        // raw internal Rust-JS values carry the numeric Unicode scalar code point.
+        ty::Char => {
+            if is_js_export {
+                "string".to_owned()
+            } else {
+                "number".to_owned()
+            }
+        }
         // Wider than 53 bits, so these are `BigInt`s and not numbers. Getting this wrong is the
         // one primitive mistake that survives testing: a small `u64` reads fine as a number.
         ty::Int(ty::IntTy::I64 | ty::IntTy::I128)
@@ -627,6 +830,9 @@ fn ts_type<'tcx>(
         ty::Ref(_, pointee, mutbl) => {
             if is_js_export && !mutbl.is_mut() {
                 if let ty::Slice(elem) = pointee.kind() {
+                    if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) {
+                        return "Uint8Array".to_owned();
+                    }
                     let elem_ts = ts_type(state, elem, depth + 1, true);
                     return ts_array_type(elem_ts);
                 }
@@ -659,6 +865,13 @@ fn ts_type<'tcx>(
                 _ => ts_array_type(elem_ts),
             }
         }
+        ty::RawPtr(..) => {
+            if is_js_export {
+                "never".to_owned()
+            } else {
+                "unknown".to_owned()
+            }
+        }
         ty::Adt(def, args) => {
             let boundary_kind = classify_boundary(tcx, def.did());
             if is_js_export {
@@ -671,6 +884,12 @@ fn ts_type<'tcx>(
                 {
                     return ts;
                 }
+            }
+            if is_js_export
+                && boundary_kind == BoundaryKind::None
+                && crate::jir::classify::unsupported_export_boundary_reason(tcx, ty).is_some()
+            {
+                return "never".to_owned();
             }
             match def.is_enum() {
                 true => ts_enum(state, ty, def, args, depth, is_js_export),
@@ -1096,15 +1315,16 @@ struct VariantFieldsCtx<'a, 'tcx> {
 }
 
 /// Renders all visible fields of `variant` for `.d.ts`, honoring unified `ExportSchemaWire`
-/// directives (`skip`, `default`, `skip_if_none`, wire renames, and JSON-quoted keys) on
-/// `#[js_export]` boundaries.
+/// directives (`skip`, `default`, `skip_if_none`, wire renames, and JSON-quoted keys) and
+/// forwarding `///` field doc comments on `#[js_export]` boundaries.
 fn render_variant_fields<'tcx>(
     state: &mut DtsState<'tcx>,
     ctx: &VariantFieldsCtx<'_, 'tcx>,
     variant: &ty::VariantDef,
-) -> Vec<String> {
+) -> Vec<(Vec<String>, String)> {
     let tcx = state.tcx;
     let variant_opt = ctx.is_enum.then(|| variant.name.as_str());
+    let default_is_optional = state.in_input;
     let mut members = Vec::with_capacity(variant.fields.len());
     for (field_idx, field) in variant.fields.iter_enumerated() {
         let rust_field = field.name.as_str();
@@ -1124,15 +1344,17 @@ fn render_variant_fields<'tcx>(
                 } else {
                     (false, ts_type(state, rust_field_ty, ctx.depth + 1, true))
                 };
-                if let Some(member) = schema_field_member(
+                if let Some(member) = schema_field_member_with_position(
                     schema,
                     variant_opt,
                     rust_field,
                     &default_key,
                     is_option,
                     &ty_ts,
+                    default_is_optional,
                 ) {
-                    members.push(member);
+                    let docs = extract_def_docs(tcx, field.did);
+                    members.push((docs, member));
                 }
             }
             DtsRenderMode::Raw => {
@@ -1148,7 +1370,7 @@ fn render_variant_fields<'tcx>(
                 .map(|renamed| format_ts_prop_key(&renamed))
                 .unwrap_or_else(|| rust_field.to_owned());
                 let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1, false);
-                members.push(format!("{field_name}: {field_ty}"));
+                members.push((Vec::new(), format!("{field_name}: {field_ty}")));
             }
         }
     }
@@ -1157,6 +1379,7 @@ fn render_variant_fields<'tcx>(
 
 /// Formats one exported struct/variant field member according to `schema` (`skip`, `default`,
 /// `skip_if_none`, wire renames, and quoted non-identifier property keys).
+#[cfg(test)]
 fn schema_field_member(
     schema: Option<&ExportSchemaWire>,
     variant: Option<&str>,
@@ -1164,6 +1387,26 @@ fn schema_field_member(
     default_key: &str,
     is_option: bool,
     ty_ts: &str,
+) -> Option<String> {
+    schema_field_member_with_position(
+        schema,
+        variant,
+        rust_field,
+        default_key,
+        is_option,
+        ty_ts,
+        true,
+    )
+}
+
+fn schema_field_member_with_position(
+    schema: Option<&ExportSchemaWire>,
+    variant: Option<&str>,
+    rust_field: &str,
+    default_key: &str,
+    is_option: bool,
+    ty_ts: &str,
+    default_is_optional: bool,
 ) -> Option<String> {
     let flags = schema.map_or(ExportFieldFlags::NONE, |s| {
         s.field_flags(variant, rust_field)
@@ -1175,7 +1418,7 @@ fn schema_field_member(
         .and_then(|s| s.field_js_name(variant, rust_field))
         .unwrap_or(default_key);
     let formatted_key = format_ts_prop_key(key);
-    if is_option || flags.is_default() {
+    if is_option || (default_is_optional && flags.is_default()) {
         Some(format!("{formatted_key}?: {ty_ts}"))
     } else {
         Some(format!("{formatted_key}: {ty_ts}"))
@@ -1214,26 +1457,67 @@ fn ts_struct<'tcx>(
     let schema = is_js_export
         .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
-    let mode = if is_js_export {
-        DtsRenderMode::JsExport {
-            schema: schema.as_ref(),
+    let is_tuple_struct = is_js_export
+        && !variant.fields.is_empty()
+        && variant
+            .fields
+            .iter()
+            .enumerate()
+            .all(|(i, f)| f.name.as_str() == i.to_string());
+    let body = if is_tuple_struct {
+        let mut elem_types = Vec::with_capacity(variant.fields.len());
+        for field in &variant.fields {
+            let rust_field = field.name.as_str();
+            let flags = schema
+                .as_ref()
+                .map_or(ExportFieldFlags::NONE, |s| s.field_flags(None, rust_field));
+            if flags.is_skip() {
+                continue;
+            }
+            let rust_field_ty =
+                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
+            elem_types.push(ts_type(state, rust_field_ty, depth + 1, true));
+        }
+        if variant.fields.len() == 1 {
+            elem_types
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "undefined".to_owned())
+        } else {
+            format!("[{}]", elem_types.join(", "))
         }
     } else {
-        DtsRenderMode::Raw
+        let mode = if is_js_export {
+            DtsRenderMode::JsExport {
+                schema: schema.as_ref(),
+            }
+        } else {
+            DtsRenderMode::Raw
+        };
+        let ctx = VariantFieldsCtx {
+            def_id: def.did(),
+            is_enum: false,
+            args,
+            depth,
+            mode,
+        };
+        let members = render_variant_fields(state, &ctx, variant);
+        object_with_docs(&members)
     };
-    let ctx = VariantFieldsCtx {
-        def_id: def.did(),
-        is_enum: false,
-        args,
-        depth,
-        mode,
+    let body = if is_js_export {
+        let struct_docs = extract_def_docs(tcx, def.did());
+        match format_jsdoc_block(&struct_docs, "") {
+            Some(jsdoc) => format!("{jsdoc}\n{body}"),
+            None => body,
+        }
+    } else {
+        body
     };
-    let members = render_variant_fields(state, &ctx, variant);
     state.types.insert(
         name.clone(),
         DtsTypeDecl {
             exported: is_js_export,
-            body: object(&members),
+            body,
         },
     );
     name
@@ -1277,12 +1561,27 @@ fn format_ts_prop_key(name: &str) -> String {
     }
 }
 
-/// An object type, written `{}` when it has no members rather than `{  }`.
-fn object(members: &[String]) -> String {
-    match members.is_empty() {
-        true => "{}".to_owned(),
-        false => format!("{{ {} }}", members.join("; ")),
+/// An object type, written `{}` when empty, single-line `{ a: T; b: U }` when undocumented, or
+/// multi-line with JSDoc comments when any field carries `///` documentation.
+fn object_with_docs(members: &[(Vec<String>, String)]) -> String {
+    if members.is_empty() {
+        return "{}".to_owned();
     }
+    let has_docs = members.iter().any(|(docs, _)| !docs.is_empty());
+    if !has_docs {
+        let joined: Vec<&str> = members.iter().map(|(_, m)| m.as_str()).collect();
+        return format!("{{ {} }}", joined.join("; "));
+    }
+    let mut out = String::from("{\n");
+    for (docs, member) in members {
+        if let Some(jsdoc) = format_jsdoc_block(docs, "  ") {
+            out.push_str(&jsdoc);
+            out.push('\n');
+        }
+        let _ = writeln!(out, "  {member};");
+    }
+    out.push('}');
+    out
 }
 
 /// Resolves the TypeScript discriminant literal name for an enum variant, honoring
@@ -1309,17 +1608,56 @@ fn ts_enum<'tcx>(
     let Some(repr) = jir_enum_repr(tcx, ty) else {
         return "unknown".to_owned();
     };
+    if def.variants().is_empty() {
+        return "never".to_owned();
+    }
     let fieldless = match repr {
-        // A `repr(int)` fieldless enum IS its discriminant, which is what makes a transmute to
-        // that integer a move with no shape change. There is no narrower type for it.
-        WireEnumRepr::Number { .. } => return "number".to_owned(),
+        // A `repr(int)` fieldless enum IS its integer discriminant. On `#[js_export]` boundaries,
+        // emit a named numeric literal union (`0 | 1 | 2` or `0n | 1n` for 64-bit) so TypeScript
+        // callers get exact discriminant narrowing.
+        WireEnumRepr::Number { width, signed } => {
+            if !is_js_export {
+                return if width.bits() >= 64 {
+                    "bigint".to_owned()
+                } else {
+                    "number".to_owned()
+                };
+            }
+            let (name, already_registered) = state.resolve_nominal_name(ty, true);
+            if already_registered {
+                return name;
+            }
+            let arms: Vec<(Vec<String>, String)> = def
+                .variants()
+                .iter_enumerated()
+                .map(|(v_idx, variant)| {
+                    let lit = match ty.discriminant_for_variant(tcx, v_idx) {
+                        Some(discr) => format_int_discriminant(discr.val, width, signed),
+                        None => v_idx.as_usize().to_string(),
+                    };
+                    let docs = extract_def_docs(tcx, variant.def_id);
+                    (docs, lit)
+                })
+                .collect();
+            let raw_body = format_union_arms(&arms);
+            let enum_docs = extract_def_docs(tcx, def.did());
+            let body = match format_jsdoc_block(&enum_docs, "") {
+                Some(jsdoc) => format!("{jsdoc}\n{raw_body}"),
+                None => raw_body,
+            };
+            state.types.insert(
+                name.clone(),
+                DtsTypeDecl {
+                    exported: true,
+                    body,
+                },
+            );
+            return name;
+        }
         // A coroutine's states have no names to spell, so its tag is an index.
         WireEnumRepr::State => return format!("{{ {TAG}: number }}"),
         WireEnumRepr::Tag { fieldless } => fieldless,
     };
-    if def.variants().is_empty() {
-        return "never".to_owned();
-    }
 
     let (name, already_registered) = state.resolve_nominal_name(ty, is_js_export);
     if already_registered {
@@ -1350,30 +1688,68 @@ fn ts_enum<'tcx>(
         depth,
         mode,
     };
-    let arms: Vec<String> = def
+    let arms: Vec<(Vec<String>, String)> = def
         .variants()
         .iter()
         .map(|variant| {
             let variant_js = resolve_enum_variant_name(mode, variant.name.as_str());
+            let v_docs = if is_js_export {
+                extract_def_docs(tcx, variant.def_id)
+            } else {
+                Vec::new()
+            };
             // A wholly fieldless enum is the bare string; a mixed one keeps the object form even
             // for its empty variants, because such a value has to have an identity to write
             // through.
             if fieldless {
-                return quote_ts_string(variant_js);
+                return (v_docs, quote_ts_string(variant_js));
             }
-            let mut members = vec![format_enum_tag_member(mode, variant_js)];
+            let mut members = vec![(Vec::new(), format_enum_tag_member(mode, variant_js))];
             members.extend(render_variant_fields(state, &ctx, variant));
-            object(&members)
+            (v_docs, object_with_docs(&members))
         })
         .collect();
+    let raw_body = format_union_arms(&arms);
+    let body = if is_js_export {
+        let enum_docs = extract_def_docs(tcx, def.did());
+        match format_jsdoc_block(&enum_docs, "") {
+            Some(jsdoc) => format!("{jsdoc}\n{raw_body}"),
+            None => raw_body,
+        }
+    } else {
+        raw_body
+    };
     state.types.insert(
         name.clone(),
         DtsTypeDecl {
             exported: is_js_export,
-            body: arms.join(" | "),
+            body,
         },
     );
     name
+}
+
+/// Formats union arms single-line (`"A" | "B"`) when no arm carries JSDoc or multi-line blocks,
+/// and multi-line with JSDoc comments above each documented variant arm otherwise.
+fn format_union_arms(arms: &[(Vec<String>, String)]) -> String {
+    let has_docs_or_multiline = arms
+        .iter()
+        .any(|(docs, arm)| !docs.is_empty() || arm.contains('\n'));
+    if !has_docs_or_multiline {
+        let joined: Vec<&str> = arms.iter().map(|(_, arm)| arm.as_str()).collect();
+        return joined.join(" | ");
+    }
+    let mut out = String::new();
+    for (docs, arm) in arms {
+        out.push('\n');
+        if let Some(jsdoc) = format_jsdoc_block(docs, "  ") {
+            out.push_str(&jsdoc);
+            out.push('\n');
+        }
+        let indented = arm.replace('\n', "\n  ");
+        let _ = write!(out, "  | {indented}");
+    }
+    out
 }
 
 /// Formats the discriminant property member of a tagged enum variant for `.d.mts`.
@@ -1833,6 +2209,76 @@ mod tests {
                 exported: true,
                 body: "{ readonly __miresHostBox: T }".to_owned(),
             })
+        );
+    }
+
+    #[test]
+    fn doc_cleaning_jsdoc_formatting_int_discriminants_and_output_defaults() {
+        assert_eq!(
+            clean_rust_doc_links(
+                "See [`crate::auth::User`] and [`User::new`] for [details](crate::auth)."
+            ),
+            "See `User` and `User::new` for details."
+        );
+        assert_eq!(
+            clean_rust_doc_links("Visit [docs](https://example.com) and [`Foo`]."),
+            "Visit [docs](https://example.com) and `Foo`."
+        );
+        assert_eq!(
+            format_jsdoc_block(
+                &[
+                    "First para.".to_owned(),
+                    String::new(),
+                    "Second para.".to_owned()
+                ],
+                "  "
+            ),
+            Some("  /**\n   * First para.\n   *\n   * Second para.\n   */".to_owned())
+        );
+
+        use mires_object::jir::types::IntWidth;
+        assert_eq!(format_int_discriminant(0, IntWidth::W8, false), "0");
+        assert_eq!(format_int_discriminant(255, IntWidth::W8, true), "-1");
+        assert_eq!(format_int_discriminant(255, IntWidth::W8, false), "255");
+        assert_eq!(
+            format_int_discriminant(u64::MAX as u128, IntWidth::W64, true),
+            "-1n"
+        );
+        assert_eq!(format_int_discriminant(42, IntWidth::W64, false), "42n");
+
+        // Return-only structs do not mark `#[js_export(default)]` non-Option fields optional.
+        let struct_schema =
+            ExportSchemaWire::for_struct(vec![mires_marker_abi::export::ExportFieldWire {
+                rust_field: "retries".to_owned(),
+                js_name: Some("retries".to_owned()),
+                flags: ExportFieldFlags::Include {
+                    default: true,
+                    skip_if_none: false,
+                },
+            }]);
+        assert_eq!(
+            schema_field_member_with_position(
+                Some(&struct_schema),
+                None,
+                "retries",
+                "retries",
+                false,
+                "number",
+                true,
+            ),
+            Some("retries?: number".to_owned())
+        );
+        assert_eq!(
+            schema_field_member_with_position(
+                Some(&struct_schema),
+                None,
+                "retries",
+                "retries",
+                false,
+                "number",
+                false,
+            ),
+            Some("retries: number".to_owned())
         );
     }
 }

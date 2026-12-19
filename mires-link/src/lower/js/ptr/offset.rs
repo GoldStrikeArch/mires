@@ -22,13 +22,63 @@ use super::{
 };
 
 impl<'a> JsCx<'a> {
+    /// Computes `(p + count * size) >>> 0` (or `(p + count) >>> 0` when `size == 1`) for a
+    /// World-2 linear address `p`.
+    fn world2_offset_expr(p: Expr, count: Expr, size: u64) -> Expr {
+        let delta = if size == 1 {
+            count
+        } else if let Expr::Num(n) = count {
+            let scaled = n * (size as f64);
+            if scaled.is_finite()
+                && scaled.fract() == 0.0
+                && scaled >= f64::from(i32::MIN)
+                && scaled <= f64::from(i32::MAX)
+            {
+                jsast::num(scaled)
+            } else {
+                jsast::call(
+                    jsast::member(jsast::id("Math"), "imul"),
+                    vec![Expr::Num(n), jsast::num(size as f64)],
+                )
+            }
+        } else {
+            jsast::call(
+                jsast::member(jsast::id("Math"), "imul"),
+                vec![count, jsast::num(size as f64)],
+            )
+        };
+        jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Add, p, delta),
+            jsast::num(0),
+        )
+    }
+
     /// `pointer.add(count)` (`ptr.rs::add`).
     pub fn ptr_add(&mut self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
-        self.ptr_add_raw(pointee, RawPtrExpr::from_expr(pointer), count)
+        self.ptr_add_val(pointee, pointer, None, count)
+    }
+
+    /// `ValueId`-preserving variant of [`Self::ptr_add`] so expression fusion never loses
+    /// `World2Linear` provenance.
+    pub(in super::super) fn ptr_add_val(
+        &mut self,
+        pointee: TypeId,
+        pointer: Expr,
+        ptr_val: Option<ValueId>,
+        count: Expr,
+    ) -> Expr {
+        self.ptr_add_raw(pointee, RawPtrExpr::from_expr(pointer), ptr_val, count)
             .into_expr()
     }
 
-    fn ptr_add_raw(&mut self, pointee: TypeId, pointer: RawPtrExpr, count: Expr) -> RawPtrExpr {
+    fn ptr_add_raw(
+        &mut self,
+        pointee: TypeId,
+        pointer: RawPtrExpr,
+        ptr_val: Option<ValueId>,
+        count: Expr,
+    ) -> RawPtrExpr {
         if count == jsast::num(0) {
             return pointer;
         }
@@ -36,13 +86,23 @@ impl<'a> JsCx<'a> {
         if size == Some(0) {
             return pointer;
         }
+        let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, pointer.as_expr());
+        let elem_size = size.unwrap_or(1);
+        if ptr_summary.world.is_world2_linear() {
+            return RawPtrExpr::from_expr(Self::world2_offset_expr(
+                pointer.into_expr(),
+                count,
+                elem_size,
+            ));
+        }
+        let needs_w2_guard = ptr_summary.world.needs_w2_guard();
         let is_array = self.flat_array_shape(pointee).is_some();
         let mut ptr_expr = pointer.into_expr();
         // A plain `{ $b, $o }` or fat-slice `{ $b, $o, $l }` literal with a numeric `$o` and no
         // `$w`/`$s`/`$f`/`$pr`/`$es` provenance fields is never dangling, so emit a monomorphic
         // `{ $b, $o }` slot directly instead of `count === 0 ? pointer : slot` (which mixes a
         // 3-property slice hidden class with a 2-property slot hidden class in hot loops).
-        if !is_array {
+        if !is_array && !needs_w2_guard {
             let (prefix, tail) = peel_seq(ptr_expr);
             if let Some(lit) = parse_slot_literal(&tail) {
                 let plain_or_slice = matches!(
@@ -74,7 +134,12 @@ impl<'a> JsCx<'a> {
         } else {
             &[BUF, OFF]
         };
-        let (p_setup, pointer) = self.reread(ptr_expr, reads);
+        let (p_setup, pointer) = if needs_w2_guard && !matches!(ptr_expr, Expr::Ident(_)) {
+            let (setup, id) = self.reread(ptr_expr, &[]);
+            (setup, id)
+        } else {
+            self.reread(ptr_expr, reads)
+        };
         let (c_setup, count) = if count_nonzero_const {
             (None, count)
         } else {
@@ -103,6 +168,7 @@ impl<'a> JsCx<'a> {
         };
         let pointer_proven_numeric_slot = !is_array
             && !keep_scale
+            && !needs_w2_guard
             && self.byte_views.proxy_free()
             && matches!(
                 &pointer,
@@ -111,14 +177,20 @@ impl<'a> JsCx<'a> {
                         .unique_ssa_ident_value(name)
                         .is_some_and(|v| self.is_proven_numeric_off_slot_val(v))
             );
-        let result = if count_nonzero_const || pointer_proven_numeric_slot {
+        let w1_result = if count_nonzero_const || pointer_proven_numeric_slot {
             slot.into_expr()
         } else {
             jsast::cond(
-                jsast::binary(BinOp::StrictEq, count, jsast::num(0)),
-                pointer,
+                jsast::binary(BinOp::StrictEq, count.clone(), jsast::num(0)),
+                pointer.clone(),
                 slot.into_expr(),
             )
+        };
+        let result = if needs_w2_guard {
+            let w2_expr = Self::world2_offset_expr(pointer.clone(), count, elem_size);
+            jsast::cond(Self::world2_ptr_guard(&pointer), w2_expr, w1_result)
+        } else {
+            w1_result
         };
         let mut seq = Vec::new();
         if let Some(s) = p_setup {
@@ -130,9 +202,22 @@ impl<'a> JsCx<'a> {
         RawPtrExpr::from_expr(sequenced_vec(seq, result))
     }
 
-    /// `pointer.wrapping_add(count)` (`ptr.rs::wrapping_add`).
+    /// `pointer.wrapping_add(count)` (`ptr.rs::wrapping_add`, test helper).
+    #[cfg(test)]
     pub fn ptr_wrapping_add(&mut self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
-        self.ptr_wrapping_add_raw(pointee, RawPtrExpr::from_expr(pointer), count)
+        self.ptr_wrapping_add_val(pointee, pointer, None, count)
+    }
+
+    /// `pointer.wrapping_add(count)` (`ptr.rs::wrapping_add`) with `ValueId` provenance so
+    /// expression fusion never loses `World2Linear`.
+    pub(in super::super) fn ptr_wrapping_add_val(
+        &mut self,
+        pointee: TypeId,
+        pointer: Expr,
+        ptr_val: Option<ValueId>,
+        count: Expr,
+    ) -> Expr {
+        self.ptr_wrapping_add_raw(pointee, RawPtrExpr::from_expr(pointer), ptr_val, count)
             .into_expr()
     }
 
@@ -140,12 +225,24 @@ impl<'a> JsCx<'a> {
         &mut self,
         pointee: TypeId,
         pointer: RawPtrExpr,
+        ptr_val: Option<ValueId>,
         count: Expr,
     ) -> RawPtrExpr {
         if count == jsast::num(0) {
             return pointer;
         }
         let size = size_of(self.table, pointee).unwrap_or(1);
+        if size == 0 {
+            return pointer;
+        }
+        let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, pointer.as_expr());
+        if ptr_summary.world.is_world2_linear() {
+            return RawPtrExpr::from_expr(Self::world2_offset_expr(
+                pointer.into_expr(),
+                count,
+                size,
+            ));
+        }
         if self.opts.is_optimized() && self.is_proven_zero_ptr_expr(pointer.as_expr()) && size > 0 {
             if size == 1 {
                 return RawPtrExpr::from_expr(if self.is_definitely_number_expr(&count) {
@@ -195,10 +292,49 @@ impl<'a> JsCx<'a> {
         pointer.offset_wrapping(count, size)
     }
 
-    /// `a.offset_from(b)` (`ptr.rs::offset_from`).
-    pub fn ptr_offset_from(&self, pointee: TypeId, lhs: Expr, rhs: Expr) -> Expr {
-        if size_of(self.table, pointee) == Some(0) {
+    /// `a.offset_from(b)` (`ptr.rs::offset_from`) with `ValueId` provenance.
+    pub(in super::super) fn ptr_offset_from_val(
+        &self,
+        pointee: TypeId,
+        lhs: Expr,
+        rhs: Expr,
+        lhs_val: Option<ValueId>,
+        rhs_val: Option<ValueId>,
+    ) -> Expr {
+        let Some(size) = size_of(self.table, pointee) else {
+            return RawPtrExpr::from_expr(lhs).offset_from(RawPtrExpr::from_expr(rhs));
+        };
+        if size == 0 {
             return jsast::binary(BinOp::Sub, lhs, rhs);
+        }
+        let lhs_w = self.ptr_summary_of_val_or_expr(lhs_val, &lhs).world;
+        let rhs_w = self.ptr_summary_of_val_or_expr(rhs_val, &rhs).world;
+        if lhs_w.is_world2_linear() && rhs_w.is_world2_linear() {
+            let diff = jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::Sub, lhs, rhs),
+                jsast::num(0),
+            );
+            return if size == 1 {
+                diff
+            } else {
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(BinOp::Div, diff, jsast::num(size as f64)),
+                    jsast::num(0),
+                )
+            };
+        }
+        if size > 1
+            && (lhs_w.needs_w2_guard()
+                || rhs_w.needs_w2_guard()
+                || lhs_w.is_world2_linear()
+                || rhs_w.is_world2_linear())
+        {
+            return shim_call(
+                ShimHelper::OffsetFrom,
+                vec![lhs, rhs, jsast::num(size as f64)],
+            );
         }
         RawPtrExpr::from_expr(lhs).offset_from(RawPtrExpr::from_expr(rhs))
     }
@@ -220,7 +356,19 @@ impl<'a> JsCx<'a> {
             {
                 RawPtrExpr::from_expr(lhs).fat_eq(RawPtrExpr::from_expr(rhs))
             }
-            _ => RawPtrExpr::from_expr(lhs).eq(RawPtrExpr::from_expr(rhs)),
+            _ => {
+                if self.ptr_world_of_expr(&lhs).is_world2_linear()
+                    && self.ptr_world_of_expr(&rhs).is_world2_linear()
+                {
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::binary(BinOp::UShr, lhs, jsast::num(0)),
+                        jsast::binary(BinOp::UShr, rhs, jsast::num(0)),
+                    )
+                } else {
+                    RawPtrExpr::from_expr(lhs).eq(RawPtrExpr::from_expr(rhs))
+                }
+            }
         }
     }
 
@@ -245,17 +393,44 @@ impl<'a> JsCx<'a> {
             {
                 RawPtrExpr::from_expr(lhs).fat_cmp(op, RawPtrExpr::from_expr(rhs))
             }
-            Some(pointee) => RawPtrExpr::from_expr(lhs).cmp(
-                op,
-                RawPtrExpr::from_expr(rhs),
-                size_of(self.table, pointee).unwrap_or(1),
-            ),
-            None => RawPtrExpr::from_expr(lhs).cmp(op, RawPtrExpr::from_expr(rhs), 1),
+            Some(pointee) => {
+                if self.ptr_world_of_expr(&lhs).is_world2_linear()
+                    && self.ptr_world_of_expr(&rhs).is_world2_linear()
+                {
+                    jsast::binary(
+                        op,
+                        jsast::binary(BinOp::UShr, lhs, jsast::num(0)),
+                        jsast::binary(BinOp::UShr, rhs, jsast::num(0)),
+                    )
+                } else {
+                    RawPtrExpr::from_expr(lhs).cmp(
+                        op,
+                        RawPtrExpr::from_expr(rhs),
+                        size_of(self.table, pointee).unwrap_or(1),
+                    )
+                }
+            }
+            None => {
+                if self.ptr_world_of_expr(&lhs).is_world2_linear()
+                    && self.ptr_world_of_expr(&rhs).is_world2_linear()
+                {
+                    jsast::binary(
+                        op,
+                        jsast::binary(BinOp::UShr, lhs, jsast::num(0)),
+                        jsast::binary(BinOp::UShr, rhs, jsast::num(0)),
+                    )
+                } else {
+                    RawPtrExpr::from_expr(lhs).cmp(op, RawPtrExpr::from_expr(rhs), 1)
+                }
+            }
         }
     }
 
     /// The address of `pointer` (`ptr.rs::addr`).
     pub fn ptr_addr(&self, pointee: TypeId, pointer: Expr) -> Expr {
+        if self.ptr_world_of_expr(&pointer).is_world2_linear() {
+            return jsast::binary(BinOp::UShr, pointer, jsast::num(0));
+        }
         let stride = ptr_addr_stride(self.table, pointee);
         RawPtrExpr::from_expr(pointer).addr(stride)
     }
@@ -311,6 +486,10 @@ impl<'a> JsCx<'a> {
     }
 
     /// `ptr::copy`/`copy_nonoverlapping` as a statement (`ptr.rs::copy`).
+    #[expect(
+        dead_code,
+        reason = "public non-ValueId ptr_copy entry retained alongside ptr_copy_val"
+    )]
     pub fn ptr_copy(
         &mut self,
         pointee: TypeId,
@@ -320,11 +499,73 @@ impl<'a> JsCx<'a> {
         overlapping: bool,
         count_is_one: bool,
     ) -> Vec<Stmt> {
+        self.ptr_copy_val(
+            pointee,
+            dst,
+            src,
+            None,
+            None,
+            count,
+            overlapping,
+            count_is_one,
+        )
+    }
+
+    /// `ValueId`-preserving variant of [`Self::ptr_copy`]: emits direct `__rt._w2_u8.copyWithin`
+    /// with exact `size_of(pointee)` byte scaling for `World2Linear` pointers, and passes element
+    /// stride `es` to `copy`/`copy_nonoverlapping` for `MixedStraddling` World-2 pointers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "threads pointee, lowered/SSA dst+src endpoints, count, overlap, and const-one flag"
+    )]
+    pub(in super::super) fn ptr_copy_val(
+        &mut self,
+        pointee: TypeId,
+        dst: Expr,
+        src: Expr,
+        dst_val: Option<ValueId>,
+        src_val: Option<ValueId>,
+        count: Expr,
+        overlapping: bool,
+        count_is_one: bool,
+    ) -> Vec<Stmt> {
         if self.table.is_zst(pointee) {
             return Vec::new();
         }
         if let Some(layout) = self.soa_layout(pointee) {
             return self.soa_ptr_copy(layout, dst, src, count, count_is_one);
+        }
+        let size = size_of(self.table, pointee).unwrap_or(1);
+        let dst_w = self.ptr_summary_of_val_or_expr(dst_val, &dst).world;
+        let src_w = self.ptr_summary_of_val_or_expr(src_val, &src).world;
+        if dst_w.is_world2_linear() && src_w.is_world2_linear() {
+            if count == jsast::num(0) {
+                return Vec::new();
+            }
+            let mut stmts = Vec::new();
+            let doff = jsast::binary(BinOp::BitAnd, dst, jsast::num(0x7fff_ffff_u32));
+            let (bind_s, soff) = self.temp(jsast::binary(
+                BinOp::BitAnd,
+                src,
+                jsast::num(0x7fff_ffff_u32),
+            ));
+            stmts.push(bind_s);
+            let bytes = if count_is_one || count == jsast::num(1) {
+                jsast::num(size as f64)
+            } else if size == 1 {
+                count
+            } else {
+                jsast::call(
+                    jsast::member(jsast::id("Math"), "imul"),
+                    vec![count, jsast::num(size as f64)],
+                )
+            };
+            stmts.push(jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name()),
+                "copyWithin",
+                vec![doff, soff.clone(), jsast::binary(BinOp::Add, soff, bytes)],
+            )));
+            return stmts;
         }
         if (count_is_one || count == jsast::num(1)) && self.can_inline_copy_one(pointee) {
             let src_elem = SlotExpr::from_expr(src).read(self);
@@ -346,6 +587,11 @@ impl<'a> JsCx<'a> {
         } else {
             ShimHelper::CopyNonoverlapping
         };
+        let needs_stride_arg = size > 1
+            && (dst_w.needs_w2_guard()
+                || src_w.needs_w2_guard()
+                || dst_w.is_world2_linear()
+                || src_w.is_world2_linear());
         let mut args = vec![dst, src, count];
         if self.table.needs_clone(pointee) {
             args.push(jsast::arrow(
@@ -354,7 +600,15 @@ impl<'a> JsCx<'a> {
             ));
             if self.can_direct_plain_store(pointee) {
                 args.push(Expr::Bool(true));
+            } else if needs_stride_arg {
+                args.push(jsast::undefined());
             }
+        } else if needs_stride_arg {
+            args.push(jsast::undefined());
+            args.push(jsast::undefined());
+        }
+        if needs_stride_arg {
+            args.push(jsast::num(size as f64));
         }
         vec![jsast::expr_stmt(shim_call(helper, args))]
     }
@@ -488,11 +742,7 @@ impl<'a> JsCx<'a> {
 
     /// The zero element factory `__rt.unscale`/`retype` take (`alloc_support.rs::zero_factory`).
     pub(in super::super) fn zero_factory(&self, ty: TypeId) -> Expr {
-        match self.zero_value_for_heap(
-            ty,
-            self.heap().native_string_enabled,
-            self.heap().native_vec_enabled,
-        ) {
+        match self.zero_value_for_heap_plan(ty, self.heap()) {
             Some(value) => jsast::arrow(Vec::new(), value),
             None => jsast::null(),
         }
@@ -514,11 +764,7 @@ impl<'a> JsCx<'a> {
                 continue;
             }
             let (Some(zero), Some(key)) = (
-                self.zero_value_for_heap(
-                    field.ty,
-                    self.heap().native_string_enabled,
-                    self.heap().native_vec_enabled,
-                ),
+                self.zero_value_for_heap_plan(field.ty, self.heap()),
                 value::key_name(self.interns, field.key),
             ) else {
                 return jsast::null();

@@ -14,7 +14,10 @@ use crate::jir::decline::Decline;
 use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
 use mires_object::item::{AllocShimBody, AllocatorProvider, SynthesizedItem};
 use mires_object::jir::hash::{Hash128, Hasher128};
-use mires_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId};
+use mires_object::jir::semantic::{
+    AbiSignature, BodySemantic, CallSemantic, DefinitionId, HostPayload, InlineHint, ItemId,
+    Terminator,
+};
 use mires_object::jir::types::TypeId;
 use mires_object::object::{BlobRef, ItemKind, Linkage, Object, SectionId};
 use mires_object::opts::DiscoverChunks;
@@ -39,8 +42,9 @@ use crate::lower::js::ptr::cast_partition_facts::{
     self as ecast_partition_facts, PartitionErasedCastFacts, PARTITION_ERASED_CAST_FACTS_SCHEMA,
 };
 use crate::lower::js::ptr::ErasedCastFacts;
+use crate::opt::devirtualize::{ChaTargets, MAX_CHA_COLLECT_VTABLES, MAX_PIC_TARGETS};
 use crate::opt::pass_config::PassConfig;
-use crate::opts::{EcmaTarget, Opts};
+use crate::opts::{EcmaTarget, Opts, Profile};
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::partition_facts::{
     self, PartitionReprFacts, PARTITION_REPR_FACTS_SCHEMA,
@@ -51,7 +55,7 @@ use crate::plan::pod_flat::PodFlatPlan;
 use super::stage2::{ThinLtoLowerer, ThinLtoStrProvProbeInput};
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v20\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v22\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
@@ -128,6 +132,7 @@ struct ImportThresholds {
     cleanup_in_loop_max_bytes: u64,
     cleanup_sole_caller_max_bytes: u64,
     cleanup_general_max_bytes: u64,
+    drop_glue_max_bytes: u64,
     max_imports_per_partition: usize,
 }
 
@@ -144,6 +149,7 @@ impl ImportThresholds {
         cleanup_in_loop_max_bytes: 2_048,
         cleanup_sole_caller_max_bytes: 2_048,
         cleanup_general_max_bytes: 256,
+        drop_glue_max_bytes: 768,
         max_imports_per_partition: 1_024,
     };
 
@@ -159,6 +165,7 @@ impl ImportThresholds {
         cleanup_in_loop_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         cleanup_sole_caller_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         cleanup_general_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
+        drop_glue_max_bytes: IMPORT_CLEANUP_SMALL_MAX_BYTES,
         max_imports_per_partition: 256,
     };
 
@@ -198,8 +205,9 @@ pub(crate) struct ThinLtoPartitionSlice {
     /// Direct external dependency names referenced by items in this partition (excluding `items`
     /// itself).
     pub(crate) external_deps: BTreeSet<JsName>,
-    /// Subset of Stage 1 CHA unique vtables relevant when this partition has virtual calls.
-    pub(crate) relevant_cha: BTreeMap<DefinitionId, JsName>,
+    /// Subset of Stage 1 CHA / SSA-PIC vtable targets relevant when this partition has virtual
+    /// calls or dynamic drops.
+    pub(crate) relevant_cha: BTreeMap<DefinitionId, ChaTargets>,
     /// Partition-local private callees whose EVERY live referrer lies inside `partition`
     /// (eligible for zero-retry partition-local sole-caller inlining / private ABI).
     pub(crate) local_only_callees: BTreeSet<JsName>,
@@ -250,15 +258,8 @@ pub(crate) struct ThinLtoPlan {
     pub(crate) may_run_host_str_region: bool,
     pub(crate) may_run_soa: bool,
     pub(crate) host_str_mode: crate::link::compile::LaneHostStrMode,
-    /// Unique live vtable per principal trait (empty if open-world / disqualified).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "global CHA map retained for Stage 1 diagnostics and tests; Stage 2 reads per-partition slices"
-        )
-    )]
-    pub(crate) cha_unique_vtables: BTreeMap<DefinitionId, JsName>,
+    /// Live CHA / SSA-PIC vtable targets per principal trait (empty if summary facts are missing).
+    pub(crate) cha_targets: BTreeMap<DefinitionId, ChaTargets>,
     /// `(concrete_ty, principal_trait) -> vtable JsName` built directly from S2 `ThinVtableFact`.
     pub(crate) vtables_from_summary: BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
     /// `dropped_ty -> drop_glue JsName` built directly from S2 `ThinSummary::drop_glue_ty`.
@@ -1022,6 +1023,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
             reach_index,
             item_part,
             &globals,
+            &scan.drop_glue_from_summary,
             &enum_repr,
             &pod_flat,
             erased_cast_facts.as_ref(),
@@ -1046,6 +1048,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         sole_caller_of: &sole_caller_of,
         has_missing_table_item,
         globals: &globals,
+        drop_glue_from_summary: &scan.drop_glue_from_summary,
         enum_repr: &enum_repr,
         pod_flat: &pod_flat,
         erased_cast_facts: erased_cast_facts.as_ref(),
@@ -1170,7 +1173,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
 
     if std::env::var_os("MIRES_EXPLAIN_REPR").is_some() {
         eprintln!(
-            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_unique={}",
+            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_targets={}",
             globals.heap.typed_heap_mode(),
             globals.heap.native_vec_enabled,
             globals.heap.native_string_enabled,
@@ -1183,7 +1186,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
             !pod_flat.is_empty(),
             may_run_native_types,
             may_run_soa,
-            globals.cha_unique_vtables.len(),
+            globals.cha_targets.len(),
         );
     }
 
@@ -1214,7 +1217,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
         may_run_host_str_region,
         may_run_soa,
         host_str_mode: crate::link::compile::LaneHostStrMode::Off,
-        cha_unique_vtables: globals.cha_unique_vtables,
+        cha_targets: globals.cha_targets,
         vtables_from_summary: scan.vtables_from_summary,
         drop_glue_from_summary: scan.drop_glue_from_summary,
         sole_callers,
@@ -1618,9 +1621,9 @@ impl CalleeRefInfo {
     }
 }
 
-enum ChaSlot {
-    Unique(u32),
-    Disqualified,
+enum ChaVtableAccum {
+    Small(Vec<u32>),
+    Overflow,
 }
 
 #[derive(Default)]
@@ -1634,18 +1637,18 @@ struct SummaryScan {
     hook_install_reachable: bool,
     any_raw_byte_deref: bool,
     any_host_or_zombie: bool,
+    any_cha_global_incomplete: bool,
     any_global_alloc: bool,
     any_non_rc_alloc: bool,
     any_box_or_unsize: bool,
     any_int_to_ptr: bool,
     any_touches_vec_internals: bool,
     any_touches_string_internals: bool,
-    any_js_boundary_export: bool,
     any_vtable_missing_fact: bool,
     str_prov_sink_candidates: Vec<u32>,
     vtables_from_summary: BTreeMap<(TypeId, Option<DefinitionId>), JsName>,
     drop_glue_from_summary: BTreeMap<TypeId, JsName>,
-    cha_slots: BTreeMap<DefinitionId, ChaSlot>,
+    cha_slots: BTreeMap<DefinitionId, ChaVtableAccum>,
     disqualified_traits: BTreeSet<DefinitionId>,
     callee_refs: Vec<CalleeRefInfo>,
     self_recursive: Vec<bool>,
@@ -1661,13 +1664,13 @@ struct ChunkScan {
     hook_install_reachable: bool,
     any_raw_byte_deref: bool,
     any_host_or_zombie: bool,
+    any_cha_global_incomplete: bool,
     any_global_alloc: bool,
     any_non_rc_alloc: bool,
     any_box_or_unsize: bool,
     any_int_to_ptr: bool,
     any_touches_vec_internals: bool,
     any_touches_string_internals: bool,
-    any_js_boundary_export: bool,
     any_vtable_missing_fact: bool,
     str_prov_sink_candidates: Vec<u32>,
     self_rec: Vec<u32>,
@@ -1690,13 +1693,13 @@ impl Default for ChunkScan {
             hook_install_reachable: false,
             any_raw_byte_deref: false,
             any_host_or_zombie: false,
+            any_cha_global_incomplete: false,
             any_global_alloc: false,
             any_non_rc_alloc: false,
             any_box_or_unsize: false,
             any_int_to_ptr: false,
             any_touches_vec_internals: false,
             any_touches_string_internals: false,
-            any_js_boundary_export: false,
             any_vtable_missing_fact: false,
             str_prov_sink_candidates: Vec::new(),
             self_rec: Vec::new(),
@@ -1717,7 +1720,7 @@ struct GlobalDecisions {
     heap: HeapPlan,
     plain_box_only: bool,
     has_int_to_ptr: bool,
-    cha_unique_vtables: BTreeMap<DefinitionId, JsName>,
+    cha_targets: BTreeMap<DefinitionId, ChaTargets>,
     any_missing_summary: bool,
 }
 
@@ -1754,6 +1757,43 @@ fn requires_thin_summary(item: &LinkItem) -> bool {
         )
 }
 
+fn decoded_fn_has_host_block(item: &LinkItem) -> Option<bool> {
+    let body = item.jir.body()?;
+    let Some(fb) = body.as_fn() else {
+        return Some(false);
+    };
+    let interns = item.jir.interns();
+    for block in &fb.blocks {
+        if let Terminator::Call(call) = &block.terminator {
+            if let CallSemantic::Host(payload) = &call.semantic {
+                match payload {
+                    HostPayload::Block(_) => return Some(true),
+                    HostPayload::Marker { section, .. }
+                        if interns.and_then(|i| i.str(*section)).is_none() =>
+                    {
+                        return Some(true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+fn is_js_boundary_semantic(semantic: BodySemantic) -> bool {
+    matches!(
+        semantic,
+        BodySemantic::JsExport
+            | BodySemantic::JsExportUnchecked
+            | BodySemantic::JsExportOut
+            | BodySemantic::JsMarshalToJs
+            | BodySemantic::JsMarshalFromJs
+            | BodySemantic::JsCodecToJs
+            | BodySemantic::JsCodecFromJs
+    )
+}
+
 fn scan_summary_chunk(
     table: &BTreeMap<JsName, LinkItem>,
     entries: &[(&JsName, &LinkItem)],
@@ -1770,16 +1810,28 @@ fn scan_summary_chunk(
         let idx_u32 = (start + offset) as u32;
 
         if item.kind == ItemKind::Import && item.name.as_str() != crate::link::SHIM_NAMESPACE {
+            // Retain conservative `any_host_or_zombie` for byte_views/heap, but do NOT mark
+            // `any_cha_global_incomplete`: an ESM import binding cannot synthesize Rust vtables.
             chunk.any_host_or_zombie = true;
         }
         if !item.zombies.is_empty() {
             chunk.any_host_or_zombie = true;
+            chunk.any_cha_global_incomplete = true;
         }
-        if (item.linkage.is_exported() && item.dts.is_some())
-            || (item.kind == ItemKind::Static
-                && (item.linkage.is_exported() || item.linkage.is_root() || item.dts.is_some()))
+        if item.kind == ItemKind::Fn && !item.jir.has_body() {
+            chunk.any_cha_global_incomplete = true;
+        }
+        if item.kind == ItemKind::Static
+            && (item.linkage.is_exported() || item.linkage.is_root() || item.dts.is_some())
         {
-            chunk.any_js_boundary_export = true;
+            chunk.any_cha_global_incomplete = true;
+        }
+        if item.kind == ItemKind::Fn
+            && item.linkage.is_exported()
+            && item.dts.is_some()
+            && !item.jir.semantic().is_some_and(is_js_boundary_semantic)
+        {
+            chunk.any_cha_global_incomplete = true;
         }
         if item.crate_name == "std"
             && (item.debug_path.ends_with("::set_hook")
@@ -1847,6 +1899,12 @@ fn scan_summary_chunk(
         }
         chunk.any_raw_byte_deref |= flags.contains(ThinFlags::HAS_RAW_BYTE_DEREF);
         chunk.any_host_or_zombie |= flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE);
+        if item.kind == ItemKind::Fn
+            && flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
+            && decoded_fn_has_host_block(item).unwrap_or(true)
+        {
+            chunk.any_cha_global_incomplete = true;
+        }
         chunk.any_global_alloc |= flags.contains(ThinFlags::HAS_GLOBAL_ALLOC);
         chunk.any_non_rc_alloc |= flags.contains(ThinFlags::HAS_NON_RC_ALLOC);
         chunk.any_box_or_unsize |= flags.contains(ThinFlags::HAS_BOX_OR_UNSIZE);
@@ -1985,13 +2043,13 @@ fn scan_summaries_dense(
         scan.hook_install_reachable |= chunk.hook_install_reachable;
         scan.any_raw_byte_deref |= chunk.any_raw_byte_deref;
         scan.any_host_or_zombie |= chunk.any_host_or_zombie;
+        scan.any_cha_global_incomplete |= chunk.any_cha_global_incomplete;
         scan.any_global_alloc |= chunk.any_global_alloc;
         scan.any_non_rc_alloc |= chunk.any_non_rc_alloc;
         scan.any_box_or_unsize |= chunk.any_box_or_unsize;
         scan.any_int_to_ptr |= chunk.any_int_to_ptr;
         scan.any_touches_vec_internals |= chunk.any_touches_vec_internals;
         scan.any_touches_string_internals |= chunk.any_touches_string_internals;
-        scan.any_js_boundary_export |= chunk.any_js_boundary_export;
         scan.any_vtable_missing_fact |= chunk.any_vtable_missing_fact;
         scan.str_prov_sink_candidates
             .extend(chunk.str_prov_sink_candidates);
@@ -2014,10 +2072,21 @@ fn scan_summaries_dense(
                 .or_insert_with(|| entries[idx as usize].0.clone());
         }
         for (principal, idx) in chunk.cha_vtables {
-            scan.cha_slots
-                .entry(principal)
-                .and_modify(|slot| *slot = ChaSlot::Disqualified)
-                .or_insert(ChaSlot::Unique(idx));
+            match scan.cha_slots.get_mut(&principal) {
+                None => {
+                    scan.cha_slots
+                        .insert(principal, ChaVtableAccum::Small(vec![idx]));
+                }
+                Some(ChaVtableAccum::Small(indices)) => {
+                    if !indices.contains(&idx) {
+                        indices.push(idx);
+                        if indices.len() > MAX_CHA_COLLECT_VTABLES {
+                            scan.cha_slots.insert(principal, ChaVtableAccum::Overflow);
+                        }
+                    }
+                }
+                Some(ChaVtableAccum::Overflow) => {}
+            }
         }
         scan.disqualified_traits.extend(chunk.disqualified_traits);
     }
@@ -2093,20 +2162,31 @@ fn solve_globals(
         ..HeapPlan::default()
     };
 
-    let cha_unique_vtables = if missing
-        || scan.any_host_or_zombie
-        || scan.any_js_boundary_export
-        || scan.any_vtable_missing_fact
-    {
+    let ssa_pic = matches!(opts.profile, Some(Profile::ReleaseSpeed));
+    let cha_targets = if missing || scan.any_vtable_missing_fact {
         BTreeMap::new()
     } else {
         scan.cha_slots
             .iter()
-            .filter_map(|(&def, slot)| match slot {
-                ChaSlot::Unique(idx) if !scan.disqualified_traits.contains(&def) => {
-                    Some((def, entries[*idx as usize].0.clone()))
+            .filter_map(|(&def, slot)| {
+                let ChaVtableAccum::Small(indices) = slot else {
+                    return None;
+                };
+                if indices.is_empty() {
+                    return None;
                 }
-                _ => None,
+                let complete =
+                    !scan.any_cha_global_incomplete && !scan.disqualified_traits.contains(&def);
+                if !ssa_pic && !(complete && indices.len() == 1) {
+                    return None;
+                }
+                let mut vtables: Vec<JsName> = indices
+                    .iter()
+                    .map(|&idx| entries[idx as usize].0.clone())
+                    .collect();
+                vtables.sort();
+                vtables.dedup();
+                Some((def, ChaTargets::Small { vtables, complete }))
             })
             .collect()
     };
@@ -2119,7 +2199,7 @@ fn solve_globals(
         heap,
         plain_box_only: false,
         has_int_to_ptr,
-        cha_unique_vtables,
+        cha_targets,
         any_missing_summary: missing,
     }
 }
@@ -2163,59 +2243,85 @@ fn build_sole_callers_map(
     out
 }
 
+fn collect_cha_parts(
+    cha_targets: &BTreeMap<DefinitionId, ChaTargets>,
+    entries: &[(&JsName, &LinkItem)],
+    reach_index: &FastStrMap<'_, u32>,
+    item_part: &[u32],
+    drop_glue_from_summary: &BTreeMap<TypeId, JsName>,
+) -> BTreeSet<u32> {
+    let mut cha_parts: BTreeSet<u32> = BTreeSet::new();
+    for target in cha_targets.values() {
+        let Some((vtables, _)) = target.vtables() else {
+            continue;
+        };
+        for vtable_name in vtables {
+            let Some(&vt_idx) = reach_index.get(vtable_name.as_str()) else {
+                continue;
+            };
+            cha_parts.insert(item_part[vt_idx as usize]);
+            if let Some(vfact) =
+                valid_thin(entries[vt_idx as usize].1).and_then(|thin| thin.vtable_fact.as_ref())
+            {
+                for method in vfact.methods.iter().flatten() {
+                    if let Some(&m_idx) = reach_index.get(method.as_str()) {
+                        cha_parts.insert(item_part[m_idx as usize]);
+                    }
+                }
+                if let Some(dg) = drop_glue_from_summary.get(&vfact.concrete) {
+                    if let Some(&dg_idx) = reach_index.get(dg.as_str()) {
+                        cha_parts.insert(item_part[dg_idx as usize]);
+                    }
+                }
+            }
+        }
+    }
+    cha_parts
+}
+
 fn compute_cha_digest(
-    cha_unique_vtables: &BTreeMap<DefinitionId, JsName>,
+    cha_targets: &BTreeMap<DefinitionId, ChaTargets>,
     entries: &[(&JsName, &LinkItem)],
     reach_index: &FastStrMap<'_, u32>,
     table: &BTreeMap<JsName, LinkItem>,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(&(cha_unique_vtables.len() as u64).to_le_bytes());
-    for (def_id, vtable_name) in cha_unique_vtables {
+    hasher.write(&(cha_targets.len() as u64).to_le_bytes());
+    for (def_id, target) in cha_targets {
         hasher.write(&def_id.crate_id.to_le_bytes());
         hasher.write(&def_id.local_hash.to_le_bytes());
-        hash_str(&mut hasher, vtable_name.as_str());
-        let item = reach_index
-            .get(vtable_name.as_str())
-            .map(|&idx| entries[idx as usize].1)
-            .or_else(|| table.get(vtable_name));
-        let vtable_sem_hash = item
-            .and_then(|it| it.jir.summary())
-            .and_then(ItemSummary::semantic_hash);
-        hash_opt_hash(&mut hasher, vtable_sem_hash);
+        match target {
+            ChaTargets::Overflow => hasher.write(&[0]),
+            ChaTargets::Small { vtables, complete } => {
+                hasher.write(&[1, u8::from(*complete)]);
+                hasher.write(&(vtables.len() as u64).to_le_bytes());
+                for vtable_name in vtables {
+                    hash_str(&mut hasher, vtable_name.as_str());
+                    let item = reach_index
+                        .get(vtable_name.as_str())
+                        .map(|&idx| entries[idx as usize].1)
+                        .or_else(|| table.get(vtable_name));
+                    let vtable_sem_hash = item
+                        .and_then(|it| it.jir.summary())
+                        .and_then(ItemSummary::semantic_hash);
+                    hash_opt_hash(&mut hasher, vtable_sem_hash);
+                }
+            }
+        }
     }
     hasher.finish()
 }
 
 fn compute_cha_repr_digest(
-    cha_unique_vtables: &BTreeMap<DefinitionId, JsName>,
-    entries: &[(&JsName, &LinkItem)],
-    reach_index: &FastStrMap<'_, u32>,
-    item_part: &[u32],
+    cha_parts: &BTreeSet<u32>,
     part_facts: &[PartitionReprFacts],
     enum_repr: &EnumReprPlan,
     pod_flat: &PodFlatPlan,
 ) -> Hash128 {
-    let mut cha_parts: BTreeSet<u32> = BTreeSet::new();
-    for vtable_name in cha_unique_vtables.values() {
-        let Some(&vt_idx) = reach_index.get(vtable_name.as_str()) else {
-            continue;
-        };
-        cha_parts.insert(item_part[vt_idx as usize]);
-        if let Some(vfact) =
-            valid_thin(entries[vt_idx as usize].1).and_then(|thin| thin.vtable_fact.as_ref())
-        {
-            for method in vfact.methods.iter().flatten() {
-                if let Some(&m_idx) = reach_index.get(method.as_str()) {
-                    cha_parts.insert(item_part[m_idx as usize]);
-                }
-            }
-        }
-    }
     let mut hasher = Hasher128::new();
     hasher.write(b"mires.thin_lto.cha_repr.v1\0");
     hasher.write(&(cha_parts.len() as u64).to_le_bytes());
-    for part_idx in cha_parts {
+    for &part_idx in cha_parts {
         partition_facts::hash_partition_repr_slice(
             &mut hasher,
             &part_facts[part_idx as usize],
@@ -2227,33 +2333,14 @@ fn compute_cha_repr_digest(
 }
 
 fn compute_cha_heap_digest(
-    cha_unique_vtables: &BTreeMap<DefinitionId, JsName>,
-    entries: &[(&JsName, &LinkItem)],
-    reach_index: &FastStrMap<'_, u32>,
-    item_part: &[u32],
+    cha_parts: &BTreeSet<u32>,
     part_heap_facts: &[PartitionHeapFacts],
     globals: &GlobalDecisions,
 ) -> Hash128 {
-    let mut cha_parts: BTreeSet<u32> = BTreeSet::new();
-    for vtable_name in cha_unique_vtables.values() {
-        let Some(&vt_idx) = reach_index.get(vtable_name.as_str()) else {
-            continue;
-        };
-        cha_parts.insert(item_part[vt_idx as usize]);
-        if let Some(vfact) =
-            valid_thin(entries[vt_idx as usize].1).and_then(|thin| thin.vtable_fact.as_ref())
-        {
-            for method in vfact.methods.iter().flatten() {
-                if let Some(&m_idx) = reach_index.get(method.as_str()) {
-                    cha_parts.insert(item_part[m_idx as usize]);
-                }
-            }
-        }
-    }
     let mut hasher = Hasher128::new();
     hasher.write(b"mires.thin_lto.cha_heap.v1\0");
     hasher.write(&(cha_parts.len() as u64).to_le_bytes());
-    for part_idx in cha_parts {
+    for &part_idx in cha_parts {
         heap_partition_facts::hash_partition_heap_slice(
             &mut hasher,
             &part_heap_facts[part_idx as usize],
@@ -2276,49 +2363,29 @@ fn compute_all_cha_digests(
     reach_index: &FastStrMap<'_, u32>,
     item_part: &[u32],
     globals: &GlobalDecisions,
+    drop_glue_from_summary: &BTreeMap<TypeId, JsName>,
     enum_repr: &EnumReprPlan,
     pod_flat: &PodFlatPlan,
     erased_cast_facts: Option<&ErasedCastFacts>,
     part_facts: Option<&[PartitionReprFacts]>,
     part_heap_facts: Option<&[PartitionHeapFacts]>,
 ) -> (Hash128, Hash128, Hash128, Hash128) {
-    let cha_digest = compute_cha_digest(&globals.cha_unique_vtables, entries, reach_index, table);
+    let cha_digest = compute_cha_digest(&globals.cha_targets, entries, reach_index, table);
+    let cha_parts = collect_cha_parts(
+        &globals.cha_targets,
+        entries,
+        reach_index,
+        item_part,
+        drop_glue_from_summary,
+    );
     let cha_repr_digest = part_facts
-        .map(|facts| {
-            compute_cha_repr_digest(
-                &globals.cha_unique_vtables,
-                entries,
-                reach_index,
-                item_part,
-                facts,
-                enum_repr,
-                pod_flat,
-            )
-        })
+        .map(|facts| compute_cha_repr_digest(&cha_parts, facts, enum_repr, pod_flat))
         .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_repr.empty\0"));
     let cha_heap_digest = part_heap_facts
-        .map(|facts| {
-            compute_cha_heap_digest(
-                &globals.cha_unique_vtables,
-                entries,
-                reach_index,
-                item_part,
-                facts,
-                globals,
-            )
-        })
+        .map(|facts| compute_cha_heap_digest(&cha_parts, facts, globals))
         .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_heap.empty\0"));
     let cha_erased_cast_digest = part_facts
-        .map(|facts| {
-            compute_cha_erased_cast_digest(
-                &globals.cha_unique_vtables,
-                entries,
-                reach_index,
-                item_part,
-                facts,
-                erased_cast_facts,
-            )
-        })
+        .map(|facts| compute_cha_erased_cast_digest(&cha_parts, facts, erased_cast_facts))
         .unwrap_or_else(|| Hash128::of(b"mires.thin_lto.cha_ecast.empty\0"));
     (
         cha_digest,
@@ -2329,33 +2396,14 @@ fn compute_all_cha_digests(
 }
 
 fn compute_cha_erased_cast_digest(
-    cha_unique_vtables: &BTreeMap<DefinitionId, JsName>,
-    entries: &[(&JsName, &LinkItem)],
-    reach_index: &FastStrMap<'_, u32>,
-    item_part: &[u32],
+    cha_parts: &BTreeSet<u32>,
     part_facts: &[PartitionReprFacts],
     erased_cast_facts: Option<&ErasedCastFacts>,
 ) -> Hash128 {
-    let mut cha_parts: BTreeSet<u32> = BTreeSet::new();
-    for vtable_name in cha_unique_vtables.values() {
-        let Some(&vt_idx) = reach_index.get(vtable_name.as_str()) else {
-            continue;
-        };
-        cha_parts.insert(item_part[vt_idx as usize]);
-        if let Some(vfact) =
-            valid_thin(entries[vt_idx as usize].1).and_then(|thin| thin.vtable_fact.as_ref())
-        {
-            for method in vfact.methods.iter().flatten() {
-                if let Some(&m_idx) = reach_index.get(method.as_str()) {
-                    cha_parts.insert(item_part[m_idx as usize]);
-                }
-            }
-        }
-    }
     let mut hasher = Hasher128::new();
     hasher.write(b"mires.thin_lto.cha_ecast.v1\0");
     hasher.write(&(cha_parts.len() as u64).to_le_bytes());
-    for part_idx in cha_parts {
+    for &part_idx in cha_parts {
         ecast_partition_facts::hash_partition_erased_cast_slice(
             &mut hasher,
             &part_facts[part_idx as usize],
@@ -2461,6 +2509,7 @@ struct SliceBuildCtx<'a> {
     sole_caller_of: &'a [u32],
     has_missing_table_item: bool,
     globals: &'a GlobalDecisions,
+    drop_glue_from_summary: &'a BTreeMap<TypeId, JsName>,
     enum_repr: &'a EnumReprPlan,
     pod_flat: &'a PodFlatPlan,
     erased_cast_facts: Option<&'a ErasedCastFacts>,
@@ -2537,6 +2586,14 @@ fn collect_partition_pre_slice<'a>(
             if let Some(&dep_idx) = ctx.reach_index.get(dep.as_str()) {
                 if ctx.item_part[dep_idx as usize] != part_idx {
                     ext_reach.push(dep_idx);
+                    if item.kind == ItemKind::Fn {
+                        consider_drop_glue_ref_import(
+                            ctx,
+                            thresholds,
+                            dep_idx,
+                            &mut hop0_candidates,
+                        );
+                    }
                 }
             } else if ctx.table.contains_key(dep) {
                 ext_non_reach.push(dep);
@@ -2642,10 +2699,110 @@ fn collect_partition_pre_slice<'a>(
                     &mut next_candidates,
                 );
             }
+            for dep in &caller_item.refs {
+                let Some(&callee_idx) = ctx.reach_index.get(dep.as_str()) else {
+                    continue;
+                };
+                if ctx.item_part[callee_idx as usize] != part_idx
+                    && !accepted.contains_key(&callee_idx)
+                {
+                    consider_drop_glue_ref_import(
+                        ctx,
+                        thresholds,
+                        callee_idx,
+                        &mut next_candidates,
+                    );
+                }
+            }
         }
         frontier = cap_hop_candidates(next_candidates, remaining);
         for &cand in &frontier {
             accepted.insert(cand.callee_idx, cand);
+        }
+    }
+
+    let ssa_pic = matches!(ctx.opts.profile, Some(Profile::ReleaseSpeed));
+    let item_needs_cha = |item: &LinkItem| {
+        item_has_virtual_call(item)
+            || (ssa_pic && valid_thin(item).is_some_and(|t| t.drop_glue_ty.is_some()))
+    };
+    let has_virtual_calls = !ctx.globals.cha_targets.is_empty()
+        && (part_items
+            .iter()
+            .any(|&idx| item_needs_cha(ctx.entries[idx as usize].1))
+            || accepted
+                .keys()
+                .any(|&idx| item_needs_cha(ctx.entries[idx as usize].1)));
+
+    // Under `ReleaseSpeed`, import small CHA/PIC target methods and concrete drop glues across
+    // partitions so Stage 2 can inline them directly into SSA PIC arms.
+    if has_virtual_calls && ssa_pic {
+        let remaining = thresholds
+            .max_imports_per_partition
+            .saturating_sub(accepted.len());
+        if remaining > 0 {
+            let mut pic_candidates: Vec<ImportCandidateIdx> = Vec::new();
+            for target in ctx.globals.cha_targets.values() {
+                let Some((vtables, _)) = target.vtables() else {
+                    continue;
+                };
+                // Never blindly import methods/drop-glues from wide traits (> MAX_PIC_TARGETS);
+                // signature-filtered devirtualization still runs in Stage 2 via `relevant_cha`.
+                if vtables.len() > MAX_PIC_TARGETS {
+                    continue;
+                }
+                for vtable_name in vtables {
+                    let Some(&vt_idx) = ctx.reach_index.get(vtable_name.as_str()) else {
+                        continue;
+                    };
+                    let Some(vfact) = valid_thin(ctx.entries[vt_idx as usize].1)
+                        .and_then(|t| t.vtable_fact.as_ref())
+                    else {
+                        continue;
+                    };
+                    for method in vfact.methods.iter().flatten() {
+                        if let Some(&m_idx) = ctx.reach_index.get(method.as_str()) {
+                            if ctx.item_part[m_idx as usize] != part_idx
+                                && !accepted.contains_key(&m_idx)
+                            {
+                                consider_import_edge(
+                                    ctx,
+                                    thresholds,
+                                    ImportEdgeQuery {
+                                        callee_idx: m_idx,
+                                        in_loop: false,
+                                        has_const_arg: false,
+                                        sole_root: NO_SOLE_CALLER,
+                                    },
+                                    &mut pic_candidates,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(dg) = ctx.drop_glue_from_summary.get(&vfact.concrete) {
+                        if let Some(&dg_idx) = ctx.reach_index.get(dg.as_str()) {
+                            if ctx.item_part[dg_idx as usize] != part_idx
+                                && !accepted.contains_key(&dg_idx)
+                            {
+                                consider_import_edge(
+                                    ctx,
+                                    thresholds,
+                                    ImportEdgeQuery {
+                                        callee_idx: dg_idx,
+                                        in_loop: false,
+                                        has_const_arg: false,
+                                        sole_root: NO_SOLE_CALLER,
+                                    },
+                                    &mut pic_candidates,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for cand in cap_hop_candidates(pic_candidates, remaining) {
+                accepted.insert(cand.callee_idx, cand);
+            }
         }
     }
 
@@ -2657,14 +2814,6 @@ fn collect_partition_pre_slice<'a>(
             imported_sole_callers.push((callee_idx, cand.sole_root - 1));
         }
     }
-
-    let has_virtual_calls = !ctx.globals.cha_unique_vtables.is_empty()
-        && (part_items
-            .iter()
-            .any(|&idx| item_has_virtual_call(ctx.entries[idx as usize].1))
-            || import_indices
-                .iter()
-                .any(|&idx| item_has_virtual_call(ctx.entries[idx as usize].1)));
 
     PartitionPreSlice {
         ext_reach,
@@ -2721,16 +2870,26 @@ fn compute_externally_exposed_by_inline(
 ) -> Vec<bool> {
     let mut exposed = vec![false; ctx.entries.len()];
     let mut cha_method_indices: Vec<u32> = Vec::new();
-    for vtable_name in ctx.globals.cha_unique_vtables.values() {
-        let Some(&vt_idx) = ctx.reach_index.get(vtable_name.as_str()) else {
+    for target in ctx.globals.cha_targets.values() {
+        let Some((vtables, _)) = target.vtables() else {
             continue;
         };
-        if let Some(vtable) =
-            valid_thin(ctx.entries[vt_idx as usize].1).and_then(|t| t.vtable_fact.as_ref())
-        {
-            for method in vtable.methods.iter().flatten() {
-                if let Some(&m_idx) = ctx.reach_index.get(method.as_str()) {
-                    cha_method_indices.push(m_idx);
+        for vtable_name in vtables {
+            let Some(&vt_idx) = ctx.reach_index.get(vtable_name.as_str()) else {
+                continue;
+            };
+            if let Some(vtable) =
+                valid_thin(ctx.entries[vt_idx as usize].1).and_then(|t| t.vtable_fact.as_ref())
+            {
+                for method in vtable.methods.iter().flatten() {
+                    if let Some(&m_idx) = ctx.reach_index.get(method.as_str()) {
+                        cha_method_indices.push(m_idx);
+                    }
+                }
+                if let Some(dg) = ctx.drop_glue_from_summary.get(&vtable.concrete) {
+                    if let Some(&dg_idx) = ctx.reach_index.get(dg.as_str()) {
+                        cha_method_indices.push(dg_idx);
+                    }
                 }
             }
         }
@@ -2779,7 +2938,7 @@ fn finish_partition_slice(
     }
 
     let relevant_cha = if pre.has_virtual_calls {
-        ctx.globals.cha_unique_vtables.clone()
+        ctx.globals.cha_targets.clone()
     } else {
         BTreeMap::new()
     };
@@ -2841,6 +3000,29 @@ fn finish_partition_slice(
     }
 }
 
+/// Considers a cross-partition `drop_glue` target referenced via `item.refs`
+/// (`ThinSummary::call_edges` omits `Terminator::Drop { glue: DropGlue::Direct }`).
+fn consider_drop_glue_ref_import(
+    ctx: &SliceBuildCtx<'_>,
+    thresholds: ImportThresholds,
+    callee_idx: u32,
+    candidates: &mut Vec<ImportCandidateIdx>,
+) {
+    if valid_thin(ctx.entries[callee_idx as usize].1).is_some_and(|t| t.drop_glue_ty.is_some()) {
+        consider_import_edge(
+            ctx,
+            thresholds,
+            ImportEdgeQuery {
+                callee_idx,
+                in_loop: false,
+                has_const_arg: false,
+                sole_root: NO_SOLE_CALLER,
+            },
+            candidates,
+        );
+    }
+}
+
 fn consider_import_edge(
     ctx: &SliceBuildCtx<'_>,
     thresholds: ImportThresholds,
@@ -2879,21 +3061,24 @@ fn consider_import_edge(
     let inline_always = callee_thin.inline_hint.is_always();
     let inline_hint = callee_thin.inline_hint.is_hint();
     let is_sole_caller = query.sole_root != NO_SOLE_CALLER;
-    let qualifies = if flags.contains(ThinFlags::HAS_CLEANUP) {
-        (inline_always && est_bytes <= thresholds.cleanup_always_max_bytes)
-            || (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
-            || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)
-            || est_bytes <= thresholds.cleanup_general_max_bytes
-    } else {
-        (inline_always && est_bytes <= thresholds.always_max_bytes)
-            || (inline_hint && est_bytes <= thresholds.inline_hint_max_bytes)
-            || (flags.contains(ThinFlags::IS_PURE_LEAF)
-                && est_bytes <= thresholds.pure_leaf_max_bytes)
-            || (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
-            || (query.has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
-            || (is_sole_caller && est_bytes <= thresholds.sole_caller_max_bytes)
-            || est_bytes <= thresholds.general_max_bytes
-    };
+    let is_small_drop_glue =
+        callee_thin.drop_glue_ty.is_some() && est_bytes <= thresholds.drop_glue_max_bytes;
+    let qualifies = is_small_drop_glue
+        || if flags.contains(ThinFlags::HAS_CLEANUP) {
+            (inline_always && est_bytes <= thresholds.cleanup_always_max_bytes)
+                || (query.in_loop && est_bytes <= thresholds.cleanup_in_loop_max_bytes)
+                || (is_sole_caller && est_bytes <= thresholds.cleanup_sole_caller_max_bytes)
+                || est_bytes <= thresholds.cleanup_general_max_bytes
+        } else {
+            (inline_always && est_bytes <= thresholds.always_max_bytes)
+                || (inline_hint && est_bytes <= thresholds.inline_hint_max_bytes)
+                || (flags.contains(ThinFlags::IS_PURE_LEAF)
+                    && est_bytes <= thresholds.pure_leaf_max_bytes)
+                || (query.in_loop && est_bytes <= thresholds.in_loop_max_bytes)
+                || (query.has_const_arg && est_bytes <= thresholds.const_arg_max_bytes)
+                || (is_sole_caller && est_bytes <= thresholds.sole_caller_max_bytes)
+                || est_bytes <= thresholds.general_max_bytes
+        };
 
     if !qualifies {
         return;
@@ -6907,7 +7092,7 @@ mod tests {
         assert!(plan.heap.all_adts_boxed);
         assert!(plan.heap.all_non_adt_boxed);
         assert!(plan.heap.all_zst_fields_observed);
-        assert!(plan.cha_unique_vtables.is_empty());
+        assert!(plan.cha_targets.is_empty());
 
         // Explicit `StrProvenanceMode::Off` still wins for `fat_str` while everything else stays fail-closed.
         let plan_off = solve_stage1_with_str_prov_mode(
@@ -6945,7 +7130,7 @@ mod tests {
         );
         assert!(plan_bad_fmt.any_missing_summary);
         assert_eq!(plan_bad_fmt.byte_views, ByteViewPlan::RawByteDerefs);
-        assert!(plan_bad_fmt.cha_unique_vtables.is_empty());
+        assert!(plan_bad_fmt.cha_targets.is_empty());
     }
 
     #[test]
@@ -7082,14 +7267,17 @@ mod tests {
         );
 
         assert!(!plan.any_missing_summary);
-        // Only `trait_unique` survives CHA; multi-impl, supertrait upcast, and disqualified are excluded.
-        assert_eq!(plan.cha_unique_vtables.len(), 1);
+        // Under ReleaseFast, only `trait_unique` survives CHA; multi-impl, supertrait upcast, and disqualified are excluded.
+        assert_eq!(plan.cha_targets.len(), 1);
         assert_eq!(
-            plan.cha_unique_vtables.get(&trait_unique),
-            Some(&JsName::new("vt_unique".to_owned()))
+            plan.cha_targets.get(&trait_unique),
+            Some(&ChaTargets::Small {
+                vtables: vec![JsName::new("vt_unique".to_owned())],
+                complete: true,
+            })
         );
         // Virtual partition gets `relevant_cha`, plain partition gets empty `relevant_cha`.
-        assert_eq!(plan.slices[&pid_v].relevant_cha, plan.cha_unique_vtables);
+        assert_eq!(plan.slices[&pid_v].relevant_cha, plan.cha_targets);
         assert!(plan.slices[&pid_p].relevant_cha.is_empty());
 
         // Summary indexes populated directly from S2.
@@ -7958,15 +8146,12 @@ mod tests {
             None,
             StrProvenanceMode::Auto,
         );
-        assert_eq!(plan1.cha_unique_vtables.len(), 1);
+        assert_eq!(plan1.cha_targets.len(), 1);
         assert!(
             plan1.slices[&pid_ind].relevant_cha.is_empty(),
             "indirect-only partition must not pull global CHA unique vtables"
         );
-        assert_eq!(
-            plan1.slices[&pid_virt].relevant_cha,
-            plan1.cha_unique_vtables
-        );
+        assert_eq!(plan1.slices[&pid_virt].relevant_cha, plan1.cha_targets);
         let key_ind_1 = plan1.slices[&pid_ind].full_key;
         let key_virt_1 = plan1.slices[&pid_virt].full_key;
 
@@ -7982,7 +8167,7 @@ mod tests {
             None,
             StrProvenanceMode::Auto,
         );
-        assert_eq!(plan2.cha_unique_vtables.len(), 2);
+        assert_eq!(plan2.cha_targets.len(), 2);
         assert_eq!(plan2.slices[&pid_ind].full_key, key_ind_1);
         assert_ne!(plan2.slices[&pid_virt].full_key, key_virt_1);
         assert_eq!(plan2.slices[&pid_virt].relevant_cha.len(), 2);
@@ -10954,5 +11139,509 @@ mod tests {
             !large_size_plan.whole_program_b1_active,
             "programs exceeding max_full_strprov_items must NEVER activate whole_program_b1_active"
         );
+    }
+
+    #[test]
+    fn stage1_cha_preserves_across_esm_import_and_release_speed_propagates_pic_targets_and_imports()
+    {
+        let trait_mono = DefinitionId {
+            crate_id: 9,
+            local_hash: 10,
+        };
+        let trait_pic = DefinitionId {
+            crate_id: 9,
+            local_hash: 20,
+        };
+
+        let mut virt_caller_thin = base_thin(80);
+        virt_caller_thin.flags = ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL;
+        let mut virt_caller = fn_item(
+            "virt_caller",
+            "crate_caller",
+            "crate_caller::dispatch::call",
+            &["vt_mono", "vt_a", "vt_b", "vt_c", "js_wasm_import"],
+            b"virt_caller",
+            Some(virt_caller_thin),
+        );
+        virt_caller.linkage = Linkage::exported(virt_caller.name.clone());
+        let pid_caller = partition_id_for(&virt_caller);
+
+        // Separate partition containing ONLY a dynamic drop glue (no `HAS_INDIRECT_OR_VIRTUAL_CALL`).
+        let mut dyn_drop_thin = base_thin(48);
+        dyn_drop_thin.drop_glue_ty = Some(TypeId(777));
+        let mut dyn_drop_caller = fn_item(
+            "drop_dyn_box",
+            "crate_dropper",
+            "core::ptr::drop_in_place::<Box<dyn PicTrait>>",
+            &[],
+            b"drop_dyn_box",
+            Some(dyn_drop_thin),
+        );
+        dyn_drop_caller.linkage = Linkage::exported(dyn_drop_caller.name.clone());
+        let pid_dropper = partition_id_for(&dyn_drop_caller);
+
+        // Unrelated JS ESM `ItemKind::Import` (no ThinSummary): MUST NOT wipe CHA!
+        let mut import_item = LinkItem {
+            name: JsName::from("js_wasm_import"),
+            kind: ItemKind::Import,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "js_sys::import".to_owned(),
+            crate_name: "js_sys".to_owned(),
+            synthesized: Some(mires_object::item::SynthesizedItem::ExternImport {
+                exported_name: "foo".to_owned(),
+                module: "js_sys".to_owned(),
+            }),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Unknown,
+            jir: LinkJir::Synthesized,
+        };
+        import_item.name = JsName::from("js_wasm_import");
+
+        // Small cross-partition PIC target methods + concrete drop glue in `crate_impls`.
+        let m_mono = fn_item(
+            "m_mono",
+            "crate_impls",
+            "crate_impls::m_mono",
+            &[],
+            b"m_mono",
+            Some(base_thin(32)),
+        );
+        let m_a = fn_item(
+            "m_a",
+            "crate_impls",
+            "crate_impls::m_a",
+            &[],
+            b"m_a",
+            Some(base_thin(32)),
+        );
+        let m_b = fn_item(
+            "m_b",
+            "crate_impls",
+            "crate_impls::m_b",
+            &[],
+            b"m_b",
+            Some(base_thin(32)),
+        );
+        let m_c = fn_item(
+            "m_c",
+            "crate_impls",
+            "crate_impls::m_c",
+            &[],
+            b"m_c",
+            Some(base_thin(32)),
+        );
+        let mut dg_a_thin = base_thin(36);
+        dg_a_thin.drop_glue_ty = Some(TypeId(201));
+        let dg_a = fn_item(
+            "dg_a",
+            "crate_impls",
+            "core::ptr::drop_in_place::<ImplA>",
+            &[],
+            b"dg_a",
+            Some(dg_a_thin),
+        );
+
+        let vt_mono = vtable_item(
+            "vt_mono",
+            "crate_impls",
+            "crate_impls::vt_mono",
+            TypeId(200),
+            Some(trait_mono),
+            &["m_mono"],
+            &[],
+        );
+        let vt_a = vtable_item(
+            "vt_a",
+            "crate_impls",
+            "crate_impls::vt_a",
+            TypeId(201),
+            Some(trait_pic),
+            &["m_a"],
+            &["dg_a"],
+        );
+        let vt_b = vtable_item(
+            "vt_b",
+            "crate_impls",
+            "crate_impls::vt_b",
+            TypeId(202),
+            Some(trait_pic),
+            &["m_b"],
+            &[],
+        );
+        let vt_c = vtable_item(
+            "vt_c",
+            "crate_impls",
+            "crate_impls::vt_c",
+            TypeId(203),
+            Some(trait_pic),
+            &["m_c"],
+            &[],
+        );
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        for item in [
+            virt_caller,
+            dyn_drop_caller,
+            import_item,
+            m_mono,
+            m_a,
+            m_b,
+            m_c,
+            dg_a,
+            vt_mono,
+            vt_a,
+            vt_b,
+            vt_c,
+        ] {
+            table.insert(item.name.clone(), item);
+        }
+        let reach: Vec<JsName> = table.keys().cloned().collect();
+
+        // 1. `ReleaseFast`: unrelated `ItemKind::Import` must NOT wipe closed-world `trait_mono` CHA!
+        let fast_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reach,
+            &Opts::for_profile(Profile::ReleaseFast),
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_eq!(
+            fast_plan.cha_targets.get(&trait_mono),
+            Some(&ChaTargets::Small {
+                vtables: vec![JsName::from("vt_mono")],
+                complete: true,
+            }),
+            "unrelated ItemKind::Import must NOT disqualify closed-world CHA"
+        );
+        assert!(
+            !fast_plan.cha_targets.contains_key(&trait_pic),
+            "ReleaseFast only retains monomorphic complete CHA targets"
+        );
+
+        // 2. `ReleaseSpeed`: propagates 3-vtable `ChaTargets::Small` into `slice.relevant_cha`
+        //    AND pulls cross-partition PIC target methods + concrete drop glue into `inline_imports`!
+        let speed_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reach,
+            &Opts::for_profile(Profile::ReleaseSpeed),
+            None,
+            StrProvenanceMode::Auto,
+        );
+        let expected_pic = ChaTargets::Small {
+            vtables: vec![
+                JsName::from("vt_a"),
+                JsName::from("vt_b"),
+                JsName::from("vt_c"),
+            ],
+            complete: true,
+        };
+        assert_eq!(speed_plan.cha_targets.get(&trait_pic), Some(&expected_pic));
+
+        let caller_slice = &speed_plan.slices[&pid_caller];
+        assert_eq!(
+            caller_slice.relevant_cha.get(&trait_pic),
+            Some(&expected_pic),
+            "virtual-call partition must receive multi-target ChaTargets under ReleaseSpeed"
+        );
+        for imported in ["m_mono", "m_a", "m_b", "m_c", "dg_a"] {
+            assert!(
+                caller_slice.inline_imports.contains(&JsName::from(imported)),
+                "ReleaseSpeed Stage 1 must import small cross-partition PIC target `{imported}`: {:?}",
+                caller_slice.inline_imports
+            );
+        }
+
+        let dropper_slice = &speed_plan.slices[&pid_dropper];
+        assert_eq!(
+            dropper_slice.relevant_cha.get(&trait_pic),
+            Some(&expected_pic),
+            "drop-glue partition must receive ChaTargets under ReleaseSpeed"
+        );
+        assert!(
+            dropper_slice.inline_imports.contains(&JsName::from("dg_a")),
+            "drop-glue partition must import cross-partition concrete drop glue `dg_a`: {:?}",
+            dropper_slice.inline_imports
+        );
+    }
+
+    #[test]
+    fn stage1_imports_small_cross_partition_drop_glues_via_refs_and_transitive_hops() {
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+
+        // Partition A (`crate_a`): caller references cross-partition `dg_guard` (small/cleanup)
+        // and `dg_huge` ONLY via `item.refs` (empty `call_edges`, matching `Terminator::Drop`),
+        // plus a tiny forwarding drop glue `dg_tiny`.
+        let mut caller_a = fn_item(
+            "caller_a",
+            "crate_a",
+            "crate_a::entry::run",
+            &["dg_guard", "dg_tiny", "dg_huge"],
+            b"caller_a",
+            Some(base_thin(80)),
+        );
+        caller_a.linkage = Linkage::exported(caller_a.name.clone());
+        let pid_a = partition_id_for(&caller_a);
+        table.insert(caller_a.name.clone(), caller_a);
+
+        // Vtable living in Partition A referencing `dg_vtable_only` via `refs`: a vtable is not a
+        // function body so it must NOT trigger cross-partition `drop_inline` imports.
+        let vt_in_a = vtable_item(
+            "vt_in_a",
+            "crate_a",
+            "crate_a::entry::vt",
+            TypeId(900),
+            None,
+            &[],
+            &["dg_vtable_only"],
+        );
+        assert_eq!(partition_id_for(&vt_in_a), pid_a);
+        table.insert(vt_in_a.name.clone(), vt_in_a);
+
+        // Partition B (`crate_b`): `dg_guard` (400 B, HAS_CLEANUP, drop_glue_ty = Some) references
+        // `dg_inner` in Partition C via `refs` and calls `guard_drop_impl` via `call_edges`.
+        let mut dg_guard_thin = base_thin(400);
+        dg_guard_thin.flags = ThinFlags::HAS_CLEANUP;
+        dg_guard_thin.drop_glue_ty = Some(TypeId(501));
+        dg_guard_thin.call_edges.push(ThinCallEdge {
+            callee: JsName::from("guard_drop_impl"),
+            in_loop: false,
+            const_arg_mask: 0,
+            call_count: 1,
+        });
+        let dg_guard = fn_item(
+            "dg_guard",
+            "crate_b",
+            "core::ptr::drop_in_place::<RwLockReadGuard>",
+            &["dg_inner", "guard_drop_impl"],
+            b"dg_guard",
+            Some(dg_guard_thin),
+        );
+        table.insert(dg_guard.name.clone(), dg_guard);
+
+        let mut dg_tiny_thin = base_thin(64);
+        dg_tiny_thin.drop_glue_ty = Some(TypeId(502));
+        let dg_tiny = fn_item(
+            "dg_tiny",
+            "crate_b",
+            "core::ptr::drop_in_place::<SmallWrapper>",
+            &[],
+            b"dg_tiny",
+            Some(dg_tiny_thin),
+        );
+        table.insert(dg_tiny.name.clone(), dg_tiny);
+
+        let mut dg_huge_thin = base_thin(2_000);
+        dg_huge_thin.flags = ThinFlags::HAS_CLEANUP;
+        dg_huge_thin.drop_glue_ty = Some(TypeId(503));
+        let dg_huge = fn_item(
+            "dg_huge",
+            "crate_b",
+            "core::ptr::drop_in_place::<HugeGraph>",
+            &[],
+            b"dg_huge",
+            Some(dg_huge_thin),
+        );
+        table.insert(dg_huge.name.clone(), dg_huge);
+
+        let mut dg_vtable_thin = base_thin(32);
+        dg_vtable_thin.drop_glue_ty = Some(TypeId(504));
+        let dg_vtable_only = fn_item(
+            "dg_vtable_only",
+            "crate_b",
+            "core::ptr::drop_in_place::<VtableOnly>",
+            &[],
+            b"dg_vtable_only",
+            Some(dg_vtable_thin),
+        );
+        table.insert(dg_vtable_only.name.clone(), dg_vtable_only);
+
+        // Partition C (`crate_c`): transitive hop-1 targets of `dg_guard`.
+        let mut dg_inner_thin = base_thin(96);
+        dg_inner_thin.drop_glue_ty = Some(TypeId(505));
+        let dg_inner = fn_item(
+            "dg_inner",
+            "crate_c",
+            "core::ptr::drop_in_place::<RawTable>",
+            &[],
+            b"dg_inner",
+            Some(dg_inner_thin),
+        );
+        table.insert(dg_inner.name.clone(), dg_inner);
+
+        let guard_drop_impl = fn_item(
+            "guard_drop_impl",
+            "crate_c",
+            "crate_c::lock::drop",
+            &[],
+            b"guard_drop_impl",
+            Some(base_thin(120)),
+        );
+        table.insert(guard_drop_impl.name.clone(), guard_drop_impl);
+
+        let reach: Vec<JsName> = table.keys().cloned().collect();
+
+        // 1. ReleaseSpeed: imports `dg_guard` (hop 0 via refs), `dg_tiny` (hop 0 via refs),
+        //    `dg_inner` (hop 1 via refs), and `guard_drop_impl` (hop 1 via call_edges); excludes
+        //    `dg_huge` (>768 B) and `dg_vtable_only` (referenced only by a vtable).
+        let speed_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reach,
+            &Opts::for_profile(Profile::ReleaseSpeed),
+            None,
+            StrProvenanceMode::Auto,
+        );
+        let speed_slice = &speed_plan.slices[&pid_a];
+        let expected_speed: BTreeSet<JsName> =
+            ["dg_guard", "dg_tiny", "dg_inner", "guard_drop_impl"]
+                .into_iter()
+                .map(JsName::from)
+                .collect();
+        assert_eq!(speed_slice.inline_imports, expected_speed);
+        assert!(
+            !speed_slice
+                .imported_sole_callers
+                .contains_key(&JsName::from("dg_guard")),
+            "refs-sourced drop_glue import must not claim sole-caller ownership"
+        );
+        assert!(
+            !speed_plan
+                .sole_callers
+                .contains_key(&JsName::from("dg_guard")),
+            "refs-only drop_glue must not be marked as a sole direct-fn callee"
+        );
+
+        // 2. ReleaseSize: keeps tiny forwarding drop glue (`dg_tiny`, 64 B) while skipping the
+        //    400 B cleanup guard drop glue (`dg_guard`) to avoid code-size bloat.
+        let size_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reach,
+            &Opts::for_profile(Profile::ReleaseSize),
+            None,
+            StrProvenanceMode::Auto,
+        );
+        assert_eq!(
+            size_plan.slices[&pid_a].inline_imports,
+            BTreeSet::from([JsName::from("dg_tiny")])
+        );
+    }
+
+    #[test]
+    fn stage1_cha_collects_wide_trait_without_overflow_and_skips_blind_pic_imports() {
+        let trait_wide = DefinitionId {
+            crate_id: 11,
+            local_hash: 100,
+        };
+        let trait_narrow = DefinitionId {
+            crate_id: 11,
+            local_hash: 200,
+        };
+
+        let mut caller_thin = base_thin(80);
+        caller_thin.flags = ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL;
+        let mut caller = fn_item(
+            "virt_caller",
+            "crate_caller",
+            "crate_caller::dispatch::call",
+            &[
+                "vt_w0", "vt_w1", "vt_w2", "vt_w3", "vt_w4", "vt_w5", "vt_n0", "vt_n1",
+            ],
+            b"virt_caller",
+            Some(caller_thin),
+        );
+        caller.linkage = Linkage::exported(caller.name.clone());
+        let pid_caller = partition_id_for(&caller);
+
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        table.insert(caller.name.clone(), caller);
+
+        for i in 0..6u128 {
+            let m_name = format!("m_w{i}");
+            let vt_name = format!("vt_w{i}");
+            let m = fn_item(
+                &m_name,
+                "crate_impls",
+                &format!("crate_impls::{m_name}"),
+                &[],
+                m_name.as_bytes(),
+                Some(base_thin(32)),
+            );
+            let vt = vtable_item(
+                &vt_name,
+                "crate_impls",
+                &format!("crate_impls::{vt_name}"),
+                TypeId(300 + i),
+                Some(trait_wide),
+                &[&m_name],
+                &[],
+            );
+            table.insert(m.name.clone(), m);
+            table.insert(vt.name.clone(), vt);
+        }
+        for i in 0..2u128 {
+            let m_name = format!("m_n{i}");
+            let vt_name = format!("vt_n{i}");
+            let m = fn_item(
+                &m_name,
+                "crate_impls",
+                &format!("crate_impls::{m_name}"),
+                &[],
+                m_name.as_bytes(),
+                Some(base_thin(32)),
+            );
+            let vt = vtable_item(
+                &vt_name,
+                "crate_impls",
+                &format!("crate_impls::{vt_name}"),
+                TypeId(400 + i),
+                Some(trait_narrow),
+                &[&m_name],
+                &[],
+            );
+            table.insert(m.name.clone(), m);
+            table.insert(vt.name.clone(), vt);
+        }
+
+        let reach: Vec<JsName> = table.keys().cloned().collect();
+        let speed_plan = solve_stage1_with_str_prov_mode(
+            &table,
+            &reach,
+            &Opts::for_profile(Profile::ReleaseSpeed),
+            None,
+            StrProvenanceMode::Auto,
+        );
+
+        let (wide_vts, wide_complete) = speed_plan
+            .cha_targets
+            .get(&trait_wide)
+            .and_then(ChaTargets::vtables)
+            .expect("6-vtable trait must not overflow CHA collection");
+        assert_eq!(wide_vts.len(), 6);
+        assert!(wide_complete);
+
+        let caller_slice = &speed_plan.slices[&pid_caller];
+        assert_eq!(
+            caller_slice.relevant_cha.get(&trait_wide),
+            speed_plan.cha_targets.get(&trait_wide),
+            "wide trait ChaTargets must propagate to relevant_cha for signature-filtered Stage 2 devirt"
+        );
+        assert!(
+            caller_slice.inline_imports.contains(&JsName::from("m_n0"))
+                && caller_slice.inline_imports.contains(&JsName::from("m_n1")),
+            "narrow trait (<= MAX_PIC_TARGETS) methods should still be imported: {:?}",
+            caller_slice.inline_imports
+        );
+        for i in 0..6 {
+            let m_name = JsName::from(format!("m_w{i}"));
+            assert!(
+                !caller_slice.inline_imports.contains(&m_name),
+                "wide trait (> MAX_PIC_TARGETS) method `{m_name}` must not be imported blindly: {:?}",
+                caller_slice.inline_imports
+            );
+        }
     }
 }

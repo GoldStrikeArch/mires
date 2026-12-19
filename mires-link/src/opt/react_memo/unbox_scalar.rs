@@ -868,16 +868,26 @@ fn collect_fn_sites_for_scalar(
     Some(sites)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "whole-program fail-closed audit across all live functions followed by atomic per-scalar transactional rewrite"
-)]
+#[cfg(test)]
 pub(super) fn run(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
 ) -> BTreeSet<JsName> {
+    run_with_count(table, funcs, live, items).0
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "whole-program fail-closed audit across all live functions followed by atomic per-scalar transactional rewrite"
+)]
+pub(super) fn run_with_count(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> (BTreeSet<JsName>, u32) {
     let mut seen_scalars: BTreeSet<UnboxableScalar> = BTreeSet::new();
     let mut disqualified: BTreeSet<UnboxableScalar> = BTreeSet::new();
     let mut scalar_fns: BTreeMap<UnboxableScalar, BTreeSet<JsName>> = BTreeMap::new();
@@ -895,10 +905,10 @@ pub(super) fn run(
         };
         // A declined live function cannot be audited or rewritten -> fail closed globally.
         let Ok(func) = func_res else {
-            return BTreeSet::new();
+            return (BTreeSet::new(), 0);
         };
         let Some(interns) = item.jir.interns() else {
-            return BTreeSet::new();
+            return (BTreeSet::new(), 0);
         };
         let types = &interns.types;
         let doms = Dominators::of(func);
@@ -924,14 +934,14 @@ pub(super) fn run(
                     continue;
                 }
                 let OpKind::Call { args, .. } = &op.kind else {
-                    return BTreeSet::new();
+                    return (BTreeSet::new(), 0);
                 };
 
                 match intr {
                     HostIntrinsic::BoxNew => {
                         if args.len() == 1 {
                             match classify_resolved_inner(types, func.values[args[0]].ty) {
-                                ResolvedInner::Unknown => return BTreeSet::new(),
+                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                                 ResolvedInner::NonScalar => {}
                                 ResolvedInner::Scalar(k) => {
                                     seen_scalars.insert(k);
@@ -952,7 +962,7 @@ pub(super) fn run(
                         } else if let Some(&first) = args.first() {
                             // 2-arg `box_replace` or non-standard `BoxNew`: disqualify its scalar.
                             match classify_resolved_inner(types, func.values[first].ty) {
-                                ResolvedInner::Unknown => return BTreeSet::new(),
+                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                                 ResolvedInner::NonScalar => {}
                                 ResolvedInner::Scalar(k) => {
                                     disqualified.insert(k);
@@ -967,12 +977,12 @@ pub(super) fn run(
                                 }
                             }
                         } else {
-                            return BTreeSet::new();
+                            return (BTreeSet::new(), 0);
                         }
                     }
                     HostIntrinsic::BoxVal => {
                         if args.len() != 1 {
-                            return BTreeSet::new();
+                            return (BTreeSet::new(), 0);
                         }
                         let adt_inner = host_box_adt_inner_ty(types, func.values[args[0]].ty)
                             .map(|u| classify_resolved_inner(types, u));
@@ -982,12 +992,12 @@ pub(super) fn run(
                                     disqualified.insert(k);
                                 }
                                 Some(ResolvedInner::NonScalar) => {}
-                                Some(ResolvedInner::Unknown) | None => return BTreeSet::new(),
+                                Some(ResolvedInner::Unknown) | None => return (BTreeSet::new(), 0),
                             }
                             continue;
                         };
                         match classify_resolved_inner(types, func.values[res].ty) {
-                            ResolvedInner::Unknown => return BTreeSet::new(),
+                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                             ResolvedInner::NonScalar => {
                                 if let Some(ResolvedInner::Scalar(k)) = adt_inner {
                                     disqualified.insert(k);
@@ -1012,7 +1022,7 @@ pub(super) fn run(
                     }
                     HostIntrinsic::BoxRef => {
                         match resolve_borrow_inner(func, interns, table, funcs, items, args) {
-                            ResolvedInner::Unknown => return BTreeSet::new(),
+                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                             ResolvedInner::NonScalar => {}
                             ResolvedInner::Scalar(k) => {
                                 seen_scalars.insert(k);
@@ -1029,7 +1039,7 @@ pub(super) fn run(
                     }
                     HostIntrinsic::BoxMut => {
                         match resolve_borrow_inner(func, interns, table, funcs, items, args) {
-                            ResolvedInner::Unknown => return BTreeSet::new(),
+                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                             ResolvedInner::NonScalar => {
                                 if let Some(&clos) = args.get(1) {
                                     if let ResolvedInner::Scalar(k) = resolve_closure_param_inner(
@@ -1051,7 +1061,7 @@ pub(super) fn run(
                     }
                     HostIntrinsic::BoxTake => {
                         if args.len() != 1 {
-                            return BTreeSet::new();
+                            return (BTreeSet::new(), 0);
                         }
                         let from_adt = host_box_adt_inner_ty(types, func.values[args[0]].ty)
                             .map(|u| classify_resolved_inner(types, u));
@@ -1064,7 +1074,7 @@ pub(super) fn run(
                         let mut resolved_any = false;
                         for r in [from_adt, from_opt].into_iter().flatten() {
                             match r {
-                                ResolvedInner::Unknown => return BTreeSet::new(),
+                                ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                                 ResolvedInner::NonScalar => resolved_any = true,
                                 ResolvedInner::Scalar(k) => {
                                     resolved_any = true;
@@ -1073,19 +1083,19 @@ pub(super) fn run(
                             }
                         }
                         if !resolved_any {
-                            return BTreeSet::new();
+                            return (BTreeSet::new(), 0);
                         }
                     }
                     HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive => {
                         if args.len() != 1 {
-                            return BTreeSet::new();
+                            return (BTreeSet::new(), 0);
                         }
                         let Some(inner) = host_box_adt_inner_ty(types, func.values[args[0]].ty)
                         else {
-                            return BTreeSet::new();
+                            return (BTreeSet::new(), 0);
                         };
                         match classify_resolved_inner(types, inner) {
-                            ResolvedInner::Unknown => return BTreeSet::new(),
+                            ResolvedInner::Unknown => return (BTreeSet::new(), 0),
                             ResolvedInner::NonScalar => {}
                             ResolvedInner::Scalar(k) => {
                                 disqualified.insert(k);
@@ -1101,11 +1111,12 @@ pub(super) fn run(
     let eligible: BTreeSet<UnboxableScalar> =
         seen_scalars.difference(&disqualified).copied().collect();
     if eligible.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), 0);
     }
 
     // Phase 2: Atomic per-scalar transactional rewriting.
     let mut touched: BTreeSet<JsName> = BTreeSet::new();
+    let mut unboxed_count = 0u32;
     for scalar in eligible {
         let Some(target_fns) = scalar_fns.get(&scalar) else {
             continue;
@@ -1359,6 +1370,7 @@ pub(super) fn run(
         }
 
         if all_ok {
+            unboxed_count = unboxed_count.saturating_add(1);
             for (fname, (updated, next_interns, extra_refs)) in staged {
                 if let Some(item) = table.get_mut(&fname) {
                     item.jir.use_interns(next_interns);
@@ -1372,5 +1384,5 @@ pub(super) fn run(
         }
     }
 
-    touched
+    (touched, unboxed_count)
 }

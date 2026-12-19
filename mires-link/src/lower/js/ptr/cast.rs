@@ -5373,11 +5373,7 @@ impl<'a> JsCx<'a> {
     /// A zero factory for a type whose zero is not the byte zero
     /// (`alloc_support.rs::non_byte_zero_factory`).
     fn non_byte_zero_factory(&self, ty: TypeId) -> Option<Expr> {
-        let value = self.zero_value_for_heap(
-            ty,
-            self.heap().native_string_enabled,
-            self.heap().native_vec_enabled,
-        )?;
+        let value = self.zero_value_for_heap_plan(ty, self.heap())?;
         (jsast::expr_to_string(&value) != "0").then(|| jsast::arrow(Vec::new(), value))
     }
 

@@ -83,7 +83,7 @@ fn report(label: &str, value: bool) {
     log(label, JsValue::erase(value));
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     let text = JsString::new("A\u{1f600}B");
     report(

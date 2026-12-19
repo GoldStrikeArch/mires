@@ -6,9 +6,11 @@ const MIRES_ESBUILD_NAMESPACE = "mires-file";
 
 /**
  * esbuild plugin that compiles a Rust crate via `cargo mires build --message-format=json`,
- * resolves `virtual:mires` / `virtual:mires/<chunk>` and crate-local copied JS assets,
- * passes external npm imports through to esbuild's native resolver, composes Rust source maps
- * via inline source map comments, and exposes `watchFiles`/`watchDirs` for esbuild watch mode.
+ * resolves `virtual:mires` / `virtual:mires/<chunk>` and crate-local assets (routing user
+ * `.tsx`/`.ts`/`.jsx`/`.css` source files to esbuild's native loader), passes external npm
+ * imports through to esbuild's native resolver, composes Rust source maps via inline source map
+ * comments, skips redundant Rust builds in watch mode when only JS files change, and exposes
+ * `watchFiles`/`watchDirs` for esbuild watch mode.
  */
 export function miresEsbuildPlugin(options = {}) {
   const session = createMiresBuildSession(options, {
@@ -30,8 +32,28 @@ export function miresEsbuildPlugin(options = {}) {
       }
 
       build.onStart(async () => {
+        if (session.getReport()) {
+          if (!session.hasTrackedInputsChanged()) {
+            return;
+          }
+          // Subsequent rebuilds indicate a watch/context session: start the linker daemon if enabled.
+          if (options.daemon !== false) {
+            session.startDevDaemon();
+          }
+        } else if (
+          options.daemon !== false &&
+          (options.daemon === true || session.getProfile() === "dev")
+        ) {
+          session.startDevDaemon();
+        }
         await session.build();
       });
+
+      if (typeof build?.onDispose === "function") {
+        build.onDispose(() => {
+          session.stopDevDaemon();
+        });
+      }
 
       build.onResolve({ filter: /.*/ }, async (args) => {
         const source = args.path;
@@ -44,7 +66,12 @@ export function miresEsbuildPlugin(options = {}) {
         }
         const localResolved = session.resolveRelativeLocalAsset(source, args.importer);
         if (localResolved) {
-          return { path: localResolved, namespace: MIRES_ESBUILD_NAMESPACE };
+          if (session.getEmittedFiles().has(localResolved)) {
+            return { path: localResolved, namespace: MIRES_ESBUILD_NAMESPACE };
+          }
+          // User source file in `crateDir/src/` (`.tsx`/`.ts`/`.jsx`/`.css`, etc.): omit custom
+          // namespace so esbuild's native file loader compiles TypeScript/JSX/CSS cleanly.
+          return { path: localResolved };
         }
         return null;
       });

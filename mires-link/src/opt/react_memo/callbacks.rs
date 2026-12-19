@@ -4525,12 +4525,12 @@ pub(super) fn is_pure_box_new_wrapper(cf: &Func, ci: &Interns) -> bool {
     clippy::too_many_lines,
     reason = "whole-program c(N) alias discovery, private cache indexing, and transactional BoxReplace rewrite"
 )]
-pub(super) fn stabilize_event_only_callbacks(
+pub(super) fn stabilize_event_only_callbacks_with_counts(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
-) -> BTreeSet<JsName> {
+) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
     let mut planned: BTreeMap<JsName, Vec<CallbackStabilizeEdit>> = BTreeMap::new();
 
     for fname in live {
@@ -4908,7 +4908,9 @@ pub(super) fn stabilize_event_only_callbacks(
     }
 
     let mut touched = BTreeSet::new();
+    let mut counts = BTreeMap::new();
     for (fname, edits) in planned {
+        let edit_count = edits.len() as u32;
         let Some(orig_interns) = table.get(&fname).and_then(|it| it.jir.interns()) else {
             continue;
         };
@@ -5027,8 +5029,9 @@ pub(super) fn stabilize_event_only_callbacks(
                 item.jir.use_interns(next_interns);
             }
             *func = updated;
+            counts.insert(fname.clone(), edit_count);
             touched.insert(fname);
         }
     }
-    touched
+    (touched, counts)
 }

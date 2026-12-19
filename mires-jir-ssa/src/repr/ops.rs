@@ -849,6 +849,9 @@ pub enum OpKind {
     /// allowing Phase O (`inline`, `effects`, `prune_invoke`, `dce`) and Phase C (`partial_escape`,
     /// `gvn`, `licm`, `dce`) to optimize across collection boundaries without opaque JS AST blobs.
     NativeMap(Box<NativeMapOp>),
+    /// Checks whether a `dyn` fat pointer's vtable (`$m`) equals the vtable symbol `vtable`
+    /// (`fat.$m === <vtable>`). Pure, non-throwing, produces `bool`.
+    VtableEq { fat: ValueId, vtable: StrId },
 }
 
 /// Backing storage family of a committed native collection SSA operation.
@@ -1342,7 +1345,8 @@ impl OpKind {
             | Self::Binary { .. }
             | Self::Unary { .. }
             | Self::Cast { .. }
-            | Self::SpillRead(_) => true,
+            | Self::SpillRead(_)
+            | Self::VtableEq { .. } => true,
             Self::SetField { .. }
             | Self::SetDiscriminant { .. }
             | Self::CellAlloc(_)
@@ -1387,7 +1391,8 @@ impl OpKind {
             | Self::Deref(v)
             | Self::Unary { v, .. }
             | Self::Cast { v, .. }
-            | Self::SpillWrite { v, .. } => f(*v),
+            | Self::SpillWrite { v, .. }
+            | Self::VtableEq { fat: v, .. } => f(*v),
             Self::Aggregate { fields, .. } => fields.iter().copied().for_each(f),
             Self::SetField { base, v, .. } => {
                 f(*base);
@@ -1446,7 +1451,8 @@ impl OpKind {
             | Self::Deref(v)
             | Self::Unary { v, .. }
             | Self::Cast { v, .. }
-            | Self::SpillWrite { v, .. } => f(v),
+            | Self::SpillWrite { v, .. }
+            | Self::VtableEq { fat: v, .. } => f(v),
             Self::Aggregate { fields, .. } => {
                 for field in fields {
                     f(field);

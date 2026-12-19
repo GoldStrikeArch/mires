@@ -1081,6 +1081,9 @@ pub(crate) fn corrupt_witnesses(witnesses: &mut [Witness], target: WitnessFaultT
             Witness::LoopVersioned { fast_header, .. } if target.general => {
                 *fast_header = crate::jir::repr::RBlockId(u32::MAX);
             }
+            Witness::VtablePicGuard { slot, .. } if target.general => {
+                *slot = 1;
+            }
             _ => {}
         }
     }

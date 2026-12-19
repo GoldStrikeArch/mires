@@ -10,11 +10,19 @@ use super::{
     PtrWorldKind, PtrWorldPartitionSummary, PtrWorldPlan, PtrWorldSolveConfig,
 };
 
+/// Whether whole-program pointer-world solving proved at least one `World2Linear` component,
+/// justifying automatic activation of `World2Mode::Active { all_raw: false }` in `HeapPlan`.
+#[inline]
+pub const fn should_auto_enable_world2(plan: &PtrWorldPlan) -> bool {
+    plan.any_world2_linear
+}
+
 /// Classifies aggregated [`ComponentFlags`] of one connected component into a [`ComponentSummary`].
 pub(super) fn classify_flags(
     flags: ComponentFlags,
     is_opaque_component: bool,
     config: PtrWorldSolveConfig,
+    has_opaque_fallback: bool,
 ) -> ComponentSummary {
     if is_opaque_component {
         let raw_alloc = flags.may_be_raw_alloc || config.global_raw_alloc_reachable;
@@ -40,6 +48,7 @@ pub(super) fn classify_flags(
                 || raw_alloc
                 || int_to_ptr
                 || !bv.elide_scale_scalar(),
+            scalar_only_raw_alloc: false,
         };
     }
 
@@ -64,7 +73,7 @@ pub(super) fn classify_flags(
     };
 
     let byte_view = if can_w2_linear {
-        // Pure World-2 linear components access bytes directly through `_w2.u8`/`_w2.i8` with no
+        // Pure World-2 linear components access bytes directly through `_w2_u8`/`_w2_i8` with no
         // World-1 byte-view proxies needed.
         ComponentByteView::ProxyFreeElideScalar
     } else {
@@ -77,6 +86,13 @@ pub(super) fn classify_flags(
         promoted.clamp_max(config.global_byte_view)
     };
 
+    let scalar_only_raw_alloc = config.default_allocator
+        && !has_opaque_fallback
+        && !can_w2_linear
+        && flags.may_be_raw_alloc
+        && !flags.has_non_numeric_raw_u8_pointee
+        && (flags.has_byte_deref || flags.has_w1_source);
+
     ComponentSummary {
         world,
         byte_view,
@@ -86,6 +102,7 @@ pub(super) fn classify_flags(
             || flags.may_be_raw_alloc
             || flags.has_int_to_ptr
             || byte_view.raw_byte_derefs(),
+        scalar_only_raw_alloc,
     }
 }
 
@@ -159,6 +176,10 @@ pub fn solve_ptr_world(
         all_nodes.insert(a);
         all_nodes.insert(b);
     }
+    for &(o, i) in &summary.stored_ptr_deps {
+        all_nodes.insert(o);
+        all_nodes.insert(i);
+    }
     for &(a, b) in &vtable_edges {
         all_nodes.insert(a);
         all_nodes.insert(b);
@@ -229,23 +250,65 @@ pub fn solve_ptr_world(
     // 4. Classify every component into `ComponentSummary`.
     let mut components: IndexVec<PtrComponentId, ComponentSummary> =
         IndexVec::with_capacity(comp_flags.len());
-    let mut u16_pure_world1 = true;
-    let mut any_world2_linear = false;
 
     for (cid, &flags) in comp_flags.iter_enumerated() {
         let is_opaque = cid == opaque_component;
-        let cs = classify_flags(flags, is_opaque, config);
+        components.push(classify_flags(
+            flags,
+            is_opaque,
+            config,
+            summary.has_opaque_fallback,
+        ));
+    }
+
+    // 4b. Fail-closed fixed-point downgrade for thin pointers stored/loaded through World-2:
+    //     a `World2Linear` component may only store/load thin pointers whose own component is also
+    //     `World2Linear` (never a World-1 JS object into a 32-bit linear slot).
+    if !summary.stored_ptr_deps.is_empty() {
+        let comp_deps: Vec<(PtrComponentId, PtrComponentId)> = summary
+            .stored_ptr_deps
+            .iter()
+            .filter_map(|(outer, inner)| {
+                Some((
+                    *node_to_component.get(outer)?,
+                    *node_to_component.get(inner)?,
+                ))
+            })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(outer_cid, inner_cid) in &comp_deps {
+                if components[outer_cid].world.is_world2_linear()
+                    && !components[inner_cid].world.is_world2_linear()
+                {
+                    let mut downgraded = comp_flags[outer_cid];
+                    downgraded.has_unsupported_w2_op = true;
+                    components[outer_cid] = classify_flags(
+                        downgraded,
+                        outer_cid == opaque_component,
+                        config,
+                        summary.has_opaque_fallback,
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut u16_pure_world1 = true;
+    let mut any_world2_linear = false;
+    for (cid, &cs) in components.iter_enumerated() {
         if cs.world.is_world2_linear() {
             any_world2_linear = true;
         }
-        if flags.touches_u16_ptr
+        if comp_flags[cid].touches_u16_ptr
             && (!cs.world.is_world1_managed()
                 || !cs.byte_view.elide_scale_scalar()
                 || cs.may_be_raw_alloc)
         {
             u16_pure_world1 = false;
         }
-        components.push(cs);
     }
 
     // 5. Compute per-item join summaries (for post-`abi_flat` lowering fallback).

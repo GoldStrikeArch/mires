@@ -1,6 +1,7 @@
-//! Browser History API (`window.history`) with typed state helpers and `popstate` subscriptions.
+//! Browser History API (`window.history`) with compiler-driven typed state helpers and `popstate`
+//! subscriptions.
 
-use mires::{js_bindings, FromJs, JsError, JsValue, ToJs};
+use mires::{js_bindings, marshal_from_js, marshal_to_js, FromJs, JsError, JsValue, ToJs};
 
 use crate::events::{Event, EventListener};
 use crate::window::window;
@@ -54,12 +55,26 @@ impl History {
         self.len() == 0
     }
 
+    /// Decodes `history.state` via compiler-driven [`marshal_from_js`] (no `#[derive]` required),
+    /// returning `Ok(None)` when `null` or `undefined`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the non-null state does not match `T`.
+    pub fn state_as<T>(self) -> Result<Option<T>, JsError> {
+        let raw = self.state();
+        if raw.is_null() || raw.is_undefined() {
+            return Ok(None);
+        }
+        marshal_from_js(raw).map(Some)
+    }
+
     /// Decodes `history.state` via [`FromJs`], returning `Ok(None)` when `null` or `undefined`.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if the non-null state does not match `T`.
-    pub fn state_as<T: FromJs>(self) -> Result<Option<T>, JsError> {
+    pub fn state_as_codec<T: FromJs>(self) -> Result<Option<T>, JsError> {
         let raw = self.state();
         if raw.is_null() || raw.is_undefined() {
             return Ok(None);
@@ -77,12 +92,22 @@ impl History {
             .map_err(|err| crate::js_err("history operation failed", err))
     }
 
+    /// Marshals `state` via compiler-driven [`marshal_to_js`] (no `#[derive]` required) and calls
+    /// `history.pushState(state, "", url)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the browser rejects the operation.
+    pub fn push_state_typed<T: ?Sized>(self, state: &T, url: &str) -> Result<(), JsError> {
+        self.push_state(marshal_to_js(state), url)
+    }
+
     /// Encodes `state` via [`ToJs`] and calls `history.pushState(state, "", url)`.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if the browser rejects the operation.
-    pub fn push_state_typed<T: ToJs + ?Sized>(self, state: &T, url: &str) -> Result<(), JsError> {
+    pub fn push_state_codec<T: ToJs + ?Sized>(self, state: &T, url: &str) -> Result<(), JsError> {
         self.push_state(state.to_js(), url)
     }
 
@@ -96,12 +121,22 @@ impl History {
             .map_err(|err| crate::js_err("history operation failed", err))
     }
 
+    /// Marshals `state` via compiler-driven [`marshal_to_js`] (no `#[derive]` required) and calls
+    /// `history.replaceState(state, "", url)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the browser rejects the operation.
+    pub fn replace_state_typed<T: ?Sized>(self, state: &T, url: &str) -> Result<(), JsError> {
+        self.replace_state(marshal_to_js(state), url)
+    }
+
     /// Encodes `state` via [`ToJs`] and calls `history.replaceState(state, "", url)`.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if the browser rejects the operation.
-    pub fn replace_state_typed<T: ToJs + ?Sized>(
+    pub fn replace_state_codec<T: ToJs + ?Sized>(
         self,
         state: &T,
         url: &str,

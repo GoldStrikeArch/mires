@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mires_config::{PanicTarget, RustOptLevel, Sha256Hex, SysrootKeyInput};
 use serde::{Deserialize, Serialize};
@@ -186,15 +187,19 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
             let spec_path = checkout_root.join("targets/mires32-unwind.json");
             let target = resolve_target(&spec_path, req.panic)?;
             let emit_args = format!("js-profile={}", req.profile.as_str());
-            let key = sysroot_build::compute_sysroot_key(&SysrootKeyInput {
-                sources_root: &checkout_root,
-                dylib_path: &dylib_path,
-                channel: &channel,
-                panic_target: target.panic_target(),
-                panic_fmt: req.panic_fmt,
-                emit_args_raw: &emit_args,
-                rust_opt_level: req.rust_opt_level,
-            })?;
+            let dylib_sha256 = cached_sha256_file(&dylib_path, &checkout_root.join("build"))?;
+            let key = sysroot_build::compute_sysroot_key_with_dylib_sha(
+                &SysrootKeyInput {
+                    sources_root: &checkout_root,
+                    dylib_path: &dylib_path,
+                    channel: &channel,
+                    panic_target: target.panic_target(),
+                    panic_fmt: req.panic_fmt,
+                    emit_args_raw: &emit_args,
+                    rust_opt_level: req.rust_opt_level,
+                },
+                &dylib_sha256,
+            )?;
             Ok(checkout_root.join("build/sysroots").join(key.as_str()))
         }
         ToolchainSource::InstalledBundle { root, manifest } => {
@@ -209,15 +214,19 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
             }
             let dylib_path = manifest.dylib.join_onto(&root);
             let emit_args = format!("js-profile={}", req.profile.as_str());
-            let key = sysroot_build::compute_sysroot_key(&SysrootKeyInput {
-                sources_root: &root,
-                dylib_path: &dylib_path,
-                channel: &manifest.channel,
-                panic_target: target.panic_target(),
-                panic_fmt: req.panic_fmt,
-                emit_args_raw: &emit_args,
-                rust_opt_level: req.rust_opt_level,
-            })?;
+            let dylib_sha256 = cached_sha256_file(&dylib_path, &root)?;
+            let key = sysroot_build::compute_sysroot_key_with_dylib_sha(
+                &SysrootKeyInput {
+                    sources_root: &root,
+                    dylib_path: &dylib_path,
+                    channel: &manifest.channel,
+                    panic_target: target.panic_target(),
+                    panic_fmt: req.panic_fmt,
+                    emit_args_raw: &emit_args,
+                    rust_opt_level: req.rust_opt_level,
+                },
+                &dylib_sha256,
+            )?;
             Ok(root.join("sysroots").join(key.as_str()))
         }
     }
@@ -244,8 +253,9 @@ fn ensure_from_source_checkout(
 
     let (dylib_path, mires_link_path) =
         ensure_checkout_backend_built(checkout_root, &channel, req.verbose)?;
-    let dylib_sha256 = sha256_file(&dylib_path)?;
-    let mires_link_sha256 = sha256_file(&mires_link_path)?;
+    let hash_cache_root = checkout_root.join("build");
+    let dylib_sha256 = cached_sha256_file(&dylib_path, &hash_cache_root)?;
+    let mires_link_sha256 = cached_sha256_file(&mires_link_path, &hash_cache_root)?;
     let spec_path = checkout_root.join("targets/mires32-unwind.json");
     let target = resolve_target(&spec_path, req.panic)?;
 
@@ -310,8 +320,8 @@ fn ensure_from_installed_bundle(
         )));
     }
 
-    let dylib_sha256 = sha256_file(&dylib_path)?;
-    let mires_link_sha256 = sha256_file(&mires_link_path)?;
+    let dylib_sha256 = cached_sha256_file(&dylib_path, bundle_root)?;
+    let mires_link_sha256 = cached_sha256_file(&mires_link_path, bundle_root)?;
     let spec_path = manifest.target_spec.join_onto(bundle_root);
     let target = resolve_target(&spec_path, req.panic)?;
 
@@ -457,6 +467,80 @@ pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
     mires_config::sha256_file(path).map_err(MiresError::Toolchain)
 }
 
+/// Minimum age before trusting an mtime-based SHA-256 cache entry (guards against coarse filesystem
+/// timestamp ticks on rapid back-to-back writes).
+const SHA256_CACHE_RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Compute or reuse a cached SHA-256 digest for `path`, keyed by `(canonical_path, len, mtime)` in
+/// a tiny sidecar file under `<cache_root>/sha256-cache/`.
+pub fn cached_sha256_file(path: &Path, cache_root: &Path) -> Result<Sha256Hex> {
+    cached_sha256_file_at(path, cache_root, SystemTime::now())
+}
+
+fn cached_sha256_file_at(path: &Path, cache_root: &Path, now: SystemTime) -> Result<Sha256Hex> {
+    let meta = fs::metadata(path).map_err(|err| {
+        MiresError::Toolchain(format!("failed to stat `{}`: {err}", path.display()))
+    })?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let mtime_key = modified.and_then(|t| {
+        t.duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+    });
+
+    let canon = crate::util::canonicalize_clean(path);
+    let canon_str = canon.to_string_lossy();
+    let entry_id = mires_config::sha256_bytes(canon_str.as_bytes());
+    let cache_dir = cache_root.join("sha256-cache");
+    let sidecar = cache_dir.join(format!("{}.txt", &entry_id.as_str()[..24]));
+
+    let mtime_is_settled = modified
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age >= SHA256_CACHE_RACY_WINDOW);
+
+    if mtime_is_settled {
+        if let Some((secs, nanos)) = mtime_key {
+            if let Ok(raw) = fs::read_to_string(&sidecar) {
+                if let Some(cached) = parse_sha256_cache_entry(&raw, len, secs, nanos) {
+                    return Ok(cached);
+                }
+            }
+        }
+    }
+
+    let digest = sha256_file(path)?;
+
+    if let Some((secs, nanos)) = mtime_key {
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let payload = format!("{len} {secs} {nanos} {digest}\n");
+            let tmp = cache_dir.join(format!(
+                ".{}-{}.tmp",
+                &entry_id.as_str()[..16],
+                std::process::id()
+            ));
+            if fs::write(&tmp, payload.as_bytes()).is_ok() && fs::rename(&tmp, &sidecar).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    Ok(digest)
+}
+
+fn parse_sha256_cache_entry(raw: &str, len: u64, secs: u64, nanos: u32) -> Option<Sha256Hex> {
+    let mut parts = raw.split_whitespace();
+    let cached_len: u64 = parts.next()?.parse().ok()?;
+    let cached_secs: u64 = parts.next()?.parse().ok()?;
+    let cached_nanos: u32 = parts.next()?.parse().ok()?;
+    let cached_hex = parts.next()?;
+    if cached_len == len && cached_secs == secs && cached_nanos == nanos {
+        Sha256Hex::parse(cached_hex).ok()
+    } else {
+        None
+    }
+}
+
 /// Remove Cargo/rustc/wrapper environment variables that would interfere with nested tool runs.
 pub fn scrub_cargo_env(cmd: &mut Command) {
     mires_config::scrub_cargo_env(cmd);
@@ -584,5 +668,72 @@ profile = \"minimal\"
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_sha256_file_reuses_settled_entry_and_invalidates_on_change() {
+        let base =
+            crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-sha256-cache")
+                .unwrap();
+        let bin = base.path().join("fake-backend.dylib");
+        let cache = base.path().join("cache");
+        fs::write(&bin, b"backend-binary-v1").unwrap();
+
+        let real_v1 = sha256_file(&bin).unwrap();
+        let now_initial = SystemTime::now();
+        assert_eq!(
+            cached_sha256_file_at(&bin, &cache, now_initial).unwrap(),
+            real_v1
+        );
+
+        let canon = crate::util::canonicalize_clean(&bin);
+        let entry_id = mires_config::sha256_bytes(canon.to_string_lossy().as_bytes());
+        let sidecar = cache
+            .join("sha256-cache")
+            .join(format!("{}.txt", &entry_id.as_str()[..24]));
+        let meta = fs::metadata(&bin).unwrap();
+        let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        let sentinel = Sha256Hex::parse(&"ab".repeat(32)).unwrap();
+        fs::write(
+            &sidecar,
+            format!(
+                "{} {} {} {sentinel}\n",
+                meta.len(),
+                mtime.as_secs(),
+                mtime.subsec_nanos()
+            ),
+        )
+        .unwrap();
+
+        // Within racy window, cache is bypassed and real hash is computed.
+        assert_eq!(
+            cached_sha256_file_at(&bin, &cache, now_initial).unwrap(),
+            real_v1
+        );
+
+        // Once settled past the racy window, cache hit returns the cached digest without re-hashing.
+        fs::write(
+            &sidecar,
+            format!(
+                "{} {} {} {sentinel}\n",
+                meta.len(),
+                mtime.as_secs(),
+                mtime.subsec_nanos()
+            ),
+        )
+        .unwrap();
+        let settled_now = now_initial + Duration::from_secs(10);
+        assert_eq!(
+            cached_sha256_file_at(&bin, &cache, settled_now).unwrap(),
+            sentinel
+        );
+
+        // Changing file contents/size invalidates immediately even when settled.
+        fs::write(&bin, b"backend-binary-v2-longer").unwrap();
+        let real_v2 = sha256_file(&bin).unwrap();
+        assert_eq!(
+            cached_sha256_file_at(&bin, &cache, settled_now + Duration::from_secs(10)).unwrap(),
+            real_v2
+        );
     }
 }

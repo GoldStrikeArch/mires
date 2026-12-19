@@ -344,9 +344,9 @@ globalThis.__rt._addr_resolve = (p, size, mask) => {
       if (globalThis.__rt._scalar_view_of !== null) {
         const scalar = globalThis.__rt._scalar_view_of.get(buf);
         if (scalar !== undefined) {
-          off = off * scalar.size + scalar.phase;
+          off = (inBytes ? off : off * scalar.size) + scalar.phase;
           inBytes = true;
-          if (es === undefined) es = 1;
+          es = 1;
           buf = scalar.buf;
           continue;
         }

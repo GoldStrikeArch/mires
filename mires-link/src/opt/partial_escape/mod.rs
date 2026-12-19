@@ -181,9 +181,153 @@ pub(crate) enum SinkPureMode {
     Enabled,
 }
 
+const MAX_PEA_FIELDS: usize = 12;
+
+#[inline]
+fn pea_allows_boundary_kind(desc: &TypeDescriptor) -> bool {
+    match desc.boundary_kind() {
+        BoundaryKind::None => true,
+        BoundaryKind::Result => matches!(
+            desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
+#[inline]
+fn pea_allows_single_variant_enum_repr(desc: &TypeDescriptor, repr: Option<EnumRepr>) -> bool {
+    match repr {
+        Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false }) => true,
+        Some(
+            EnumRepr::ErrBox { .. } | EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. },
+        ) if desc.boundary_kind() == BoundaryKind::Result => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn pea_allows_multi_enum_repr(desc: &TypeDescriptor, repr: Option<EnumRepr>) -> bool {
+    match repr {
+        Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false }) => true,
+        Some(EnumRepr::ErrBox { .. }) if desc.boundary_kind() == BoundaryKind::Result => true,
+        _ => false,
+    }
+}
+
+/// PEA-local variant shape that additionally admits strictly non-escaping internal
+/// `BoundaryKind::Result` enums (including `LockResult<Guard>` and `ErrBox`/`NullNiche`/
+/// `SentinelNiche` specialized results) without exposing `BoundaryKind::Result` to ABI-reshaping
+/// consumers of `opt::candidates`.
+fn pea_variant_shape_allow_drop(
+    table: &TypeTable,
+    ty: TypeId,
+    variant: u32,
+) -> Option<Vec<TypeId>> {
+    if let Some(fields) = candidates::variant_shape_allow_drop(table, ty, variant) {
+        return Some(fields);
+    }
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Result {
+        return None;
+    }
+    let layout = desc.layout;
+    if !layout.is_sized()
+        || layout.is_zst()
+        || desc.abi() == NominalAbi::C
+        || desc.boundary() != PinnedBoundary::None
+        || desc.candidate().is_special_repr()
+        || desc.js.transparent.is_some()
+        || desc.js.unsized_tail.is_some()
+    {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if !pea_allows_single_variant_enum_repr(desc, table.enum_repr(ty))
+        || variants.iter().any(|v| v.fields.len() > MAX_PEA_FIELDS)
+    {
+        return None;
+    }
+    let fields: Vec<TypeId> = variants
+        .get(variant as usize)?
+        .fields
+        .iter()
+        .map(|f| f.ty)
+        .collect();
+    if fields.is_empty() || fields.len() > MAX_PEA_FIELDS {
+        return None;
+    }
+    Some(fields)
+}
+
+/// PEA-local multi-variant enum shape that additionally admits non-escaping internal
+/// `BoundaryKind::Result` enums (`Tag`, `IntTag`, or `ErrBox`).
+fn pea_enum_shape(table: &TypeTable, ty: TypeId) -> Option<candidates::EnumShape> {
+    if let Some(shape) = candidates::enum_shape(table, ty) {
+        return Some(shape);
+    }
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Result {
+        return None;
+    }
+    let layout = desc.layout;
+    if !layout.is_sized()
+        || layout.is_zst()
+        || layout.needs_drop()
+        || desc.abi() == NominalAbi::C
+        || desc.boundary() != PinnedBoundary::None
+        || desc.candidate().is_special_repr()
+        || desc.js.transparent.is_some()
+        || desc.js.unsized_tail.is_some()
+    {
+        return None;
+    }
+    if !pea_allows_multi_enum_repr(desc, table.enum_repr(ty)) {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() <= 1 {
+        return None;
+    }
+    let mut total_fields = 0usize;
+    let mut out = Vec::with_capacity(variants.len());
+    for variant in variants {
+        if variant.fields.len() > MAX_PEA_FIELDS {
+            return None;
+        }
+        let fields: Vec<TypeId> = variant.fields.iter().map(|f| f.ty).collect();
+        if !candidates::shape_survives_copy(table, &fields) {
+            return None;
+        }
+        total_fields = total_fields.saturating_add(fields.len());
+        out.push(candidates::EnumVariantShape {
+            logical_discr: variant.logical_discr,
+            fields,
+        });
+    }
+    if total_fields == 0 || total_fields > MAX_PEA_FIELDS * 4 {
+        return None;
+    }
+    Some(candidates::EnumShape { variants: out })
+}
+
 #[inline]
 fn could_be_pea_desc(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor) -> bool {
-    const MAX_PEA_FIELDS: usize = 12;
     let layout = desc.layout;
     if desc.js.transparent.is_some()
         || desc.js.unsized_tail.is_some()
@@ -192,7 +336,7 @@ fn could_be_pea_desc(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor) -> bo
         || desc.abi() == NominalAbi::C
         || desc.boundary() != PinnedBoundary::None
         || desc.candidate().is_special_repr()
-        || desc.boundary_kind() != BoundaryKind::None
+        || !pea_allows_boundary_kind(desc)
     {
         return false;
     }
@@ -212,10 +356,8 @@ fn could_be_pea_desc(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor) -> bo
                 .specialized_enum_repr(ty)
                 .map(EnumRepr::from)
                 .or_else(|| desc.js.enum_repr.map(EnumRepr::from));
-            matches!(
-                repr,
-                Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
-            ) && variants.iter().all(|v| v.fields.len() <= MAX_PEA_FIELDS)
+            pea_allows_single_variant_enum_repr(desc, repr)
+                && variants.iter().all(|v| v.fields.len() <= MAX_PEA_FIELDS)
                 && variants.iter().any(|v| !v.fields.is_empty())
         }
         _ => false,
@@ -2408,7 +2550,7 @@ impl<'a> DiscoverCx<'a> {
 
     fn compute_enum_info(&mut self, ty: TypeId) -> Option<EnumInfo> {
         let table = self.table;
-        let shape = candidates::enum_shape(table, ty)?;
+        let shape = pea_enum_shape(table, ty)?;
         for variant in &shape.variants {
             for &field_ty in &variant.fields {
                 default_const_tree(table, field_ty)?;
@@ -2747,7 +2889,7 @@ impl Analysis {
         info.shape.carrier == Carrier::Baseline
             && !table
                 .get(info.shape.ty)
-                .is_some_and(|d| d.layout.needs_drop())
+                .is_some_and(|d| d.layout.needs_drop() || d.boundary_kind() != BoundaryKind::None)
             && !fields.is_empty()
             && fields
                 .iter()
@@ -2839,7 +2981,7 @@ impl Analysis {
                     let (true, Some(variant)) = (all_known, agreed) else {
                         continue;
                     };
-                    if let Some(fields) = candidates::variant_shape_allow_drop(table, ty, variant) {
+                    if let Some(fields) = pea_variant_shape_allow_drop(table, ty, variant) {
                         self.add_node(*param, block_id, ty, variant, fields, NodeOrigin::Direct);
                     }
                 }
@@ -2938,8 +3080,7 @@ impl Analysis {
                     self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
                     return true;
                 }
-                let Some(shape) =
-                    candidates::variant_shape_allow_drop(table, *aggregate_ty, *variant)
+                let Some(shape) = pea_variant_shape_allow_drop(table, *aggregate_ty, *variant)
                 else {
                     return false;
                 };
@@ -2983,7 +3124,7 @@ impl Analysis {
                         return true;
                     }
                 }
-                let Some(shape) = candidates::variant_shape_allow_drop(table, ty, variant) else {
+                let Some(shape) = pea_variant_shape_allow_drop(table, ty, variant) else {
                     return false;
                 };
                 if shape.len() != arity {

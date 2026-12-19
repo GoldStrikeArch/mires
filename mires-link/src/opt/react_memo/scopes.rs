@@ -127,7 +127,7 @@ pub(super) fn memoize_c0_components(
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
 ) -> BTreeSet<JsName> {
-    memoize_c0_components_impl(table, funcs, live, items, heap, facts, true)
+    memoize_c0_components_impl(table, funcs, live, items, heap, facts, true).0
 }
 
 /// Runs general SSA reactive scope memoization while retaining `c(0)` anchors on components with
@@ -139,7 +139,7 @@ pub(super) fn memoize_c0_components_keeping_empty(
     items: &ItemIndex,
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
-) -> BTreeSet<JsName> {
+) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
     memoize_c0_components_impl(table, funcs, live, items, heap, facts, false)
 }
 
@@ -191,12 +191,13 @@ fn memoize_c0_components_impl(
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
     strip_empty_c0: bool,
-) -> BTreeSet<JsName> {
+) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
     if facts.c0_anchors.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), BTreeMap::new());
     }
 
     let mut touched = BTreeSet::new();
+    let mut scopes_by_fn = BTreeMap::new();
     let targets: Vec<(JsName, C0Anchor)> = facts
         .c0_anchors
         .iter()
@@ -302,11 +303,14 @@ fn memoize_c0_components_impl(
                 item.jir.use_interns(next_interns);
             }
             *func_mut = updated;
+            if !scopes.is_empty() {
+                scopes_by_fn.insert(fn_name.clone(), scopes.len() as u32);
+            }
             touched.insert(fn_name);
         }
     }
 
-    touched
+    (touched, scopes_by_fn)
 }
 
 /// Clears unreachable blocks (e.g. dead unwind pads left by `prune_invoke` right before
@@ -1631,7 +1635,50 @@ fn collect_scope_slice_and_deps(
                                 // Never absorb a reactive `StandardOperation` converting an incomparable
                                 // slice/str ref (like `&str -> String` in `Context::provider`) into a
                                 // comparable value, or a `Field` projecting an O(1) host handle (like
-                                // `state = hook_pair.0`) out of a larger hook tuple.
+                                // `state = hook_pair.0`) out of a larger hook tuple — unless that tuple
+                                // is a locally constructed exclusive `Aggregate` (e.g. a props builder
+                                // returning `(JsObject, bool)` whose fresh object must be absorbed).
+                                let field_from_local_agg = if let OpKind::Field {
+                                    base,
+                                    variant: None,
+                                    ..
+                                } = &def_op.kind
+                                {
+                                    let mut cur = *base;
+                                    let mut use_loc = (def_bi, def_oi);
+                                    let mut steps = 0usize;
+                                    loop {
+                                        if steps >= 8 {
+                                            break false;
+                                        }
+                                        steps += 1;
+                                        if an.du.term_uses[cur]
+                                            || !an.du.uses[cur].iter().all(|loc| {
+                                                *loc == use_loc || slice_set.contains(loc)
+                                            })
+                                        {
+                                            break false;
+                                        }
+                                        let Some((bbi, boi)) = an.du.defs[cur] else {
+                                            break false;
+                                        };
+                                        if !is_in_slice_window(bbi, boi)
+                                            || claimed.contains(&(bbi, boi))
+                                        {
+                                            break false;
+                                        }
+                                        match func.blocks[bbi].op(boi).map(|o| &o.kind) {
+                                            Some(OpKind::Aggregate { .. }) => break true,
+                                            Some(OpKind::Copy(s) | OpKind::Move(s)) => {
+                                                cur = *s;
+                                                use_loc = (bbi, boi);
+                                            }
+                                            _ => break false,
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
                                 let keep_as_comparable_dep = !is_stable
                                     && eq_class_of(interns, heap, func.values[v].ty)
                                         .is_comparable()
@@ -1647,6 +1694,7 @@ fn collect_scope_slice_and_deps(
                                                     .is_comparable()
                                         })
                                     ) || (is_host_handle_like(types, func.values[v].ty)
+                                        && !field_from_local_agg
                                         && matches!(
                                             &def_op.kind,
                                             OpKind::Field {
@@ -1866,6 +1914,24 @@ fn collect_scope_slice_and_deps(
                                             }
                                             if stores.len() == 1 {
                                                 let (sbi, soi, stored_v) = stores[0];
+                                                if is_in_slice_window(sbi, soi)
+                                                    && !claimed.contains(&(sbi, soi))
+                                                    && !cell_has_real_drop[*cell]
+                                                    && val_mut_locs[stored_v]
+                                                        .iter()
+                                                        .all(|loc| slice_set.contains(loc))
+                                                    && cell_uses[*cell].iter().all(|loc| {
+                                                        *loc == (def_bi, def_oi)
+                                                            || *loc == (sbi, soi)
+                                                            || slice_set.contains(loc)
+                                                    })
+                                                {
+                                                    slice_set.insert((def_bi, def_oi));
+                                                    slice_set.insert((sbi, soi));
+                                                    local_cells_in_slice.insert(*cell);
+                                                    worklist.push(stored_v);
+                                                    continue;
+                                                }
                                                 if an.doms.dominates(sbi, bi)
                                                     && (sbi != bi || soi < anchor_oi)
                                                 {

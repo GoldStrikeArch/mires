@@ -1618,13 +1618,24 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
         }
     }
 
-    // Build vtable map, ItemId -> JsName index (for host closure targets), and BFS frontier.
+    // Build vtable map, ItemId -> JsName index (for host closure targets), TypeId -> DropGlue
+    // index (for host markers taking ownership of droppable closures/values/futures), and BFS.
     let vtable_map = build_vtable_ref_map(table);
     let mut item_id_to_name: BTreeMap<ItemId, JsName> = BTreeMap::new();
+    let mut drop_glue_by_ty: BTreeMap<TypeId, JsName> = BTreeMap::new();
     for name in live {
         if let Some(item) = table.get(name) {
             if let Some(id) = item.jir.body_item_id() {
                 item_id_to_name.insert(id, name.clone());
+            }
+            if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+                drop_glue_by_ty.entry(ty).or_insert_with(|| name.clone());
+                if let Some(interns) = item.jir.interns() {
+                    let peeled = interns.types.peeled(ty);
+                    drop_glue_by_ty
+                        .entry(peeled)
+                        .or_insert_with(|| name.clone());
+                }
             }
         }
     }
@@ -1807,9 +1818,16 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
         };
         let enqueue_host_callables = |args: &[ValueId], enqueue: &mut dyn FnMut(&str)| {
             for &a in args {
-                let mut ty = types.peeled(func.values[a].ty);
+                let raw_ty = func.values[a].ty;
+                let peeled_raw = types.peeled(raw_ty);
+                let mut ty = peeled_raw;
                 if let Some(p) = types.pointee(ty) {
                     ty = types.peeled(p);
+                }
+                for cand in [raw_ty, peeled_raw, ty] {
+                    if let Some(dg) = drop_glue_by_ty.get(&cand) {
+                        enqueue(dg.as_str());
+                    }
                 }
                 match types.get(ty).map(|d| &d.kind) {
                     Some(TypeKind::Closure {
@@ -2009,6 +2027,11 @@ pub fn compute_utf16_str_plan<F: Borrow<Func>>(
                     }
                     OpKind::Const(tree) => {
                         visit_const_globals(tree, interns, &mut enqueue_str);
+                    }
+                    OpKind::VtableEq { vtable, .. } => {
+                        if let Some(s) = interns.str(*vtable) {
+                            enqueue_str(s);
+                        }
                     }
                     OpKind::Host { payload, args } => {
                         for (_, helper) in payload.helpers() {
@@ -3502,5 +3525,284 @@ mod tests {
             &interns.types,
             &interns
         ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic whole-program fixture testing host-owned closure drop glue reachability"
+    )]
+    fn compute_utf16_str_plan_enqueues_host_owned_closure_drop_glue() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::item::{LinkItem, LinkJir};
+        use crate::opts::Opts;
+        use crate::plan::native_types::ReprOutcome;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{AllocatorProvider, ItemKind, ItemMap, Linkage, OptimizationInfo};
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::DropKind;
+        use mires_object::jir::FnBody;
+        use std::sync::Arc;
+
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let unit_ty = TypeId(1);
+        let u16_ty = TypeId(2);
+        let slice_u16 = TypeId(3);
+        let ref_slice_u16 = TypeId(4);
+        let js_val_ty = TypeId(5);
+        let closure_ty = TypeId(6);
+        let mut_ref_closure = TypeId(7);
+        let str_ty = TypeId(8);
+        let ref_str = TypeId(9);
+
+        let closure_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 77,
+        };
+        let closure_item = ItemId {
+            definition: closure_def,
+            instantiation: closure_ty.0,
+        };
+
+        interns.types.insert(mk_desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            u16_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            2,
+            false,
+            None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(slice_u16, TypeKind::Slice(u16_ty), 0, true, None));
+        interns.types.insert(mk_desc(
+            ref_slice_u16,
+            TypeKind::Reference {
+                pointee: slice_u16,
+                mutable: false,
+            },
+            8,
+            false,
+            Some(PointerForm::FatSlice),
+        ));
+        let js_desc = mk_desc(js_val_ty, TypeKind::Opaque, 4, false, None);
+        interns.types.insert(js_desc);
+        let mut closure_desc = mk_desc(
+            closure_ty,
+            TypeKind::Closure {
+                def: closure_def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            4,
+            true,
+            None,
+        );
+        closure_desc.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(DropKind::Structural);
+        interns.types.insert(closure_desc);
+        interns.types.insert(mk_desc(
+            mut_ref_closure,
+            TypeKind::Reference {
+                pointee: closure_ty,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns
+            .types
+            .insert(mk_desc(str_ty, TypeKind::Str, 0, true, None));
+        interns.types.insert(mk_desc(
+            ref_str,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+            Some(PointerForm::FatSlice),
+        ));
+
+        let marker_section = interns.intern_str("mires.host.fnmut");
+        let str_from_utf16_name = interns.intern_str("std_str_from_utf16");
+
+        // Root function: triggers profitability win (`StrFromUtf16`) and passes a droppable
+        // closure to a `Host` marker (`mires.host.fnmut`).
+        let mut root_fb = FuncBuilder::new(test_item(10), test_sig(vec![], js_val_ty));
+        let b0 = FuncBuilder::ENTRY;
+        let cl = root_fb.op(
+            b0,
+            OpKind::Aggregate {
+                ty: closure_ty,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            closure_ty,
+            o0,
+        );
+        let empty_u16 = root_fb.op(
+            b0,
+            OpKind::Const(ConstTree::Slice(Vec::new())),
+            ref_slice_u16,
+            o0,
+        );
+        let _ = root_fb.op(
+            b0,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: test_item(11),
+                    link_name: str_from_utf16_name,
+                },
+                args: vec![empty_u16],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StrFromUtf16),
+            },
+            ref_str,
+            o0,
+        );
+        let cb = root_fb.op(
+            b0,
+            OpKind::Host {
+                payload: HostPayload::Marker {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 88,
+                    },
+                    section: marker_section,
+                    helpers: Vec::new(),
+                },
+                args: vec![cl],
+            },
+            js_val_ty,
+            o0,
+        );
+        root_fb.terminate(b0, RTerm::Return(Some(cb)));
+        let root_func = root_fb.finish();
+
+        // Closure body and closure drop glue (referenced ONLY through the host marker!).
+        let mut cl_fb = FuncBuilder::new(closure_item, test_sig(vec![mut_ref_closure], unit_ty));
+        let _ = cl_fb.param(mut_ref_closure, o0);
+        cl_fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let cl_func = cl_fb.finish();
+
+        let mut dg_fb = FuncBuilder::new(test_item(12), test_sig(vec![mut_ref_closure], unit_ty));
+        let _ = dg_fb.param(mut_ref_closure, o0);
+        dg_fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let dg_func = dg_fb.finish();
+
+        let interns_arc = Arc::new(interns);
+        let mk_item =
+            |name: &str, func: &Func, linkage: Linkage, semantic: BodySemantic| -> LinkItem {
+                let fb = FnBody {
+                    item: func.item,
+                    signature: func.sig.clone(),
+                    semantic,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                };
+                let summary = ItemSummary::synthetic_available(JsName::from(name), Some(func.item))
+                    .with_linkage(linkage.clone());
+                LinkItem {
+                    name: JsName::from(name),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage,
+                    debug_path: name.to_owned(),
+                    crate_name: "test".to_owned(),
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: OptimizationInfo::default(),
+                    allocator_provider: AllocatorProvider::Default,
+                    synthesized: None,
+                    jir: LinkJir::from_decoded(
+                        summary,
+                        Body::Function(fb),
+                        mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                        Arc::clone(&interns_arc),
+                    ),
+                }
+            };
+
+        let root_name = JsName::from("root_fn");
+        let cl_name = JsName::from("closure_body");
+        let dg_name = JsName::from("closure_drop_glue");
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            root_name.clone(),
+            mk_item(
+                "root_fn",
+                &root_func,
+                Linkage::rooted(root_name.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            cl_name.clone(),
+            mk_item(
+                "closure_body",
+                &cl_func,
+                Linkage::internal(),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            dg_name.clone(),
+            mk_item(
+                "closure_drop_glue",
+                &dg_func,
+                Linkage::internal(),
+                BodySemantic::DropGlue {
+                    ty: closure_ty,
+                    loop_bound: mires_object::jir::semantic::DropGlueLoop::General,
+                },
+            ),
+        );
+
+        let mut funcs: BTreeMap<JsName, Result<&Func, Decline>> = BTreeMap::new();
+        funcs.insert(root_name, Ok(&root_func));
+        funcs.insert(cl_name, Ok(&cl_func));
+        funcs.insert(dg_name.clone(), Ok(&dg_func));
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+
+        let heap = HeapPlan {
+            native_vec_enabled: true,
+            native_string_enabled: true,
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..Opts::default()
+        };
+        let mut repr = ReprOutcome::default();
+
+        let plan = compute_utf16_str_plan(&table, &funcs, &repr, &live, &heap, false, &opts);
+        assert!(plan.enabled, "Utf16StrPlan should enable on StrFromUtf16");
+        assert!(
+            plan.reachable.contains(&dg_name),
+            "host marker drop glue must be enqueued in Utf16StrPlan reachability"
+        );
+        install_utf16_str_stub_bodies(&plan, &funcs, &live, &mut repr);
+        assert!(
+            !repr.bodies.contains_key(&dg_name),
+            "reachable host marker drop glue must NOT be overwritten with unreachable Utf16Str trap"
+        );
     }
 }

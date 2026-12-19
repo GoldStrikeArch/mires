@@ -238,6 +238,7 @@ pub(super) fn build_deployment_manifest(
     label: &str,
     path: Option<&Path>,
     split: bool,
+    react: Option<&mires_jsast::artifact::ReactArtifactReport>,
 ) -> ArtifactManifest {
     let mut deployment = ArtifactManifest {
         schema: ARTIFACT_SCHEMA,
@@ -250,6 +251,7 @@ pub(super) fn build_deployment_manifest(
             .first_mut()
             .map(|unit| std::mem::take(&mut unit.artifacts))
             .unwrap_or_default(),
+        react: react.cloned(),
     };
     if !split {
         if let Some(file) = path.and_then(|path| ArtifactPath::from_file_name(path).ok()) {
@@ -948,7 +950,7 @@ pub(super) fn select_box_sym_mode_with_prescan(
                 ) else {
                     return BoxSymMode::NonEnumerable;
                 };
-                if inner_semantic != BodySemantic::JsExport {
+                if !inner_semantic.is_js_export() {
                     return BoxSymMode::NonEnumerable;
                 }
                 (inner_sig, interns, true)
@@ -3214,6 +3216,7 @@ assert.strictEqual(helper(), 42);
             "entry",
             Some(&entry_path),
             false,
+            None,
         );
         for unit in &mut printed[1..] {
             deployment

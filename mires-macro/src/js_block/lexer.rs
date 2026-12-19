@@ -79,6 +79,8 @@ pub struct RawExtract {
     pub text: String,
     /// The raw Rust expression source text inside each `#{...}` hole, in order.
     pub holes: Vec<String>,
+    /// Byte ranges of each emitted `_$jsN` slot in [`text`](Self::text), matching [`holes`](Self::holes).
+    pub slot_ranges: Vec<Range<usize>>,
 }
 
 /// Error returned by [`extract_raw_holes`] or [`validate`].
@@ -214,6 +216,7 @@ impl ScanSink for ValidateSink<'_> {
 struct ExtractRawSink {
     out: String,
     holes: Vec<String>,
+    slot_ranges: Vec<Range<usize>>,
 }
 
 impl ExtractRawSink {
@@ -221,6 +224,7 @@ impl ExtractRawSink {
         Self {
             out: String::with_capacity(capacity),
             holes: Vec::new(),
+            slot_ranges: Vec::new(),
         }
     }
 }
@@ -250,7 +254,10 @@ impl ScanSink for ExtractRawSink {
         {
             self.out.push(' ');
         }
+        let slot_start = self.out.len();
         self.out.push_str(&block::slot_name(self.holes.len()));
+        let slot_end = self.out.len();
+        self.slot_ranges.push(slot_start..slot_end);
         self.holes.push(hole_src.to_owned());
         if source[after_close..]
             .chars()
@@ -266,6 +273,7 @@ impl ScanSink for ExtractRawSink {
         RawExtract {
             text: self.out,
             holes: self.holes,
+            slot_ranges: self.slot_ranges,
         }
     }
 }

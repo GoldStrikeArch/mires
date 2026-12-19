@@ -1,0 +1,64 @@
+name: Runtime performance
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Runtime comparisons
+        type: choice
+        options: [full, quick]
+        default: full
+
+permissions:
+  contents: read
+concurrency:
+  group: runtime-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The fixed reference can be older than the PR merge base.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            experiments/library-matrix/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: runtime-perf
+      - name: Test measurement and regression rules
+        run: npm run test:perf
+      - name: Install benchmark dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --prefix experiments/library-matrix --ignore-scripts
+      - name: Compare release-speed bundles
+        env:
+          SUITE: ${{ inputs.suite || 'full' }}
+        run: npm run perf -- "--$SUITE"
+      - name: Publish comparison
+        if: always()
+        run: |
+          if compgen -G 'build/runtime-perf/runs/*/summary.md' > /dev/null; then
+            cat build/runtime-perf/runs/*/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-performance
+          path: |
+            build/runtime-perf/runs/
+            build/runtime-perf/frameworks/
+          retention-days: 30
+          if-no-files-found: warn

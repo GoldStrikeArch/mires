@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::{BuildError, Result};
 
 use super::crate_spec::{ArtifactManifestFile, CrateArtifacts, CrateChunk};
+use super::single_file::SingleFileArtifacts;
 
 pub(super) fn parse_ipc_json<T: DeserializeOwned>(
     stdout: &str,
@@ -86,7 +87,7 @@ pub(super) fn build_artifacts_from_json(
     let (manifest_path, manifest_json) =
         load_artifact_manifest(parsed.manifest_path, parsed.manifest.as_ref())?;
 
-    let chunks = parsed
+    let chunks: Vec<CrateChunk> = parsed
         .chunks
         .into_iter()
         .map(|chunk| CrateChunk {
@@ -100,6 +101,20 @@ pub(super) fn build_artifacts_from_json(
         })
         .collect();
 
+    let extra_files = collect_extra_asset_files(
+        &parsed.out_dir,
+        &parsed.program,
+        parsed.source_map.as_deref(),
+        parsed.dts.as_deref(),
+        parsed.runtime_file.as_deref(),
+        parsed.package_json.as_deref(),
+        manifest_path.as_deref(),
+        &chunks,
+        &parsed.extra_files,
+        parsed.manifest.as_ref(),
+        manifest_json.as_deref(),
+    );
+
     Ok(CrateArtifacts {
         program: parsed.program,
         source_map: parsed.source_map,
@@ -109,6 +124,7 @@ pub(super) fn build_artifacts_from_json(
         out_dir: parsed.out_dir,
         chunks,
         external_imports: parsed.external_imports,
+        extra_files,
         manifest_path,
         manifest_json,
         rust_module: None,
@@ -116,15 +132,135 @@ pub(super) fn build_artifacts_from_json(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "asset collection deduplicates against all primary, chunk, and manifest paths"
+)]
+fn collect_extra_asset_files(
+    out_dir: &Path,
+    program: &Path,
+    source_map: Option<&Path>,
+    dts: Option<&Path>,
+    runtime: Option<&Path>,
+    package_json: Option<&Path>,
+    manifest_path: Option<&Path>,
+    chunks: &[CrateChunk],
+    reported_extra: &[PathBuf],
+    manifest_val: Option<&serde_json::Value>,
+    manifest_json: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut known_rel = BTreeSet::new();
+    let mut record_known = |path: &Path| {
+        if let Ok(rel) = path.strip_prefix(out_dir) {
+            known_rel.insert(to_forward_slash(rel));
+        }
+    };
+    record_known(program);
+    if let Some(p) = source_map {
+        record_known(p);
+    }
+    if let Some(p) = dts {
+        record_known(p);
+    }
+    if let Some(p) = runtime {
+        record_known(p);
+    }
+    if let Some(p) = package_json {
+        record_known(p);
+    }
+    if let Some(p) = manifest_path {
+        record_known(p);
+    }
+    for chunk in chunks {
+        record_known(&chunk.path);
+        if let Some(p) = &chunk.source_map {
+            record_known(p);
+        }
+        if let Some(p) = &chunk.dts {
+            record_known(p);
+        }
+    }
+
+    let mut extras = BTreeSet::new();
+    let mut maybe_add = |path: PathBuf| {
+        if !path.is_file() {
+            return;
+        }
+        let Ok(rel) = path.strip_prefix(out_dir) else {
+            return;
+        };
+        let rel_str = to_forward_slash(rel);
+        if SafeRelPath::parse(&rel_str).is_ok() && !known_rel.contains(&rel_str) {
+            extras.insert(path);
+        }
+    };
+
+    for path in reported_extra {
+        maybe_add(path.clone());
+    }
+
+    // Discover `--dev-esm` partition files under `<out_dir>/<stem>.parts/`.
+    if let Some(stem) = program.file_stem().and_then(OsStr::to_str) {
+        let parts_dir = out_dir.join(format!("{stem}.parts"));
+        if parts_dir.is_dir() {
+            let mut stack = vec![parts_dir];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.is_file() {
+                        maybe_add(path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Discover crate-local `./...` JS assets referenced in the linker manifest.
+    let parsed_fallback = if manifest_val.is_none() {
+        manifest_json.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    } else {
+        None
+    };
+    if let Some(doc) = manifest_val.or(parsed_fallback.as_ref()) {
+        if let Some(artifacts_obj) = doc.get("artifacts").and_then(serde_json::Value::as_object) {
+            for artifact in artifacts_obj.values() {
+                let Some(imports) = artifact
+                    .get("imports")
+                    .and_then(serde_json::Value::as_object)
+                else {
+                    continue;
+                };
+                for (specifier, target) in imports {
+                    if !target.is_null() {
+                        continue;
+                    }
+                    let Some(safe_rel) = SafeRelPath::parse_dot_slash(specifier) else {
+                        continue;
+                    };
+                    maybe_add(safe_rel.join_onto(out_dir));
+                }
+            }
+        }
+    }
+
+    extras.into_iter().collect()
+}
+
 #[cfg(test)]
 pub(super) fn write_rust_module(artifacts: &CrateArtifacts, file_name: &str) -> Result<PathBuf> {
     let rel = validate_relative_module_path(file_name)?;
-    write_rust_module_rel(artifacts, &rel)
+    write_rust_module_rel(artifacts, &rel, true)
 }
 
 pub(super) fn write_rust_module_rel(
     artifacts: &CrateArtifacts,
     rel: &SafeRelPath,
+    embed_source_map: bool,
 ) -> Result<PathBuf> {
     let module_path = rel.join_onto(&artifacts.out_dir);
     if let Some(parent) = module_path.parent() {
@@ -133,12 +269,35 @@ pub(super) fn write_rust_module_rel(
             source,
         })?;
     }
-    let rendered = render_rust_module(artifacts, &module_path)?;
+    let rendered = render_rust_module(artifacts, &module_path, embed_source_map)?;
     fs::write(&module_path, rendered.as_bytes()).map_err(|source| BuildError::Io {
         path: module_path.clone(),
         source,
     })?;
     Ok(module_path)
+}
+
+pub(super) fn write_single_file_rust_module_rel(
+    artifacts: &SingleFileArtifacts,
+    rel: &SafeRelPath,
+    embed_source_map: bool,
+) -> Result<PathBuf> {
+    let view = CrateArtifacts {
+        program: artifacts.program.clone(),
+        source_map: artifacts.source_map.clone(),
+        dts: artifacts.dts.clone(),
+        runtime: artifacts.runtime.clone(),
+        package_json: None,
+        out_dir: artifacts.out_dir.clone(),
+        chunks: Vec::new(),
+        external_imports: Vec::new(),
+        extra_files: Vec::new(),
+        manifest_path: artifacts.manifest_path.clone(),
+        manifest_json: artifacts.manifest_json.clone(),
+        rust_module: artifacts.rust_module.clone(),
+        is_stub: artifacts.is_stub,
+    };
+    write_rust_module_rel(&view, rel, embed_source_map)
 }
 
 pub(super) fn validate_relative_module_path(file_name: &str) -> Result<SafeRelPath> {
@@ -188,6 +347,9 @@ pub(super) fn collect_published_relative_paths(
         if let Some(path) = &chunk.dts {
             record(path);
         }
+    }
+    for extra in &artifacts.extra_files {
+        record(extra);
     }
 
     published
@@ -253,7 +415,11 @@ pub(super) fn reconcile_published_outputs(
     Ok(())
 }
 
-pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path) -> Result<String> {
+pub(super) fn render_rust_module(
+    artifacts: &CrateArtifacts,
+    module_path: &Path,
+    embed_source_map: bool,
+) -> Result<String> {
     let module_dir = module_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -380,17 +546,27 @@ pub(super) fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path)
     };
 
     push_file(&artifacts.program);
-    if let Some(map_path) = &artifacts.source_map {
-        push_file(map_path);
+    if embed_source_map {
+        if let Some(map_path) = &artifacts.source_map {
+            push_file(map_path);
+        }
     }
     if let Some(runtime_path) = &artifacts.runtime {
         push_file(runtime_path);
     }
     for chunk in &artifacts.chunks {
         push_file(&chunk.path);
-        if let Some(map_path) = &chunk.source_map {
-            push_file(map_path);
+        if embed_source_map {
+            if let Some(map_path) = &chunk.source_map {
+                push_file(map_path);
+            }
         }
+    }
+    for extra in &artifacts.extra_files {
+        if !embed_source_map && extra.extension() == Some(OsStr::new("map")) {
+            continue;
+        }
+        push_file(extra);
     }
 
     let _ = writeln!(

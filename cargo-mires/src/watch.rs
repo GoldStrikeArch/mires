@@ -61,30 +61,98 @@ pub struct FileStamp {
 /// Snapshot of watched `.rs` and `Cargo.toml` files mapped to their metadata stamps.
 pub type Snapshot = BTreeMap<PathBuf, FileStamp>;
 
+/// Pre-canonicalized watch configuration reused across polling ticks so `fs::canonicalize`
+/// is only called when loading or reloading `Cargo.toml` metadata, never per directory on every tick.
+#[derive(Clone, Debug)]
+struct WatchState {
+    workspace_root: PathBuf,
+    roots: Vec<(PathBuf, PathBuf)>,
+    canonical_ignores: Vec<PathBuf>,
+}
+
+impl WatchState {
+    fn from_context(ctx: &metadata::PackageContext) -> Self {
+        let roots = watched_roots(
+            &ctx.workspace_root,
+            &ctx.package.manifest_dir,
+            &ctx.dep_files,
+        );
+        let ignore_dirs = vec![ctx.config.out_dir.clone(), ctx.target_directory.clone()];
+        Self::new(ctx.workspace_root.clone(), &roots, &ignore_dirs)
+    }
+
+    fn new(workspace_root: PathBuf, roots: &[PathBuf], ignore_dirs: &[PathBuf]) -> Self {
+        let canonical_roots = roots
+            .iter()
+            .map(|r| {
+                let canon = fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                (r.clone(), canon)
+            })
+            .collect();
+        let canonical_ignores = ignore_dirs
+            .iter()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        Self {
+            workspace_root,
+            roots: canonical_roots,
+            canonical_ignores,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut snapshot = BTreeMap::new();
+        for (root, canon_root) in &self.roots {
+            scan_dir_iterative(root, canon_root, &self.canonical_ignores, &mut snapshot);
+        }
+        snapshot
+    }
+}
+
 /// Run an initial build and then poll workspace/crate sources every 300ms for changes.
 pub fn run(opts: &BuildCliOptions) -> Result<()> {
     let ctx = metadata::load_package_context(opts)?;
-    let roots = watched_roots(&ctx.workspace_root, &ctx.package.manifest_dir);
-    let ignore_dirs = vec![ctx.config.out_dir.clone(), ctx.target_directory.clone()];
+    let mut watch_state = WatchState::from_context(&ctx);
 
     let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
 
-    let mut last_snapshot = snapshot_files(&roots, &ignore_dirs);
+    let mut last_snapshot = watch_state.snapshot();
     run_once(opts);
-    eprintln!("watching for changes in .rs and Cargo.toml files (Ctrl-C to stop)...");
+    eprintln!("watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)...");
 
     loop {
         thread::sleep(POLL_INTERVAL);
-        let current = snapshot_files(&roots, &ignore_dirs);
+        let current = watch_state.snapshot();
         if current == last_snapshot {
             continue;
         }
         let changed = diff_snapshots(&last_snapshot, &current);
-        last_snapshot = current;
+        let manifest_changed = changed
+            .iter()
+            .any(|path| path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml"));
+
+        if manifest_changed {
+            match metadata::load_package_context(opts) {
+                Ok(reloaded) => {
+                    watch_state = WatchState::from_context(&reloaded);
+                    last_snapshot = watch_state.snapshot();
+                }
+                Err(err) => {
+                    if opts.verbose {
+                        eprintln!(
+                            "cargo-mires (watch): keeping previous watch roots after Cargo.toml reload error: {err}"
+                        );
+                    }
+                    last_snapshot = current;
+                }
+            }
+        } else {
+            last_snapshot = current;
+        }
 
         if let Some(first) = changed.first() {
             let display = first
-                .strip_prefix(&ctx.workspace_root)
+                .strip_prefix(&watch_state.workspace_root)
                 .unwrap_or(first)
                 .display();
             if changed.len() == 1 {
@@ -424,74 +492,120 @@ fn run_once(opts: &BuildCliOptions) {
     }
 }
 
-fn watched_roots(workspace_root: &Path, manifest_dir: &Path) -> Vec<PathBuf> {
-    if manifest_dir.starts_with(workspace_root) {
-        vec![workspace_root.to_path_buf()]
-    } else {
-        vec![workspace_root.to_path_buf(), manifest_dir.to_path_buf()]
+fn watched_roots(
+    workspace_root: &Path,
+    manifest_dir: &Path,
+    dep_files: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = vec![workspace_root.to_path_buf()];
+    if !manifest_dir.starts_with(workspace_root) && !roots.iter().any(|r| r == manifest_dir) {
+        roots.push(manifest_dir.to_path_buf());
     }
-}
-
-/// Recursively scan `roots` for `.rs` and `Cargo.toml` files, skipping build/VCS directories.
-pub fn snapshot_files(roots: &[PathBuf], ignore_dirs: &[PathBuf]) -> Snapshot {
-    let normalized_ignores: Vec<PathBuf> = ignore_dirs
-        .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
-
-    let mut snapshot = BTreeMap::new();
-    for root in roots {
-        scan_dir(root, &normalized_ignores, &mut snapshot);
-    }
-    snapshot
-}
-
-fn scan_dir(dir: &Path, ignore_dirs: &[PathBuf], snapshot: &mut Snapshot) {
-    if should_ignore_dir(dir, ignore_dirs) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+    for dep in dep_files {
+        if dep.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let Some(parent) = dep.parent() else {
             continue;
         };
-        if file_type.is_dir() {
-            scan_dir(&path, ignore_dirs, snapshot);
-        } else if file_type.is_file() && is_watched_file(&path) {
-            if let Ok(meta) = entry.metadata() {
-                snapshot.insert(
-                    path,
-                    FileStamp {
-                        len: meta.len(),
-                        modified: meta.modified().ok(),
-                    },
-                );
+        if !roots.iter().any(|existing| parent.starts_with(existing)) {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// Iteratively scan `roots` for Rust sources, crate assets, and Cargo manifests, skipping build/VCS dirs.
+#[cfg(test)]
+pub fn snapshot_files(roots: &[PathBuf], ignore_dirs: &[PathBuf]) -> Snapshot {
+    let state = WatchState::new(
+        roots.first().cloned().unwrap_or_default(),
+        roots,
+        ignore_dirs,
+    );
+    state.snapshot()
+}
+
+fn scan_dir_iterative(
+    root: &Path,
+    canon_root: &Path,
+    canon_ignores: &[PathBuf],
+    snapshot: &mut Snapshot,
+) {
+    if is_ignored_dir(root, canon_root, canon_ignores) {
+        return;
+    }
+    let mut stack = vec![(root.to_path_buf(), canon_root.to_path_buf())];
+    while let Some((dir, canon_dir)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            if file_type.is_dir() {
+                let canon_child = canon_dir.join(&name);
+                if !is_ignored_dir(&path, &canon_child, canon_ignores) {
+                    stack.push((path, canon_child));
+                }
+            } else if file_type.is_file() && is_watched_file(&path) {
+                if let Ok(meta) = entry.metadata() {
+                    snapshot.insert(
+                        path,
+                        FileStamp {
+                            len: meta.len(),
+                            modified: meta.modified().ok(),
+                        },
+                    );
+                }
             }
         }
     }
 }
 
-fn should_ignore_dir(dir: &Path, ignore_dirs: &[PathBuf]) -> bool {
+fn is_ignored_dir(dir: &Path, canon_dir: &Path, canon_ignores: &[PathBuf]) -> bool {
     if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
         if SKIP_DIRS.contains(&name) {
             return true;
         }
     }
-    if ignore_dirs.is_empty() {
-        return false;
-    }
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    ignore_dirs.iter().any(|ignored| ignored == &canonical)
+    canon_ignores.iter().any(|ignored| ignored == canon_dir)
 }
 
+const WATCHED_ASSET_EXTS: &[&str] = &[
+    "js", "mjs", "cjs", "css", "html", "htm", "svg", "json", "txt", "toml", "sql", "wgsl", "glsl",
+    "xml", "yml", "yaml", "csv",
+];
+
 fn is_watched_file(path: &Path) -> bool {
-    if path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name == "Cargo.toml" || file_name == "Cargo.lock" {
         return true;
     }
-    path.extension().and_then(|e| e.to_str()) == Some("rs")
+    if file_name == "mires-env.d.ts"
+        || file_name.ends_with(".d.ts")
+        || file_name.ends_with(".d.mts")
+    {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if ext == "rs" {
+        return true;
+    }
+    let in_asset_tree = path.components().any(|comp| {
+        matches!(
+            comp.as_os_str().to_str(),
+            Some("src" | "assets" | "static" | "templates")
+        )
+    });
+    in_asset_tree && WATCHED_ASSET_EXTS.contains(&ext)
 }
 
 /// Return sorted paths that were added, modified, or removed between two snapshots.
@@ -538,26 +652,35 @@ mod tests {
         fs::create_dir_all(root.join("dist")).unwrap();
 
         let cargo_toml = root.join("Cargo.toml");
-        let lib_rs = root.join("src/lib.rs");
+        let cargo_lock = root.join("Cargo.lock");
+        let lib_rs = root.join("src").join("lib.rs");
+        let helper_js = root.join("src").join("helper.js");
+        let shim_dts = root.join("src").join("mires-env.d.ts");
         let readme = root.join("README.md");
-        let target_rs = root.join("target/generated.rs");
-        let dist_rs = root.join("dist/out.rs");
+        let target_rs = root.join("target").join("generated.rs");
+        let dist_rs = root.join("dist").join("out.rs");
 
         fs::write(&cargo_toml, "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(&cargo_lock, "# lockfile\n").unwrap();
         fs::write(&lib_rs, "pub fn hi() {}\n").unwrap();
+        fs::write(&helper_js, "export const x = 1;\n").unwrap();
+        fs::write(&shim_dts, "// generated\n").unwrap();
         fs::write(&readme, "# ignore me\n").unwrap();
         fs::write(&target_rs, "fn skip() {}\n").unwrap();
         fs::write(&dist_rs, "fn skip_dist() {}\n").unwrap();
 
         let snap = snapshot_files(std::slice::from_ref(&root), &[root.join("dist")]);
         assert!(snap.contains_key(&cargo_toml));
+        assert!(snap.contains_key(&cargo_lock));
         assert!(snap.contains_key(&lib_rs));
+        assert!(snap.contains_key(&helper_js));
+        assert!(!snap.contains_key(&shim_dts));
         assert!(!snap.contains_key(&readme));
         assert!(!snap.contains_key(&target_rs));
         assert!(!snap.contains_key(&dist_rs));
 
         // Modify a tracked file and add a new one
-        let extra_rs = root.join("src/extra.rs");
+        let extra_rs = root.join("src").join("extra.rs");
         fs::write(&lib_rs, "pub fn hi() -> i32 { 42 }\n").unwrap();
         fs::write(&extra_rs, "pub fn extra() {}\n").unwrap();
 
@@ -567,6 +690,16 @@ mod tests {
         assert!(changed.contains(&extra_rs));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watched_roots_includes_external_path_dependencies() {
+        let ws = PathBuf::from("proj").join("ws");
+        let member = ws.join("crates").join("app");
+        let external = PathBuf::from("proj").join("shared").join("Cargo.toml");
+        let internal = ws.join("crates").join("core").join("Cargo.toml");
+        let roots = watched_roots(&ws, &member, &[external, internal]);
+        assert_eq!(roots, vec![ws, PathBuf::from("proj").join("shared")]);
     }
 
     #[test]

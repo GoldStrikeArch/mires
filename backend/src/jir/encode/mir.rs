@@ -240,15 +240,21 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         if crate::jir::classify::is_std_container_drop(self.tcx(), self.instance) {
             return Ok(BodySemantic::StdContainerDrop);
         }
-        if super::is_js_export_fn(self.tcx(), self.instance)
-            && self
-                .core
-                .types
-                .namer
-                .linkage_of(self.instance)
-                .is_exported()
-        {
-            return Ok(BodySemantic::JsExport);
+        if let Some(section) = super::fn_export_section(self.tcx(), self.instance) {
+            if section.is_marshaled()
+                && self
+                    .core
+                    .types
+                    .namer
+                    .linkage_of(self.instance)
+                    .is_exported()
+            {
+                return Ok(if section.is_unchecked() {
+                    BodySemantic::JsExportUnchecked
+                } else {
+                    BodySemantic::JsExport
+                });
+            }
         }
         if super::is_js_export_out_fn(self.tcx(), self.instance) {
             return Ok(BodySemantic::JsExportOut);

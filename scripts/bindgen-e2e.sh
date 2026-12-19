@@ -459,7 +459,7 @@ pub struct MultiReport {
 #[js_export(rename_all = "camelCase")]
 pub fn run_multi_demo() -> MultiReport {
     let sev = Severity::Warn;
-    let badge = make_badge("Deploy", sev.as_str()).to_rust_string();
+    let badge = make_badge("Deploy", sev).to_rust_string();
     let shouted = text_ops::shout("ship it").to_rust_string();
 
     let summary = CardSummary::builder()

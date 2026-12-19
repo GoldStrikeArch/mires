@@ -102,6 +102,9 @@ struct ClassSynth<'a> {
     methods: Vec<MethodSynth<'a>>,
     consuming_methods: Vec<MethodSynth<'a>>,
     static_ctors: Vec<MethodSynth<'a>>,
+    static_opt_ctors: Vec<MethodSynth<'a>>,
+    async_static_ctors: Vec<MethodSynth<'a>>,
+    async_static_opt_ctors: Vec<MethodSynth<'a>>,
     static_methods: Vec<MethodSynth<'a>>,
 }
 
@@ -516,6 +519,56 @@ impl<'a> ClassEmitter<'a> {
             name,
             target,
             arity,
+        } in cls.static_opt_ctors
+        {
+            let params = format_params(arity, compact);
+            let inner = jsast::call_with_args(jsast::id(target), call_args(None, arity));
+            let bind_p = self.fmt_stmt(&jsast::const_("p", inner));
+            let ret = self.fmt_stmt(&jsast::ret(jsast::cond(
+                jsast::binary(BinOp::Eq, jsast::id("p"), jsast::null()),
+                jsast::undefined(),
+                jsast::method_call(jsast::id(class_name), "_fromPtr", vec![jsast::id("p")]),
+            )));
+            self.member(&format!("static {name}({params})"), &[&bind_p, &ret]);
+        }
+        for MethodSynth {
+            name,
+            target,
+            arity,
+        } in cls.async_static_ctors
+        {
+            let params = format_params(arity, compact);
+            let inner = jsast::call_with_args(jsast::id(target), call_args(None, arity));
+            let wrap = jsast::arrow(
+                vec!["p".to_owned()],
+                jsast::method_call(jsast::id(class_name), "_fromPtr", vec![jsast::id("p")]),
+            );
+            let ret = self.fmt_stmt(&jsast::ret(jsast::method_call(inner, "then", vec![wrap])));
+            self.member(&format!("static {name}({params})"), &[&ret]);
+        }
+        for MethodSynth {
+            name,
+            target,
+            arity,
+        } in cls.async_static_opt_ctors
+        {
+            let params = format_params(arity, compact);
+            let inner = jsast::call_with_args(jsast::id(target), call_args(None, arity));
+            let wrap = jsast::arrow(
+                vec!["p".to_owned()],
+                jsast::cond(
+                    jsast::binary(BinOp::Eq, jsast::id("p"), jsast::null()),
+                    jsast::undefined(),
+                    jsast::method_call(jsast::id(class_name), "_fromPtr", vec![jsast::id("p")]),
+                ),
+            );
+            let ret = self.fmt_stmt(&jsast::ret(jsast::method_call(inner, "then", vec![wrap])));
+            self.member(&format!("static {name}({params})"), &[&ret]);
+        }
+        for MethodSynth {
+            name,
+            target,
+            arity,
         } in cls.static_methods
         {
             let params = format_params(arity, compact);
@@ -617,6 +670,27 @@ pub(super) fn synthesize_classes(
             }
             ClassOp::StaticCtor(name) => {
                 entry.static_ctors.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item),
+                });
+            }
+            ClassOp::StaticOptCtor(name) => {
+                entry.static_opt_ctors.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item),
+                });
+            }
+            ClassOp::AsyncStaticCtor(name) => {
+                entry.async_static_ctors.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item),
+                });
+            }
+            ClassOp::AsyncStaticOptCtor(name) => {
+                entry.async_static_opt_ctors.push(MethodSynth {
                     name,
                     target: fn_ident,
                     arity: extract_fn_arity(item),

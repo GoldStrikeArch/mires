@@ -3,9 +3,10 @@
 use alloc::string::{String, ToString};
 use mires::{js_bindings, JsFn};
 
-use crate::dom::Document;
-use crate::events::{Event, EventListener};
+use crate::dom::{CssStyleDeclaration, Document, Element};
+use crate::events::{dispatch_event, Event, EventListener, EventListenerOptions};
 use crate::history::History;
+use crate::navigator::{MediaQueryList, Navigator};
 use crate::storage::{local_storage, session_storage, Storage};
 
 js_bindings! {
@@ -36,6 +37,25 @@ js_bindings! {
         #[must_use]
         #[js(getter)]
         pub fn history(self) -> History;
+
+        /// Returns `window.navigator`.
+        #[must_use]
+        #[js(getter)]
+        pub fn navigator(self) -> Navigator;
+
+        /// Evaluates a CSS media query (`window.matchMedia(query)`).
+        #[must_use]
+        pub fn match_media(self, query: &str) -> MediaQueryList;
+
+        #[js(method = "getComputedStyle")]
+        fn raw_get_computed_style(self, element: Element) -> CssStyleDeclaration;
+
+        #[js(method = "getComputedStyle")]
+        fn raw_get_computed_style_pseudo(
+            self,
+            element: Element,
+            pseudo: &str,
+        ) -> CssStyleDeclaration;
 
         /// Returns `window.innerWidth` in CSS pixels.
         #[must_use]
@@ -126,15 +146,47 @@ impl Window {
         session_storage()
     }
 
+    /// Returns the resolved computed CSS styles for `element` (`window.getComputedStyle(element)`).
+    #[must_use]
+    pub fn get_computed_style(self, element: impl Into<Element>) -> CssStyleDeclaration {
+        self.raw_get_computed_style(element.into())
+    }
+
+    /// Returns the resolved computed CSS styles for a pseudo-element of `element`
+    /// (`window.getComputedStyle(element, pseudo)`, e.g. `"::before"`).
+    #[must_use]
+    pub fn get_computed_style_pseudo(
+        self,
+        element: impl Into<Element>,
+        pseudo: &str,
+    ) -> CssStyleDeclaration {
+        self.raw_get_computed_style_pseudo(element.into(), pseudo)
+    }
+
     /// Attaches a disposable event listener on `window` (`"resize"`, `"scroll"`, `"keydown"`,
     /// `"popstate"`, etc.) that removes itself and frees its closure captures on drop or `.remove()`.
     pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
         EventListener::attach_disposable(self, event_type, handler)
     }
 
+    /// Attaches a disposable event listener with [`EventListenerOptions`] on `window`.
+    pub fn on_with_options(
+        self,
+        event_type: &str,
+        options: EventListenerOptions,
+        handler: impl FnMut(Event) + 'static,
+    ) -> EventListener {
+        EventListener::attach_with_options(self, event_type, options, handler)
+    }
+
     /// Attaches a typed [`JsFn`] event listener on `window`.
     pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
         EventListener::attach(self, event_type, listener)
+    }
+
+    /// Dispatches `event` synchronously on `window` (`window.dispatchEvent(event)`).
+    pub fn dispatch_event(self, event: impl Into<Event>) -> bool {
+        dispatch_event(self, event)
     }
 }
 

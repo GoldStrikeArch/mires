@@ -51,17 +51,54 @@ pub static EMPTY_VTABLES: VtableIndex = BTreeMap::new();
 /// Maximum live vtables dispatched via a guarded inline cache in `ReleaseSpeed`.
 pub const MAX_VIRTUAL_PIC_TARGETS: usize = 4;
 
+/// Maximum raw vtables retained per principal trait in [`VtablePicIndex`] before per-call-site
+/// signature filtering (e.g. `core::ops::Fn` shared across distinct arities/signatures).
+pub const MAX_VIRTUAL_PIC_CANDIDATES: usize = 64;
+
+/// One concrete method target stored in a [`VtablePicEntry`], paired with its unpacked
+/// non-receiver parameter types and return type so `emit_virtual_call` filters out unrelated
+/// generic instantiations sharing the same trait `DefinitionId` (e.g. `Fn() -> u32` vs
+/// `Fn(&u32) -> bool`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VtablePicMethod {
+    pub name: String,
+    /// Total JS parameter count including receiver (`1 + arg_tys.len()`).
+    pub param_count: usize,
+    /// Peeled non-receiver parameter types in positional order (unpacking `"rust-call"` spread
+    /// tuples when `abi.spread.is_some()`).
+    pub arg_tys: Vec<TypeId>,
+    /// Peeled return type (`None` if ZST / unit).
+    pub ret_ty: Option<TypeId>,
+}
+
+impl VtablePicMethod {
+    /// Whether this vtable slot's method signature is compatible with a call site passing
+    /// `call_param_count` JS arguments (receiver + `call_arg_tys`) and expecting `call_ret_ty`
+    /// (`None` if return value is unused, `Some(None)` if ZST, `Some(Some(ty))` if non-ZST).
+    pub fn matches_call_site(
+        &self,
+        call_param_count: usize,
+        call_arg_tys: &[TypeId],
+        call_ret_ty: Option<Option<TypeId>>,
+    ) -> bool {
+        self.param_count == call_param_count
+            && self.arg_tys.as_slice() == call_arg_tys
+            && call_ret_ty.is_none_or(|expected| self.ret_ty == expected)
+    }
+}
+
 /// One vtable entry in a principal trait's guarded polymorphic inline cache.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VtablePicEntry {
     pub vtable: String,
     /// Absolute vtable method slots (`>= 3`, matching `RCallee::Virtual { slot }`) that resolve
-    /// to a live direct JavaScript function name.
-    pub methods: BTreeMap<u32, String>,
+    /// to a live direct JavaScript function with signature metadata.
+    pub methods: BTreeMap<u32, VtablePicMethod>,
 }
 
 /// Live vtables grouped by `dyn` principal trait `DefinitionId`, capped at
-/// [`MAX_VIRTUAL_PIC_TARGETS`] entries per principal.
+/// [`MAX_VIRTUAL_PIC_CANDIDATES`] entries per principal and filtered to
+/// [`MAX_VIRTUAL_PIC_TARGETS`] at each call site by signature compatibility.
 pub type VtablePicIndex = BTreeMap<DefinitionId, Vec<VtablePicEntry>>;
 
 /// Empty guarded PIC index used when PIC dispatch is inactive or in unit tests.

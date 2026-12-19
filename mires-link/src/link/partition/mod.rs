@@ -296,6 +296,7 @@ fn disk_cache_bypassed(opts: &Opts) -> bool {
         || std::env::var_os("MIRES_OPT_DEBUG_FUNC").is_some_and(|v| !v.is_empty())
         || std::env::var_os("MIRES_JIR_SELFCHECK").is_some_and(|v| v == "1")
         || std::env::var_os("MIRES_SUMMARY_REPORT").is_some_and(|v| v == "1")
+        || std::env::var_os("MIRES_REACT_REPORT").is_some_and(|v| !v.is_empty() && v != "0")
         || crate::opt::witness::strict_zero_failures()
         || crate::opt::witness::env_witness_fault().is_some()
 }

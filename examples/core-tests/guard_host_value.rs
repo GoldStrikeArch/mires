@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::string::String;
 use mires::{js_export, JsValue};
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     let _ = JsValue::erase(String::new());
     let _: String = JsValue::undefined().read();

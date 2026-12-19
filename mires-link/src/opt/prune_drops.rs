@@ -10,14 +10,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    BlockTarget, OpKind, RBlock, RBlockId, RCallee, RTerm, ThrowingOpMut, ValueId,
+    BlockTarget, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ThrowingOpMut, ValueId,
 };
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, ConstTree, DropGlue, DropGlueLoop, StandardOperation,
-    UnaryOp,
+    BinaryOp, BodySemantic, CallSemantic, ConstTree, DefinitionId, DropGlue, DropGlueLoop,
+    StandardOperation, TypeId, UnaryOp,
 };
-use mires_object::jir::types::TypeKind;
+use mires_object::jir::types::{TypeKind, TypeTable};
 
 use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
@@ -28,6 +28,7 @@ use crate::opt::cfg::{mask_bits, Cfg, DefUse};
 
 /// Runs no-op heap drop-glue pruning and dead pure drop-loop pruning over `funcs` in place,
 /// returning the names of modified items.
+#[cfg(test)]
 pub fn run<S>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -38,6 +39,7 @@ pub fn run<S>(
 
 /// Like [`run`], also seeding `extra_noop_drops` (e.g. `rcfree` / `cell_form` no-op drop glues
 /// committed by `plan::rc_cell`) into the coinductive no-op fixpoint.
+#[cfg(test)]
 pub fn run_with_extra_noops<S>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
@@ -57,31 +59,53 @@ pub fn run_with_extra_noops_and_rcfree<S>(
     extra_noop_drops: &BTreeSet<JsName>,
     committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
 ) -> BTreeSet<JsName> {
-    let pruner = DropPruner::new(table, heap, committed_rcfree);
+    run_with_extra_noops_rcfree_and_dyn_noops(
+        table,
+        funcs,
+        heap,
+        extra_noop_drops,
+        committed_rcfree,
+        &BTreeSet::new(),
+    )
+}
+
+/// Like [`run_with_extra_noops_and_rcfree`], also treating `DropGlue::Dynamic` on trait principals
+/// in `noop_dyn_drop_traits` (closed-world traits where every live vtable has `drop_in_place == None`)
+/// as pure no-op drops and rewriting them to `DropGlue::None`.
+pub fn run_with_extra_noops_rcfree_and_dyn_noops<S>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    heap: &HeapPlan,
+    extra_noop_drops: &BTreeSet<JsName>,
+    committed_rcfree: &BTreeSet<mires_object::jir::TypeId>,
+    noop_dyn_drop_traits: &BTreeSet<DefinitionId>,
+) -> BTreeSet<JsName> {
+    let pruner = DropPruner::new(table, heap, committed_rcfree, noop_dyn_drop_traits);
     let mut modified = BTreeSet::new();
-    let noop_funcs = if pruner.enabled() || !extra_noop_drops.is_empty() {
-        let mut direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
-        for name in extra_noop_drops {
-            if let Some(Ok(func)) = funcs.get_mut(name) {
-                let interns = table.get(name).and_then(|i| i.jir.interns());
-                if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
-                    clear_to_empty_return(candidate);
-                    Some(())
-                }) {
-                    *func = verified;
-                    modified.insert(name.clone());
+    let noop_funcs =
+        if pruner.enabled() || !extra_noop_drops.is_empty() || !noop_dyn_drop_traits.is_empty() {
+            let mut direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
+            for name in extra_noop_drops {
+                if let Some(Ok(func)) = funcs.get_mut(name) {
+                    let interns = table.get(name).and_then(|i| i.jir.interns());
+                    if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
+                        clear_to_empty_return(candidate);
+                        Some(())
+                    }) {
+                        *func = verified;
+                        modified.insert(name.clone());
+                    }
                 }
+                direct_noop.insert(name.clone());
             }
-            direct_noop.insert(name.clone());
-        }
-        let noop_funcs = pruner.solve_coinductive_noops(funcs, direct_noop, &mut modified);
-        if !noop_funcs.is_empty() {
-            pruner.rewrite_noop_drop_sites(funcs, &noop_funcs, &mut modified);
-        }
-        noop_funcs
-    } else {
-        BTreeSet::new()
-    };
+            let noop_funcs = pruner.solve_coinductive_noops(funcs, direct_noop, &mut modified);
+            if !noop_funcs.is_empty() || !noop_dyn_drop_traits.is_empty() {
+                pruner.rewrite_noop_drop_sites(funcs, &noop_funcs, &mut modified);
+            }
+            noop_funcs
+        } else {
+            BTreeSet::new()
+        };
     pruner.prune_dead_drop_loops(funcs, &noop_funcs, &mut modified);
     modified
 }
@@ -92,34 +116,195 @@ enum DirectTarget<'a> {
     Call(&'a str),
 }
 
+fn resolve_drop_place_ty(
+    func: &Func,
+    root: &Root,
+    path: &[Proj],
+    types: &TypeTable,
+) -> Option<TypeId> {
+    let mut ty = match *root {
+        Root::Value(v) => func.values.get(v)?.ty,
+        Root::Cell(c) => func.cells.get(c)?.ty,
+    };
+    for step in path {
+        match *step {
+            Proj::Deref => {
+                ty = types.pointee(ty)?;
+            }
+            Proj::Field { ty: field_ty, .. } => {
+                ty = field_ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let peeled = types.peeled(ty);
+                ty = match types.get(peeled)?.kind {
+                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => element,
+                    _ => return None,
+                };
+            }
+            Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+        }
+    }
+    Some(ty)
+}
+
 /// Encapsulates heap-plan flags and item metadata for coinductive no-op drop-glue elimination.
 struct DropPruner<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
+    heap: &'a HeapPlan,
     nstr: bool,
     nvec: bool,
     typed_dealloc_noop: bool,
     typed_dealloc_raw_noop: bool,
-    committed_rcfree: &'a BTreeSet<mires_object::jir::TypeId>,
+    committed_rcfree: &'a BTreeSet<TypeId>,
+    noop_dyn_drop_traits: &'a BTreeSet<DefinitionId>,
 }
 
 impl<'a> DropPruner<'a> {
     fn new(
         table: &'a BTreeMap<JsName, LinkItem>,
-        heap: &HeapPlan,
-        committed_rcfree: &'a BTreeSet<mires_object::jir::TypeId>,
+        heap: &'a HeapPlan,
+        committed_rcfree: &'a BTreeSet<TypeId>,
+        noop_dyn_drop_traits: &'a BTreeSet<DefinitionId>,
     ) -> Self {
+        let unregistered_typed =
+            heap.is_unregistered_typed_heap() && !heap.has_vec_from_raw_disqualified();
         Self {
             table,
+            heap,
             nstr: heap.native_string_enabled,
-            nvec: heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
-            typed_dealloc_noop: heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable,
-            typed_dealloc_raw_noop: heap.typed_heap_enabled && !heap.raw_alloc_reachable,
+            nvec: heap.native_vec_enabled,
+            typed_dealloc_noop: unregistered_typed,
+            typed_dealloc_raw_noop: unregistered_typed && !heap.raw_alloc_reachable,
             committed_rcfree,
+            noop_dyn_drop_traits,
         }
+    }
+
+    fn is_noop_dyn_drop_place(
+        &self,
+        func: &Func,
+        root: &Root,
+        path: &[Proj],
+        types: &TypeTable,
+    ) -> bool {
+        if self.noop_dyn_drop_traits.is_empty() {
+            return false;
+        }
+        let Some(place_ty) = resolve_drop_place_ty(func, root, path, types) else {
+            return false;
+        };
+        matches!(
+            types.get(types.peeled(place_ty)).map(|d| &d.kind),
+            Some(TypeKind::Dynamic {
+                principal: Some(p),
+                ..
+            }) if self.noop_dyn_drop_traits.contains(p)
+        )
     }
 
     fn enabled(&self) -> bool {
         self.nstr || self.nvec || self.typed_dealloc_noop
+    }
+
+    /// Per-`TypeId` conservative check whether dropping `ty` can execute any observable drop
+    /// effect, consulting `heap.is_native_vec_ty(table, ty)` on every `Vec<T, Global>` and
+    /// `committed_rcfree` on GC-managed `Rc`/`Arc` types.
+    fn ty_effectively_needs_drop(&self, table: &TypeTable, ty: TypeId) -> bool {
+        crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+            table,
+            ty,
+            self.heap,
+            self.committed_rcfree,
+        )
+    }
+
+    fn is_noop_native_vec_drop_glue(&self, item: Option<&LinkItem>) -> bool {
+        if !self.nvec {
+            return false;
+        }
+        if !self.heap.has_disqualified_vecs() {
+            return crate::analysis::heap::is_noop_global_vec_drop_glue_with_rcfree(
+                item,
+                self.nstr,
+                true,
+                self.committed_rcfree,
+            );
+        }
+        let Some(item) = item else {
+            return false;
+        };
+        match item.jir.semantic() {
+            Some(BodySemantic::DropGlue { ty, .. }) => item.jir.interns().is_some_and(|interns| {
+                crate::analysis::heap::is_direct_global_vec_ty(&interns.types, ty)
+                    && self.heap.is_native_vec_ty(&interns.types, ty)
+                    && !self.ty_effectively_needs_drop(&interns.types, ty)
+            }),
+            _ => false,
+        }
+    }
+
+    fn drop_targets_noop_native_vec(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: &Interns,
+        root: &Root,
+        path: &[Proj],
+    ) -> bool {
+        if !self.nvec {
+            return false;
+        }
+        if !self.heap.has_disqualified_vecs() {
+            return crate::analysis::heap::drop_targets_noop_native_vec_with_rcfree(
+                func,
+                table,
+                interns,
+                root,
+                path,
+                self.nstr,
+                true,
+                self.committed_rcfree,
+            );
+        }
+        let Some(mut cur) = func.root_ty(*root) else {
+            return false;
+        };
+        for proj in path {
+            let peeled = table.peeled(cur);
+            match proj {
+                Proj::Deref => {
+                    let Some(pt) = crate::lower::js::value::pointee_of(table, peeled) else {
+                        return false;
+                    };
+                    cur = pt;
+                }
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Field { field, ty } => {
+                    if crate::analysis::heap::is_direct_global_vec_ty(table, cur)
+                        && self.heap.is_native_vec_ty(table, cur)
+                        && !crate::analysis::heap::is_vec_len_field(table, interns, cur, *field)
+                    {
+                        return true;
+                    }
+                    cur = *ty;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let next = match table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            Some(*element)
+                        }
+                        _ => None,
+                    };
+                    let Some(next) = next else {
+                        return false;
+                    };
+                    cur = next;
+                }
+            }
+        }
+        crate::analysis::heap::is_direct_global_vec_ty(table, cur)
+            && self.heap.is_native_vec_ty(table, cur)
+            && !self.ty_effectively_needs_drop(table, cur)
     }
 
     fn is_pure_std_op(&self, op: StandardOperation) -> bool {
@@ -171,13 +356,7 @@ impl<'a> DropPruner<'a> {
             let Ok(func) = res else { continue };
             let item = self.table.get(name);
             let is_noop_str = self.nstr && crate::analysis::heap::is_string_drop_glue(item);
-            let is_noop_vec = self.nvec
-                && crate::analysis::heap::is_noop_global_vec_drop_glue_with_rcfree(
-                    item,
-                    self.nstr,
-                    self.nvec,
-                    self.committed_rcfree,
-                );
+            let is_noop_vec = self.is_noop_native_vec_drop_glue(item);
             if is_noop_str || is_noop_vec {
                 if let Some((verified, ())) =
                     verify_mutated_func(func, item.and_then(|i| i.jir.interns()), |candidate| {
@@ -210,17 +389,13 @@ impl<'a> DropPruner<'a> {
                                 root,
                                 path,
                             ))
-                            || (self.nvec
-                                && crate::analysis::heap::drop_targets_noop_native_vec_with_rcfree(
-                                    func,
-                                    &interns.types,
-                                    interns,
-                                    root,
-                                    path,
-                                    self.nstr,
-                                    self.nvec,
-                                    self.committed_rcfree,
-                                ));
+                            || self.drop_targets_noop_native_vec(
+                                func,
+                                &interns.types,
+                                interns,
+                                root,
+                                path,
+                            );
                         if noop {
                             to_clear.push((bi, oi));
                         }
@@ -385,7 +560,7 @@ impl<'a> DropPruner<'a> {
         let mut deps: Vec<JsName> = Vec::new();
         for b in &func.blocks {
             for op in b.all_ops() {
-                let ok = self.is_pure_drop_op(&op.kind, interns, |target| match target {
+                let ok = self.is_pure_drop_op(func, &op.kind, interns, |target| match target {
                     DirectTarget::Drop(s) => {
                         if direct_noop.contains(s) {
                             true
@@ -460,7 +635,7 @@ impl<'a> DropPruner<'a> {
             }
             for block in &func.blocks {
                 for op in block.all_ops() {
-                    let ok = self.is_pure_drop_op(&op.kind, interns, |direct| match direct {
+                    let ok = self.is_pure_drop_op(func, &op.kind, interns, |direct| match direct {
                         DirectTarget::Drop(_) => false,
                         DirectTarget::Call(s) => {
                             self.is_pure_acyclic_helper(s, funcs, depth - 1, visiting)
@@ -492,6 +667,7 @@ impl<'a> DropPruner<'a> {
     /// Shared op-purity check for both drop-glue candidates and their pure acyclic helpers.
     fn is_pure_drop_op(
         &self,
+        func: &Func,
         kind: &OpKind,
         interns: &'a Interns,
         mut on_direct: impl FnMut(DirectTarget<'a>) -> bool,
@@ -512,15 +688,16 @@ impl<'a> DropPruner<'a> {
             | OpKind::Aggregate { .. }
             | OpKind::Repeat { .. }
             | OpKind::Cast { .. }
-            | OpKind::Unary { .. } => true,
+            | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
-            OpKind::Drop { glue, .. } => match glue {
+            OpKind::Drop { root, path, glue } => match glue {
                 DropGlue::None => true,
                 DropGlue::Direct(target) => interns
                     .str(target.link_name)
                     .is_some_and(|s| on_direct(DirectTarget::Drop(s))),
-                DropGlue::Dynamic => false,
+                DropGlue::Dynamic => self.is_noop_dyn_drop_place(func, root, path, &interns.types),
             },
             OpKind::Call {
                 callee, semantic, ..
@@ -566,17 +743,24 @@ impl<'a> DropPruner<'a> {
             let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
             for (bi, block) in func.blocks.iter_enumerated() {
                 for (oi, op) in block.all_ops().enumerate() {
-                    if let OpKind::Drop {
-                        glue: DropGlue::Direct(target),
-                        ..
-                    } = &op.kind
-                    {
-                        if interns
+                    match &op.kind {
+                        OpKind::Drop {
+                            glue: DropGlue::Direct(target),
+                            ..
+                        } if interns
                             .str(target.link_name)
-                            .is_some_and(|s| noop_funcs.contains(s))
+                            .is_some_and(|s| noop_funcs.contains(s)) =>
                         {
                             to_clear.push((bi, oi));
                         }
+                        OpKind::Drop {
+                            root,
+                            path,
+                            glue: DropGlue::Dynamic,
+                        } if self.is_noop_dyn_drop_place(func, root, path, &interns.types) => {
+                            to_clear.push((bi, oi));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -759,7 +943,7 @@ impl<'a> DropPruner<'a> {
                 }
             }
             for op in &block.plain_ops {
-                if !self.is_pure_loop_op(&op.kind, interns, noop_funcs) {
+                if !self.is_pure_loop_op(func, &op.kind, interns, noop_funcs) {
                     return None;
                 }
                 if let Some(res) = op.result {
@@ -822,6 +1006,7 @@ impl<'a> DropPruner<'a> {
     /// (forbids all memory/cell writes, asserts, div/rem, live drops, and non-noop calls).
     fn is_pure_loop_op(
         &self,
+        func: &Func,
         kind: &OpKind,
         interns: &Interns,
         noop_funcs: &BTreeSet<JsName>,
@@ -840,15 +1025,16 @@ impl<'a> DropPruner<'a> {
             | OpKind::Aggregate { .. }
             | OpKind::Repeat { .. }
             | OpKind::Cast { .. }
-            | OpKind::Unary { .. } => true,
+            | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. } => true,
             OpKind::Binary { op, .. } => !matches!(op, BinaryOp::Div | BinaryOp::Rem),
             OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
-            OpKind::Drop { glue, .. } => match glue {
+            OpKind::Drop { root, path, glue } => match glue {
                 DropGlue::None => true,
                 DropGlue::Direct(target) => interns
                     .str(target.link_name)
                     .is_some_and(|s| noop_funcs.contains(s)),
-                DropGlue::Dynamic => false,
+                DropGlue::Dynamic => self.is_noop_dyn_drop_place(func, root, path, &interns.types),
             },
             OpKind::Call {
                 callee, semantic, ..
@@ -1338,6 +1524,7 @@ fn is_pure_intrinsic(m: &str) -> bool {
             | "ptr_offset_from"
             | "ptr_offset_from_unsigned"
             | "size_of_val"
+            | "align_of_val"
             | "min_align_of_val"
     )
 }
@@ -1349,7 +1536,8 @@ mod tests {
     use crate::jir::repr::{BlockTarget, FuncBuilder, Root, SwitchCase};
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
+        AdtKind, AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
+        RepresentationCandidate, TypeDescriptor,
     };
     use crate::jir::CallerLocation;
 
@@ -1424,9 +1612,13 @@ mod tests {
     }
 
     static EMPTY_RCFREE: BTreeSet<TypeId> = BTreeSet::new();
+    static EMPTY_DYN_NOOPS: BTreeSet<DefinitionId> = BTreeSet::new();
 
-    fn test_pruner<'a>(table: &'a BTreeMap<JsName, LinkItem>, heap: &HeapPlan) -> DropPruner<'a> {
-        DropPruner::new(table, heap, &EMPTY_RCFREE)
+    fn test_pruner<'a>(
+        table: &'a BTreeMap<JsName, LinkItem>,
+        heap: &'a HeapPlan,
+    ) -> DropPruner<'a> {
+        DropPruner::new(table, heap, &EMPTY_RCFREE, &EMPTY_DYN_NOOPS)
     }
 
     fn u32_const(v: u32) -> OpKind {
@@ -2633,8 +2825,9 @@ mod tests {
                 host_bytes,
             )),
         };
+        let dummy_func = make_builder(76, 0).finish();
         assert!(
-            !pruner.is_pure_loop_op(&host_call_kind, &interns, &noops),
+            !pruner.is_pure_loop_op(&dummy_func, &host_call_kind, &interns, &noops),
             "host call must never be treated as a pure loop op"
         );
 
@@ -2688,6 +2881,1376 @@ mod tests {
         assert!(
             !pruner.prune_dead_drop_loops_in_func(&mut func, &interns, &noops),
             "dead loop containing a host call must not be pruned"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers per-type NativeVec and Unregistered typed_dealloc decoupling positive and fail-closed cases"
+    )]
+    fn per_type_native_vec_and_unregistered_typed_dealloc_decoupled_from_global_raw_alloc() {
+        use crate::analysis::heap::{HeapPlanExt, TypedHeapMode};
+        use crate::item::{ItemKind, ItemMap, LinkJir, Linkage};
+        use crate::jir::repr::PreAbi;
+        use mires_object::jir::semantic::{BasicBlock, Body, FnBody, Local, LocalRole, Terminator};
+        use mires_object::jir::types::{AdtMeta, DropKind, IntWidth, PointerForm};
+        use mires_object::jir::OriginTable;
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        const UNIT: TypeId = TypeId(10);
+        const U8: TypeId = TypeId(11);
+        const VEC_U32: TypeId = TypeId(12);
+        const VEC_U8: TypeId = TypeId(13);
+        const RC_U32: TypeId = TypeId(14);
+        const VEC_RC: TypeId = TypeId(15);
+        const PTR_VEC_U32: TypeId = TypeId(16);
+        const PTR_VEC_U8: TypeId = TypeId(17);
+        const PTR_VEC_RC: TypeId = TypeId(18);
+        const PTR_U32: TypeId = TypeId(19);
+
+        let base_js = |id| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        let align1 = NonZeroU64::new(1).unwrap();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = test_interns();
+        let path_id = interns.intern_str("test.rs");
+        let s_vec = interns.intern_str("Vec");
+        let s_rc = interns.intern_str("Rc");
+        let s_dg_vec_u32 = interns.intern_str("dg_vec_u32");
+        let s_dg_vec_u8 = interns.intern_str("dg_vec_u8");
+        let s_dg_vec_rc = interns.intern_str("dg_vec_rc");
+        let s_typed_dealloc = interns.intern_str("mires_typed_dealloc");
+        let s_impure = interns.intern_str("external_impure_fn");
+
+        interns.types.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, align1),
+            js: base_js(UNIT),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, align1),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                byte_element: true,
+                ..base_js(U8)
+            },
+        });
+        let rc_meta = AdtMeta::default();
+        interns.types.insert(TypeDescriptor {
+            id: RC_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 14,
+                },
+                args: vec![U32],
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: Vec::new(),
+                },
+                meta: rc_meta,
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..base_js(RC_U32)
+            },
+        });
+        let vec_meta = AdtMeta {
+            candidate: RepresentationCandidate::Vec,
+            allocator: AllocatorIdentity::Global,
+            ..AdtMeta::default()
+        };
+        for (vid, elem, h) in [
+            (VEC_U32, U32, 12u64),
+            (VEC_U8, U8, 13u64),
+            (VEC_RC, RC_U32, 15u64),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: vid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: h,
+                    },
+                    args: vec![elem],
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: Vec::new(),
+                    },
+                    meta: vec_meta,
+                },
+                layout: LayoutFacts::sized(12, align4).with_drop(DropKind::Own),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..base_js(vid)
+                },
+            });
+        }
+        for (pid, pointee) in [
+            (PTR_VEC_U32, VEC_U32),
+            (PTR_VEC_U8, VEC_U8),
+            (PTR_VEC_RC, VEC_RC),
+            (PTR_U32, U32),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: pid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    pointer_form: Some(PointerForm::Slot),
+                    ..base_js(pid)
+                },
+            });
+        }
+        let shared = Arc::new(interns);
+        let ty_table = &shared.types;
+
+        let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id),
+            )
+            .with_kind(ItemKind::Fn);
+            let body = Body::Function(FnBody {
+                item: item_id,
+                semantic,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: UNIT,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: UNIT,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            });
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: String::new(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    summary,
+                    body,
+                    OriginTable::empty(path_id),
+                    Arc::clone(&shared),
+                ),
+            }
+        };
+
+        let mk_impure_dg = |hash: u64, ptr_ty: TypeId| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ptr_ty],
+                    result: UNIT,
+                },
+            );
+            let _p = b.param(ptr_ty, NO_ORIGIN);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 999,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_impure,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let mk_typed_dealloc_dg = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 504,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_U32],
+                    result: UNIT,
+                },
+            );
+            let p = b.param(PTR_U32, NO_ORIGIN);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 598,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_typed_dealloc,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::TypedDealloc),
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let mk_caller = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 505,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![VEC_U32, VEC_U8, VEC_RC],
+                    result: UNIT,
+                },
+            );
+            let vu32 = b.param(VEC_U32, NO_ORIGIN);
+            let vu8 = b.param(VEC_U8, NO_ORIGIN);
+            let vrc = b.param(VEC_RC, NO_ORIGIN);
+            for (v, hash, ln) in [
+                (vu32, 501, s_dg_vec_u32),
+                (vu8, 502, s_dg_vec_u8),
+                (vrc, 503, s_dg_vec_rc),
+            ] {
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Drop {
+                        root: Root::Value(v),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(mires_object::jir::semantic::DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: hash,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: ln,
+                        }),
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let n_u32 = JsName::new("dg_vec_u32".to_owned());
+        let n_u8 = JsName::new("dg_vec_u8".to_owned());
+        let n_rc = JsName::new("dg_vec_rc".to_owned());
+        let n_box = JsName::new("dg_box".to_owned());
+        let n_caller = JsName::new("caller".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_u32.clone(),
+            mk_item(
+                n_u32.as_str(),
+                501,
+                BodySemantic::DropGlue {
+                    ty: VEC_U32,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            ),
+        );
+        table.insert(
+            n_u8.clone(),
+            mk_item(
+                n_u8.as_str(),
+                502,
+                BodySemantic::DropGlue {
+                    ty: VEC_U8,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            ),
+        );
+        table.insert(
+            n_rc.clone(),
+            mk_item(
+                n_rc.as_str(),
+                503,
+                BodySemantic::DropGlue {
+                    ty: VEC_RC,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            ),
+        );
+        table.insert(
+            n_box.clone(),
+            mk_item(
+                n_box.as_str(),
+                504,
+                BodySemantic::DropGlue {
+                    ty: U32,
+                    loop_bound: DropGlueLoop::General,
+                },
+            ),
+        );
+        table.insert(
+            n_caller.clone(),
+            mk_item(n_caller.as_str(), 505, BodySemantic::Ordinary),
+        );
+
+        // Scenario 1: `non_rc_raw_alloc_reachable = true` (unrelated raw alloc),
+        // `BlkRegistered` typed heap, `native_vec_enabled = true` with `VEC_U8` disqualified,
+        // and `RC_U32` committed to `rcfree`.
+        let mut heap_blk = HeapPlan {
+            typed_heap_enabled: false,
+            typed_heap_mode: TypedHeapMode::BlkRegistered,
+            native_vec_enabled: true,
+            raw_alloc_reachable: true,
+            non_rc_raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+        let mut ext = HeapPlanExt::default();
+        ext.vec_internally_accessed_types.insert(VEC_U8);
+        heap_blk.set_ext(ext.clone());
+
+        let mut funcs_blk = BTreeMap::new();
+        funcs_blk.insert(n_u32.clone(), Ok(mk_impure_dg(501, PTR_VEC_U32)));
+        funcs_blk.insert(n_u8.clone(), Ok(mk_impure_dg(502, PTR_VEC_U8)));
+        funcs_blk.insert(n_rc.clone(), Ok(mk_impure_dg(503, PTR_VEC_RC)));
+        funcs_blk.insert(n_box.clone(), Ok(mk_typed_dealloc_dg()));
+        funcs_blk.insert(n_caller.clone(), Ok(mk_caller()));
+
+        let rcfree: BTreeSet<TypeId> = [RC_U32].into_iter().collect();
+        let mod_blk = run_with_extra_noops_and_rcfree(
+            &table,
+            &mut funcs_blk,
+            &heap_blk,
+            &BTreeSet::new(),
+            &rcfree,
+        );
+        assert!(
+            mod_blk.contains(&n_u32),
+            "qualified NativeVec<u32> must prune even when non_rc_raw_alloc_reachable is true and Vec<u8> is disqualified"
+        );
+        assert!(
+            mod_blk.contains(&n_rc),
+            "qualified NativeVec<Rc<u32>> must prune when Rc<u32> is in committed_rcfree"
+        );
+        assert!(
+            !mod_blk.contains(&n_u8),
+            "disqualified Vec<u8> must NOT be pruned"
+        );
+        assert!(
+            !mod_blk.contains(&n_box),
+            "TypedDealloc under BlkRegistered must NOT be pruned"
+        );
+        let caller_ops = &funcs_blk[&n_caller].as_ref().unwrap().blocks[RBlockId(0)].plain_ops;
+        assert!(matches!(
+            caller_ops[0].kind,
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            caller_ops[1].kind,
+            OpKind::Drop {
+                glue: DropGlue::Direct(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            caller_ops[2].kind,
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            }
+        ));
+
+        // Scenario 2: `TypedHeapMode::Unregistered` (even with `non_rc_raw_alloc_reachable = true`)
+        // prunes `TypedDealloc` cleanly!
+        let mut heap_unreg = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            native_vec_enabled: true,
+            raw_alloc_reachable: true,
+            non_rc_raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+        heap_unreg.set_ext(ext);
+        let mut funcs_unreg = BTreeMap::new();
+        funcs_unreg.insert(n_box.clone(), Ok(mk_typed_dealloc_dg()));
+        let mod_unreg = run_with_extra_noops_and_rcfree(
+            &table,
+            &mut funcs_unreg,
+            &heap_unreg,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(
+            mod_unreg.contains(&n_box),
+            "TypedDealloc under TypedHeapMode::Unregistered must prune"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs Box<[u32]> drop_glue fixture with align_of_val, size_of_val, and TypedDeallocRaw"
+    )]
+    fn prunes_boxed_slice_drop_glue_with_align_of_val_and_typed_dealloc_raw() {
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        use mires_jir_ssa::repr::PreAbi;
+        use mires_object::jir::origin::OriginTable;
+        use mires_object::jir::semantic::{
+            BasicBlock, Body, CastKind, DirectItemRef, FnBody, Local, LocalRole, Terminator,
+        };
+        use mires_object::jir::types::{
+            AdtMeta, DropKind, IntWidth, PointerForm, TransparentField,
+        };
+        use mires_object::object::ItemKind;
+
+        use crate::analysis::heap::TypedHeapMode;
+        use crate::item::{ItemMap, LinkJir, Linkage};
+        use crate::jir::summary::ItemSummary;
+
+        const UNIT: TypeId = TypeId(700);
+        const U8: TypeId = TypeId(701);
+        const SLICE_U32: TypeId = TypeId(702);
+        const PTR_SLICE_U32: TypeId = TypeId(703);
+        const PTR_U8: TypeId = TypeId(704);
+        const BOX_SLICE_U32: TypeId = TypeId(705);
+        const REF_BOX_SLICE: TypeId = TypeId(706);
+
+        let align1 = NonZeroU64::MIN;
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = test_interns();
+        let path_id = interns.intern_str("box_slice_test");
+        let s_size_of_val = interns.intern_str("size_of_val");
+        let s_align_of_val = interns.intern_str("align_of_val");
+        let s_dealloc_raw = interns.intern_str("alloc$alloc$mires_typed_dealloc_raw");
+        let s_dg_box_slice = interns.intern_str("core$ptr$drop_glue$box_slice_u32");
+        let s_box = interns.intern_str("Box");
+        let s_ptr = interns.intern_str("ptr");
+
+        let base_js = |id| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        interns.types.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, align1),
+            js: base_js(UNIT),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, align1),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                byte_element: true,
+                ..base_js(U8)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: base_js(SLICE_U32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: PTR_SLICE_U32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: SLICE_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::FatSlice),
+                ..base_js(PTR_SLICE_U32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: PTR_U8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U8,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::Slot),
+                ..base_js(PTR_U8)
+            },
+        });
+        let box_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_ptr),
+            ty: PTR_SLICE_U32,
+            offset: 0,
+        }];
+        interns.types.insert(TypeDescriptor {
+            id: BOX_SLICE_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 705,
+                },
+                args: vec![SLICE_U32],
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: box_fields.clone(),
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::Box,
+                    allocator: AllocatorIdentity::Global,
+                    ..AdtMeta::default()
+                },
+            },
+            layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Own),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: PTR_SLICE_U32,
+                }),
+                peeled: PTR_SLICE_U32,
+                fields: box_fields,
+                ..base_js(BOX_SLICE_U32)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: REF_BOX_SLICE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: BOX_SLICE_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::Slot),
+                ..base_js(REF_BOX_SLICE)
+            },
+        });
+        let shared = Arc::new(interns);
+        let ty_table = &shared.types;
+
+        let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+                .with_kind(ItemKind::Fn);
+            let body = Body::Function(FnBody {
+                item: item_id,
+                semantic,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: UNIT,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: UNIT,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            });
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: String::new(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    summary,
+                    body,
+                    OriginTable::empty(path_id),
+                    Arc::clone(&shared),
+                ),
+            }
+        };
+
+        // Mirrors rustc's `drop_in_place::<Box<[u32]>>`:
+        // `Deref(p0) -> Field(0) -> size_of_val + align_of_val -> Switch(size == 0) -> PtrToPtr -> TypedDeallocRaw`
+        let mk_dg_box_slice = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 710,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![REF_BOX_SLICE],
+                    result: UNIT,
+                },
+            );
+            let p0 = b.param(REF_BOX_SLICE, NO_ORIGIN);
+            let bv = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Deref(p0),
+                BOX_SLICE_U32,
+                NO_ORIGIN,
+            );
+            let slice_ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: bv,
+                    variant: None,
+                    field: 0,
+                },
+                PTR_SLICE_U32,
+                NO_ORIGIN,
+            );
+            let sz = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: s_size_of_val,
+                    types: vec![SLICE_U32],
+                    fallback: None,
+                    args: vec![slice_ptr],
+                    track_caller: CallerLocation::None,
+                },
+                U32,
+                NO_ORIGIN,
+            );
+            let al = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: s_align_of_val,
+                    types: vec![SLICE_U32],
+                    fallback: None,
+                    args: vec![slice_ptr],
+                    track_caller: CallerLocation::None,
+                },
+                U32,
+                NO_ORIGIN,
+            );
+            let bb_dealloc = b.block();
+            let bb_ret = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: sz,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, bb_ret)],
+                    default: BlockTarget::bare(bb_dealloc),
+                },
+            );
+            let raw_u8 = b.op(
+                bb_dealloc,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: slice_ptr,
+                    from: PTR_SLICE_U32,
+                    to: PTR_U8,
+                },
+                PTR_U8,
+                NO_ORIGIN,
+            );
+            b.effect(
+                bb_dealloc,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 799,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_dealloc_raw,
+                    },
+                    args: vec![raw_u8, sz, al],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(bb_dealloc, RTerm::Goto(BlockTarget::bare(bb_ret)));
+            b.terminate(bb_ret, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let mk_caller = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 711,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![BOX_SLICE_U32],
+                    result: UNIT,
+                },
+            );
+            let arg = b.param(BOX_SLICE_U32, NO_ORIGIN);
+            let cell = b.cell(BOX_SLICE_U32, true, NO_ORIGIN);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore { cell, v: arg },
+                NO_ORIGIN,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 710,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_dg_box_slice,
+                    }),
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let n_dg = JsName::new("core$ptr$drop_glue$box_slice_u32".to_owned());
+        let n_caller = JsName::new("caller_box_slice".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_dg.clone(),
+            mk_item(
+                n_dg.as_str(),
+                710,
+                BodySemantic::DropGlue {
+                    ty: BOX_SLICE_U32,
+                    loop_bound: DropGlueLoop::General,
+                },
+            ),
+        );
+        table.insert(
+            n_caller.clone(),
+            mk_item(n_caller.as_str(), 711, BodySemantic::Ordinary),
+        );
+
+        let heap_unreg = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_dg.clone(), Ok(mk_dg_box_slice()));
+        funcs.insert(n_caller.clone(), Ok(mk_caller()));
+
+        let modified = run(&table, &mut funcs, &heap_unreg);
+        assert!(
+            modified.contains(&n_dg),
+            "Box<[u32]> drop_glue using align_of_val + size_of_val + TypedDeallocRaw must prune"
+        );
+        assert!(
+            modified.contains(&n_caller),
+            "caller Drop targeting pruned Box<[u32]> drop_glue must rewrite to DropGlue::None"
+        );
+        let pruned_dg = funcs[&n_dg].as_ref().unwrap().as_func();
+        assert_eq!(pruned_dg.blocks.len(), 1);
+        assert!(pruned_dg.blocks[RBlockId(0)].plain_ops.is_empty());
+        assert!(
+            funcs[&n_caller].as_ref().unwrap().as_func().blocks[RBlockId(0)]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ))
+        );
+
+        // Fail-closed: when `raw_alloc_reachable` is true, `TypedDeallocRaw` is NOT no-op.
+        let heap_raw = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+        let mut funcs_raw = BTreeMap::new();
+        funcs_raw.insert(n_dg.clone(), Ok(mk_dg_box_slice()));
+        funcs_raw.insert(n_caller, Ok(mk_caller()));
+        let mod_raw = run(&table, &mut funcs_raw, &heap_raw);
+        assert!(
+            !mod_raw.contains(&n_dg),
+            "TypedDeallocRaw drop_glue must NOT prune when raw_alloc_reachable is true"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies per-type Vec .buf drop pruning under vec_from_raw_disqualified_types"
+    )]
+    fn prunes_qualified_vec_buf_drop_while_preserving_from_raw_disqualified_vec_and_typed_dealloc()
+    {
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        use mires_jir_ssa::repr::PreAbi;
+        use mires_object::jir::origin::OriginTable;
+        use mires_object::jir::semantic::{Body, DirectItemRef, FnBody};
+        use mires_object::jir::types::{AdtMeta, DropKind, IntWidth, PointerForm};
+        use mires_object::object::ItemKind;
+
+        use crate::analysis::heap::{HeapPlanExt, TypedHeapMode};
+        use crate::item::{ItemMap, LinkJir, Linkage};
+        use crate::jir::summary::ItemSummary;
+
+        const UNIT: TypeId = TypeId(800);
+        const RAW_VEC: TypeId = TypeId(801);
+        const DROPPABLE: TypeId = TypeId(802);
+        const VEC_OK: TypeId = TypeId(803);
+        const PTR_VEC_OK: TypeId = TypeId(804);
+        const VEC_DISQ: TypeId = TypeId(805);
+        const PTR_VEC_DISQ: TypeId = TypeId(806);
+        const PTR_U8: TypeId = TypeId(807);
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+        let mut interns = test_interns();
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_vec = interns.intern_str("Vec");
+        let s_raw_vec = interns.intern_str("RawVec");
+        let s_droppable = interns.intern_str("Droppable");
+        let s_raw_drop = interns.intern_str("core$ptr$drop_glue$raw_vec");
+        let s_dealloc = interns.intern_str("mires_typed_dealloc");
+        let s_elem_drop = interns.intern_str("core$ptr$drop_glue$droppable");
+        let path_id = interns.intern_str("vec_buf_drop_test");
+
+        let base_js = |id| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let ind_js = |id| {
+            let mut f = base_js(id);
+            f.is_indirect = true;
+            f.needs_clone = true;
+            f
+        };
+        let thin_ref = |id| {
+            let mut f = base_js(id);
+            f.pointer_form = Some(PointerForm::Thin);
+            f
+        };
+
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(UNIT),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: RAW_VEC,
+            name: Some(s_raw_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 801,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_raw_vec,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, align8).with_drop(DropKind::Own),
+            js: ind_js(RAW_VEC),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: DROPPABLE,
+            name: Some(s_droppable),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 802,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_droppable,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: ind_js(DROPPABLE),
+        });
+        for (vid, pid) in [(VEC_OK, PTR_VEC_OK), (VEC_DISQ, PTR_VEC_DISQ)] {
+            interns.intern_type(TypeDescriptor {
+                id: vid,
+                name: Some(s_vec),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 810,
+                    },
+                    args: vec![DROPPABLE],
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_buf),
+                                ty: RAW_VEC,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_len),
+                                ty: U32,
+                                offset: 16,
+                            },
+                        ],
+                    },
+                    meta: AdtMeta {
+                        candidate: RepresentationCandidate::Vec,
+                        allocator: AllocatorIdentity::Global,
+                        ..AdtMeta::default()
+                    },
+                },
+                layout: LayoutFacts::sized(24, align8).with_drop(DropKind::Own),
+                js: ind_js(vid),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: pid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: vid,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, align8),
+                js: thin_ref(pid),
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: PTR_U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: base_js(PTR_U8),
+        });
+
+        let interns = Arc::new(interns);
+        let ty_table = &interns.types;
+
+        let mk_item = |name: &str, hash: u64, semantic: BodySemantic| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+                .with_kind(ItemKind::Fn);
+            let body = Body::Function(FnBody {
+                item: item_id,
+                signature: Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: UNIT,
+                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic,
+            });
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: String::new(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: mires_object::item::AllocatorProvider::Default,
+                jir: LinkJir::from_decoded(
+                    summary,
+                    body,
+                    OriginTable::empty(path_id),
+                    Arc::clone(&interns),
+                ),
+            }
+        };
+
+        let mk_vec_dg = |hash: u64, ptr_ty: TypeId| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ptr_ty],
+                    result: UNIT,
+                },
+            );
+            let v = b.param(ptr_ty, NO_ORIGIN);
+            // Impure element drop keeps the Vec drop glue itself live, while `.buf` drop is
+            // eligible for pruning on qualified `NativeVec`s only.
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 850,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_elem_drop,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: RAW_VEC,
+                        },
+                    ],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 820,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_raw_drop,
+                    }),
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let mk_raw_vec_dg = || {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 820,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![PTR_U8],
+                    result: UNIT,
+                },
+            );
+            let p = b.param(PTR_U8, NO_ORIGIN);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 821,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_dealloc,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::TypedDealloc),
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let n_ok = JsName::new("core$ptr$drop_glue$vec_ok".to_owned());
+        let n_disq = JsName::new("core$ptr$drop_glue$vec_disq".to_owned());
+        let n_raw = JsName::new("core$ptr$drop_glue$raw_vec".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_ok.clone(),
+            mk_item(
+                n_ok.as_str(),
+                830,
+                BodySemantic::DropGlue {
+                    ty: VEC_OK,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            ),
+        );
+        table.insert(
+            n_disq.clone(),
+            mk_item(
+                n_disq.as_str(),
+                831,
+                BodySemantic::DropGlue {
+                    ty: VEC_DISQ,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            ),
+        );
+        table.insert(
+            n_raw.clone(),
+            mk_item(
+                n_raw.as_str(),
+                820,
+                BodySemantic::DropGlue {
+                    ty: RAW_VEC,
+                    loop_bound: DropGlueLoop::General,
+                },
+            ),
+        );
+
+        let mut heap = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: TypedHeapMode::Unregistered,
+            native_vec_enabled: true,
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let mut ext = HeapPlanExt::default();
+        ext.vec_from_raw_disqualified_types.insert(VEC_DISQ);
+        heap.set_ext(ext);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_ok.clone(), Ok(mk_vec_dg(830, PTR_VEC_OK)));
+        funcs.insert(n_disq.clone(), Ok(mk_vec_dg(831, PTR_VEC_DISQ)));
+        funcs.insert(n_raw.clone(), Ok(mk_raw_vec_dg()));
+
+        let modified = run(&table, &mut funcs, &heap);
+        assert!(
+            modified.contains(&n_ok),
+            "qualified Vec<Droppable> drop_glue must clear its RawVec .buf drop"
+        );
+        assert!(
+            !modified.contains(&n_disq),
+            "vec_from_raw_disqualified Vec drop_glue must preserve its RawVec .buf drop"
+        );
+        assert!(
+            !modified.contains(&n_raw),
+            "RawVec drop_glue calling TypedDealloc must NOT prune when vec_from_raw_disqualified is active"
+        );
+        assert!(
+            funcs[&n_ok].as_ref().unwrap().blocks[RBlockId(0)]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                )),
+            "qualified Vec<Droppable> .buf drop must rewrite to DropGlue::None"
+        );
+        assert!(
+            funcs[&n_disq].as_ref().unwrap().blocks[RBlockId(0)]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(_),
+                        ..
+                    }
+                )),
+            "disqualified Vec .buf drop must remain DropGlue::Direct"
         );
     }
 }

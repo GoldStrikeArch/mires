@@ -1739,12 +1739,25 @@ impl<'a> JsCx<'a> {
             });
         }
         if self.is_inline(pointer) {
-            if let Some(Op {
-                kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
-                ..
-            }) = self.def_of(pointer)
-            {
-                return self.walk_place(root, path);
+            let skips_fat_ptr_unwrap = self
+                .ty_of(pointer)
+                .ok()
+                .and_then(|ty| value::pointee_of(self.table, ty))
+                .map(|pt| self.table.peeled(pt))
+                .is_some_and(|shape| {
+                    matches!(
+                        value::kind(self.table, shape),
+                        Some(TypeKind::Dynamic { .. })
+                    ) || self.table.unsized_tail(shape).is_some()
+                });
+            if !skips_fat_ptr_unwrap {
+                if let Some(Op {
+                    kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                    ..
+                }) = self.def_of(pointer)
+                {
+                    return self.walk_place(root, path);
+                }
             }
         }
         if self.is_direct_ref_copy_cast(pointer) && !self.is_soa_ptr(pointer) {
@@ -1897,6 +1910,7 @@ fn op_cannot_write_memory(kind: &OpKind) -> bool {
         | OpKind::Deref(_)
         | OpKind::Binary { .. }
         | OpKind::Unary { .. }
+        | OpKind::VtableEq { .. }
         | OpKind::Cast { .. }
         | OpKind::Assert { .. }
         | OpKind::SpillRead(_) => true,

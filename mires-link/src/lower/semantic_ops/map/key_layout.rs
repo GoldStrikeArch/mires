@@ -45,6 +45,7 @@ pub(super) fn map_kv_full<'a>(cx: &LowerCx<'a>) -> Result<BTreeMapKv<'a>, Semant
         | BodySemantic::StdContainerDrop
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
+        | BodySemantic::JsExportUnchecked
         | BodySemantic::JsExportOut
         | BodySemantic::JsMarshalToJs
         | BodySemantic::JsMarshalFromJs

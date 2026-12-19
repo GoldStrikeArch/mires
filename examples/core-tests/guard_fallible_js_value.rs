@@ -19,7 +19,7 @@ js_bindings! {
     fn bad(value: mires::JsValue) -> Result<usize, lookalike::JsValue>;
 }
 
-#[js_export]
+#[js_export(name = "rust_entry")]
 pub fn rust_entry() {
     let _ = bad(mires::JsValue::undefined());
 }

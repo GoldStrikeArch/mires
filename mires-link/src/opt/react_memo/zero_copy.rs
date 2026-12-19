@@ -5542,10 +5542,6 @@ pub(super) fn build_eq_direct_call_ops(
 }
 
 /// Whole-program zero-copy memo `HostBox` clone elision pass.
-#[expect(
-    clippy::too_many_lines,
-    reason = "rewrites planned zero-copy HostBox slots with pre-DCE clone sweep, DCE, and witness check"
-)]
 pub(super) fn elide_memo_host_box_clones(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -5553,6 +5549,20 @@ pub(super) fn elide_memo_host_box_clones(
     items: &ItemIndex,
     heap: &HeapPlan,
 ) -> BTreeSet<JsName> {
+    elide_memo_host_box_clones_with_count(table, funcs, live, items, heap).0
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "rewrites planned zero-copy HostBox slots with pre-DCE clone sweep, DCE, and witness check"
+)]
+pub(super) fn elide_memo_host_box_clones_with_count(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+) -> (BTreeSet<JsName>, u32) {
     let mut planned: BTreeMap<JsName, ZeroCopyFnEdits> = BTreeMap::new();
     {
         let mut facts = ElisionProgramFacts::build(table, funcs, live, items, heap);
@@ -5560,11 +5570,13 @@ pub(super) fn elide_memo_host_box_clones(
         plan_inlined_slot_candidates(&mut facts, &mut planned);
     }
     if planned.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), 0);
     }
 
     let mut touched = BTreeSet::new();
+    let mut elided_slots = 0u32;
     for (fname, edits) in planned {
+        let edit_slot_count = edits.box_news.len() as u32;
         let Some(orig_interns) = table.get(&fname).and_then(|it| it.jir.interns()) else {
             continue;
         };
@@ -5900,8 +5912,9 @@ pub(super) fn elide_memo_host_box_clones(
                 item.jir.use_interns(next_interns);
             }
             *func = updated;
+            elided_slots = elided_slots.saturating_add(edit_slot_count);
             touched.insert(fname);
         }
     }
-    touched
+    (touched, elided_slots)
 }

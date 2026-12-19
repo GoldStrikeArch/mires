@@ -508,7 +508,10 @@ pub enum TsType {
     TemplateLiteral,
     Reference(TsTypeRef),
     Array(Box<TsType>),
-    Tuple(Vec<TsType>),
+    Tuple {
+        elems: Vec<TsType>,
+        has_rest: bool,
+    },
     Function {
         type_params: Vec<TsTypeParam>,
         params: Vec<TsParam>,

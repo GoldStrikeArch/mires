@@ -242,12 +242,22 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
         return Ok(None);
     }
     let heap = cx.heap();
-    if !crate::analysis::heap::ty_effectively_needs_drop(
-        cx.table,
-        val_ty,
-        heap.native_string_enabled,
-        heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
-    ) {
+    let needs_drop = if heap.non_rc_raw_alloc_reachable {
+        crate::analysis::heap::ty_effectively_needs_drop(
+            cx.table,
+            val_ty,
+            heap.native_string_enabled,
+            false,
+        )
+    } else {
+        crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+            cx.table,
+            val_ty,
+            heap,
+            &std::collections::BTreeSet::new(),
+        )
+    };
+    if !needs_drop {
         return Ok(None);
     }
     let peeled = cx.table.peeled(val_ty);

@@ -99,7 +99,7 @@ globalThis.__rt._region_dealloc = (block, active) => {
       if (Array.isArray(rb)) rb.length = 0;
       else _has_freed_ta = true;
       rb[globalThis.__rt._freed] = true;
-      if (_has_minted_addrs) globalThis.__rt._addr_release(rb);
+      if (_has_minted_addrs && globalThis.__rt._addrs.has(rb)) globalThis.__rt._addr_release(rb);
     }
   }
   block.regions = undefined;
@@ -925,6 +925,26 @@ globalThis.__rt.alloc_zeroed = (size, align) => {
   return globalThis.__rt._register(new Uint8Array(size), size, true, undefined, undefined, undefined, undefined, align);
 };
 
+// alloc_raw_u8(size, align) / alloc_raw_u8_zeroed(size, align): `__rust_alloc`
+// and `__rust_alloc_zeroed` for raw allocations proven to hold only numeric
+// scalar/byte data (never JS objects, bools, or World-1 pointers). Backing with
+// a byte-granular `Uint8Array` lets `_scalar_view` construct zero-copy native
+// TypedArray views instead of `_arr_scalar_proxy` Proxies and enables native
+// `Uint8Array.set()` / `fill()`.
+globalThis.__rt.alloc_raw_u8 = (size, align) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
+    return globalThis.__rt._w2.alloc(size, align);
+  }
+  return globalThis.__rt._register(new Uint8Array(size), size, false, 1, "u8", undefined, undefined, align);
+};
+
+globalThis.__rt.alloc_raw_u8_zeroed = (size, align) => {
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.all_raw) {
+    return globalThis.__rt._w2.alloc_zeroed(size, align);
+  }
+  return globalThis.__rt._register(new Uint8Array(size), size, false, 1, "u8", undefined, undefined, align);
+};
+
 // dealloc(ptr, size, align): `__rust_dealloc`. The block is unregistered and
 // poisoned: emptying the array makes every stale pointer into it read
 // `undefined` rather than the value it used to hold, and the `_freed` mark turns
@@ -963,7 +983,7 @@ globalThis.__rt.dealloc = (p, size, align) => {
   if (globalThis.__rt._split_of !== null && block.split !== undefined) {
     block.split.buf.length = 0;
     block.split.buf[globalThis.__rt._freed] = true;
-    if (_has_minted_addrs) globalThis.__rt._addr_release(block.split.buf);
+    if (_has_minted_addrs && globalThis.__rt._addrs.has(block.split.buf)) globalThis.__rt._addr_release(block.split.buf);
   }
   if (globalThis.__rt._region_of !== null && block.regions !== undefined) {
     globalThis.__rt._region_dealloc(block, active);
@@ -974,7 +994,7 @@ globalThis.__rt.dealloc = (p, size, align) => {
   block.svk2 = undefined;
   block.svp = undefined;
   if (block.typed !== undefined) block.typed[_blk] = undefined;
-  if (_has_minted_addrs) globalThis.__rt._addr_release(active);
+  if (_has_minted_addrs && globalThis.__rt._addrs.has(active)) globalThis.__rt._addr_release(active);
   if (globalThis.__rt._flatten_view_of !== null && Array.isArray(active) && active.length === 1) {
     globalThis.__rt._flatten_dealloc(active);
   }
@@ -990,7 +1010,7 @@ globalThis.__rt._flatten_dealloc = (active) => {
       if (Array.isArray(inner)) inner.length = 0;
       else _has_freed_ta = true;
       inner[globalThis.__rt._freed] = true;
-      if (_has_minted_addrs) globalThis.__rt._addr_release(inner);
+      if (_has_minted_addrs && globalThis.__rt._addrs.has(inner)) globalThis.__rt._addr_release(inner);
     }
   }
 };
@@ -1085,6 +1105,10 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
       const pub = globalThis.__rt._pod_unelem_of.get(buf);
       if (pub !== undefined) { buf = pub.buf; continue; }
     }
+    if (globalThis.__rt._pod_unbyte_of !== null) {
+      const ub = globalThis.__rt._pod_unbyte_of.get(buf);
+      if (ub !== undefined) { buf = ub.buf; continue; }
+    }
     if (globalThis.__rt._flatten_view_of !== null) {
       const fv = globalThis.__rt._flatten_view_of.get(buf);
       if (fv !== undefined) { wasScaled = true; buf = fv.buf; continue; }
@@ -1092,6 +1116,10 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     if (globalThis.__rt._pod_view_of !== null) {
       const pv = globalThis.__rt._pod_view_of.get(buf);
       if (pv !== undefined) { buf = pv.buf; continue; }
+    }
+    if (globalThis.__rt._scalar_view_of !== null) {
+      const sc = globalThis.__rt._scalar_view_of.get(buf);
+      if (sc !== undefined) { buf = sc.buf; continue; }
     }
     break;
   }
@@ -1136,7 +1164,7 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     block.sv2 = undefined;
     block.svk2 = undefined;
     block.svp = undefined;
-    if (_has_minted_addrs) globalThis.__rt._addr_release(active);
+    if (_has_minted_addrs && globalThis.__rt._addrs.has(active)) globalThis.__rt._addr_release(active);
     active[globalThis.__rt._freed] = true;
     _has_freed_ta = true;
     if (wasScaled || p.$s !== undefined) {
@@ -1164,7 +1192,7 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
   } else {
     active.length = new_size / block.es;
   }
-  if (_has_minted_addrs) globalThis.__rt._addr_release(active, new_size);
+  if (_has_minted_addrs && globalThis.__rt._addrs.has(active)) globalThis.__rt._addr_release(active, new_size);
   if (wasScaled || p.$s !== undefined) {
     if (globalThis.__rt._bv === null && p.$o === 0) return { $b: active, $o: 0 };
     let raw = block.raw;

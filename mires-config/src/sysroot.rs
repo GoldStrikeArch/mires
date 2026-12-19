@@ -241,6 +241,22 @@ pub fn format_sysroot_key_material(
             input.dylib_path.display()
         ));
     }
+    let backend_hash = sha256_file(input.dylib_path)?;
+    format_sysroot_key_material_with_dylib_sha(input, &backend_hash, rustc_identity)
+}
+
+/// Same as [`format_sysroot_key_material`], accepting a precomputed backend dylib SHA-256 digest
+/// to avoid re-hashing the dylib binary.
+///
+/// # Errors
+///
+/// Returns an error description if the required unwind target spec is missing or if any input
+/// file/directory cannot be hashed.
+pub fn format_sysroot_key_material_with_dylib_sha(
+    input: &SysrootKeyInput<'_>,
+    backend_hash: &Sha256Hex,
+    rustc_identity: &str,
+) -> Result<String, String> {
     let spec_path = match input.panic_target {
         PanicTarget::Unwind { target_spec } => {
             let spec = target_spec.map(Path::to_path_buf).unwrap_or_else(|| {
@@ -260,7 +276,6 @@ pub fn format_sysroot_key_material(
         PanicTarget::Abort => None,
     };
 
-    let backend_hash = sha256_file(input.dylib_path)?;
     let patches_hash = patches_digest(&input.sources_root.join("patches"))?;
     let mires_std_hash = mires_crate_digest(input.sources_root, "mires-std")?;
     let mires_test_hash = mires_crate_digest(input.sources_root, "mires-test")?;
@@ -307,5 +322,19 @@ pub fn compute_sysroot_key(
     rustc_identity: &str,
 ) -> Result<Sha256Hex, String> {
     let material = format_sysroot_key_material(input, rustc_identity)?;
+    Ok(sha256_bytes(material.as_bytes()))
+}
+
+/// Same as [`compute_sysroot_key`], reusing a precomputed backend dylib SHA-256 digest.
+///
+/// # Errors
+///
+/// Propagates any error from [`format_sysroot_key_material_with_dylib_sha`].
+pub fn compute_sysroot_key_with_dylib_sha(
+    input: &SysrootKeyInput<'_>,
+    backend_hash: &Sha256Hex,
+    rustc_identity: &str,
+) -> Result<Sha256Hex, String> {
+    let material = format_sysroot_key_material_with_dylib_sha(input, backend_hash, rustc_identity)?;
     Ok(sha256_bytes(material.as_bytes()))
 }

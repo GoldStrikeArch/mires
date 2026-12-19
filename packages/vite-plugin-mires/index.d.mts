@@ -1,12 +1,37 @@
 /**
  * Build profile accepted by `cargo mires build --profile`.
  */
-export type MiresBuildProfile = "dev" | "release" | "release-speed" | "release-size";
+export type MiresBuildProfile =
+  | "dev"
+  | "release"
+  | "release-fast"
+  | "release-speed"
+  | "release-size";
 
 /**
  * Runtime shim embedding mode accepted by `cargo mires build --runtime`.
  */
 export type MiresRuntimeMode = "inline" | "external" | "none";
+
+/**
+ * `"use client";` directive injection mode for React Server Components.
+ */
+export type MiresUseClientMode = boolean | "auto";
+
+/**
+ * Panic strategy accepted by `cargo mires build --panic`.
+ */
+export type MiresPanicMode = "unwind" | "abort";
+
+/**
+ * Panic message formatting mode accepted by `cargo mires build --panic-fmt`.
+ */
+export type MiresPanicFmt = "minimal" | "full";
+
+/**
+ * ECMAScript syntax ceiling accepted by `cargo mires build --ecma-target`.
+ */
+export type MiresEcmaTarget = "2018" | "2020" | "latest";
 
 /**
  * React Fast Refresh HMR activation mode for {@link MiresPluginOptions.reactRefresh}.
@@ -19,6 +44,7 @@ export type MiresReactRefreshMode = "auto" | boolean;
 export interface MiresReactComponentExport {
   readonly localName: string;
   readonly exportName: string;
+  readonly from?: string;
 }
 
 /**
@@ -93,6 +119,8 @@ export interface MiresBuildInvocation {
 export interface MiresPluginOptions {
   /** Working directory for invoking `cargo-mires` (defaults to `process.cwd()`). */
   crateDir?: string;
+  /** Optional host project root directory used to locate the auto-generated `mires-env.d.ts` shim. */
+  projectRoot?: string;
   /** Optional path to the crate or workspace `Cargo.toml`. */
   manifestPath?: string;
   /** Optional Cargo package name (`-p` / `--package`). */
@@ -146,6 +174,36 @@ export interface MiresPluginOptions {
   targetDir?: string;
   /** Optional Mires workspace root override (`--mires-root`). */
   miresRoot?: string;
+  /** Controls `"use client";` directive injection per emitted module/chunk. */
+  useClient?: MiresUseClientMode;
+  /** Enable or disable the persistent `mires-link --daemon` process during Vite dev sessions. */
+  daemon?: boolean;
+  /** Additional environment variables merged when spawning `cargo-mires`. */
+  env?: Record<string, string | undefined>;
+  /** Cargo feature(s) to activate (`--features`). */
+  features?: string | readonly string[];
+  /** Activate all available Cargo features (`--all-features`). */
+  allFeatures?: boolean;
+  /** Do not activate the `default` Cargo feature (`--no-default-features`). */
+  noDefaultFeatures?: boolean;
+  /** Build only the package's library target (`--lib`). Mutually exclusive with `bin`. */
+  lib?: boolean;
+  /** Build only the specified binary target (`--bin <NAME>`). Mutually exclusive with `lib`. */
+  bin?: string;
+  /** Explicit code-split chunk definitions (`--chunk <name>:<entry>`). */
+  chunks?: readonly string[] | Record<string, string>;
+  /** Dependency crate name(s) whose `#[js_export]` items are re-exported (`--reexport <CRATE>`). */
+  reexport?: string | readonly string[];
+  /** Panic strategy (`--panic unwind|abort`). */
+  panic?: MiresPanicMode;
+  /** Panic message formatting mode (`--panic-fmt minimal|full`). */
+  panicFmt?: MiresPanicFmt;
+  /** Emitted JavaScript syntax ceiling (`--ecma-target 2018|2020|latest`). */
+  ecmaTarget?: MiresEcmaTarget;
+  /** Enable (`--dev-esm`) or disable (`--no-dev-esm`) incremental partitioned dev ESM emission. */
+  devEsm?: boolean;
+  /** Enable (`--boundary-checks`) or disable (`--no-boundary-checks`) JS->Rust runtime boundary checks. */
+  boundaryChecks?: boolean;
   /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `100`). */
   debounceMs?: number;
   /**
@@ -182,12 +240,40 @@ export interface MiresLoadResult {
   map: MiresSourceMap | null;
 }
 
+export interface MiresViteLoadOptions {
+  readonly ssr?: boolean;
+}
+
+export interface MiresViteUserConfig {
+  readonly root?: string;
+  readonly server?: {
+    readonly fs?: {
+      readonly allow?: readonly string[];
+    };
+  };
+}
+
+export interface MiresViteConfigPatch {
+  server: {
+    fs: {
+      allow: string[];
+    };
+  };
+}
+
+export interface MiresViteErrorLocation {
+  readonly file: string;
+  readonly line: number;
+  readonly column: number;
+}
+
 /**
  * Minimal subset of Vite's `ResolvedConfig` consumed by {@link miresPlugin}.
  */
 export interface MiresViteResolvedConfig {
   readonly command: "serve" | "build";
   readonly root?: string;
+  readonly plugins?: readonly { readonly name?: string }[];
 }
 
 /**
@@ -217,7 +303,8 @@ export interface MiresViteDevServer {
   };
   readonly config?: {
     readonly logger?: {
-      error(msg: string): void;
+      error?(msg: string): void;
+      warn?(msg: string): void;
     };
   };
   readonly httpServer?: {
@@ -226,10 +313,15 @@ export interface MiresViteDevServer {
 }
 
 /**
- * Minimal Rollup/Vite plugin context used in `buildStart`.
+ * Minimal Rollup/Vite plugin context used in `buildStart` and `load`.
  */
 export interface MiresPluginContext {
   addWatchFile?(id: string): void;
+  readonly environment?: {
+    readonly config?: {
+      readonly consumer?: "client" | "server";
+    };
+  };
 }
 
 /**
@@ -238,14 +330,25 @@ export interface MiresPluginContext {
  */
 export interface MiresVitePlugin {
   readonly name: "vite-plugin-mires";
+  config(userConfig?: MiresViteUserConfig): MiresViteConfigPatch | undefined;
   configResolved(config: MiresViteResolvedConfig): void;
   transformIndexHtml(html: string): string;
   buildStart(this: MiresPluginContext): Promise<void>;
   resolveId(source: string, importer?: string): Promise<string | null>;
-  load(id: string): Promise<MiresLoadResult | null>;
+  load(
+    this: MiresPluginContext | void,
+    id: string,
+    options?: MiresViteLoadOptions
+  ): Promise<MiresLoadResult | string | null>;
   configureServer(server: MiresViteDevServer): void;
+  closeWatcher(): void;
   closeBundle(): void;
 }
+
+export function extractErrorLocation(
+  message: string,
+  baseDir?: string
+): MiresViteErrorLocation | null;
 
 /**
  * Arguments accepted by {@link renderVirtualDtsShim}.

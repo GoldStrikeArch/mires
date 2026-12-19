@@ -181,6 +181,7 @@ macro_rules! js {
 #[doc(hidden)]
 pub mod __export {
     pub use alloc::string::String;
+    pub use alloc::vec::Vec;
 
     pub use crate::callback::JsCallback;
     pub use crate::codec::{FromJs, IsNoneCheck, JsObject, ToJs};

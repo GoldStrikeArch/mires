@@ -445,15 +445,7 @@ impl<T> From<HostBox<T>> for JsValue {
     }
 }
 
-/// Moves an arbitrary Rust value `T` into an opaque [`JsValue`] without allocating a [`HostBox`]
-/// cell or applying JS boundary conversions (returning `undefined` for zero-sized types).
-///
-/// The value's Rust destructor is not run automatically; pair with [`raw_from_js`] to borrow or
-/// recover the underlying Rust representation.
-///
-/// # Panics
-///
-/// Always panics on native (`cfg(not(mires))`) targets.
+#[doc(hidden)]
 #[must_use]
 #[cfg_attr(
     mires,
@@ -474,13 +466,7 @@ pub fn raw_into_js<T: 'static>(value: T) -> JsValue {
     }
 }
 
-/// Recovers a Rust value `T` previously moved into an opaque [`JsValue`] by [`raw_into_js`],
-/// wrapped in [`core::mem::ManuallyDrop`] so callers can borrow `&T` safely across repeated reads
-/// or unwinds without implicitly running `Drop`.
-///
-/// # Panics
-///
-/// Always panics on native (`cfg(not(mires))`) targets.
+#[doc(hidden)]
 #[must_use]
 #[cfg_attr(
     mires,

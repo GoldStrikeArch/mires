@@ -268,7 +268,7 @@ pub(super) fn collect_type_deps(ty: &TsType, out: &mut Vec<String>) {
     match ty {
         TsType::Reference(r) => collect_type_ref_deps(r, out),
         TsType::Array(inner) | TsType::Parenthesized(inner) => collect_type_deps(inner, out),
-        TsType::Tuple(elems) | TsType::Union(elems) | TsType::Intersection(elems) => {
+        TsType::Tuple { elems, .. } | TsType::Union(elems) | TsType::Intersection(elems) => {
             for e in elems {
                 collect_type_deps(e, out);
             }

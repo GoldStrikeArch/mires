@@ -1823,7 +1823,8 @@ where
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. }
                 | OpKind::SliceView { .. }
-                | OpKind::Discriminant(_) => {}
+                | OpKind::Discriminant(_)
+                | OpKind::VtableEq { .. } => {}
                 OpKind::CellStore { cell, .. } => {
                     let escaped = escaped_cells.get_or_insert_with(|| collect_escaped_cells(func));
                     if escaped.contains(cell) {

@@ -2009,6 +2009,11 @@ fn extract_jir_edges_and_refs(
                 OpKind::Const(c) => {
                     collect_const_refs(c, interns, &mut bv_refs);
                 }
+                OpKind::VtableEq { vtable, .. } => {
+                    if let Some(s) = interns.str(*vtable) {
+                        bv_refs.insert(s);
+                    }
+                }
                 OpKind::Cast { kind, from, to, .. } => {
                     match value::kind(ty_table, ty_table.peeled(*from)) {
                         Some(TypeKind::FnDef {
@@ -4338,6 +4343,12 @@ pub fn solve_heap_and_byte_views_from_partition_facts_with_allocator(
                         has_int_to_ptr,
                     ),
                 );
+                let world2_mode =
+                    if world2_mode == World2Mode::Off && ptr_world.should_auto_enable_world2() {
+                        World2Mode::Active { all_raw: false }
+                    } else {
+                        world2_mode
+                    };
                 let mut plan = HeapPlan {
                     typed_heap_enabled: typed_heap_mode.is_unregistered(),
                     typed_heap_mode,

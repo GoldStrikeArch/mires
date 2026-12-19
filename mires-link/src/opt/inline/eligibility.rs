@@ -411,28 +411,99 @@ pub(super) fn is_pure_inline_lowered_std_op(op: crate::jir::semantic::StandardOp
         )
 }
 
-/// Whether `callee_func` is a leaf body (no non-cold JS calls outside inline-lowered std ops, and
-/// no non-noop `Invoke` terminators).
+fn is_non_leaf_call(op: &Op) -> bool {
+    matches!(op.kind, OpKind::Call { .. })
+        && !matches!(
+            op.kind,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(std_op),
+                ..
+            } if is_inline_lowered_std_op(std_op)
+        )
+}
+
+/// Whether `callee_func` is a leaf body: no non-noop `Invoke` terminators, and any non-inline-std
+/// calls sit strictly inside cold diverging paths (multi-block panic/abort paths) or a single
+/// non-looping off-fast-path cold slow branch (e.g. `if count == 0 { drop_slow() }` where a
+/// call-free fast path reaches `Return`).
 pub(super) fn callee_is_inline_leaf(callee_func: &Func) -> bool {
-    callee_func.blocks.iter().all(|b| {
-        let cold_diverging = matches!(b.term, RTerm::Unreachable);
-        let ops_leaf = cold_diverging
-            || b.all_ops().all(|op| {
-                !matches!(op.kind, OpKind::Call { .. })
-                    || matches!(
-                        op.kind,
-                        OpKind::Call {
-                            semantic: CallSemantic::Standard(std_op),
-                            ..
-                        } if is_inline_lowered_std_op(std_op)
-                    )
-            });
-        let term_leaf = match &b.term {
-            RTerm::Invoke { unwind, .. } => is_noop_rethrow_block(callee_func, unwind.block),
-            _ => true,
-        };
-        ops_leaf && term_leaf
-    })
+    let mut any_non_unreach_call = false;
+    for b in &callee_func.blocks {
+        if let RTerm::Invoke { unwind, .. } = &b.term {
+            if !is_noop_rethrow_block(callee_func, unwind.block) {
+                return false;
+            }
+        }
+        if !matches!(b.term, RTerm::Unreachable) && b.all_ops().any(is_non_leaf_call) {
+            any_non_unreach_call = true;
+        }
+    }
+    if !any_non_unreach_call {
+        return true;
+    }
+    if callee_func.blocks.len() <= 1 {
+        return false;
+    }
+
+    let cfg = Cfg::of(callee_func);
+    let looping = IndexVec::from(cfg.looping_blocks());
+    let cold_div = cold_diverging_blocks(callee_func, &looping);
+    if cold_div[RBlockId(0)] {
+        return false;
+    }
+
+    let mut call_blocks: Vec<RBlockId> = Vec::new();
+    let mut total_non_div_calls = 0usize;
+    for &bid in &cfg.doms.rpo {
+        if cold_div[bid] {
+            continue;
+        }
+        let calls = callee_func.blocks[bid]
+            .all_ops()
+            .filter(|op| is_non_leaf_call(op))
+            .count();
+        if calls > 0 {
+            if bid == RBlockId(0) || looping[bid] {
+                return false;
+            }
+            total_non_div_calls += calls;
+            if total_non_div_calls > 2 {
+                return false;
+            }
+            call_blocks.push(bid);
+        }
+    }
+    if call_blocks.is_empty() {
+        return true;
+    }
+
+    // Require a single off-fast-path slow branch (one call block dominates all others) so
+    // multi-arm dispatch switches do not masquerade as leaves.
+    let single_slow_branch = call_blocks
+        .iter()
+        .any(|&root| call_blocks.iter().all(|&b| cfg.doms.dominates(root, b)));
+    if !single_slow_branch {
+        return false;
+    }
+
+    // Confirm a call-free fast path reaches an `RTerm::Return(_)` from entry without entering any
+    // non-diverging call block.
+    let mut visited = vec![false; callee_func.blocks.len()];
+    let mut stack = vec![RBlockId(0)];
+    visited[0] = true;
+    while let Some(cur) = stack.pop() {
+        if matches!(callee_func.blocks[cur].term, RTerm::Return(_)) {
+            return true;
+        }
+        for succ in callee_func.blocks[cur].term.successors() {
+            let idx = succ.0 as usize;
+            if idx < visited.len() && !visited[idx] && !call_blocks.contains(&succ) {
+                visited[idx] = true;
+                stack.push(succ);
+            }
+        }
+    }
+    false
 }
 
 /// Whether `callee_func`'s return type would flatten across primary + `$r1..` spill registers
@@ -1927,6 +1998,7 @@ pub(super) fn count_item_refs(func: &Func, interns: &Interns, target: &str) -> u
         .flat_map(|block| block.all_ops())
         .map(|op| match &op.kind {
             OpKind::Const(tree) => const_item_refs(tree, interns, target),
+            OpKind::VtableEq { vtable, .. } => usize::from(interns.str(*vtable) == Some(target)),
             OpKind::Drop {
                 glue: DropGlue::Direct(d),
                 ..
@@ -2024,6 +2096,11 @@ pub(super) fn cold_diverging_blocks(
 /// Whether `callee` invokes the raw allocator directly (`__rust_alloc`/`__rust_realloc`/
 /// `__rust_dealloc`, `__rt.{alloc,alloc_zeroed,realloc,dealloc}`, or
 /// `alloc::alloc::{alloc,alloc_zeroed,realloc,dealloc,Global::*}`).
+///
+/// `__rust_dealloc` / `dealloc` must stay guarded alongside alloc/realloc: `analysis/heap`
+/// (`is_raw_alloc_shim_name` + two-color `is_rc_or_sync_item` BFS + `isolation.rs` dealloc
+/// provenance audit) scans caller bodies for `__rust_dealloc`, so splicing an `alloc::rc` /
+/// `alloc::sync` dealloc into a non-RC caller would downgrade `TypedHeapMode::Unregistered`.
 pub(super) fn is_direct_alloc_call<'a>(
     callee: &RCallee,
     interns: impl Into<InternsView<'a>>,
@@ -2153,4 +2230,200 @@ pub(super) fn virtualizable(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod cold_leaf_tests {
+    use super::*;
+    use crate::jir::repr::{BlockTarget, FuncBuilder, SwitchCase};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
+    use crate::jir::StrId;
+
+    const U32: TypeId = TypeId(1);
+    const O: OriginId = OriginId(0);
+
+    fn mk_builder(hash: u64) -> FuncBuilder {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        )
+    }
+
+    fn ordinary_call(arg: ValueId, hash: u64) -> OpKind {
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(1),
+            },
+            args: vec![arg],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        }
+    }
+
+    #[test]
+    fn callee_is_inline_leaf_accepts_cold_slow_paths_and_rejects_hot_calls() {
+        // 1. Cold slow-path returning branch (`if count == 0 { drop_slow() }` -> fast path has 0 calls).
+        let cold_slow = {
+            let mut b = mk_builder(1);
+            let p = b.param(U32, O);
+            let bb_slow = b.block();
+            let bb_ret = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, bb_slow)],
+                    default: BlockTarget::bare(bb_ret),
+                },
+            );
+            b.effect(bb_slow, ordinary_call(p, 90), O);
+            b.terminate(bb_slow, RTerm::Goto(BlockTarget::bare(bb_ret)));
+            b.terminate(bb_ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        assert!(
+            callee_is_inline_leaf(&cold_slow),
+            "single off-fast-path cold slow call must qualify as inline leaf"
+        );
+
+        // 2. Multi-block cold diverging panic path (`bb_panic_prep -> bb_panic_call(Unreachable)`).
+        let multi_block_panic = {
+            let mut b = mk_builder(2);
+            let p = b.param(U32, O);
+            let bb_p1 = b.block();
+            let bb_p2 = b.block();
+            let bb_ret = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, bb_p1)],
+                    default: BlockTarget::bare(bb_ret),
+                },
+            );
+            b.effect(bb_p1, ordinary_call(p, 91), O);
+            b.terminate(bb_p1, RTerm::Goto(BlockTarget::bare(bb_p2)));
+            b.effect(bb_p2, ordinary_call(p, 92), O);
+            b.terminate(bb_p2, RTerm::Unreachable);
+            b.terminate(bb_ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        assert!(
+            callee_is_inline_leaf(&multi_block_panic),
+            "multi-block cold diverging panic path must qualify as inline leaf"
+        );
+
+        // 3. Unconditional call in entry block must NOT qualify.
+        let uncond = {
+            let mut b = mk_builder(3);
+            let p = b.param(U32, O);
+            let r = b.op(FuncBuilder::ENTRY, ordinary_call(p, 93), U32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+            b.finish()
+        };
+        assert!(!callee_is_inline_leaf(&uncond));
+
+        // 4. Loop containing a call must NOT qualify even with an early-return fast path.
+        let loop_call = {
+            let mut b = mk_builder(4);
+            let p = b.param(U32, O);
+            let bb_hdr = b.block();
+            let bb_body = b.block();
+            let bb_ret = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, bb_ret)],
+                    default: BlockTarget::bare(bb_hdr),
+                },
+            );
+            b.terminate(
+                bb_hdr,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, bb_ret)],
+                    default: BlockTarget::bare(bb_body),
+                },
+            );
+            b.effect(bb_body, ordinary_call(p, 94), O);
+            b.terminate(bb_body, RTerm::Goto(BlockTarget::bare(bb_hdr)));
+            b.terminate(bb_ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        assert!(
+            !callee_is_inline_leaf(&loop_call),
+            "loop-nested call must never qualify as inline leaf"
+        );
+
+        // 5. Multi-arm dispatch switch with sibling call blocks must NOT qualify.
+        let dispatch = {
+            let mut b = mk_builder(5);
+            let p = b.param(U32, O);
+            let bb_a = b.block();
+            let bb_b = b.block();
+            let bb_ret = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: p,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(1, bb_a), SwitchCase::bare(2, bb_b)],
+                    default: BlockTarget::bare(bb_ret),
+                },
+            );
+            b.effect(bb_a, ordinary_call(p, 95), O);
+            b.terminate(bb_a, RTerm::Goto(BlockTarget::bare(bb_ret)));
+            b.effect(bb_b, ordinary_call(p, 96), O);
+            b.terminate(bb_b, RTerm::Goto(BlockTarget::bare(bb_ret)));
+            b.terminate(bb_ret, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        assert!(
+            !callee_is_inline_leaf(&dispatch),
+            "multi-arm dispatch with sibling call branches must NOT qualify as inline leaf"
+        );
+
+        // 6. Multi-block always-diverging panic helper must NOT qualify as an inline leaf.
+        let always_panic = {
+            let mut b = mk_builder(6);
+            let p = b.param(U32, O);
+            let bb_p2 = b.block();
+            b.effect(FuncBuilder::ENTRY, ordinary_call(p, 97), O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_p2)));
+            b.effect(bb_p2, ordinary_call(p, 98), O);
+            b.terminate(bb_p2, RTerm::Unreachable);
+            b.finish()
+        };
+        assert!(
+            !callee_is_inline_leaf(&always_panic),
+            "always-diverging multi-block panic helper must NOT qualify as inline leaf"
+        );
+    }
 }

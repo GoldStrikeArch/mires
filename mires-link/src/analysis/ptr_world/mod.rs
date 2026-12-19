@@ -30,8 +30,17 @@ pub mod verify;
 pub use graph::{
     extract_partition_ptr_world, extract_single_item_ptr_world, PtrItemLookup, PtrSkipContext,
 };
+#[expect(
+    unused_imports,
+    reason = "coordinator hooks should_auto_enable_world2 into analysis/heap/mod.rs post-Stage 1"
+)]
+pub use solve::should_auto_enable_world2;
 pub use solve::solve_ptr_world;
 pub use verify::verify_ptr_world_plan;
+
+pub(crate) fn is_raw_alloc_shim_name(name: &str) -> bool {
+    crate::analysis::heap::is_raw_alloc_shim_name(name)
+}
 
 /// Dense index of a solved connected component in [`PtrWorldPlan`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -92,6 +101,7 @@ pub enum PtrNode {
     },
     AdtField {
         def: DefinitionId,
+        type_hash: u128,
         variant: Option<u32>,
         field: u32,
     },
@@ -303,6 +313,7 @@ pub struct ComponentFlags {
     pub touches_raw_bytes: bool,
     pub touches_u16_ptr: bool,
     pub has_byte_deref: bool,
+    pub has_non_numeric_raw_u8_pointee: bool,
 }
 
 impl ComponentFlags {
@@ -319,6 +330,7 @@ impl ComponentFlags {
         self.touches_raw_bytes |= other.touches_raw_bytes;
         self.touches_u16_ptr |= other.touches_u16_ptr;
         self.has_byte_deref |= other.has_byte_deref;
+        self.has_non_numeric_raw_u8_pointee |= other.has_non_numeric_raw_u8_pointee;
     }
 
     #[inline]
@@ -334,6 +346,7 @@ impl ComponentFlags {
             && !self.touches_raw_bytes
             && !self.touches_u16_ptr
             && !self.has_byte_deref
+            && !self.has_non_numeric_raw_u8_pointee
     }
 }
 
@@ -345,6 +358,11 @@ pub struct ComponentSummary {
     pub may_be_raw_alloc: bool,
     pub has_int_to_ptr: bool,
     pub touches_raw_bytes: bool,
+    /// True iff this non-`World2Linear` raw-allocation component only ever touches numeric
+    /// scalar/byte pointees (never JS objects, bools, or pointers), so raw allocations can be
+    /// backed by a byte-granular `Uint8Array` (`alloc_raw_u8` / `alloc_raw_u8_zeroed`) to avoid
+    /// `_arr_scalar_proxy` Proxies while staying 100% compatible with World-1 byte slices/statics.
+    pub scalar_only_raw_alloc: bool,
 }
 
 impl ComponentSummary {
@@ -356,6 +374,7 @@ impl ComponentSummary {
             may_be_raw_alloc: false,
             has_int_to_ptr: false,
             touches_raw_bytes: false,
+            scalar_only_raw_alloc: false,
         }
     }
 
@@ -380,6 +399,7 @@ impl ComponentSummary {
             may_be_raw_alloc: raw_alloc,
             has_int_to_ptr: int_to_ptr,
             touches_raw_bytes: raw_alloc || int_to_ptr || !global_byte_view.elide_scale_scalar(),
+            scalar_only_raw_alloc: false,
         }
     }
 
@@ -391,6 +411,7 @@ impl ComponentSummary {
             may_be_raw_alloc: self.may_be_raw_alloc || other.may_be_raw_alloc,
             has_int_to_ptr: self.has_int_to_ptr || other.has_int_to_ptr,
             touches_raw_bytes: self.touches_raw_bytes || other.touches_raw_bytes,
+            scalar_only_raw_alloc: self.scalar_only_raw_alloc && other.scalar_only_raw_alloc,
         }
     }
 
@@ -401,6 +422,7 @@ impl ComponentSummary {
             && (!self.may_be_raw_alloc || target.may_be_raw_alloc)
             && (!self.has_int_to_ptr || target.has_int_to_ptr)
             && (!self.touches_raw_bytes || target.touches_raw_bytes)
+            && (!self.scalar_only_raw_alloc || target.scalar_only_raw_alloc)
     }
 }
 
@@ -454,6 +476,10 @@ pub struct PtrWorldPartitionSummary {
     /// Vtable method bindings `(trait_def, vtable_slot, method_item)` resolved against whole-program
     /// pointer-carrying `FnParam`/`FnRet` nodes inside [`solve_ptr_world`] (zero sibling decoding).
     pub vtable_methods: BTreeSet<(Option<DefinitionId>, u32, ItemId)>,
+    /// Directed `(outer_ptr, inner_ptr)` dependencies where a thin raw pointer `inner_ptr` is
+    /// loaded/stored through `outer_ptr`: `outer_ptr` may only stay `World2Linear` if `inner_ptr`
+    /// is also `World2Linear` (never store a World-1 JS object into a World-2 32-bit slot).
+    pub stored_ptr_deps: BTreeSet<(PtrNode, PtrNode)>,
     /// Whether any unreachable-body / JS fallback item forces opaque conservative taint.
     pub has_opaque_fallback: bool,
 }
@@ -465,6 +491,7 @@ impl PtrWorldPartitionSummary {
             && self.struct_ptr_nodes.is_empty()
             && self.item_nodes.is_empty()
             && self.vtable_methods.is_empty()
+            && self.stored_ptr_deps.is_empty()
             && !self.has_opaque_fallback
     }
     pub fn add_edge(&mut self, a: PtrNode, b: PtrNode) {
@@ -473,6 +500,10 @@ impl PtrWorldPartitionSummary {
         }
         let pair = if a < b { (a, b) } else { (b, a) };
         self.edges.insert(pair);
+    }
+
+    pub fn add_stored_ptr_dep(&mut self, outer: PtrNode, inner: PtrNode) {
+        self.stored_ptr_deps.insert((outer, inner));
     }
 
     pub fn add_flags(&mut self, node: PtrNode, flags: ComponentFlags) {
@@ -533,6 +564,8 @@ impl PtrWorldPartitionSummary {
         }
         self.vtable_methods
             .extend(other.vtable_methods.iter().copied());
+        self.stored_ptr_deps
+            .extend(other.stored_ptr_deps.iter().copied());
         self.has_opaque_fallback |= other.has_opaque_fallback;
     }
 
@@ -584,13 +617,14 @@ impl PtrWorldPartitionSummary {
                 ),
                 PtrNode::AdtField {
                     def,
+                    type_hash,
                     variant,
                     field,
                 } => (
                     4,
                     def.crate_id,
                     def.local_hash,
-                    0,
+                    type_hash,
                     variant.unwrap_or(u32::MAX),
                     field,
                 ),
@@ -675,6 +709,9 @@ impl PtrWorldPartitionSummary {
             if f.has_byte_deref {
                 bits |= 1 << 11;
             }
+            if f.has_non_numeric_raw_u8_pointee {
+                bits |= 1 << 12;
+            }
             bits
         };
         let mut node_pool: Vec<PtrNode> = Vec::new();
@@ -736,6 +773,11 @@ impl PtrWorldPartitionSummary {
                 )
             })
             .collect();
+        let stored_deps_wire: Vec<(u32, u32)> = self
+            .stored_ptr_deps
+            .iter()
+            .map(|&(o, i)| (intern(o), intern(i)))
+            .collect();
         let nodes_wire: Vec<(u8, u64, u64, u128, u32, u32)> =
             node_pool.into_iter().map(enc_node).collect();
         let wire = (
@@ -745,6 +787,7 @@ impl PtrWorldPartitionSummary {
             structs,
             items,
             vtables_wire,
+            stored_deps_wire,
             self.has_opaque_fallback,
         );
         postcard::to_allocvec(&wire)
@@ -762,6 +805,7 @@ impl PtrWorldPartitionSummary {
             Vec<(u64, u64, Vec<u32>)>,
             Vec<(u64, u64, u128, u16, Vec<u32>)>,
             Vec<WireVtableMethod>,
+            Vec<(u32, u32)>,
             bool,
         );
         let (
@@ -772,6 +816,7 @@ impl PtrWorldPartitionSummary {
                 structs_raw,
                 items_raw,
                 vtables_raw,
+                stored_deps_raw,
                 has_opaque_fallback,
             ),
             rest,
@@ -808,6 +853,7 @@ impl PtrWorldPartitionSummary {
                         crate_id: a,
                         local_hash: b,
                     },
+                    type_hash: inst,
                     variant: (c != u32::MAX).then_some(c),
                     field: d,
                 },
@@ -879,9 +925,13 @@ impl PtrWorldPartitionSummary {
                     touches_raw_bytes: (bits & (1 << 7)) != 0,
                     touches_u16_ptr: (bits & (1 << 8)) != 0,
                     has_byte_deref: (bits & (1 << 11)) != 0,
+                    has_non_numeric_raw_u8_pointee: (bits & (1 << 12)) != 0,
                     byte_view: bv,
                 },
             );
+        }
+        for (io, ii) in stored_deps_raw {
+            out.add_stored_ptr_dep(get(io)?, get(ii)?);
         }
         for (cid, lh, ns) in structs_raw {
             let def = DefinitionId {
@@ -966,8 +1016,15 @@ impl PtrWorldPlan {
     /// Whether any component qualified for direct `World2Linear` allocation and loads/stores.
     #[cfg(test)]
     #[inline]
-    pub fn any_world2_linear(&self) -> bool {
+    pub const fn any_world2_linear(&self) -> bool {
         self.any_world2_linear
+    }
+
+    /// Whether whole-program pointer-world solving proved at least one `World2Linear` component
+    /// that can automatically activate `World2Mode::Active { all_raw: false }`.
+    #[inline]
+    pub const fn should_auto_enable_world2(&self) -> bool {
+        solve::should_auto_enable_world2(self)
     }
 
     /// Resolves per-`ValueId` and per-raw-alloc-site summaries for a single (possibly post-Phase-O
@@ -1007,6 +1064,7 @@ impl PtrWorldPlan {
                 u8::from(c.may_be_raw_alloc),
                 u8::from(c.has_int_to_ptr),
                 u8::from(c.touches_raw_bytes),
+                u8::from(c.scalar_only_raw_alloc),
             ]);
         }
 
@@ -1016,6 +1074,10 @@ impl PtrWorldPlan {
             for &(a, b) in &s.edges {
                 nodes.insert(a);
                 nodes.insert(b);
+            }
+            for &(o, i) in &s.stored_ptr_deps {
+                nodes.insert(o);
+                nodes.insert(i);
             }
             for &n in s.node_flags.keys() {
                 nodes.insert(n);

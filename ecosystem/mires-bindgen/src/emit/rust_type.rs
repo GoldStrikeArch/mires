@@ -22,13 +22,21 @@ pub(super) enum TypePos {
     ReactProp,
 }
 
-/// Built-in non-generic host types imported from `mires::prelude` (or `mires::JsUint8Array`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Built-in non-generic host types imported from `mires::prelude` or `mires::*`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum MiresBuiltin {
     JsValue,
     JsString,
     JsObject,
+    JsArrayBuffer,
+    JsDataView,
+    JsFloat32Array,
+    JsFloat64Array,
+    JsInt32Array,
+    JsUint16Array,
+    JsUint32Array,
     JsUint8Array,
+    JsUint8ClampedArray,
     Promise,
 }
 
@@ -38,9 +46,24 @@ impl MiresBuiltin {
             Self::JsValue => "JsValue",
             Self::JsString => "JsString",
             Self::JsObject => "JsObject",
+            Self::JsArrayBuffer => "JsArrayBuffer",
+            Self::JsDataView => "JsDataView",
+            Self::JsFloat32Array => "JsFloat32Array",
+            Self::JsFloat64Array => "JsFloat64Array",
+            Self::JsInt32Array => "JsInt32Array",
+            Self::JsUint16Array => "JsUint16Array",
+            Self::JsUint32Array => "JsUint32Array",
             Self::JsUint8Array => "JsUint8Array",
+            Self::JsUint8ClampedArray => "JsUint8ClampedArray",
             Self::Promise => "Promise",
         }
+    }
+
+    pub(super) fn needs_explicit_import(self) -> bool {
+        !matches!(
+            self,
+            Self::JsValue | Self::JsString | Self::JsObject | Self::Promise
+        )
     }
 }
 
@@ -110,10 +133,6 @@ impl RustType {
 
     pub(super) fn js_object() -> Self {
         Self::Mires(MiresBuiltin::JsObject)
-    }
-
-    pub(super) fn js_uint8_array() -> Self {
-        Self::Mires(MiresBuiltin::JsUint8Array)
     }
 
     pub(super) fn promise() -> Self {

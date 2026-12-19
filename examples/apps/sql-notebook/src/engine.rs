@@ -108,7 +108,7 @@ impl EvalVal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[js_export(tag = "kind", rename_all = "camelCase")]
+#[js_export(tag = "kind")]
 pub enum CellValue {
     Null,
     Int { value: i64 },

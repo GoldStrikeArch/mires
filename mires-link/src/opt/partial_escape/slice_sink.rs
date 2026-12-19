@@ -307,6 +307,7 @@ fn unmutated_aggregate_chain(
             match &u_op.kind {
                 OpKind::Copy(_)
                 | OpKind::Discriminant(_)
+                | OpKind::VtableEq { .. }
                 | OpKind::Field { .. }
                 | OpKind::Drop {
                     glue: DropGlue::None,

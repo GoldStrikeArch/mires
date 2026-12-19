@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Deserialize;
+use mires_config::SafeRelPath;
+use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EcmaTarget, MessageFormat,
@@ -53,6 +54,48 @@ pub struct ChunkRequest {
     pub entry: String,
 }
 
+/// Scalar value accepted in `[package.metadata.mires.npm.publish-config]`.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum JsonScalar {
+    String(String),
+    Bool(bool),
+    Int(i64),
+}
+
+/// Flexible `bin` entry in `[package.metadata.mires.npm]` (single executable path or map).
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum NpmBinMetadata {
+    Single(String),
+    Map(BTreeMap<String, String>),
+}
+
+/// Declarative bindgen target under `[package.metadata.mires.bindgen."<out_file>"]`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BindgenEntryMetadata {
+    pub package: String,
+    #[serde(default)]
+    pub module: Option<String>,
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default)]
+    pub react: bool,
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default, alias = "use_mires_web")]
+    pub use_mires_web: bool,
+    #[serde(default, alias = "ts_resolve")]
+    pub ts_resolve: Option<bool>,
+    #[serde(default, alias = "no_follow")]
+    pub no_follow: bool,
+    #[serde(default, alias = "no_header")]
+    pub no_header: bool,
+    #[serde(default)]
+    pub strict: bool,
+}
+
 /// Resolved npm packaging metadata merged from `[package.metadata.mires.npm]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedNpmConfig {
@@ -63,6 +106,9 @@ pub struct ResolvedNpmConfig {
     pub side_effects: Option<bool>,
     pub keywords: Vec<String>,
     pub repository: Option<String>,
+    pub publish_config: BTreeMap<String, JsonScalar>,
+    pub bin: Option<NpmBinMetadata>,
+    pub engines: BTreeMap<String, String>,
 }
 
 impl Default for ResolvedNpmConfig {
@@ -75,6 +121,9 @@ impl Default for ResolvedNpmConfig {
             side_effects: None,
             keywords: Vec::new(),
             repository: None,
+            publish_config: BTreeMap::new(),
+            bin: None,
+            engines: BTreeMap::new(),
         }
     }
 }
@@ -91,6 +140,7 @@ pub struct ResolvedConfig {
     pub runtime: ResolvedRuntime,
     pub dts: bool,
     pub source_map: bool,
+    pub boundary_checks: bool,
     pub use_client: bool,
     pub npm: Option<ResolvedNpmConfig>,
     pub panic: PanicMode,
@@ -112,6 +162,9 @@ pub struct PackageContext {
     pub package: PackageInfo,
     pub target: SelectedTarget,
     pub config: ResolvedConfig,
+    /// Transitive local dependency files captured when metadata was loaded with full graph
+    /// (`--message-format=json`), avoiding a duplicate `cargo metadata` invocation.
+    pub dep_files: Vec<PathBuf>,
 }
 
 /// Validated `[package.metadata.mires]` table parsed from `cargo metadata` JSON.
@@ -122,6 +175,7 @@ pub struct MiresMetadata {
     pub runtime: Option<RuntimeMode>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
+    pub boundary_checks: Option<bool>,
     pub use_client: Option<bool>,
     pub profile: Option<Profile>,
     pub ecma_target: Option<EcmaTarget>,
@@ -135,6 +189,7 @@ pub struct MiresMetadata {
     pub discover_chunks: Option<DiscoverChunks>,
     pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
+    pub bindgen: BTreeMap<String, BindgenEntryMetadata>,
 }
 
 /// Raw `[package.metadata.mires]` wire shape deserialized before validation.
@@ -148,6 +203,8 @@ struct RawMiresMetadata {
     dts: Option<bool>,
     #[serde(alias = "source_map")]
     source_map: Option<bool>,
+    #[serde(alias = "boundary_checks")]
+    boundary_checks: Option<bool>,
     #[serde(alias = "use_client")]
     use_client: Option<bool>,
     profile: Option<String>,
@@ -169,6 +226,8 @@ struct RawMiresMetadata {
     cfgs: Option<Vec<String>>,
     #[serde(default)]
     reexport: Vec<String>,
+    #[serde(default)]
+    bindgen: BTreeMap<String, BindgenEntryMetadata>,
 }
 
 /// Flexible npm packaging specification in `[package.metadata.mires]`.
@@ -179,7 +238,7 @@ struct RawMiresMetadata {
 #[serde(untagged)]
 pub enum NpmMetadata {
     Enabled(bool),
-    Table(NpmTableMetadata),
+    Table(Box<NpmTableMetadata>),
 }
 
 /// Rich npm packaging options from `[package.metadata.mires.npm]`.
@@ -199,6 +258,12 @@ pub struct NpmTableMetadata {
     #[serde(default)]
     pub keywords: Vec<String>,
     pub repository: Option<String>,
+    #[serde(default, alias = "publish_config")]
+    pub publish_config: BTreeMap<String, JsonScalar>,
+    #[serde(default)]
+    pub bin: Option<NpmBinMetadata>,
+    #[serde(default)]
+    pub engines: BTreeMap<String, String>,
 }
 
 /// Flexible chunk specification in `[package.metadata.mires]`.
@@ -212,6 +277,8 @@ pub enum ChunksMetadata {
 #[derive(Debug, Deserialize)]
 struct CargoMetadata {
     packages: Vec<CargoPackage>,
+    #[serde(default)]
+    workspace_members: Vec<String>,
     #[serde(default)]
     workspace_default_members: Vec<String>,
     target_directory: PathBuf,
@@ -247,10 +314,27 @@ struct CargoTarget {
     crate_types: Vec<String>,
 }
 
-/// Run `cargo metadata --format-version=1 --no-deps` and resolve package + settings.
+/// Run `cargo metadata --format-version=1` and resolve package + settings.
+///
+/// When `--message-format=json` is active, fetches the full dependency graph in a single
+/// invocation so `PackageContext::dep_files` is populated without a duplicate `cargo metadata` run.
 pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
+    let need_dep_graph = opts.message_format == Some(MessageFormat::Json);
     let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
+    cmd.args(["metadata", "--format-version=1"]);
+    if !need_dep_graph {
+        cmd.arg("--no-deps");
+    } else {
+        if opts.no_default_features {
+            cmd.arg("--no-default-features");
+        }
+        if opts.all_features {
+            cmd.arg("--all-features");
+        }
+        for feat in &opts.features {
+            cmd.arg("--features").arg(feat);
+        }
+    }
     if let Some(manifest_path) = &opts.manifest_path {
         cmd.arg("--manifest-path").arg(manifest_path);
     }
@@ -270,7 +354,77 @@ pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
     }
 
     let cwd = std::env::current_dir().ok();
-    parse_metadata_json(&output.stdout, opts, cwd.as_deref())
+    parse_metadata_json(&output.stdout, opts, cwd.as_deref(), need_dep_graph)
+}
+
+/// Load `[package.metadata.mires.bindgen]` entries and the package's `manifest_dir` for
+/// `cargo mires bindgen --sync`.
+pub fn load_bindgen_metadata(
+    manifest_path: Option<&Path>,
+    package: Option<&str>,
+) -> Result<(PathBuf, BTreeMap<String, BindgenEntryMetadata>)> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
+    if let Some(path) = manifest_path {
+        cmd.arg("--manifest-path").arg(path);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| io_err("failed to run `cargo metadata`", err))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(command_failed(
+            "cargo metadata",
+            if stderr.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                stderr
+            },
+        ));
+    }
+    let meta: CargoMetadata = serde_json::from_slice(&output.stdout).map_err(|err| {
+        MiresError::Config(format!("failed to parse `cargo metadata` JSON: {err}"))
+    })?;
+    let cwd = std::env::current_dir().ok();
+    let pkg = select_package(&meta, package, manifest_path, cwd.as_deref())?;
+    let mires_meta = MiresMetadata::parse_validated(&pkg.metadata)?;
+    let manifest_dir = pkg
+        .manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((manifest_dir, mires_meta.bindgen))
+}
+
+/// Load validated `[package.metadata.mires]` for every workspace member (used by
+/// `cargo mires test --workspace` so member metadata such as `cfgs` / `panic-fmt` is respected).
+pub fn try_load_workspace_member_metadata(
+    manifest_path: Option<&Path>,
+) -> Result<Vec<(String, MiresMetadata)>> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
+    if let Some(path) = manifest_path {
+        cmd.arg("--manifest-path").arg(path);
+    }
+    let Ok(output) = cmd.output() else {
+        return Ok(Vec::new());
+    };
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&output.stdout) else {
+        return Ok(Vec::new());
+    };
+    let member_ids: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for pkg in &meta.packages {
+        if !member_ids.is_empty() && !member_ids.contains(pkg.id.as_str()) {
+            continue;
+        }
+        let parsed = MiresMetadata::parse_validated(&pkg.metadata)?;
+        out.push((pkg.name.clone(), parsed));
+    }
+    Ok(out)
 }
 
 /// Optional metadata lookup used by `cargo mires sysroot` and `cargo mires test` when invoked
@@ -308,6 +462,7 @@ fn parse_metadata_json(
     bytes: &[u8],
     opts: &BuildCliOptions,
     cwd: Option<&Path>,
+    collect_deps: bool,
 ) -> Result<PackageContext> {
     let meta: CargoMetadata = serde_json::from_slice(bytes).map_err(|err| {
         MiresError::Config(format!("failed to parse `cargo metadata` JSON: {err}"))
@@ -351,12 +506,27 @@ fn parse_metadata_json(
         manifest_dir,
     };
 
+    let dep_files = if collect_deps {
+        collect_dep_files_from_metadata_json(bytes, &package.id)
+            .ok()
+            .filter(|files| !files.is_empty())
+            .unwrap_or_else(|| {
+                let mut fallback = BTreeSet::new();
+                collect_local_package_paths(&package.manifest_path, &[], &mut fallback);
+                collect_workspace_root_files(&meta.workspace_root, &mut fallback);
+                fallback.into_iter().collect()
+            })
+    } else {
+        Vec::new()
+    };
+
     Ok(PackageContext {
         workspace_root: meta.workspace_root,
         target_directory: effective_target_dir,
         package,
         target,
         config,
+        dep_files,
     })
 }
 
@@ -599,12 +769,32 @@ impl RawMiresMetadata {
             }
         }
 
+        for (out_rel, entry) in &self.bindgen {
+            if SafeRelPath::parse(out_rel).is_err() {
+                return Err(MiresError::Config(format!(
+                    "invalid `[package.metadata.mires.bindgen]` output path `{out_rel}` \
+                     (expected a safe relative file path inside the crate)"
+                )));
+            }
+            if entry.package.trim().is_empty() {
+                return Err(MiresError::Config(format!(
+                    "invalid `[package.metadata.mires.bindgen.{out_rel}].package`: value must not be empty"
+                )));
+            }
+            if entry.global && entry.module.is_some() {
+                return Err(MiresError::Config(format!(
+                    "invalid `[package.metadata.mires.bindgen.{out_rel}]`: `global = true` cannot be combined with `module`"
+                )));
+            }
+        }
+
         Ok(MiresMetadata {
             format,
             dev_esm: self.dev_esm,
             runtime,
             dts: self.dts,
             source_map: self.source_map,
+            boundary_checks: self.boundary_checks,
             use_client: self.use_client,
             profile,
             ecma_target,
@@ -618,6 +808,7 @@ impl RawMiresMetadata {
             discover_chunks,
             cfgs,
             reexport,
+            bindgen: self.bindgen,
         })
     }
 }
@@ -654,7 +845,8 @@ pub fn merge_config(
     );
     let dts = cli.dts.or(meta.dts).unwrap_or(true);
     let npm = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
-    let source_map = cli.source_map.or(meta.source_map).unwrap_or(npm.is_none());
+    let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
+    let boundary_checks = cli.boundary_checks.or(meta.boundary_checks).unwrap_or(true);
     let use_client = cli.use_client.or(meta.use_client).unwrap_or(false);
     let panic = cli.panic.or(meta.panic).unwrap_or(PanicMode::Abort);
     let discover_chunks = cli
@@ -701,6 +893,7 @@ pub fn merge_config(
         runtime,
         dts,
         source_map,
+        boundary_checks,
         use_client,
         npm,
         panic,
@@ -741,6 +934,9 @@ fn resolve_npm_config(
                     side_effects: table.side_effects,
                     keywords: table.keywords.clone(),
                     repository: table.repository.clone(),
+                    publish_config: table.publish_config.clone(),
+                    bin: table.bin.clone(),
+                    engines: table.engines.clone(),
                 },
             )
         }
@@ -1089,6 +1285,7 @@ mod tests {
         assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
         assert!(cfg.dts);
         assert!(cfg.source_map);
+        assert!(cfg.boundary_checks);
         assert_eq!(cfg.npm, None);
         assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
@@ -1104,6 +1301,7 @@ mod tests {
             runtime: Some(RuntimeMode::External),
             dts: Some(true),
             source_map: Some(false),
+            boundary_checks: Some(false),
             use_client: Some(true),
             profile: Some(Profile::ReleaseSize),
             ecma_target: Some(EcmaTarget::Es2020),
@@ -1117,6 +1315,7 @@ mod tests {
             discover_chunks: Some(DiscoverChunks::Off),
             cfgs: Vec::new(),
             reexport: vec!["shared_models".to_owned(), "ui_kit".to_owned()],
+            bindgen: BTreeMap::new(),
         };
 
         // Metadata beats defaults
@@ -1375,6 +1574,7 @@ mod tests {
             json.to_string().as_bytes(),
             &BuildCliOptions::default(),
             Some(Path::new("/ws")),
+            false,
         )
         .unwrap();
 
@@ -1915,5 +2115,94 @@ panic = "bogus"
         )
         .unwrap();
         assert!(enabled.dev_esm);
+    }
+
+    #[test]
+    fn boundary_checks_defaults_true_in_release_and_npm_keeps_source_map_default_true() {
+        let cli_rel_npm = BuildCliOptions {
+            profile: Some(ProfileSelection::Release),
+            npm: Some(true),
+            ..Default::default()
+        };
+        let cfg = merge_config(
+            &cli_rel_npm,
+            &MiresMetadata::default(),
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(
+            cfg.boundary_checks,
+            "boundary_checks must default true in release"
+        );
+        assert!(cfg.source_map, "--npm must default source_map to true");
+
+        let meta = parse_mires_metadata(&serde_json::json!({
+            "mires": {
+                "boundary-checks": false,
+                "npm": {
+                    "publish-config": { "access": "public", "provenance": true },
+                    "bin": { "my-cli": "./cli.mjs" },
+                    "engines": { "node": ">=18" }
+                },
+                "bindgen": {
+                    "src/bindings/marked.rs": {
+                        "package": "marked",
+                        "include": ["marked"],
+                        "react": false,
+                        "use-mires-web": true,
+                        "ts-resolve": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(meta.boundary_checks, Some(false));
+        let cfg2 = merge_config(
+            &BuildCliOptions::default(),
+            &meta,
+            Path::new("/ws/app"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(!cfg2.boundary_checks);
+        let npm_cfg = cfg2.npm.as_ref().expect("npm enabled");
+        assert_eq!(
+            npm_cfg.publish_config.get("access"),
+            Some(&JsonScalar::String("public".to_owned()))
+        );
+        assert_eq!(
+            npm_cfg.publish_config.get("provenance"),
+            Some(&JsonScalar::Bool(true))
+        );
+        assert_eq!(
+            npm_cfg.bin,
+            Some(NpmBinMetadata::Map(BTreeMap::from([(
+                "my-cli".to_owned(),
+                "./cli.mjs".to_owned()
+            )])))
+        );
+        assert_eq!(
+            npm_cfg.engines,
+            BTreeMap::from([("node".to_owned(), ">=18".to_owned())])
+        );
+        let bg = meta
+            .bindgen
+            .get("src/bindings/marked.rs")
+            .expect("bindgen entry");
+        assert_eq!(bg.package, "marked");
+        assert_eq!(bg.include, vec!["marked".to_owned()]);
+        assert!(bg.use_mires_web);
+        assert_eq!(bg.ts_resolve, Some(true));
+
+        // Invalid bindgen entries are rejected.
+        assert!(parse_mires_metadata(&serde_json::json!({
+            "mires": { "bindgen": { "../escape.rs": { "package": "marked" } } }
+        }))
+        .is_err());
+        assert!(parse_mires_metadata(&serde_json::json!({
+            "mires": { "bindgen": { "src/a.rs": { "package": "" } } }
+        }))
+        .is_err());
     }
 }

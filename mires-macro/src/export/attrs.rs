@@ -19,6 +19,7 @@ pub(super) struct RawExportAttr {
     pub(super) name: Option<String>,
     pub(super) default: Option<Span>,
     pub(super) raw: Option<Span>,
+    pub(super) unchecked: Option<Span>,
     pub(super) crate_path: Option<Path>,
     pub(super) chunk: Option<(Span, ChunkName)>,
     pub(super) rename_all: Option<(Span, RenameRule)>,
@@ -88,19 +89,31 @@ impl RawExportAttr {
                     "`#[js_export(raw)]` cannot be used on `async fn`",
                 ));
             }
-            let section = match self.chunk {
-                Some((_, name)) => ExportSection::Chunk {
-                    name,
-                    marshal: true,
-                },
-                None => ExportSection::MarshalOnly,
-            };
+            let section = ExportSection::from_parts_checked(
+                true,
+                self.unchecked.is_some(),
+                self.chunk.map(|(_, name)| name),
+            )
+            .expect("marshaled export always produces an ExportSection");
             FnExportKind::Async { section }
         } else {
             let raw = self.raw.is_some();
-            let section = ExportSection::from_parts(!raw, self.chunk.map(|(_, name)| name));
+            if raw {
+                if let Some(unchecked_span) = self.unchecked {
+                    return Err(syn::Error::new(
+                        unchecked_span,
+                        "`#[js_export(unchecked)]` cannot be combined with `raw`",
+                    ));
+                }
+            }
+            let section = ExportSection::from_parts_checked(
+                !raw,
+                self.unchecked.is_some(),
+                self.chunk.map(|(_, name)| name),
+            );
             FnExportKind::Sync { section, raw }
         };
+        let is_raw = matches!(kind, FnExportKind::Sync { raw: true, .. });
         let naming = match (self.name, self.rename_all) {
             (Some(_), Some((rename_span, _))) => {
                 return Err(syn::Error::new(
@@ -110,7 +123,8 @@ impl RawExportAttr {
             }
             (Some(name), None) => FnExportNaming::Explicit(name),
             (None, Some((_, rule))) => FnExportNaming::RenameAll(rule),
-            (None, None) => FnExportNaming::RustIdent,
+            (None, None) if is_raw => FnExportNaming::RustIdent,
+            (None, None) => FnExportNaming::RenameAll(RenameRule::CamelCase),
         };
         Ok(FnExportSpec {
             naming,
@@ -131,6 +145,13 @@ impl RawExportAttr {
             return Err(syn::Error::new(
                 raw_span,
                 "`#[js_export(raw)]` cannot be used on `struct` definitions",
+            ));
+        }
+        if let Some(unchecked_span) = self.unchecked {
+            return Err(syn::Error::new(
+                unchecked_span,
+                "`#[js_export(unchecked)]` cannot be used on `struct` definitions \
+                 (place `unchecked` on exported functions or `impl` blocks instead)",
             ));
         }
         if let Some((chunk_span, _)) = self.chunk {
@@ -166,6 +187,13 @@ impl RawExportAttr {
                 "`#[js_export(raw)]` cannot be used on `enum` definitions",
             ));
         }
+        if let Some(unchecked_span) = self.unchecked {
+            return Err(syn::Error::new(
+                unchecked_span,
+                "`#[js_export(unchecked)]` cannot be used on `enum` definitions \
+                 (place `unchecked` on exported functions or `impl` blocks instead)",
+            ));
+        }
         if let Some((chunk_span, _)) = self.chunk {
             return Err(syn::Error::new(
                 chunk_span,
@@ -193,17 +221,19 @@ impl RawExportAttr {
                 "`tag` is only supported on `#[js_export]` enums",
             ));
         }
-        let section = match self.chunk {
-            Some((_, name)) => ExportSection::Chunk {
-                name,
-                marshal: true,
-            },
-            None => ExportSection::MarshalOnly,
-        };
+        let section = ExportSection::from_parts_checked(
+            true,
+            self.unchecked.is_some(),
+            self.chunk.map(|(_, name)| name),
+        )
+        .expect("marshaled impl export always produces an ExportSection");
         Ok(ImplExportSpec {
             name: self.name,
             is_default: self.default.is_some(),
-            rename_all: self.rename_all.map(|(_, rule)| rule),
+            rename_all: Some(
+                self.rename_all
+                    .map_or(RenameRule::CamelCase, |(_, rule)| rule),
+            ),
             section,
             crate_path: self.crate_path,
         })
@@ -215,6 +245,7 @@ pub(super) enum ExportEntry {
     Name(Span, String),
     Default(Span),
     Raw(Span),
+    Unchecked(Span),
     Crate(Span, Path),
     Chunk(Span, String),
     RenameAll(Span, String),
@@ -250,6 +281,10 @@ impl Parse for ExportEntry {
             "raw" => {
                 reject_flag_value(key.span(), input, "raw", Some("js_export"))?;
                 Ok(Self::Raw(key.span()))
+            }
+            "unchecked" => {
+                reject_flag_value(key.span(), input, "unchecked", Some("js_export"))?;
+                Ok(Self::Unchecked(key.span()))
             }
             "chunk" => {
                 let lit = parse_required_str(
@@ -312,7 +347,7 @@ impl Parse for ExportEntry {
                 key.span(),
                 format!(
                     "unknown `#[js_export]` argument `{other}`; expected `name = \"..\"`, \
-                     `default`, `raw`, `chunk = \"..\"`, `rename_all = \"..\"`, \
+                     `default`, `raw`, `unchecked`, `chunk = \"..\"`, `rename_all = \"..\"`, \
                      `rename = \"..\"`, `tag = \"..\"`, `getter`, `setter`, `skip`, \
                      `skip_serializing_if_none`, or `crate = <path>`"
                 ),
@@ -326,6 +361,7 @@ impl Parse for RawExportAttr {
         let mut name = None;
         let mut default = None;
         let mut raw = None;
+        let mut unchecked = None;
         let mut crate_path = None;
         let mut chunk_name: Option<(Span, ChunkName)> = None;
         let mut rename_all = None;
@@ -348,6 +384,9 @@ impl Parse for RawExportAttr {
                 }
                 ExportEntry::Raw(span) => {
                     set_once(&mut raw, span, span, "raw", "js_export")?;
+                }
+                ExportEntry::Unchecked(span) => {
+                    set_once(&mut unchecked, span, span, "unchecked", "js_export")?;
                 }
                 ExportEntry::Crate(span, path) => {
                     set_once(&mut crate_path, span, path, "crate", "js_export")?;
@@ -431,6 +470,7 @@ impl Parse for RawExportAttr {
             name,
             default,
             raw,
+            unchecked,
             crate_path,
             chunk,
             rename_all,
@@ -453,10 +493,11 @@ pub(super) enum MethodAccessor {
 pub(super) enum MethodExportMode {
     /// `#[js_export(skip)]`: omit this `pub fn` from the exported JS class.
     Skip,
-    /// Export this `pub fn` with optional explicit JS name and/or getter/setter accessor kind.
+    /// Export this `pub fn` with optional explicit JS name, accessor kind, and `unchecked` flag.
     Export {
         name: Option<String>,
         accessor: Option<MethodAccessor>,
+        unchecked: bool,
     },
 }
 
@@ -464,6 +505,7 @@ impl Parse for MethodExportMode {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut name = None;
         let mut skip = None;
+        let mut unchecked = None;
         let mut accessor: Option<(Span, MethodAccessor)> = None;
         for entry in Punctuated::<ExportEntry, Token![,]>::parse_terminated(input)? {
             match entry {
@@ -485,6 +527,9 @@ impl Parse for MethodExportMode {
                         ));
                     }
                     skip = Some(span);
+                }
+                ExportEntry::Unchecked(span) => {
+                    set_once(&mut unchecked, span, span, "unchecked", "js_export")?;
                 }
                 ExportEntry::Getter(span) => match accessor {
                     Some((_, MethodAccessor::Getter)) => {
@@ -583,11 +628,18 @@ impl Parse for MethodExportMode {
                     "`skip` cannot be combined with `getter` or `setter` in `#[js_export(..)]`",
                 ));
             }
+            if unchecked.is_some() {
+                return Err(syn::Error::new(
+                    skip_span,
+                    "`skip` cannot be combined with `unchecked` in `#[js_export(..)]`",
+                ));
+            }
             return Ok(Self::Skip);
         }
         Ok(Self::Export {
             name,
             accessor: accessor.map(|(_, kind)| kind),
+            unchecked: unchecked.is_some(),
         })
     }
 }
@@ -624,6 +676,7 @@ pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOp
                 ));
             }
             ExportEntry::Raw(span)
+            | ExportEntry::Unchecked(span)
             | ExportEntry::Crate(span, _)
             | ExportEntry::Chunk(span, _)
             | ExportEntry::RenameAll(span, _)
@@ -674,6 +727,7 @@ pub(super) fn parse_variant_export_attr(attr: &Attribute) -> syn::Result<JsVaria
             }
             ExportEntry::Default(span)
             | ExportEntry::Raw(span)
+            | ExportEntry::Unchecked(span)
             | ExportEntry::Crate(span, _)
             | ExportEntry::Chunk(span, _)
             | ExportEntry::Tag(span, _)

@@ -3,6 +3,7 @@
 
 mod lexer;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use mires_marker_abi::block;
@@ -71,16 +72,12 @@ impl Js {
 
         let mut builder = SourceBuilder::new();
         builder.write_tokens(input)?;
-        let slot_ranges: Vec<Range<usize>> = builder
-            .slots
-            .iter()
-            .map(|slot| slot.range.clone())
-            .collect();
-        lexer::validate(&builder.out, &slot_ranges).map_err(|why| syn::Error::new(span, why))?;
+        lexer::validate(&builder.out, &builder.slot_ranges)
+            .map_err(|why| syn::Error::new(span, why))?;
 
         Ok(Self {
             source: builder.out,
-            captures: builder.slots.into_iter().map(|slot| slot.expr).collect(),
+            captures: builder.captures,
         })
     }
 
@@ -90,7 +87,11 @@ impl Js {
             .map_err(|why| syn::Error::new(raw_span, why))?;
 
         let mut captures = Vec::with_capacity(extracted.holes.len());
-        for hole_src in extracted.holes {
+        let mut dedup: BTreeMap<String, usize> = BTreeMap::new();
+        let mut remapped_slots = Vec::with_capacity(extracted.holes.len());
+        let mut any_deduped = false;
+
+        for (raw_idx, hole_src) in extracted.holes.into_iter().enumerate() {
             if hole_src.trim().is_empty() {
                 return Err(syn::Error::new(
                     raw_span,
@@ -111,13 +112,45 @@ impl Js {
                     format!("invalid Rust expression in `#{{{hole_src}}}`: {err}"),
                 )
             })?;
-            captures.push(expr);
+            let slot_idx = match simple_hole_dedup_key(&expr) {
+                Some(key) => {
+                    if let Some(&existing) = dedup.get(&key) {
+                        any_deduped = true;
+                        existing
+                    } else {
+                        let idx = captures.len();
+                        captures.push(expr);
+                        dedup.insert(key, idx);
+                        idx
+                    }
+                }
+                None => {
+                    let idx = captures.len();
+                    captures.push(expr);
+                    idx
+                }
+            };
+            if slot_idx != raw_idx {
+                any_deduped = true;
+            }
+            remapped_slots.push(slot_idx);
         }
 
-        Ok(Self {
-            source: extracted.text,
-            captures,
-        })
+        let source = if any_deduped {
+            let mut out = String::with_capacity(extracted.text.len());
+            let mut cursor = 0;
+            for (range, slot_idx) in extracted.slot_ranges.into_iter().zip(remapped_slots) {
+                out.push_str(&extracted.text[cursor..range.start]);
+                out.push_str(&block::slot_name(slot_idx));
+                cursor = range.end;
+            }
+            out.push_str(&extracted.text[cursor..]);
+            out
+        } else {
+            extracted.text
+        };
+
+        Ok(Self { source, captures })
     }
 
     /// Encodes the `link_section` payload carried on the marker function.
@@ -214,17 +247,42 @@ fn is_hole_at(tokens: &[TokenTree], index: usize) -> bool {
     )
 }
 
-/// One captured `#{expr}` hole paired with the byte range of its emitted `_$jsN` slot in `out`.
-struct CaptureSlot {
-    expr: syn::Expr,
-    range: Range<usize>,
+/// Returns a canonical dedup key when `expr` is a pure variable/path reference (e.g. `a`,
+/// `foo::BAR`) that can be bound once and reused across repeated `#{a}` holes without changing
+/// evaluation side effects.
+fn simple_hole_dedup_key(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Group(group) if group.attrs.is_empty() => simple_hole_dedup_key(&group.expr),
+        syn::Expr::Paren(paren) if paren.attrs.is_empty() => simple_hole_dedup_key(&paren.expr),
+        syn::Expr::Path(path)
+            if path.attrs.is_empty()
+                && path.qself.is_none()
+                && path.path.segments.iter().all(|seg| seg.arguments.is_none()) =>
+        {
+            let mut key = String::new();
+            if path.path.leading_colon.is_some() {
+                key.push_str("::");
+            }
+            for (idx, seg) in path.path.segments.iter().enumerate() {
+                if idx > 0 {
+                    key.push_str("::");
+                }
+                key.push_str(&seg.ident.to_string());
+            }
+            Some(key)
+        }
+        _ => None,
+    }
 }
 
 /// Reconstructs JavaScript source text from Rust tokens while substituting every explicit
-/// `#{expr}` hole with its ordered slot name (`_$js0`, `_$js1`, ...).
+/// `#{expr}` hole with its ordered slot name (`_$js0`, `_$js1`, ...), reusing a single slot for
+/// repeated simple variable/path holes.
 struct SourceBuilder {
     out: String,
-    slots: Vec<CaptureSlot>,
+    captures: Vec<syn::Expr>,
+    slot_ranges: Vec<Range<usize>>,
+    dedup: BTreeMap<String, usize>,
     word: bool,
 }
 
@@ -232,7 +290,9 @@ impl SourceBuilder {
     fn new() -> Self {
         Self {
             out: String::new(),
-            slots: Vec::new(),
+            captures: Vec::new(),
+            slot_ranges: Vec::new(),
+            dedup: BTreeMap::new(),
             word: false,
         }
     }
@@ -245,17 +305,31 @@ impl SourceBuilder {
             ));
         }
         let expr: syn::Expr = syn::parse2(stream)?;
+        let slot_idx = match simple_hole_dedup_key(&expr) {
+            Some(key) => {
+                if let Some(&existing) = self.dedup.get(&key) {
+                    existing
+                } else {
+                    let idx = self.captures.len();
+                    self.captures.push(expr);
+                    self.dedup.insert(key, idx);
+                    idx
+                }
+            }
+            None => {
+                let idx = self.captures.len();
+                self.captures.push(expr);
+                idx
+            }
+        };
         if self.word {
             self.out.push(' ');
         }
         let slot_start = self.out.len();
-        let slot = block::slot_name(self.slots.len());
+        let slot = block::slot_name(slot_idx);
         self.out.push_str(&slot);
         let slot_end = self.out.len();
-        self.slots.push(CaptureSlot {
-            expr,
-            range: slot_start..slot_end,
-        });
+        self.slot_ranges.push(slot_start..slot_end);
         self.word = true;
         Ok(())
     }
@@ -375,7 +449,18 @@ mod tests {
         assert_eq!(section("a + #{b}"), "mires.js.1.1.a+_$js0");
         assert_eq!(section("a+#{b}"), "mires.js.1.1.a+_$js0");
         assert_eq!(section("#{a} * #{b}"), "mires.js.1.2._$js0*_$js1");
-        assert_eq!(section("#{a} + #{a}"), "mires.js.1.2._$js0+_$js1");
+        // Repeated simple variable/path holes bind once and reuse the same slot.
+        assert_eq!(section("#{a} + #{a}"), "mires.js.1.1._$js0+_$js0");
+        assert_eq!(
+            section("#{a} + #{b} + #{a}"),
+            "mires.js.1.2._$js0+_$js1+_$js0"
+        );
+        // Side-effecting calls remain distinct slots.
+        assert_eq!(section("#{next()} + #{next()}"), "mires.js.1.2._$js0+_$js1");
+        assert_eq!(
+            section(r###"r#"#{a} + #{b} + #{a}"#"###),
+            "mires.js.1.2._$js0 + _$js1 + _$js0"
+        );
         assert_eq!(section("#{a} - -#{b}"), "mires.js.1.2._$js0- -_$js1");
         assert_eq!(section("typeof #{x}"), "mires.js.1.1.typeof _$js0");
         assert_eq!(

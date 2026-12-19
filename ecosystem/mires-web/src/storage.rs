@@ -1,7 +1,10 @@
-//! Web Storage (`localStorage` and `sessionStorage`) with zero-`serde` typed JSON helpers.
+//! Web Storage (`localStorage` and `sessionStorage`) with compiler-driven typed JSON helpers.
 
 use alloc::string::{String, ToString};
-use mires::{from_json_str, js_bindings, to_json_js, FromJs, JsError, JsString, JsValue, ToJs};
+use mires::{
+    from_json_js, js_bindings, marshal_from_json_js, marshal_to_json_js, to_json_js, FromJs,
+    JsError, JsString, JsValue, ToJs,
+};
 
 js_bindings! {
     /// An opaque browser `Storage` handle (`localStorage` or `sessionStorage`).
@@ -18,6 +21,11 @@ js_bindings! {
 
         #[js(method = "getItem", nullable)]
         fn raw_get_item(self, key: &str) -> Option<&'static str>;
+
+        /// Reads the raw native [`JsString`] stored under `key` (`storage.getItem(key)`).
+        #[must_use]
+        #[js(method = "getItem", nullable)]
+        pub fn get_js(self, key: &str) -> Option<JsString>;
 
         #[js(method = "setItem", fallible)]
         fn raw_set_item(self, key: &str, value: &str) -> Result<(), JsValue>;
@@ -96,27 +104,55 @@ impl Storage {
             .map_err(|err| crate::js_err("storage operation failed", err))
     }
 
-    /// Encodes `value` via [`ToJs`] + `JSON.stringify` and saves it under `key` (zero `serde`).
+    /// Serializes `value` via compiler-driven [`marshal_to_json_js`] (no `#[derive]` required)
+    /// and saves it under `key`.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if serialization or `setItem` fails.
-    pub fn set_json<T: ToJs + ?Sized>(self, key: &str, value: &T) -> Result<(), JsError> {
-        let json = to_json_js(value)?;
+    pub fn set_json<T: ?Sized>(self, key: &str, value: &T) -> Result<(), JsError> {
+        let json = marshal_to_json_js(value)?;
         self.set_js(key, json)
     }
 
-    /// Reads `key` and decodes it via `JSON.parse` + [`FromJs`] (zero `serde`).
+    /// Reads `key` as a native [`JsString`] and decodes it via compiler-driven
+    /// [`marshal_from_json_js`] (no `#[derive]` required, zero UTF-8 round-trip).
     ///
     /// Returns `Ok(None)` when `key` is absent.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] when the stored value is invalid JSON or does not match `T`.
-    pub fn get_json<T: FromJs>(self, key: &str) -> Result<Option<T>, JsError> {
-        match self.get(key) {
+    pub fn get_json<T>(self, key: &str) -> Result<Option<T>, JsError> {
+        match self.get_js(key) {
             None => Ok(None),
-            Some(raw) => from_json_str(&raw).map(Some),
+            Some(raw) => marshal_from_json_js(raw).map(Some),
+        }
+    }
+
+    /// Encodes `value` via [`ToJs`] + `JSON.stringify` and saves it under `key`.
+    ///
+    /// Use this variant when you want custom wire shapes controlled by `#[derive(ToJs)]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if serialization or `setItem` fails.
+    pub fn set_json_codec<T: ToJs + ?Sized>(self, key: &str, value: &T) -> Result<(), JsError> {
+        let json = to_json_js(value)?;
+        self.set_js(key, json)
+    }
+
+    /// Reads `key` as a native [`JsString`] and decodes it via `JSON.parse` + [`FromJs`].
+    ///
+    /// Returns `Ok(None)` when `key` is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] when the stored value is invalid JSON or does not match `T`.
+    pub fn get_json_codec<T: FromJs>(self, key: &str) -> Result<Option<T>, JsError> {
+        match self.get_js(key) {
+            None => Ok(None),
+            Some(raw) => from_json_js(raw).map(Some),
         }
     }
 }

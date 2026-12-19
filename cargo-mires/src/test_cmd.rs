@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::cli::{
     CfgSpec, DiffMode, EcmaTarget, PackageScope, PanicFmt, PanicMode, Profile, ProfileSelection,
-    TestCliOptions,
+    TestCliOptions, TestJsRuntime,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata;
@@ -26,29 +26,188 @@ use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
 /// Environment variable enabling/configuring the read-only fixture filesystem in `cargo mires test`.
 pub const ENV_FIXTURE_FS: &str = "MIRES_FIXTURE_FS";
 
-/// Node.js module runner invoked for each compiled test binary.
+/// Maximum serialized `MIRES_TEST_ENV` JSON byte size passed via a single environment variable
+/// (staying safely under Windows's 32 KiB per-variable limit; the runner also seeds from
+/// `process.env` directly so all user variables remain available even on huge CI environments).
+const MAX_SERIALIZED_TEST_ENV_BYTES: usize = 24_000;
+
+/// JavaScript ESM test runner invoked by Node.js, Bun, or Deno for each compiled test binary.
 const NODE_TEST_RUNNER_JS: &str = concat!(
     "import fs from 'node:fs';\n",
+    "import { createRequire } from 'node:module';\n",
     "import path from 'node:path';\n",
+    "import process from 'node:process';\n",
     "import { pathToFileURL } from 'node:url';\n",
     include_str!("rofs_provider.js"),
-    "\nglobalThis.__mires_test_args = process.env.MIRES_TEST_ARGS ?? '';\n",
-    "if (process.env.MIRES_TEST_ENV) {\n",
-    "  const parsed = JSON.parse(process.env.MIRES_TEST_ENV);\n",
-    "  globalThis.__mires_test_env = Object.freeze(Object.assign(Object.create(null), parsed));\n",
-    "}\n",
-    "if (process.env.MIRES_ROFS_ROOTS) {\n",
-    "  const roots = JSON.parse(process.env.MIRES_ROFS_ROOTS);\n",
-    "  if (Array.isArray(roots) && roots.length > 0) {\n",
-    "    globalThis.__mires_rofs = createRoFs(fs, path, roots, globalThis.__mires_test_env || null);\n",
-    "  }\n",
-    "}\n",
-    "const mod = await import(pathToFileURL(process.argv[1]).href);\n",
-    "if (typeof mod.main !== 'function') {\n",
-    "  console.error('cargo-mires test: compiled test module does not export `main()`');\n",
-    "  process.exit(2);\n",
-    "}\n",
-    "mod.main();\n",
+    r#"
+const INTERNAL_ENV_EXACT = new Set([
+  'MIRES_TEST_ARGS',
+  'MIRES_TEST_ENV',
+  'MIRES_TEST_MODULE',
+  'MIRES_TEST_MANIFEST_DIR',
+  'MIRES_TEST_DOM',
+  'MIRES_TEST_DOM_DIR',
+  'MIRES_ROFS_ROOTS',
+  'MIRES_RUSTC_WRAPPER',
+  'MIRES_LINK_WRAPPER',
+  'MIRES_DAEMON_SOCK',
+  'RUSTC_WRAPPER',
+  'RUSTC_WORKSPACE_WRAPPER',
+]);
+
+function isInternalHarnessEnv(key) {
+  return INTERNAL_ENV_EXACT.has(key) || key.startsWith('MIRES_WRAPPER_');
+}
+
+function buildTestEnv() {
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === 'string' && !isInternalHarnessEnv(k)) {
+      out[k] = v;
+    }
+  }
+  if (process.env.MIRES_TEST_ENV) {
+    const parsed = JSON.parse(process.env.MIRES_TEST_ENV);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string') {
+        out[k] = v;
+      }
+    }
+  }
+  if (process.env.MIRES_TEST_MANIFEST_DIR) {
+    out.CARGO_MANIFEST_DIR = process.env.MIRES_TEST_MANIFEST_DIR;
+  }
+  return Object.freeze(out);
+}
+
+function installGlobalProp(key, value) {
+  if (value === undefined) return;
+  try {
+    Object.defineProperty(globalThis, key, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    try {
+      globalThis[key] = value;
+    } catch {}
+  }
+}
+
+function installWindowGlobals(win) {
+  const keys = [
+    'document', 'navigator', 'location', 'history', 'localStorage', 'sessionStorage',
+    'HTMLElement', 'SVGElement', 'Element', 'Node', 'Text', 'Comment', 'DocumentFragment',
+    'Document', 'Event', 'CustomEvent', 'MouseEvent', 'KeyboardEvent', 'InputEvent',
+    'FocusEvent', 'EventTarget', 'MutationObserver', 'DOMParser', 'XMLSerializer',
+    'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'NodeFilter',
+    'Range', 'Selection', 'HTMLInputElement', 'HTMLButtonElement', 'HTMLFormElement',
+    'HTMLDivElement', 'HTMLSpanElement', 'HTMLAnchorElement', 'HTMLCanvasElement',
+  ];
+  installGlobalProp('window', win);
+  installGlobalProp('self', win);
+  for (const key of keys) {
+    if (key in win && win[key] !== undefined) {
+      installGlobalProp(key, win[key]);
+    }
+  }
+  if (typeof globalThis.requestAnimationFrame !== 'function') {
+    installGlobalProp('requestAnimationFrame', (cb) => setTimeout(() => cb(Date.now()), 16));
+  }
+  if (typeof globalThis.cancelAnimationFrame !== 'function') {
+    installGlobalProp('cancelAnimationFrame', (id) => clearTimeout(id));
+  }
+}
+
+async function resolveOptionalPackage(pkgName, startDir) {
+  let dir = path.resolve(startDir || process.cwd());
+  while (true) {
+    try {
+      const req = createRequire(path.join(dir, 'package.json'));
+      const resolved = req.resolve(pkgName);
+      return await import(pathToFileURL(resolved).href);
+    } catch {}
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  try {
+    return await import(pkgName);
+  } catch {
+    return null;
+  }
+}
+
+async function setupDomEnvironment(startDir) {
+  const happyDom = await resolveOptionalPackage('happy-dom', startDir);
+  if (happyDom) {
+    const WindowCtor = happyDom.Window ?? happyDom.default?.Window;
+    if (typeof WindowCtor === 'function') {
+      const win = new WindowCtor({ url: 'http://localhost/' });
+      installWindowGlobals(win);
+      return;
+    }
+  }
+  const jsdomMod = await resolveOptionalPackage('jsdom', startDir);
+  if (jsdomMod) {
+    const JSDOM = jsdomMod.JSDOM ?? jsdomMod.default?.JSDOM;
+    if (typeof JSDOM === 'function') {
+      const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
+      installWindowGlobals(dom.window);
+      return;
+    }
+  }
+  console.error(
+    'cargo-mires test --dom: could not find `happy-dom` or `jsdom` in `node_modules/`.\n' +
+    'Install one of them to run DOM / React tests:\n' +
+    '  npm install -D happy-dom\n' +
+    '(or: npm install -D jsdom)'
+  );
+  process.exit(2);
+}
+
+globalThis.__mires_test_args = process.env.MIRES_TEST_ARGS ?? '';
+globalThis.__mires_test_env = buildTestEnv();
+if (process.env.MIRES_ROFS_ROOTS) {
+  const roots = JSON.parse(process.env.MIRES_ROFS_ROOTS);
+  if (Array.isArray(roots) && roots.length > 0) {
+    globalThis.__mires_rofs = createRoFs(fs, path, roots, globalThis.__mires_test_env || null);
+  }
+}
+if (process.env.MIRES_TEST_DOM === '1') {
+  await setupDomEnvironment(process.env.MIRES_TEST_DOM_DIR || process.cwd());
+}
+const targetModule = process.env.MIRES_TEST_MODULE || process.argv[2] || process.argv[1];
+if (!targetModule) {
+  console.error('cargo-mires test: missing compiled test module path');
+  process.exit(2);
+}
+const mod = await import(pathToFileURL(targetModule).href);
+if (typeof mod.main !== 'function') {
+  console.error('cargo-mires test: compiled test module does not export `main()`');
+  process.exit(2);
+}
+const mainRet = await mod.main();
+if (mainRet && typeof mainRet.then === 'function') {
+  await mainRet;
+}
+let prevPromise = null;
+while (
+  globalThis.__mires_test_promise &&
+  typeof globalThis.__mires_test_promise.then === 'function' &&
+  globalThis.__mires_test_promise !== prevPromise
+) {
+  prevPromise = globalThis.__mires_test_promise;
+  await prevPromise;
+}
+if (Array.isArray(globalThis.__mires_test_pending_promises) && globalThis.__mires_test_pending_promises.length > 0) {
+  await Promise.all(globalThis.__mires_test_pending_promises);
+}
+if (typeof globalThis.__mires_test_exit_code === 'number' && globalThis.__mires_test_exit_code !== 0) {
+  process.exitCode = globalThis.__mires_test_exit_code;
+}
+"#,
 );
 
 #[derive(Debug, Deserialize)]
@@ -237,15 +396,23 @@ struct ResolvedTestSettings {
 }
 
 fn resolve_test_settings(opts: &TestCliOptions) -> Result<ResolvedTestSettings> {
-    let meta = metadata::try_load_sysroot_metadata(
-        opts.manifest_path.as_deref(),
-        opts.scope.package_name(),
-    )?;
-
-    let meta_profile = meta.as_ref().and_then(|m| m.profile);
-    let meta_ecma_target = meta.as_ref().and_then(|m| m.ecma_target);
-    let meta_panic = meta.as_ref().and_then(|m| m.panic);
-    let meta_cfgs = meta.map(|m| m.cfgs).unwrap_or_default();
+    let (meta_profile, meta_ecma_target, meta_cfgs) = match &opts.scope {
+        PackageScope::Workspace => {
+            let members =
+                metadata::try_load_workspace_member_metadata(opts.manifest_path.as_deref())?;
+            merge_workspace_test_metadata(&members)
+        }
+        PackageScope::Default | PackageScope::Package(_) => {
+            let meta = metadata::try_load_sysroot_metadata(
+                opts.manifest_path.as_deref(),
+                opts.scope.package_name(),
+            )?;
+            let meta_profile = meta.as_ref().and_then(|m| m.profile);
+            let meta_ecma_target = meta.as_ref().and_then(|m| m.ecma_target);
+            let meta_cfgs = meta.map(|m| m.cfgs).unwrap_or_default();
+            (meta_profile, meta_ecma_target, meta_cfgs)
+        }
+    };
 
     let profile = match opts.profile {
         Some(ProfileSelection::Explicit { profile, .. }) => profile,
@@ -260,18 +427,81 @@ fn resolve_test_settings(opts: &TestCliOptions) -> Result<ResolvedTestSettings> 
         .ecma_target
         .or(meta_ecma_target)
         .unwrap_or_else(|| EcmaTarget::default_for_profile(profile));
-    let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Unwind);
+    // Tests always default to `PanicMode::Unwind` even if `[package.metadata.mires]` sets
+    // `panic = "abort"` for production builds, so `#[should_panic]` tests are never silently
+    // broken unless `--panic abort` is explicitly passed on the CLI.
+    let panic = opts.panic.unwrap_or(PanicMode::Unwind);
     // Test runs always default to `full` panic formatting (even with `--release`) so
     // `#[should_panic(expected = "...")]` assertions work unless `--panic-fmt minimal`
     // is explicitly requested on the CLI.
     let panic_fmt = opts.panic_fmt.unwrap_or(PanicFmt::Full);
+    let combined_cfgs = merge_test_cfgs(&meta_cfgs, &opts.cfgs);
     Ok(ResolvedTestSettings {
         profile,
         ecma_target,
         panic,
         panic_fmt,
-        meta_cfgs,
+        meta_cfgs: combined_cfgs,
     })
+}
+
+fn merge_workspace_test_metadata(
+    members: &[(String, metadata::MiresMetadata)],
+) -> (Option<Profile>, Option<EcmaTarget>, Vec<CfgSpec>) {
+    let mut release_profile: Option<Profile> = None;
+    let mut ecma_target: Option<EcmaTarget> = None;
+    let mut cfgs: Vec<CfgSpec> = Vec::new();
+    let mut seen_cfgs: BTreeSet<String> = BTreeSet::new();
+
+    for (_, meta) in members {
+        if release_profile.is_none() {
+            if let Some(p) = meta.profile.filter(|p| p.is_release()) {
+                release_profile = Some(p);
+            }
+        }
+        if let Some(target) = meta.ecma_target {
+            ecma_target = Some(match ecma_target {
+                None => target,
+                Some(prev) => most_conservative_ecma_target(prev, target),
+            });
+        }
+        for cfg in &meta.cfgs {
+            let rendered = cfg.to_string();
+            if seen_cfgs.insert(rendered) {
+                cfgs.push(cfg.clone());
+            }
+        }
+    }
+
+    (release_profile, ecma_target, cfgs)
+}
+
+const fn ecma_target_rank(target: EcmaTarget) -> u8 {
+    match target {
+        EcmaTarget::Es2018 => 0,
+        EcmaTarget::Es2020 => 1,
+        EcmaTarget::Latest => 2,
+    }
+}
+
+const fn most_conservative_ecma_target(a: EcmaTarget, b: EcmaTarget) -> EcmaTarget {
+    if ecma_target_rank(a) <= ecma_target_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn merge_test_cfgs(meta_cfgs: &[CfgSpec], cli_cfgs: &[CfgSpec]) -> Vec<CfgSpec> {
+    let mut merged: Vec<CfgSpec> = meta_cfgs.to_vec();
+    for cli_cfg in cli_cfgs {
+        if let Some(existing) = merged.iter_mut().find(|c| c.key() == cli_cfg.key()) {
+            *existing = cli_cfg.clone();
+        } else {
+            merged.push(cli_cfg.clone());
+        }
+    }
+    merged
 }
 
 fn compute_test_build_fp(
@@ -349,7 +579,7 @@ fn compile_mires_tests(
         "js-modules=esm",
         "js-runtime=inline",
         "js-dts=off",
-        "js-source-map=off",
+        "js-source-map=on",
         settings.ecma_target.backend_arg(),
     ];
 
@@ -597,12 +827,22 @@ fn virtual_path_string(path: &Path) -> String {
     }
 }
 
-fn is_forwarded_test_env_key(key: &str) -> bool {
-    key.starts_with("PROPTEST_")
-        || key.starts_with("QUICKCHECK_")
+fn is_internal_harness_env_key(key: &str) -> bool {
+    key.starts_with("MIRES_WRAPPER_")
         || matches!(
             key,
-            "MIRES_PROPTEST_SEED" | "CARGO_PKG_NAME" | "CARGO_PKG_VERSION"
+            "MIRES_TEST_ARGS"
+                | "MIRES_TEST_ENV"
+                | "MIRES_TEST_MODULE"
+                | "MIRES_TEST_MANIFEST_DIR"
+                | "MIRES_TEST_DOM"
+                | "MIRES_TEST_DOM_DIR"
+                | "MIRES_ROFS_ROOTS"
+                | "MIRES_RUSTC_WRAPPER"
+                | "MIRES_LINK_WRAPPER"
+                | "MIRES_DAEMON_SOCK"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
         )
 }
 
@@ -615,7 +855,7 @@ where
 {
     let mut out = BTreeMap::new();
     for (k, v) in host_vars {
-        if is_forwarded_test_env_key(&k) {
+        if !is_internal_harness_env_key(&k) {
             out.insert(k, v);
         }
     }
@@ -623,6 +863,65 @@ where
         out.insert("CARGO_MANIFEST_DIR".to_owned(), virtual_path_string(dir));
     }
     out
+}
+
+fn build_test_runtime_command(
+    runtime: TestJsRuntime,
+    mjs_path: &Path,
+    staged_runner: Option<&Path>,
+) -> Command {
+    match runtime {
+        TestJsRuntime::Node => {
+            let mut cmd = Command::new("node");
+            cmd.arg("--enable-source-maps")
+                .arg("--input-type=module")
+                .arg("-e")
+                .arg(NODE_TEST_RUNNER_JS)
+                .arg(mjs_path);
+            cmd
+        }
+        TestJsRuntime::Bun => {
+            let runner = staged_runner
+                .expect("invariant: bun runtime requires a staged runner `.mjs` script");
+            let mut cmd = Command::new("bun");
+            cmd.arg("run").arg(runner).arg(mjs_path);
+            cmd
+        }
+        TestJsRuntime::Deno => {
+            let runner = staged_runner
+                .expect("invariant: deno runtime requires a staged runner `.mjs` script");
+            let mut cmd = Command::new("deno");
+            cmd.arg("run")
+                .arg("--allow-read")
+                .arg("--allow-env")
+                .arg("--allow-sys")
+                .arg("--no-prompt")
+                .arg(runner)
+                .arg(mjs_path);
+            cmd
+        }
+    }
+}
+
+fn runtime_missing_hint(runtime: TestJsRuntime) -> &'static str {
+    match runtime {
+        TestJsRuntime::Node => "Node.js (`node`) — install Node.js 20+ in PATH",
+        TestJsRuntime::Bun => "Bun (`bun`) — install from https://bun.sh/ or pass `--runtime node`",
+        TestJsRuntime::Deno => {
+            "Deno (`deno`) — install from https://deno.com/ or pass `--runtime node`"
+        }
+    }
+}
+
+fn stage_runner_script(mjs_path: &Path) -> Result<PathBuf> {
+    let runner_path = append_ext(mjs_path, ".runner.mjs");
+    fs::write(&runner_path, NODE_TEST_RUNNER_JS.as_bytes()).map_err(|err| {
+        io_err(
+            format!("failed to stage JS test runner `{}`", runner_path.display()),
+            err,
+        )
+    })?;
+    Ok(runner_path)
 }
 
 fn resolve_binary_manifest_dir(
@@ -675,13 +974,31 @@ fn execute_mires_binaries(
         let env_json = serde_json::to_string(&forwarded_env)
             .map_err(|err| MiresError::Build(format!("failed to encode MIRES_TEST_ENV: {err}")))?;
 
-        let mut cmd = Command::new("node");
-        cmd.arg("--input-type=module")
-            .arg("-e")
-            .arg(NODE_TEST_RUNNER_JS)
-            .arg(&mjs_path)
-            .env("MIRES_TEST_ARGS", &encoded_args)
-            .env("MIRES_TEST_ENV", &env_json);
+        let staged_runner = match opts.runtime {
+            TestJsRuntime::Node => None,
+            TestJsRuntime::Bun | TestJsRuntime::Deno => Some(stage_runner_script(&mjs_path)?),
+        };
+        let mut cmd = build_test_runtime_command(opts.runtime, &mjs_path, staged_runner.as_deref());
+        cmd.env("MIRES_TEST_ARGS", &encoded_args)
+            .env("MIRES_TEST_MODULE", &mjs_path)
+            .env(
+                "MIRES_TEST_MANIFEST_DIR",
+                virtual_path_string(&manifest_dir),
+            );
+
+        if env_json.len() <= MAX_SERIALIZED_TEST_ENV_BYTES {
+            cmd.env("MIRES_TEST_ENV", &env_json);
+        } else {
+            cmd.env_remove("MIRES_TEST_ENV");
+        }
+
+        if opts.dom {
+            cmd.env("MIRES_TEST_DOM", "1")
+                .env("MIRES_TEST_DOM_DIR", &manifest_dir);
+        } else {
+            cmd.env_remove("MIRES_TEST_DOM")
+                .env_remove("MIRES_TEST_DOM_DIR");
+        }
 
         if fixture_roots.is_empty() {
             cmd.env_remove("MIRES_ROFS_ROOTS");
@@ -696,19 +1013,22 @@ fn execute_mires_binaries(
             cmd.env("MIRES_ROFS_ROOTS", &roots_json);
         }
 
-        let output = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| {
-                io_err(
-                    format!(
-                        "failed to execute Node.js for `{}` (ensure `node` is installed in PATH)",
-                        mjs_path.display()
-                    ),
-                    err,
-                )
-            })?;
+        let output_res = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+        if let Some(runner_path) = &staged_runner {
+            if fs::remove_file(runner_path).is_err() {
+                // Best-effort cleanup of temporary runner script.
+            }
+        }
+        let output = output_res.map_err(|err| {
+            io_err(
+                format!(
+                    "failed to execute {} for `{}`",
+                    runtime_missing_hint(opts.runtime),
+                    mjs_path.display()
+                ),
+                err,
+            )
+        })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1820,16 +2140,17 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
-    fn collect_forwarded_test_env_filters_secrets_and_sets_manifest_dir() {
+    fn collect_forwarded_test_env_forwards_user_vars_and_filters_internal_harness_keys() {
         let manifest_dir = PathBuf::from("workspace").join("crates").join("demo");
         let host = vec![
             ("PROPTEST_CASES".to_owned(), "32".to_owned()),
-            ("PROPTEST_RNG_ALGORITHM".to_owned(), "cc".to_owned()),
             ("QUICKCHECK_TESTS".to_owned(), "64".to_owned()),
-            ("MIRES_PROPTEST_SEED".to_owned(), "deadbeef".to_owned()),
             ("CARGO_PKG_NAME".to_owned(), "demo".to_owned()),
-            ("AWS_SECRET_ACCESS_KEY".to_owned(), "do-not-leak".to_owned()),
-            ("HOME".to_owned(), "/home/user".to_owned()),
+            ("MY_APP_FLAG".to_owned(), "enabled".to_owned()),
+            ("RUST_BACKTRACE".to_owned(), "1".to_owned()),
+            ("MIRES_WRAPPER_CONFIG".to_owned(), "internal".to_owned()),
+            ("MIRES_TEST_ARGS".to_owned(), "internal".to_owned()),
+            ("RUSTC_WRAPPER".to_owned(), "/bin/wrapper".to_owned()),
         ];
 
         let env_map = collect_forwarded_test_env(Some(&manifest_dir), host);
@@ -1838,27 +2159,152 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             Some("32")
         );
         assert_eq!(
-            env_map.get("PROPTEST_RNG_ALGORITHM").map(String::as_str),
-            Some("cc")
-        );
-        assert_eq!(
             env_map.get("QUICKCHECK_TESTS").map(String::as_str),
             Some("64")
-        );
-        assert_eq!(
-            env_map.get("MIRES_PROPTEST_SEED").map(String::as_str),
-            Some("deadbeef")
         );
         assert_eq!(
             env_map.get("CARGO_PKG_NAME").map(String::as_str),
             Some("demo")
         );
         assert_eq!(
+            env_map.get("MY_APP_FLAG").map(String::as_str),
+            Some("enabled")
+        );
+        assert_eq!(env_map.get("RUST_BACKTRACE").map(String::as_str), Some("1"));
+        assert_eq!(
             env_map.get("CARGO_MANIFEST_DIR").map(String::as_str),
             Some("workspace/crates/demo")
         );
-        assert!(!env_map.contains_key("AWS_SECRET_ACCESS_KEY"));
-        assert!(!env_map.contains_key("HOME"));
+        assert!(!env_map.contains_key("MIRES_WRAPPER_CONFIG"));
+        assert!(!env_map.contains_key("MIRES_TEST_ARGS"));
+        assert!(!env_map.contains_key("RUSTC_WRAPPER"));
+    }
+
+    #[test]
+    fn test_settings_ignore_metadata_panic_abort_and_merge_workspace_metadata_and_cli_cfgs() {
+        let members = vec![
+            (
+                "client".to_owned(),
+                metadata::MiresMetadata {
+                    profile: Some(Profile::ReleaseSize),
+                    ecma_target: Some(EcmaTarget::Es2020),
+                    panic: Some(PanicMode::Abort),
+                    cfgs: vec![CfgSpec::parse("feature_a").unwrap()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "worker".to_owned(),
+                metadata::MiresMetadata {
+                    ecma_target: Some(EcmaTarget::Es2018),
+                    cfgs: vec![
+                        CfgSpec::parse("feature_a").unwrap(),
+                        CfgSpec::parse("mode=\"fast\"").unwrap(),
+                    ],
+                    ..Default::default()
+                },
+            ),
+        ];
+        let (profile, ecma, cfgs) = merge_workspace_test_metadata(&members);
+        assert_eq!(profile, Some(Profile::ReleaseSize));
+        assert_eq!(ecma, Some(EcmaTarget::Es2018));
+        assert_eq!(cfgs.len(), 2);
+
+        let merged = merge_test_cfgs(
+            &cfgs,
+            &[
+                CfgSpec::parse("mode=\"debug\"").unwrap(),
+                CfgSpec::parse("extra_flag").unwrap(),
+            ],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|c| c.key() == "mode")
+                .and_then(|c| c.value()),
+            Some("\"debug\"")
+        );
+
+        // Verify a real crate with `panic = "abort"` in `[package.metadata.mires]` still resolves
+        // to `PanicMode::Unwind` unless `--panic abort` is explicitly passed.
+        let dir = env::temp_dir().join(format!("mires-test-panic-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("lib.rs"), "").unwrap();
+        let manifest = dir.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"[package]
+name = "abort-meta-demo"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.mires]
+panic = "abort"
+cfgs = ["from_meta"]
+"#,
+        )
+        .unwrap();
+
+        let default_opts = TestCliOptions {
+            manifest_path: Some(manifest.clone()),
+            cfgs: vec![CfgSpec::parse("from_cli").unwrap()],
+            ..Default::default()
+        };
+        let resolved = resolve_test_settings(&default_opts).unwrap();
+        assert_eq!(resolved.panic, PanicMode::Unwind);
+        assert!(resolved.meta_cfgs.iter().any(|c| c.key() == "from_meta"));
+        assert!(resolved.meta_cfgs.iter().any(|c| c.key() == "from_cli"));
+
+        let explicit_abort = TestCliOptions {
+            manifest_path: Some(manifest),
+            panic: Some(PanicMode::Abort),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_test_settings(&explicit_abort).unwrap().panic,
+            PanicMode::Abort
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_commands_enable_source_maps_and_support_node_bun_deno() {
+        let mjs = PathBuf::from("target").join("demo.mjs");
+        let runner = PathBuf::from("target").join("demo.mjs.runner.mjs");
+
+        let node_cmd = build_test_runtime_command(TestJsRuntime::Node, &mjs, None);
+        assert_eq!(node_cmd.get_program(), "node");
+        let node_args: Vec<String> = node_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(node_args.iter().any(|a| a == "--enable-source-maps"));
+        assert!(node_args.iter().any(|a| a == "--input-type=module"));
+
+        let bun_cmd = build_test_runtime_command(TestJsRuntime::Bun, &mjs, Some(&runner));
+        assert_eq!(bun_cmd.get_program(), "bun");
+        let bun_args: Vec<String> = bun_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(bun_args[0], "run");
+
+        let deno_cmd = build_test_runtime_command(TestJsRuntime::Deno, &mjs, Some(&runner));
+        assert_eq!(deno_cmd.get_program(), "deno");
+        let deno_args: Vec<String> = deno_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(deno_args[0], "run");
+        assert!(deno_args.iter().any(|a| a == "--allow-read"));
+        assert!(deno_args.iter().any(|a| a == "--allow-env"));
+
+        assert!(NODE_TEST_RUNNER_JS.contains("await mod.main()"));
+        assert!(NODE_TEST_RUNNER_JS.contains("happy-dom"));
+        assert!(NODE_TEST_RUNNER_JS.contains("jsdom"));
     }
 
     #[test]

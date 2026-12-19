@@ -1870,6 +1870,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                 i.jir.semantic(),
                 Some(
                     BodySemantic::JsExport
+                        | BodySemantic::JsExportUnchecked
                         | BodySemantic::JsExportOut
                         | BodySemantic::JsMarshalToJs
                         | BodySemantic::JsMarshalFromJs

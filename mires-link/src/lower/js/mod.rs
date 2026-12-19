@@ -1903,22 +1903,6 @@ impl<'a> LowerEnv<'a> {
         )
     }
 
-    pub(super) fn zero_value_for_heap(
-        &self,
-        ty: TypeId,
-        native_string: bool,
-        native_vec: bool,
-    ) -> Option<Expr> {
-        value::zero_value_for_heap_with_flat_plans(
-            self.table,
-            self.interns,
-            ty,
-            native_string,
-            native_vec,
-            self.flat_plans(),
-        )
-    }
-
     pub(super) fn zero_value_for_heap_plan(
         &self,
         ty: TypeId,

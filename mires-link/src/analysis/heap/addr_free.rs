@@ -38,9 +38,18 @@ pub(crate) enum StdOpArgAddrMode {
     MayObserveOrEscape,
 }
 
-/// Whole-program inter-procedural summary of reference/pointer parameters (`0..64`) proven never
-/// to observe their pointer address, identity, ordering, arithmetic offset, or parent `_boxes`
-/// metadata.
+/// Virtual parameter bit (`63`) in [`AddrFreeRefParams`] recording that pre-ABI `param 0` (a
+/// reference/pointer whose pointee may contain pointers, e.g. `&mut Guard` in `drop_in_place` or
+/// `&Guard` in `Deref::deref`) is **deeply** address-free: neither `param 0` nor any
+/// reference/pointer loaded through `*param 0` can ever observe its address or escape.
+///
+/// Ordinary function parameters occupy bits `0..DEEP_PARAM0_SLOT` (`0..63`), so slot `63` flows
+/// through ThinLTO `partition_facts` bitmasks with zero wire-format changes.
+pub(crate) const DEEP_PARAM0_SLOT: usize = 63;
+
+/// Whole-program inter-procedural summary of reference/pointer parameters (`0..63`, plus virtual
+/// deep-pointee `param 0` slot `63`) proven never to observe their pointer address, identity,
+/// ordering, arithmetic offset, or parent `_boxes` metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddrFreeRefParams {
     /// Bitmask of parameters proven address-free AND never flowing into the return value.
@@ -340,6 +349,35 @@ pub(crate) const fn std_op_addr_free_arg_mode(
             }
         }
 
+        // Receiver-only `RefCell`/`Mutex`/`RwLock` borrow/lock/get_mut ops: never observe
+        // `&self`'s address and only return a guard or reference carrying `&self`.
+        S::RefCellBorrow
+        | S::RefCellBorrowMut
+        | S::RefCellGetMut
+        | S::MutexLock
+        | S::MutexTryLock
+        | S::MutexGetMut
+        | S::RwLockRead
+        | S::RwLockTryRead
+        | S::RwLockWrite
+        | S::RwLockTryWrite
+        | S::RwLockGetMut => {
+            if arg_idx == 0 {
+                M::NoAddrMayRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Read/clear poison flags on `mires-std` `Mutex`/`RwLock`: scalar only, never return ref.
+        S::MutexIsPoisoned | S::MutexClearPoison | S::RwLockIsPoisoned | S::RwLockClearPoison => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
         // Everything else fails closed (allocators, raw-parts conversions, formatters, sorts,
         // `SliceToVec`, `BoxDrop`, `TypeId`, constructors with no ref args).
         S::TypedAlloc
@@ -391,38 +429,41 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::RcFromString
         | S::RcSameAlloc
         | S::RefCellNew
-        | S::RefCellBorrow
-        | S::RefCellBorrowMut
         | S::RefCellIntoInner
-        | S::RefCellGetMut
         | S::RefCellReplace
         | S::RefCellRefDeref
         | S::RefCellRefMutDeref
         | S::RefCellRefMutDerefMut
         | S::MutexNew
-        | S::MutexLock
-        | S::MutexTryLock
         | S::MutexIntoInner
-        | S::MutexGetMut
-        | S::MutexIsPoisoned
-        | S::MutexClearPoison
         | S::MutexGuardDeref
         | S::MutexGuardDerefMut
         | S::RwLockNew
-        | S::RwLockRead
-        | S::RwLockTryRead
-        | S::RwLockWrite
-        | S::RwLockTryWrite
         | S::RwLockIntoInner
-        | S::RwLockGetMut
-        | S::RwLockIsPoisoned
-        | S::RwLockClearPoison
         | S::RwLockReadGuardDeref
         | S::RwLockWriteGuardDeref
         | S::RwLockWriteGuardDerefMut
         | S::TypeIdEq
         | S::TypeIdPartialEq
         | S::TypeIdPartialNe => M::MayObserveOrEscape,
+    }
+}
+
+/// Deep-pointee `param 0` address-observation mode for [`StandardOperation`] guard deref ops
+/// receiving `&Guard` / `&mut Guard` in `AddrTrackState::RefToWrappedAgg`.
+pub(crate) const fn std_op_deep_param0_addr_mode(op: StandardOperation) -> StdOpArgAddrMode {
+    use StandardOperation as S;
+    use StdOpArgAddrMode as M;
+    match op {
+        S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut => M::NoAddrMayRet,
+        _ => M::MayObserveOrEscape,
     }
 }
 
@@ -529,10 +570,14 @@ fn single_payload_union_field(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
 }
 
 /// Peels zero-offset single-non-ZST-field `AdtKind::Struct` wrappers (`UnsafeCell<T>`,
-/// `AtomicUsize`, `Cell<T>`, `ManuallyDrop<T>`) when their layout size matches the wrapped field.
-fn peel_single_scalar_struct(table: &TypeTable, mut ty: TypeId) -> TypeId {
+/// `AtomicUsize`, `Cell<T>`, `ManuallyDrop<T>`) when their layout size matches the wrapped field
+/// and they carry no unsized tail.
+pub(crate) fn peel_single_field_struct(table: &TypeTable, mut ty: TypeId) -> TypeId {
     for _ in 0..8 {
         ty = table.peeled(ty);
+        if table.unsized_tail(ty).is_some() {
+            break;
+        }
         let Some(TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
             ..
@@ -572,9 +617,9 @@ fn peel_single_scalar_struct(table: &TypeTable, mut ty: TypeId) -> TypeId {
 
 /// Whether `a` and `b` are representationally identical pointees for address-free pointer casts:
 /// same peeled type, `str <-> [u8]`, single-payload union wrapper (`MaybeUninit<T> <-> T`),
-/// single-scalar struct wrapper (`UnsafeCell<usize> <-> usize`, `AtomicUsize <-> usize`), or
+/// single-field offset-0 struct wrapper (`UnsafeCell<T> <-> T`, `AtomicUsize <-> usize`), or
 /// slices/same-length arrays of such pointees.
-fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
+pub(crate) fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
     let ap = table.peeled(a);
     let bp = table.peeled(b);
     if ap == bp {
@@ -585,9 +630,7 @@ fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
     {
         return true;
     }
-    let as_scalar = peel_single_scalar_struct(table, ap);
-    let bs_scalar = peel_single_scalar_struct(table, bp);
-    if as_scalar == bs_scalar && !table.is_indirect(as_scalar) {
+    if peel_single_field_struct(table, ap) == peel_single_field_struct(table, bp) {
         return true;
     }
     match (value::kind(table, ap), value::kind(table, bp)) {
@@ -616,17 +659,16 @@ fn same_repr_pointee(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
     }
 }
 
-/// Whether a pointer/ref `PtrToPtr` or `Transmute` cast `from -> to` preserves rawness and
-/// storage without ever reading `_boxes`, `$bo`, or `$ps` (same-repr pointees, `str <-> [u8]`,
-/// `MaybeUninit<T> <-> T`, transparent `NonNull<T>` casts, and raw-only `*[T; N] -> *T`,
-/// `*[T] -> *T`, `*str -> *u8` decays).
+/// Whether a pointer/ref `PtrToPtr`, `PointerCoercion`, or `Transmute` cast `from -> to` is
+/// address-free without touching `_boxes` (same-rawness same-repr casts, direct non-indirect
+/// ref<->raw identity casts such as `&mut isize -> *mut isize` in `mem::replace`, direct 1-step
+/// `&UnsafeCell<T> -> *mut T` field-peel casts, and raw-only array/slice/str element decays).
 pub(crate) fn is_addr_free_same_raw_ptr_cast(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
     let from_p = table.peeled(from);
     let to_p = table.peeled(to);
     if !is_ref_or_raw_ptr(table, from_p)
         || !is_ref_or_raw_ptr(table, to_p)
         || target_is_dynamic(table, to_p)
-        || value::is_raw(table, from_p) != value::is_raw(table, to_p)
     {
         return false;
     }
@@ -636,10 +678,33 @@ pub(crate) fn is_addr_free_same_raw_ptr_cast(table: &TypeTable, from: TypeId, to
     ) else {
         return false;
     };
+    let from_raw = value::is_raw(table, from_p);
+    let to_raw = value::is_raw(table, to_p);
+    if from_raw != to_raw {
+        let fp_p = table.peeled(fp);
+        let tp_p = table.peeled(tp);
+        if !table.is_indirect(fp_p)
+            && !table.is_indirect(tp_p)
+            && table.unsized_tail(fp_p).is_none()
+            && table.unsized_tail(tp_p).is_none()
+            && same_repr_pointee(table, fp_p, tp_p)
+        {
+            return true;
+        }
+        // Direct 1-step `&UnsafeCell<T> -> *const/mut T` peels into `{ $b: uc, $o: "value" }`.
+        if !from_raw
+            && to_raw
+            && fp_p != tp_p
+            && peel_single_field_struct(table, fp_p) == peel_single_field_struct(table, tp_p)
+        {
+            return true;
+        }
+        return false;
+    }
     if same_repr_pointee(table, fp, tp) {
         return true;
     }
-    if value::is_raw(table, from_p) {
+    if from_raw {
         match value::kind(table, table.peeled(fp)) {
             Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
                 return same_repr_pointee(table, *element, tp);
@@ -657,6 +722,64 @@ pub(crate) fn is_addr_free_same_raw_ptr_cast(table: &TypeTable, from: TypeId, to
         }
     }
     false
+}
+
+/// Recognizes the first step of `UnsafeCell::get` (`&S -> *const/mut S`) where `S` is a
+/// single-non-ZST-field offset-0 struct of matching size (`peel_single_field_struct(S) != S`).
+/// Sound ONLY when every use of the cast result immediately peels `*const/mut S -> *const/mut T`
+/// (`T != S`, matching peeled inner type) without ever dereferencing, storing through, or
+/// exposing `*const/mut S` itself.
+pub(crate) fn single_field_ref_to_raw_wrapper(
+    table: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+) -> Option<TypeId> {
+    let from_p = table.peeled(from);
+    let to_p = table.peeled(to);
+    if !is_ref_or_raw_ptr(table, from_p)
+        || !is_ref_or_raw_ptr(table, to_p)
+        || target_is_dynamic(table, to_p)
+        || value::is_raw(table, from_p)
+        || !value::is_raw(table, to_p)
+    {
+        return None;
+    }
+    let fp = table.peeled(value::pointee_of(table, from_p)?);
+    let tp = table.peeled(value::pointee_of(table, to_p)?);
+    if fp == tp && peel_single_field_struct(table, fp) != fp {
+        Some(fp)
+    } else {
+        None
+    }
+}
+
+/// Computes the resulting type of projecting `path` from `root` (used to audit `OpKind::Drop`
+/// targets on `WrappedInAgg` / `RefToWrappedAgg`). Returns `None` on any unknown projection.
+pub(crate) fn projected_place_ty(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+) -> Option<TypeId> {
+    let mut cur = func.root_ty(root)?;
+    for proj in path {
+        match proj {
+            Proj::Deref => {
+                cur = value::pointee_of(table, table.peeled(cur))?;
+            }
+            Proj::Field { ty, .. } => {
+                cur = *ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                cur = match value::kind(table, table.peeled(cur)) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return None,
+                };
+            }
+            Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+        }
+    }
+    Some(cur)
 }
 
 /// Classifies an `OpKind::Aggregate { ty, .. }` construction containing a tracked value.
@@ -730,11 +853,19 @@ pub(crate) fn is_addr_free_intrinsic(
         "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
             args.len() == 1 && args[0] == cur
         }
-        "write_via_move" | "volatile_store" | "unaligned_volatile_store" => {
+        "write_via_move" | "volatile_store" | "unaligned_volatile_store" | "nontemporal_store" => {
             args.len() == 2 && args[0] == cur && args[1] != cur
         }
-        "forget" | "needs_drop" | "discriminant_value" | "size_of_val" | "align_of_val"
-        | "raw_eq" => true,
+        "forget"
+        | "needs_drop"
+        | "discriminant_value"
+        | "size_of_val"
+        | "align_of_val"
+        | "raw_eq"
+        | "prefetch_read_data"
+        | "prefetch_write_data"
+        | "prefetch_read_instruction"
+        | "prefetch_write_instruction" => true,
         _ => false,
     }
 }
@@ -743,8 +874,13 @@ pub(crate) fn is_addr_free_intrinsic(
 pub(crate) enum AddrTrackState {
     /// Value is directly a reference/pointer into the tracked place (or an inline sub-place).
     DirectRef,
-    /// Value is a by-value aggregate (`Option<&T>`, `Result<&T, E>`, tuple) carrying a tracked ref.
+    /// Value is a by-value aggregate (`Option<&T>`, `Ref<'_, T>`, `RwLockReadGuard`, tuple)
+    /// carrying a tracked ref.
     WrappedInAgg,
+    /// Value is a reference/pointer whose pointee is a `WrappedInAgg` (e.g. `&mut Guard` passed
+    /// to `drop_in_place` or `&Guard` passed to `Deref::deref`); loading through `*v` recovers
+    /// the inner tracked `DirectRef` / `WrappedInAgg`.
+    RefToWrappedAgg,
 }
 
 impl AddrTrackState {
@@ -753,8 +889,67 @@ impl AddrTrackState {
         match self {
             Self::DirectRef => 1,
             Self::WrappedInAgg => 2,
+            Self::RefToWrappedAgg => 4,
         }
     }
+}
+
+/// Checks whether a `&S -> *const/mut S` wrapper cast result `start` (`UnsafeCell::get` step 1)
+/// is used strictly by `Copy`/`Move` feeding `*const/mut S -> *const/mut T` peels (`T != S`,
+/// matching peeled inner type), returning all peeled `ValueId`s on success.
+fn collect_wrapper_peel_uses(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    start: ValueId,
+    wrapper_ty: TypeId,
+) -> Option<Vec<ValueId>> {
+    let peeled_inner = peel_single_field_struct(table, wrapper_ty);
+    let mut stack = vec![start];
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let v_uses = uses.val_uses.get(v.0 as usize)?;
+        for &site in v_uses {
+            match site {
+                FieldRefUse::Op(op) => match &op.kind {
+                    OpKind::Copy(u) | OpKind::Move(u) if *u == v => {
+                        stack.push(op.result?);
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        v: u,
+                        from,
+                        to,
+                    } if *u == v
+                        && !target_is_dynamic(table, *to)
+                        && value::is_raw(table, *from)
+                        && value::is_raw(table, *to) =>
+                    {
+                        let tp = table.peeled(value::pointee_of(table, table.peeled(*to))?);
+                        if tp == wrapper_ty {
+                            stack.push(op.result?);
+                        } else if peel_single_field_struct(table, tp) == peeled_inner {
+                            out.push(op.result?);
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+                FieldRefUse::EdgeArg(_) | FieldRefUse::Return | FieldRefUse::Escape => {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 const MAX_SPECULATIVE_CALL_DEPTH: u8 = 4;
@@ -778,6 +973,7 @@ fn collect_addr_free_ref_deps(
     let mut seen: Vec<u8> = vec![0; func.values.len()];
     let mut seen_cells_direct: BTreeSet<CellId> = BTreeSet::new();
     let mut seen_cells_wrapped: BTreeSet<CellId> = BTreeSet::new();
+    let mut seen_cells_ref_wrapped: BTreeSet<CellId> = BTreeSet::new();
     let mut queue: Vec<(ValueId, AddrTrackState)> = vec![(seed, seed_state)];
 
     while let Some((v, state)) = queue.pop() {
@@ -814,6 +1010,68 @@ fn collect_addr_free_ref_deps(
                             glue: DropGlue::None,
                             ..
                         } => {}
+                        OpKind::Drop {
+                            root: root @ Root::Value(rv),
+                            path,
+                            glue: DropGlue::Direct(drop_ref),
+                        } if *rv == v && !path_uses_value(path, v) => {
+                            let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            if derefs >= 2 {
+                                // Drops an inner loaded pointer target (separate allocation).
+                            } else if derefs == 1 {
+                                let Some(callee_str) = interns.str(drop_ref.link_name) else {
+                                    return false;
+                                };
+                                deps.insert(FieldRefCallDep {
+                                    callee: JsName::new(callee_str.to_owned()),
+                                    arg_idx: 0,
+                                    needs_no_ret: false,
+                                });
+                            } else {
+                                let need_deep = match projected_place_ty(func, table, *root, path) {
+                                    Some(dt) => ty_may_contain_ptr(table, dt),
+                                    None => true,
+                                };
+                                if need_deep {
+                                    let Some(callee_str) = interns.str(drop_ref.link_name) else {
+                                        return false;
+                                    };
+                                    deps.insert(FieldRefCallDep {
+                                        callee: JsName::new(callee_str.to_owned()),
+                                        arg_idx: DEEP_PARAM0_SLOT as u8,
+                                        needs_no_ret: false,
+                                    });
+                                }
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == v && !path_uses_value(path, v) => {
+                            let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            if derefs >= 2 {
+                                // Dereferences an inner loaded pointer (separate allocation).
+                            } else if derefs == 1 {
+                                if let Some(r) = op.result {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                }
+                            } else if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                let needs_track = value::pointee_of(table, table.peeled(r_ty))
+                                    .is_none_or(|pt| ty_may_contain_ptr(table, pt));
+                                if needs_track {
+                                    queue.push((r, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                        }
                         OpKind::CellStore { cell, v: val } if *val == v => {
                             let Some(Some(loads)) = uses.cell_safe_loads.get(cell.0 as usize)
                             else {
@@ -900,6 +1158,68 @@ fn collect_addr_free_ref_deps(
                             glue: DropGlue::None,
                             ..
                         } => {}
+                        OpKind::Drop {
+                            root: root @ Root::Value(rv),
+                            path,
+                            glue: DropGlue::Direct(drop_ref),
+                        } if *rv == v && !path_uses_value(path, v) => {
+                            let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            if derefs >= 2 {
+                                // Drops an inner loaded pointer target (separate allocation).
+                            } else if derefs == 1 {
+                                let Some(callee_str) = interns.str(drop_ref.link_name) else {
+                                    return false;
+                                };
+                                deps.insert(FieldRefCallDep {
+                                    callee: JsName::new(callee_str.to_owned()),
+                                    arg_idx: 0,
+                                    needs_no_ret: false,
+                                });
+                            } else {
+                                let need_deep = match projected_place_ty(func, table, *root, path) {
+                                    Some(dt) => ty_may_contain_ptr(table, dt),
+                                    None => true,
+                                };
+                                if need_deep {
+                                    let Some(callee_str) = interns.str(drop_ref.link_name) else {
+                                        return false;
+                                    };
+                                    deps.insert(FieldRefCallDep {
+                                        callee: JsName::new(callee_str.to_owned()),
+                                        arg_idx: DEEP_PARAM0_SLOT as u8,
+                                        needs_no_ret: false,
+                                    });
+                                }
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == v && !path_uses_value(path, v) => {
+                            let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            if derefs >= 2 {
+                                // Dereferences an inner loaded pointer (separate allocation).
+                            } else if derefs == 1 {
+                                if let Some(r) = op.result {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                }
+                            } else if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                let needs_track = value::pointee_of(table, table.peeled(r_ty))
+                                    .is_none_or(|pt| ty_may_contain_ptr(table, pt));
+                                if needs_track {
+                                    queue.push((r, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                        }
                         OpKind::Drop {
                             root: Root::Value(rv),
                             path,
@@ -1015,12 +1335,37 @@ fn collect_addr_free_ref_deps(
                             to,
                         } if *u == v
                             && !target_is_dynamic(table, *to)
-                            && value::is_raw(table, *from) == value::is_raw(table, *to)
                             && (is_addr_free_same_raw_ptr_cast(table, *from, *to)
-                                || is_array_to_slice_coercion(table, *from, *to)) =>
+                                || (value::is_raw(table, *from) == value::is_raw(table, *to)
+                                    && is_array_to_slice_coercion(table, *from, *to))) =>
                         {
                             if let Some(r) = op.result {
                                 queue.push((r, AddrTrackState::DirectRef));
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                            v: u,
+                            from,
+                            to,
+                        } if *u == v
+                            && single_field_ref_to_raw_wrapper(table, *from, *to).is_some() =>
+                        {
+                            let Some(wrapper_ty) =
+                                single_field_ref_to_raw_wrapper(table, *from, *to)
+                            else {
+                                return false;
+                            };
+                            let Some(r) = op.result else {
+                                return false;
+                            };
+                            let Some(peeled_uses) =
+                                collect_wrapper_peel_uses(uses, table, r, wrapper_ty)
+                            else {
+                                return false;
+                            };
+                            for pr in peeled_uses {
+                                queue.push((pr, AddrTrackState::DirectRef));
                             }
                         }
                         OpKind::Cast {
@@ -1059,6 +1404,204 @@ fn collect_addr_free_ref_deps(
                                 semantic,
                                 v,
                                 AddrTrackState::DirectRef,
+                                allow_return,
+                                depth,
+                                deps,
+                                &mut queue,
+                            ) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    AddrTrackState::RefToWrappedAgg => match &op.kind {
+                        OpKind::Copy(u) | OpKind::Move(u) if *u == v => {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::RefToWrappedAgg));
+                            }
+                        }
+                        OpKind::Deref(ptr) if *ptr == v => {
+                            if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                if is_ref_or_raw_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                } else if ty_may_contain_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::WrappedInAgg));
+                                }
+                            }
+                        }
+                        OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {}
+                        OpKind::Discriminant(base) | OpKind::SetDiscriminant { base, .. }
+                            if *base == v => {}
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v: u,
+                            ..
+                        } if *u == v => {}
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        OpKind::Drop {
+                            root: root @ Root::Value(rv),
+                            path,
+                            glue: DropGlue::Direct(drop_ref),
+                        } if *rv == v && !path_uses_value(path, v) => {
+                            let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            if derefs == 0 || derefs >= 3 {
+                                // 0 derefs drops the reference itself (no-op); >= 3 drops a
+                                // separate allocation loaded through the tracked reference.
+                            } else if derefs == 2 {
+                                let Some(callee_str) = interns.str(drop_ref.link_name) else {
+                                    return false;
+                                };
+                                deps.insert(FieldRefCallDep {
+                                    callee: JsName::new(callee_str.to_owned()),
+                                    arg_idx: 0,
+                                    needs_no_ret: false,
+                                });
+                            } else {
+                                let need_deep = match projected_place_ty(func, table, *root, path) {
+                                    Some(dt) => ty_may_contain_ptr(table, dt),
+                                    None => true,
+                                };
+                                if need_deep {
+                                    let Some(callee_str) = interns.str(drop_ref.link_name) else {
+                                        return false;
+                                    };
+                                    deps.insert(FieldRefCallDep {
+                                        callee: JsName::new(callee_str.to_owned()),
+                                        arg_idx: DEEP_PARAM0_SLOT as u8,
+                                        needs_no_ret: false,
+                                    });
+                                }
+                            }
+                        }
+                        OpKind::CellStore { cell, v: val } if *val == v => {
+                            let Some(Some(reads)) =
+                                uses.cell_safe_direct_reads.get(cell.0 as usize)
+                            else {
+                                return false;
+                            };
+                            if seen_cells_ref_wrapped.insert(*cell) {
+                                queue.extend(
+                                    reads.iter().map(|&l| (l, AddrTrackState::RefToWrappedAgg)),
+                                );
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == v
+                            && path.first() == Some(&Proj::Deref)
+                            && !path_uses_value(path, v) =>
+                        {
+                            let derefs = path.iter().filter(|p| matches!(p, Proj::Deref)).count();
+                            if derefs >= 3 {
+                                // Dereferences a separate allocation beyond the tracked ref.
+                            } else if derefs == 2 {
+                                if let Some(r) = op.result {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                }
+                            } else if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                let needs_track = value::pointee_of(table, table.peeled(r_ty))
+                                    .is_none_or(|pt| ty_may_contain_ptr(table, pt));
+                                if needs_track {
+                                    queue.push((r, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: u,
+                            ..
+                        } if *u == v => {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::RefToWrappedAgg));
+                            }
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Transmute,
+                            v: u,
+                            from,
+                            to,
+                        } if *u == v
+                            && !target_is_dynamic(table, *to)
+                            && is_ref_or_raw_ptr(table, *from)
+                            && is_ref_or_raw_ptr(table, *to)
+                            && value::pointee_of(table, table.peeled(*from))
+                                .zip(value::pointee_of(table, table.peeled(*to)))
+                                .is_some_and(|(fp, tp)| same_repr_pointee(table, fp, tp)) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::RefToWrappedAgg));
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if is_select_unpredictable_branch(interns, *name, args, v) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push((r, AddrTrackState::RefToWrappedAgg));
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(
+                                interns.str(*name),
+                                Some("read_via_copy" | "volatile_load" | "unaligned_volatile_load")
+                            ) && args.len() == 1
+                                && args[0] == v =>
+                        {
+                            if let Some(r) = op.result {
+                                let Some(r_ty) = func.ty(r) else {
+                                    return false;
+                                };
+                                if is_ref_or_raw_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::DirectRef));
+                                } else if ty_may_contain_ptr(table, r_ty) {
+                                    queue.push((r, AddrTrackState::WrappedInAgg));
+                                }
+                            }
+                        }
+                        OpKind::Intrinsic { name, .. }
+                            if matches!(
+                                interns.str(*name),
+                                Some(
+                                    "forget"
+                                        | "needs_drop"
+                                        | "discriminant_value"
+                                        | "size_of_val"
+                                        | "align_of_val"
+                                )
+                            ) => {}
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            if !handle_call_dep(
+                                uses,
+                                func,
+                                table,
+                                interns,
+                                op.result,
+                                callee,
+                                args,
+                                semantic,
+                                v,
+                                AddrTrackState::RefToWrappedAgg,
                                 allow_return,
                                 depth,
                                 deps,
@@ -1109,13 +1652,14 @@ fn handle_call_dep(
         matched_arg = true;
         match semantic {
             CallSemantic::Standard(std_op) => {
-                // `std_op_addr_free_arg_mode` rules are verified for direct reference/pointer
-                // arguments only; by-value aggregates (`WrappedInAgg`) fail closed on intercepted
-                // standard operations and otherwise fall through to the callee's JIR summary.
-                let mode = if input_state == AddrTrackState::DirectRef {
-                    std_op_addr_free_arg_mode(*std_op, arg_idx)
-                } else {
-                    StdOpArgAddrMode::MayObserveOrEscape
+                let mode = match input_state {
+                    AddrTrackState::DirectRef => std_op_addr_free_arg_mode(*std_op, arg_idx),
+                    AddrTrackState::RefToWrappedAgg if arg_idx == 0 => {
+                        std_op_deep_param0_addr_mode(*std_op)
+                    }
+                    AddrTrackState::WrappedInAgg | AddrTrackState::RefToWrappedAgg => {
+                        StdOpArgAddrMode::MayObserveOrEscape
+                    }
                 };
                 match mode {
                     StdOpArgAddrMode::NoAddrNoRet => {}
@@ -1123,18 +1667,35 @@ fn handle_call_dep(
                         std_may_ret = true;
                     }
                     StdOpArgAddrMode::MayObserveOrEscape => {
-                        if is_ever_intercepted_std_op(*std_op) || arg_idx >= 64 {
+                        if is_ever_intercepted_std_op(*std_op) {
                             return false;
                         }
-                        direct_arg_indices.push(arg_idx as u8);
+                        if input_state == AddrTrackState::RefToWrappedAgg {
+                            if arg_idx != 0 {
+                                return false;
+                            }
+                            direct_arg_indices.push(DEEP_PARAM0_SLOT as u8);
+                        } else {
+                            if arg_idx >= DEEP_PARAM0_SLOT {
+                                return false;
+                            }
+                            direct_arg_indices.push(arg_idx as u8);
+                        }
                     }
                 }
             }
             CallSemantic::Ordinary => {
-                if arg_idx >= 64 {
-                    return false;
+                if input_state == AddrTrackState::RefToWrappedAgg {
+                    if arg_idx != 0 {
+                        return false;
+                    }
+                    direct_arg_indices.push(DEEP_PARAM0_SLOT as u8);
+                } else {
+                    if arg_idx >= DEEP_PARAM0_SLOT {
+                        return false;
+                    }
+                    direct_arg_indices.push(arg_idx as u8);
                 }
-                direct_arg_indices.push(arg_idx as u8);
             }
             CallSemantic::GlobalAllocator | CallSemantic::RawParts | CallSemantic::Host(_) => {
                 return false;
@@ -1255,15 +1816,21 @@ pub(super) fn extract_func_addr_free_ref_param_summaries(
         return Vec::new();
     }
     let table = &interns.types;
-    let mut candidate_params: Vec<(usize, AddrTrackState)> = Vec::new();
-    for (i, &param) in func.params().iter().take(64).enumerate() {
+    let mut candidate_params: Vec<(usize, ValueId, AddrTrackState)> = Vec::new();
+    for (i, &param) in func.params().iter().take(DEEP_PARAM0_SLOT).enumerate() {
         let Some(ty) = func.ty(param) else {
             continue;
         };
         if is_ref_or_raw_ptr(table, ty) {
-            candidate_params.push((i, AddrTrackState::DirectRef));
+            candidate_params.push((i, param, AddrTrackState::DirectRef));
+            if i == 0
+                && value::pointee_of(table, table.peeled(ty))
+                    .is_some_and(|pt| ty_may_contain_ptr(table, pt))
+            {
+                candidate_params.push((DEEP_PARAM0_SLOT, param, AddrTrackState::RefToWrappedAgg));
+            }
         } else if ty_may_contain_ptr(table, ty) {
-            candidate_params.push((i, AddrTrackState::WrappedInAgg));
+            candidate_params.push((i, param, AddrTrackState::WrappedInAgg));
         }
     }
     if candidate_params.is_empty() {
@@ -1271,8 +1838,7 @@ pub(super) fn extract_func_addr_free_ref_param_summaries(
     }
     let uses = FnRefUses::build(func);
     let mut out = Vec::new();
-    for (i, seed_state) in candidate_params {
-        let param = func.params()[i];
+    for (slot_idx, param, seed_state) in candidate_params {
         let Some(deps_may_ret) =
             extract_addr_free_ref_deps(&uses, func, table, interns, param, seed_state, true)
         else {
@@ -1281,7 +1847,7 @@ pub(super) fn extract_func_addr_free_ref_param_summaries(
         let deps_no_ret =
             extract_addr_free_ref_deps(&uses, func, table, interns, param, seed_state, false);
         out.push(FieldRefParamSummary {
-            param_idx: i as u8,
+            param_idx: slot_idx as u8,
             deps_may_ret,
             deps_no_ret,
         });
@@ -2394,6 +2960,589 @@ mod tests {
         assert_eq!(
             solved.lookup("atomic_escape", 1),
             StdOpArgAddrMode::MayObserveOrEscape
+        );
+    }
+
+    #[test]
+    fn deep_param0_drop_glue_two_step_unsafe_cell_and_sync_std_ops() {
+        use mires_object::jir::semantic::ConstTree;
+
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(0);
+        let u32_ty = TypeId(1);
+        let isize_ty = TypeId(2);
+        let cell_u32_ty = TypeId(3);
+        let ref_cell_u32 = TypeId(4);
+        let const_cell_u32 = TypeId(5);
+        let mut_u32_ptr = TypeId(6);
+        let ref_mut_isize = TypeId(7);
+        let mut_isize_ptr = TypeId(8);
+        let ref_u32 = TypeId(9);
+        let const_u32_ptr = TypeId(10);
+        let guard_safe_ty = TypeId(11);
+        let ref_mut_guard_safe = TypeId(12);
+        let guard_evil_ty = TypeId(13);
+        let ref_mut_guard_evil = TypeId(14);
+        let rwlock_ty = TypeId(15);
+        let ref_rwlock = TypeId(16);
+
+        let k_val = interns.intern_str("value");
+        let k_inner = interns.intern_str("inner");
+        let k_uc = interns.intern_str("UnsafeCell");
+        let k_gs = interns.intern_str("SafeGuard");
+        let k_ge = interns.intern_str("EvilGuard");
+        let k_rw = interns.intern_str("RwLock");
+        let s_cxchg = interns.intern_str("atomic_cxchg_acqrel");
+        let s_read = interns.intern_str("read_via_copy");
+        let s_write = interns.intern_str("write_via_move");
+        let s_rw_read = interns.intern_str("std_rwlock_read");
+
+        let mk_desc =
+            |id: TypeId, kind: TypeKind, size: u64, indirect: bool, pf: Option<PointerForm>| {
+                let int = match &kind {
+                    TypeKind::Integer { signed, width } => Some(IntFacts {
+                        signed: *signed,
+                        width: *width,
+                    }),
+                    _ => None,
+                };
+                let fields = match &kind {
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { fields, .. },
+                        ..
+                    } => fields.clone(),
+                    _ => Vec::new(),
+                };
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind,
+                    layout: LayoutFacts::sized(
+                        size,
+                        std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                    ),
+                    js: JsFacts {
+                        int,
+                        is_indirect: indirect,
+                        needs_clone: indirect,
+                        crosses_transparent_union: false,
+                        transparent: None,
+                        peeled: id,
+                        unsized_tail: None,
+                        enum_repr: None,
+                        pointer_form: pf,
+                        byte_element: false,
+                        fields,
+                    },
+                }
+            };
+        let mk_struct = |id: TypeId, hash: u64, name, field_name, field_ty: TypeId, sz: u64| {
+            mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(field_name),
+                            ty: field_ty,
+                            offset: 0,
+                        }],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                sz,
+                true,
+                None,
+            )
+        };
+        let mk_ptr = |id: TypeId, pointee: TypeId, raw: bool, mutable: bool| {
+            let kind = if raw {
+                TypeKind::RawPointer { pointee, mutable }
+            } else {
+                TypeKind::Reference { pointee, mutable }
+            };
+            mk_desc(
+                id,
+                kind,
+                4,
+                false,
+                Some(if raw {
+                    PointerForm::Slot
+                } else {
+                    PointerForm::Thin
+                }),
+            )
+        };
+
+        interns.types.insert(mk_desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            isize_ty,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns
+            .types
+            .insert(mk_struct(cell_u32_ty, 11, k_uc, k_val, u32_ty, 4));
+        interns
+            .types
+            .insert(mk_ptr(ref_cell_u32, cell_u32_ty, false, false));
+        interns
+            .types
+            .insert(mk_ptr(const_cell_u32, cell_u32_ty, true, false));
+        interns
+            .types
+            .insert(mk_ptr(mut_u32_ptr, u32_ty, true, true));
+        interns
+            .types
+            .insert(mk_ptr(ref_mut_isize, isize_ty, false, true));
+        interns
+            .types
+            .insert(mk_ptr(mut_isize_ptr, isize_ty, true, true));
+        interns.types.insert(mk_ptr(ref_u32, u32_ty, false, false));
+        interns
+            .types
+            .insert(mk_ptr(const_u32_ptr, u32_ty, true, false));
+        interns.types.insert(mk_struct(
+            guard_safe_ty,
+            12,
+            k_gs,
+            k_inner,
+            ref_mut_isize,
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_ptr(ref_mut_guard_safe, guard_safe_ty, false, true));
+        interns
+            .types
+            .insert(mk_struct(guard_evil_ty, 13, k_ge, k_inner, ref_u32, 4));
+        interns
+            .types
+            .insert(mk_ptr(ref_mut_guard_evil, guard_evil_ty, false, true));
+        interns
+            .types
+            .insert(mk_struct(rwlock_ty, 14, k_rw, k_val, u32_ty, 4));
+        interns
+            .types
+            .insert(mk_ptr(ref_rwlock, rwlock_ty, false, false));
+
+        let shared = Arc::new(interns);
+        let mk_item_sem = |name: &str, hash: u64, sem: BodySemantic| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: sem,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(item_id));
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                shared.clone(),
+            );
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                crate_name: "app".to_owned(),
+                debug_path: format!("app::{name}"),
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir,
+            }
+        };
+
+        // 1. Two-step `UnsafeCell::get` (`&UnsafeCell<u32> -> *const UnsafeCell<u32> -> *mut u32`)
+        //    feeding `atomic_cxchg_acqrel` -> `NoAddrNoRet` on param 0.
+        let f_uc_two_step = mk_fn(
+            201,
+            vec![ref_cell_u32, u32_ty, u32_ty],
+            u32_ty,
+            vec![],
+            vec![
+                vdef(ref_cell_u32),
+                vdef(u32_ty),
+                vdef(u32_ty),
+                vdef(const_cell_u32),
+                vdef(mut_u32_ptr),
+                vdef(u32_ty),
+            ],
+            vec![
+                Op {
+                    result: Some(ValueId(3)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: ref_cell_u32,
+                        to: const_cell_u32,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: const_cell_u32,
+                        to: mut_u32_ptr,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(5)),
+                    kind: OpKind::Intrinsic {
+                        name: s_cxchg,
+                        args: vec![ValueId(4), ValueId(1), ValueId(2)],
+                        types: vec![u32_ty],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: O,
+                },
+            ],
+            RTerm::Return(Some(ValueId(5))),
+        );
+
+        // 2. Adversarial two-step cast whose intermediate `*const UnsafeCell<u32>` exposes addr ->
+        //    MUST fail closed (`MayObserveOrEscape`).
+        let f_uc_two_step_bad = mk_fn(
+            202,
+            vec![ref_cell_u32],
+            u32_ty,
+            vec![],
+            vec![vdef(ref_cell_u32), vdef(const_cell_u32), vdef(u32_ty)],
+            vec![
+                Op {
+                    result: Some(ValueId(1)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: ref_cell_u32,
+                        to: const_cell_u32,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(2)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(1),
+                        from: const_cell_u32,
+                        to: u32_ty,
+                    },
+                    origin: O,
+                },
+            ],
+            RTerm::Return(Some(ValueId(2))),
+        );
+
+        // 3. Identity direct ref<->raw cast (`&mut isize -> *mut isize` + read/write) ->
+        //    `NoAddrNoRet` on param 0 (mirrors `Cell::replace` / `mem::replace`).
+        let f_mem_replace = mk_fn(
+            203,
+            vec![ref_mut_isize, isize_ty],
+            isize_ty,
+            vec![],
+            vec![
+                vdef(ref_mut_isize),
+                vdef(isize_ty),
+                vdef(mut_isize_ptr),
+                vdef(isize_ty),
+            ],
+            vec![
+                Op {
+                    result: Some(ValueId(2)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: ref_mut_isize,
+                        to: mut_isize_ptr,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    kind: OpKind::Intrinsic {
+                        name: s_read,
+                        args: vec![ValueId(2)],
+                        types: vec![isize_ty],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: None,
+                    kind: OpKind::Intrinsic {
+                        name: s_write,
+                        args: vec![ValueId(2), ValueId(1)],
+                        types: vec![isize_ty],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    origin: O,
+                },
+            ],
+            RTerm::Return(Some(ValueId(3))),
+        );
+
+        // 4. `SafeGuard::drop(&mut SafeGuard<'_>)`: derefs `self`, loads `self.inner: &mut isize`,
+        //    and writes through it -> BOTH param 0 AND `DEEP_PARAM0_SLOT` must be `NoAddrNoRet`.
+        let f_safe_drop = mk_fn(
+            204,
+            vec![ref_mut_guard_safe],
+            unit_ty,
+            vec![],
+            vec![
+                vdef(ref_mut_guard_safe),
+                vdef(guard_safe_ty),
+                vdef(ref_mut_isize),
+                vdef(isize_ty),
+            ],
+            vec![
+                Op {
+                    result: Some(ValueId(1)),
+                    kind: OpKind::Deref(ValueId(0)),
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(2)),
+                    kind: OpKind::Field {
+                        base: ValueId(1),
+                        variant: None,
+                        field: 0,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    origin: O,
+                },
+                Op {
+                    result: None,
+                    kind: OpKind::StoreThrough {
+                        ptr: ValueId(2),
+                        v: ValueId(3),
+                    },
+                    origin: O,
+                },
+            ],
+            RTerm::Return(None),
+        );
+
+        // 5. Adversarial `EvilGuard::drop(&mut EvilGuard<'_>)`: loads `self.inner: &u32` and
+        //    exposes its address (`self.inner as *const u32 as usize`). Param 0 itself is only
+        //    dereferenced (`DirectRef`), BUT `DEEP_PARAM0_SLOT` (63) MUST fail closed!
+        let f_evil_drop = mk_fn(
+            205,
+            vec![ref_mut_guard_evil],
+            unit_ty,
+            vec![],
+            vec![
+                vdef(ref_mut_guard_evil),
+                vdef(guard_evil_ty),
+                vdef(ref_u32),
+                vdef(const_u32_ptr),
+                vdef(u32_ty),
+            ],
+            vec![
+                Op {
+                    result: Some(ValueId(1)),
+                    kind: OpKind::Deref(ValueId(0)),
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(2)),
+                    kind: OpKind::Field {
+                        base: ValueId(1),
+                        variant: None,
+                        field: 0,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(3)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: ref_u32,
+                        to: const_u32_ptr,
+                    },
+                    origin: O,
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(3),
+                        from: const_u32_ptr,
+                        to: u32_ty,
+                    },
+                    origin: O,
+                },
+            ],
+            RTerm::Return(None),
+        );
+
+        // 6. Wrapper calling `StandardOperation::RwLockRead` -> `NoAddrMayRet` on param 0.
+        let f_rw_wrapper = mk_fn(
+            206,
+            vec![ref_rwlock],
+            guard_safe_ty,
+            vec![],
+            vec![vdef(ref_rwlock), vdef(guard_safe_ty)],
+            vec![Op {
+                result: Some(ValueId(1)),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 7,
+                                local_hash: 207,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_rw_read,
+                    },
+                    args: vec![ValueId(0)],
+                    semantic: CallSemantic::Standard(StandardOperation::RwLockRead),
+                    track_caller: CallerLocation::None,
+                },
+                origin: O,
+            }],
+            RTerm::Return(Some(ValueId(1))),
+        );
+        let f_rw_std = mk_fn(
+            207,
+            vec![ref_rwlock],
+            guard_safe_ty,
+            vec![],
+            vec![vdef(ref_rwlock)],
+            vec![],
+            RTerm::Unreachable,
+        );
+
+        let entries = [
+            (
+                JsName::from("uc_two_step"),
+                mk_item_sem("uc_two_step", 201, BodySemantic::Ordinary),
+                f_uc_two_step,
+            ),
+            (
+                JsName::from("uc_two_step_bad"),
+                mk_item_sem("uc_two_step_bad", 202, BodySemantic::Ordinary),
+                f_uc_two_step_bad,
+            ),
+            (
+                JsName::from("mem_replace_isize"),
+                mk_item_sem("mem_replace_isize", 203, BodySemantic::Ordinary),
+                f_mem_replace,
+            ),
+            (
+                JsName::from("safe_guard_drop"),
+                mk_item_sem("safe_guard_drop", 204, BodySemantic::Ordinary),
+                f_safe_drop,
+            ),
+            (
+                JsName::from("evil_guard_drop"),
+                mk_item_sem("evil_guard_drop", 205, BodySemantic::Ordinary),
+                f_evil_drop,
+            ),
+            (
+                JsName::from("rw_wrapper"),
+                mk_item_sem("rw_wrapper", 206, BodySemantic::Ordinary),
+                f_rw_wrapper,
+            ),
+            (
+                JsName::from("std_rwlock_read"),
+                mk_item_sem(
+                    "std_rwlock_read",
+                    207,
+                    BodySemantic::Standard(StandardOperation::RwLockRead),
+                ),
+                f_rw_std,
+            ),
+        ];
+        let refs: Vec<(&JsName, &LinkItem, &Func, &Interns)> = entries
+            .iter()
+            .map(|(n, it, f)| (n, it, f, shared.as_ref()))
+            .collect();
+        let solved = compute_addr_free_ref_params(&refs);
+
+        assert_eq!(
+            solved.lookup("uc_two_step", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("uc_two_step_bad", 0),
+            StdOpArgAddrMode::MayObserveOrEscape
+        );
+        assert_eq!(
+            solved.lookup("mem_replace_isize", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("safe_guard_drop", 0),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("safe_guard_drop", DEEP_PARAM0_SLOT),
+            StdOpArgAddrMode::NoAddrNoRet
+        );
+        assert_eq!(
+            solved.lookup("evil_guard_drop", DEEP_PARAM0_SLOT),
+            StdOpArgAddrMode::MayObserveOrEscape,
+            "EvilGuard::drop observing inner ref address MUST fail closed on DEEP_PARAM0_SLOT"
+        );
+        assert_eq!(
+            solved.lookup("rw_wrapper", 0),
+            StdOpArgAddrMode::NoAddrMayRet
         );
     }
 }

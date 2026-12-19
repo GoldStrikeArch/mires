@@ -1,12 +1,16 @@
-//! Typed async Fetch API bindings with zero-`serde` [`ToJs`]/[`FromJs`] JSON helpers.
+//! Typed async Fetch API bindings with compiler-driven zero-derive JSON helpers (plus optional
+//! [`ToJs`]/[`FromJs`] codec variants).
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use mires::{
-    js_bindings, js_opaque, to_json_js, FromJs, HostHandle, JsError, JsObject, JsString,
-    JsUint8Array, JsValue, Promise, ToJs,
+    js_bindings, js_opaque, marshal_from_js, marshal_to_json_js, to_json_js, FromJs, HostHandle,
+    JsError, JsFn, JsObject, JsString, JsUint8Array, JsValue, Promise, ToJs,
 };
+
+use crate::abort::AbortSignal;
+use crate::blob::{Blob, FormData};
 
 struct AffineResponse;
 
@@ -14,9 +18,10 @@ struct AffineResponse;
 ///
 /// `Response` is affine (neither `Copy` nor `Clone`): metadata accessors borrow `&self`, while
 /// body readers ([`text`](Self::text), [`js_text`](Self::js_text), [`bytes`](Self::bytes),
-/// [`json_value`](Self::json_value), [`json`](Self::json)) consume `self` so double-reading a
-/// body stream is a compile-time error. Use [`clone_response`](Self::clone_response) when you need
-/// to read the body more than once.
+/// [`blob`](Self::blob), [`json_value`](Self::json_value), [`json`](Self::json),
+/// [`json_codec`](Self::json_codec)) consume `self` so double-reading a body stream is a
+/// compile-time error. Use [`clone_response`](Self::clone_response) when you need to read the body
+/// more than once.
 ///
 /// ```compile_fail
 /// use mires_web::Response;
@@ -54,6 +59,9 @@ js_bindings! {
 
         /// Removes a header (`headers.delete(name)`).
         pub fn delete(self, name: &str);
+
+        #[js(method = "forEach")]
+        fn raw_for_each(self, cb: JsFn<(JsString, JsString), ()>);
     }
 
     #[js(get = "ok")]
@@ -86,6 +94,9 @@ js_bindings! {
     #[js(method = "arrayBuffer")]
     fn resp_array_buffer(resp: JsValue) -> Promise;
 
+    #[js(method = "blob")]
+    fn resp_blob(resp: JsValue) -> Promise;
+
     #[js(global, call = "fetch")]
     fn js_fetch_url(url: &str) -> Promise;
 
@@ -96,7 +107,7 @@ js_bindings! {
     fn uint8_array_from_buffer(buffer: JsValue) -> JsUint8Array;
 }
 
-/// HTTP request method accepted by [`RequestInit::method`].
+/// HTTP request method accepted by [`RequestInit::method`] and [`RequestInit::method_with_body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -210,6 +221,32 @@ impl Headers {
     pub fn get(self, name: &str) -> Option<String> {
         self.raw_get(name).map(str::to_string)
     }
+
+    /// Invokes `f(name, value)` for every header entry (`headers.forEach`).
+    pub fn for_each(self, mut f: impl FnMut(&str, &str)) {
+        // JS `Headers.prototype.forEach` invokes `(value, key)` — swap to `(name, value)`.
+        JsFn::<(JsString, JsString), ()>::with_scoped_mut(
+            |value: JsString, name: JsString| {
+                let k = name.to_rust_string();
+                let v = value.to_rust_string();
+                f(&k, &v);
+            },
+            |cb| self.raw_for_each(cb),
+        );
+    }
+
+    /// Collects all `(name, value)` pairs into a [`Vec`].
+    #[must_use]
+    pub fn entries(self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        JsFn::<(JsString, JsString), ()>::with_scoped_mut(
+            |value: JsString, name: JsString| {
+                out.push((name.to_rust_string(), value.to_rust_string()));
+            },
+            |cb| self.raw_for_each(cb),
+        );
+        out
+    }
 }
 
 impl Default for Headers {
@@ -253,12 +290,14 @@ pub struct RequestInit<B = NoBody> {
     credentials: Option<Credentials>,
     mode: Option<RequestMode>,
     cache: Option<CacheMode>,
+    signal: Option<AbortSignal>,
     _body_state: PhantomData<B>,
 }
 
 #[derive(Clone)]
 enum RequestBody {
     Str(String),
+    Bytes(Vec<u8>),
     Js(JsValue),
 }
 
@@ -289,13 +328,29 @@ impl RequestInit<NoBody> {
 
     /// Sets the HTTP request method for a bodyless request.
     ///
-    /// To attach a request body, start with [`RequestInit::post`], [`RequestInit::put`],
-    /// [`RequestInit::patch`], [`RequestInit::delete`], [`RequestInit::options`], or
-    /// [`RequestInit::custom`].
+    /// To attach a request body, call [`method_with_body`](Self::method_with_body) or start with
+    /// [`RequestInit::post`], [`RequestInit::put`], [`RequestInit::patch`],
+    /// [`RequestInit::delete`], [`RequestInit::options`], or [`RequestInit::custom`].
     #[must_use]
     pub fn method(mut self, method: Method) -> Self {
         self.method = Some(method);
         self
+    }
+
+    /// Transitions this builder into [`WithBody`] using `method`, preserving all headers, signal,
+    /// credentials, mode, and cache settings already configured.
+    #[must_use]
+    pub fn method_with_body(self, method: Method) -> RequestInit<WithBody> {
+        RequestInit {
+            method: Some(method),
+            headers: self.headers,
+            body: None,
+            credentials: self.credentials,
+            mode: self.mode,
+            cache: self.cache,
+            signal: self.signal,
+            _body_state: PhantomData,
+        }
     }
 }
 
@@ -343,6 +398,27 @@ impl RequestInit<WithBody> {
         self
     }
 
+    /// Sets a raw binary request body (transmitted as a `Uint8Array`).
+    #[must_use]
+    pub fn body_bytes(mut self, bytes: &[u8]) -> Self {
+        self.body = Some(RequestBody::Bytes(bytes.to_vec()));
+        self
+    }
+
+    /// Sets a [`Blob`] request body.
+    #[must_use]
+    pub fn body_blob(mut self, blob: &Blob) -> Self {
+        self.body = Some(RequestBody::Js(blob.as_value()));
+        self
+    }
+
+    /// Sets a [`FormData`] multipart/form-data request body.
+    #[must_use]
+    pub fn body_form_data(mut self, form_data: &FormData) -> Self {
+        self.body = Some(RequestBody::Js(form_data.as_value()));
+        self
+    }
+
     /// Sets a raw JavaScript request body (`JsString`, `JsUint8Array`, `FormData`, etc.).
     #[must_use]
     pub fn body_js(mut self, body: impl Into<JsValue>) -> Self {
@@ -350,15 +426,50 @@ impl RequestInit<WithBody> {
         self
     }
 
-    /// Serializes `payload` via [`ToJs`] + `JSON.stringify` and sets `content-type: application/json`.
+    fn ensure_json_content_type(&mut self) {
+        if !self
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            self.headers
+                .push(("content-type".to_string(), "application/json".to_string()));
+        }
+    }
+
+    /// Serializes `body` via compiler-driven [`marshal_to_json_js`] (no `#[derive]` required)
+    /// and sets `content-type: application/json` if no `content-type` header is already set.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if `JSON.stringify` fails.
-    pub fn json<T: ToJs + ?Sized>(mut self, payload: &T) -> Result<Self, JsError> {
-        let encoded = to_json_js(payload)?;
-        self.headers
-            .push(("content-type".to_string(), "application/json".to_string()));
+    pub fn body_json<T: ?Sized>(mut self, body: &T) -> Result<Self, JsError> {
+        let encoded = marshal_to_json_js(body)?;
+        self.ensure_json_content_type();
+        self.body = Some(RequestBody::Js(encoded.as_value()));
+        Ok(self)
+    }
+
+    /// Alias for [`body_json`](Self::body_json).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if `JSON.stringify` fails.
+    pub fn json<T: ?Sized>(self, payload: &T) -> Result<Self, JsError> {
+        self.body_json(payload)
+    }
+
+    /// Serializes `body` via [`ToJs`] + `JSON.stringify` and sets `content-type: application/json`
+    /// if no `content-type` header is already set.
+    ///
+    /// Use this variant when you want custom wire shapes controlled by `#[derive(ToJs)]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if `JSON.stringify` fails.
+    pub fn body_json_codec<T: ToJs + ?Sized>(mut self, body: &T) -> Result<Self, JsError> {
+        let encoded = to_json_js(body)?;
+        self.ensure_json_content_type();
         self.body = Some(RequestBody::Js(encoded.as_value()));
         Ok(self)
     }
@@ -373,15 +484,24 @@ impl<B> RequestInit<B> {
             credentials: None,
             mode: None,
             cache: None,
+            signal: None,
             _body_state: PhantomData,
         }
     }
 
-    /// Adds a request header (`name: value`).
+    /// Appends a request header (`name: value`).
+    ///
+    /// Repeated calls with the same header name are preserved via `Headers.prototype.append`.
     #[must_use]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
+    }
+
+    /// Returns the queued request headers in insertion order.
+    #[must_use]
+    pub fn headers_list(&self) -> &[(String, String)] {
+        &self.headers
     }
 
     /// Sets the Fetch credentials policy.
@@ -405,6 +525,13 @@ impl<B> RequestInit<B> {
         self
     }
 
+    /// Associates an [`AbortSignal`] so this request can be cancelled (`init.signal`).
+    #[must_use]
+    pub fn signal(mut self, signal: &AbortSignal) -> Self {
+        self.signal = Some(*signal);
+        self
+    }
+
     fn into_js_object(self) -> JsValue {
         let init = JsObject::new();
         for (key, value) in [
@@ -418,15 +545,19 @@ impl<B> RequestInit<B> {
             }
         }
         if !self.headers.is_empty() {
-            let hdrs = JsObject::new();
+            let hdrs = Headers::new();
             for (k, v) in &self.headers {
-                let _ = hdrs.set(k, JsValue::erase(v.as_str()));
+                hdrs.append(k, v);
             }
             let _ = init.set("headers", hdrs);
+        }
+        if let Some(signal) = self.signal {
+            let _ = init.set("signal", signal);
         }
         if let Some(body) = self.body {
             let val = match body {
                 RequestBody::Str(s) => JsValue::erase(s.as_str()),
+                RequestBody::Bytes(bytes) => JsUint8Array::from_slice(&bytes).as_value(),
                 RequestBody::Js(v) => v,
             };
             let _ = init.set("body", val);
@@ -518,6 +649,18 @@ impl Response {
         Ok(uint8_array_from_buffer(buf).to_vec())
     }
 
+    /// Reads the response body as a [`Blob`] (`response.blob()`), consuming `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if the body stream fails to read.
+    pub async fn blob(self) -> Result<Blob, JsError> {
+        let val = resp_blob(self.0.as_value())
+            .await
+            .map_err(|err| crate::js_err_with_context("failed reading response blob", err))?;
+        Ok(Blob::from_value_unchecked(val))
+    }
+
     /// Parses the response body as a raw JSON [`JsValue`] (`response.json()`), consuming `self`.
     ///
     /// # Errors
@@ -529,13 +672,25 @@ impl Response {
             .map_err(|err| crate::js_err_with_context("failed parsing JSON response", err))
     }
 
-    /// Parses the response body as JSON and decodes `T` via [`FromJs`] (zero `serde`), consuming
-    /// `self`.
+    /// Parses the response body as JSON and unmarshals `T` via compiler-driven
+    /// [`marshal_from_js`] (no `#[derive]` required), consuming `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] if reading, JSON parsing, or unmarshaling fails.
+    pub async fn json<T>(self) -> Result<T, JsError> {
+        let value = self.json_value().await?;
+        marshal_from_js(value)
+    }
+
+    /// Parses the response body as JSON and decodes `T` via [`FromJs`], consuming `self`.
+    ///
+    /// Use this variant when you want custom wire shapes controlled by `#[derive(FromJs)]`.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if reading, JSON parsing, or [`FromJs`] decoding fails.
-    pub async fn json<T: FromJs>(self) -> Result<T, JsError> {
+    pub async fn json_codec<T: FromJs>(self) -> Result<T, JsError> {
         let value = self.json_value().await?;
         T::from_js(value)
     }
@@ -580,10 +735,7 @@ pub async fn fetch_with<B>(url: &str, init: RequestInit<B>) -> Result<Response, 
     Ok(Response::from_raw(val))
 }
 
-async fn fetch_json_with<B, Resp: FromJs>(
-    url: &str,
-    init: RequestInit<B>,
-) -> Result<Resp, JsError> {
+async fn fetch_json_with<B, Resp>(url: &str, init: RequestInit<B>) -> Result<Resp, JsError> {
     fetch_with(url, init)
         .await?
         .error_for_status()
@@ -592,12 +744,25 @@ async fn fetch_json_with<B, Resp: FromJs>(
         .await
 }
 
-/// Performs an HTTP `GET`, verifies a 2xx status, and decodes the JSON response via [`FromJs`].
+async fn fetch_json_with_codec<B, Resp: FromJs>(
+    url: &str,
+    init: RequestInit<B>,
+) -> Result<Resp, JsError> {
+    fetch_with(url, init)
+        .await?
+        .error_for_status()
+        .await?
+        .json_codec::<Resp>()
+        .await
+}
+
+/// Performs an HTTP `GET`, verifies a 2xx status, and decodes the JSON response via
+/// compiler-driven [`marshal_from_js`] (no `#[derive]` required).
 ///
 /// # Errors
 ///
 /// Returns [`JsError`] on network failure, non-2xx HTTP status, or JSON decoding failure.
-pub async fn get_json<T: FromJs>(url: &str) -> Result<T, JsError> {
+pub async fn get_json<T>(url: &str) -> Result<T, JsError> {
     fetch(url)
         .await?
         .error_for_status()
@@ -606,41 +771,87 @@ pub async fn get_json<T: FromJs>(url: &str) -> Result<T, JsError> {
         .await
 }
 
-/// Performs an HTTP `POST` with a [`ToJs`] JSON body, verifies a 2xx status, and decodes `Resp`
+/// Performs an HTTP `GET`, verifies a 2xx status, and decodes the JSON response via [`FromJs`].
+///
+/// # Errors
+///
+/// Returns [`JsError`] on network failure, non-2xx HTTP status, or JSON decoding failure.
+pub async fn get_json_codec<T: FromJs>(url: &str) -> Result<T, JsError> {
+    fetch(url)
+        .await?
+        .error_for_status()
+        .await?
+        .json_codec::<T>()
+        .await
+}
+
+/// Performs an HTTP `POST` with a JSON body marshaled via compiler-driven [`marshal_to_json_js`],
+/// verifies a 2xx status, and decodes `R` via [`marshal_from_js`] (no `#[derive]` required).
+///
+/// # Errors
+///
+/// Returns [`JsError`] on serialization failure, network error, non-2xx status, or decode failure.
+pub async fn post_json<B: ?Sized, R>(url: &str, body: &B) -> Result<R, JsError> {
+    let init = RequestInit::post().body_json(body)?;
+    fetch_json_with(url, init).await
+}
+
+/// Performs an HTTP `POST` with a [`ToJs`] JSON body, verifies a 2xx status, and decodes `R`
 /// via [`FromJs`].
 ///
 /// # Errors
 ///
 /// Returns [`JsError`] on serialization failure, network error, non-2xx status, or decode failure.
-pub async fn post_json<Req: ToJs + ?Sized, Resp: FromJs>(
+pub async fn post_json_codec<B: ToJs + ?Sized, R: FromJs>(
     url: &str,
-    body: &Req,
-) -> Result<Resp, JsError> {
-    let init = RequestInit::post().json(body)?;
+    body: &B,
+) -> Result<R, JsError> {
+    let init = RequestInit::post().body_json_codec(body)?;
+    fetch_json_with_codec(url, init).await
+}
+
+/// Performs an HTTP `PUT` with a JSON body marshaled via compiler-driven [`marshal_to_json_js`],
+/// verifies a 2xx status, and decodes `R` via [`marshal_from_js`] (no `#[derive]` required).
+///
+/// # Errors
+///
+/// Returns [`JsError`] on serialization failure, network error, non-2xx status, or decode failure.
+pub async fn put_json<B: ?Sized, R>(url: &str, body: &B) -> Result<R, JsError> {
+    let init = RequestInit::put().body_json(body)?;
     fetch_json_with(url, init).await
 }
 
-/// Performs an HTTP `PUT` with a [`ToJs`] JSON body, verifies a 2xx status, and decodes `Resp`
+/// Performs an HTTP `PUT` with a [`ToJs`] JSON body, verifies a 2xx status, and decodes `R`
 /// via [`FromJs`].
 ///
 /// # Errors
 ///
 /// Returns [`JsError`] on serialization failure, network error, non-2xx status, or decode failure.
-pub async fn put_json<Req: ToJs + ?Sized, Resp: FromJs>(
+pub async fn put_json_codec<B: ToJs + ?Sized, R: FromJs>(
     url: &str,
-    body: &Req,
-) -> Result<Resp, JsError> {
-    let init = RequestInit::put().json(body)?;
-    fetch_json_with(url, init).await
+    body: &B,
+) -> Result<R, JsError> {
+    let init = RequestInit::put().body_json_codec(body)?;
+    fetch_json_with_codec(url, init).await
 }
 
-/// Performs an HTTP `DELETE`, verifies a 2xx status, and decodes `Resp` via [`FromJs`].
+/// Performs an HTTP `DELETE`, verifies a 2xx status, and decodes `R` via compiler-driven
+/// [`marshal_from_js`] (no `#[derive]` required).
 ///
 /// # Errors
 ///
 /// Returns [`JsError`] on network error, non-2xx status, or decode failure.
-pub async fn delete_json<Resp: FromJs>(url: &str) -> Result<Resp, JsError> {
+pub async fn delete_json<R>(url: &str) -> Result<R, JsError> {
     fetch_json_with(url, RequestInit::delete()).await
+}
+
+/// Performs an HTTP `DELETE`, verifies a 2xx status, and decodes `R` via [`FromJs`].
+///
+/// # Errors
+///
+/// Returns [`JsError`] on network error, non-2xx status, or decode failure.
+pub async fn delete_json_codec<R: FromJs>(url: &str) -> Result<R, JsError> {
+    fetch_json_with_codec(url, RequestInit::delete()).await
 }
 
 fn http_status_error(status: u16, body: &str) -> JsError {

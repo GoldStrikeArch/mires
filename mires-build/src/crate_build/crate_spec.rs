@@ -22,8 +22,8 @@ use super::publish::{
     reconcile_published_outputs, validate_relative_module_path, write_rust_module_rel,
 };
 use super::toolchain::{
-    collect_rs_paths, derive_cargo_target_root, locate_cargo_mires, manifest_crate_name,
-    parse_env_bool, resolve_manifest_and_dir, wrapper_matches, SkipEnv,
+    collect_included_asset_paths, collect_rs_paths, derive_cargo_target_root, locate_cargo_mires,
+    manifest_crate_name, resolve_manifest_and_dir, SkipEnv,
 };
 use super::{CommonBuildSpec, DEFAULT_TARGET_SUBDIR, SKIP_BUILD_ENV};
 
@@ -132,6 +132,9 @@ pub struct CrateArtifacts {
     /// External JavaScript module specifiers imported by the compiled bundle
     /// (e.g., bare npm package specifiers or external runtime modules).
     pub external_imports: Vec<String>,
+    /// Additional published asset paths inside `out_dir` (such as crate-local JS assets and
+    /// `--dev-esm` `.parts/` module files).
+    pub extra_files: Vec<PathBuf>,
     /// Path to the copied linker `.artifacts.json` deployment manifest, if present.
     pub manifest_path: Option<PathBuf>,
     /// Raw JSON contents of the linker `.artifacts.json` deployment manifest, if present.
@@ -201,9 +204,8 @@ pub struct Crate {
     pub(super) common: CommonBuildSpec,
     npm: Option<bool>,
     dev_esm: Option<bool>,
+    use_client: Option<bool>,
     target_dir: Option<PathBuf>,
-    skip_on_clippy: bool,
-    skip_on_rust_analyzer: bool,
     features: FeatureSelection,
     chunks: Vec<ChunkSpec>,
     shared_chunk: Option<String>,
@@ -229,9 +231,8 @@ impl Crate {
             common: CommonBuildSpec::default(),
             npm: None,
             dev_esm: None,
+            use_client: None,
             target_dir: None,
-            skip_on_clippy: false,
-            skip_on_rust_analyzer: false,
             features: FeatureSelection::default(),
             chunks: Vec::new(),
             shared_chunk: None,
@@ -289,6 +290,13 @@ impl Crate {
         self
     }
 
+    /// Prepend a `"use client";` directive to emitted client JS modules (`--use-client` / `--no-use-client`).
+    #[must_use]
+    pub fn use_client(mut self, on: bool) -> Self {
+        self.use_client = Some(on);
+        self
+    }
+
     delegate_common_setters!();
 
     /// Select how the runtime shim is delivered (`--runtime`). Defaults to [`RuntimeMode::Inline`]
@@ -323,30 +331,6 @@ impl Crate {
     #[must_use]
     pub fn target_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.target_dir = Some(dir.into());
-        self
-    }
-
-    /// Skip invoking `cargo-mires` and emit minimal stub artifacts when running under
-    /// `cargo clippy` (`CARGO_CFG_CLIPPY` or a `clippy-driver` rustc wrapper is detected).
-    /// Defaults to `false`.
-    ///
-    /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
-    /// `1`/`true` always skips, while `0`/`false` forces a full build.
-    #[must_use]
-    pub fn skip_on_clippy(mut self, on: bool) -> Self {
-        self.skip_on_clippy = on;
-        self
-    }
-
-    /// Skip invoking `cargo-mires` and emit minimal stub artifacts when running under
-    /// `rust-analyzer` (`RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` ends with
-    /// `rust-analyzer`). Defaults to `false`.
-    ///
-    /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
-    /// `1`/`true` always skips, while `0`/`false` forces a full build.
-    #[must_use]
-    pub fn skip_on_rust_analyzer(mut self, on: bool) -> Self {
-        self.skip_on_rust_analyzer = on;
         self
     }
 
@@ -506,18 +490,38 @@ impl Crate {
     where
         F: FnOnce(Option<&Path>) -> Result<PathBuf>,
     {
+        self.build_with_env_locator_and_sink(skip_env, locate, &mut |line| println!("{line}"))
+    }
+
+    pub(super) fn build_with_env_locator_and_sink<F, E>(
+        self,
+        skip_env: &SkipEnv,
+        locate: F,
+        emit: &mut E,
+    ) -> Result<CrateArtifacts>
+    where
+        F: FnOnce(Option<&Path>) -> Result<PathBuf>,
+        E: FnMut(String),
+    {
         let rust_module = self.validate()?;
         let out_dir = self.common.resolve_out_dir()?;
+        let profile = self.common.resolve_profile();
+        let embed_source_map = self.common.resolved_embed_source_map(profile);
 
         for directive in self.common.check_cfg_directives() {
-            println!("{directive}");
+            emit(directive);
         }
 
         if self.should_skip_build(skip_env) {
             for directive in self.skip_env_rerun_directives() {
-                println!("{directive}");
+                emit(directive);
             }
-            return self.write_stub_artifacts(&out_dir, rust_module.as_ref(), "MIRES_SKIP_BUILD");
+            return self.write_stub_artifacts(
+                &out_dir,
+                rust_module.as_ref(),
+                embed_source_map,
+                "MIRES_SKIP_BUILD",
+            );
         }
 
         let toolchain_root = self.common.resolve_toolchain_root();
@@ -528,7 +532,7 @@ impl Crate {
             if let Some(path) = directive.strip_prefix("cargo:rerun-if-changed=") {
                 emitted_paths.insert(PathBuf::from(path));
             }
-            println!("{directive}");
+            emit(directive);
         }
 
         if !self.manifest_path.is_file() {
@@ -540,61 +544,64 @@ impl Crate {
         let cargo_mires = match locate(toolchain_root.as_deref()) {
             Ok(bin) => bin,
             Err(BuildError::CargoMiresMissing { .. }) if self.common.optional => {
-                println!("cargo:rerun-if-env-changed=PATH");
-                println!("cargo:rerun-if-env-changed=CARGO_HOME");
-                println!(
+                emit("cargo:rerun-if-env-changed=PATH".to_owned());
+                emit("cargo:rerun-if-env-changed=CARGO_HOME".to_owned());
+                emit(format!(
                     "cargo:warning=mires-build: cargo-mires not found; emitting stub artifacts for \
                      {} (install `cargo-mires` or set {SKIP_BUILD_ENV}=1 to silence)",
                     self.manifest_path.display()
-                );
+                ));
                 return self.write_stub_artifacts(
                     &out_dir,
                     rust_module.as_ref(),
+                    embed_source_map,
                     "cargo-mires not found",
                 );
             }
             Err(err) => return Err(err),
         };
         let target_dir = self.resolved_target_dir(&out_dir);
-        let profile = self.common.resolve_profile();
         let args = self.build_args(&out_dir, &target_dir, profile, toolchain_root.as_deref());
-        let stdout = match self.common.run_cargo_mires(
-            &cargo_mires,
-            &args,
-            &format!(
-                "cargo-mires failed building {}",
-                self.manifest_path.display()
-            ),
-        ) {
+        let stdout = match self.common.run_cargo_mires(&cargo_mires, &args) {
             Ok(out) => out,
             Err(err)
                 if self.common.optional && CommonBuildSpec::is_missing_toolchain_error(&err) =>
             {
-                println!(
+                emit(format!(
                     "cargo:warning=mires-build: Mires toolchain not set up yet; emitting stub artifacts for \
                      {} (run `cargo mires setup` or set {SKIP_BUILD_ENV}=1 to silence)",
                     self.manifest_path.display()
-                );
+                ));
                 return self.write_stub_artifacts(
                     &out_dir,
                     rust_module.as_ref(),
+                    embed_source_map,
                     "Mires toolchain not set up",
                 );
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if let BuildError::CargoMires { stderr, .. } = &err {
+                    eprint!("{stderr}");
+                    emit(format!(
+                        "cargo::error=mires-build: cargo-mires failed building {}",
+                        self.manifest_path.display()
+                    ));
+                }
+                return Err(err);
+            }
         };
         let parsed = parse_cargo_mires_json(&stdout)?;
 
         for dep in &parsed.dep_files {
             if emitted_paths.insert(dep.clone()) {
-                println!("cargo:rerun-if-changed={}", dep.display());
+                emit(format!("cargo:rerun-if-changed={}", dep.display()));
             }
         }
 
         let mut artifacts = build_artifacts_from_json(parsed)?;
 
         if let Some(rel) = &rust_module {
-            let module_path = write_rust_module_rel(&artifacts, rel)?;
+            let module_path = write_rust_module_rel(&artifacts, rel, embed_source_map)?;
             artifacts.rust_module = Some(module_path);
         }
 
@@ -606,35 +613,11 @@ impl Crate {
     }
 
     pub(super) fn should_skip_build(&self, skip_env: &SkipEnv) -> bool {
-        if let Some(explicit) = parse_env_bool(skip_env.skip_build.as_deref()) {
-            return explicit;
-        }
-        if self.skip_on_clippy
-            && (skip_env.cargo_cfg_clippy.is_some()
-                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "clippy-driver")
-                || wrapper_matches(skip_env.rustc_wrapper.as_deref(), "clippy-driver"))
-        {
-            return true;
-        }
-        if self.skip_on_rust_analyzer
-            && (wrapper_matches(skip_env.rustc_wrapper.as_deref(), "rust-analyzer")
-                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "rust-analyzer"))
-        {
-            return true;
-        }
-        false
+        self.common.should_skip_build(skip_env)
     }
 
     pub(super) fn skip_env_rerun_directives(&self) -> Vec<String> {
-        let mut directives = vec![format!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}")];
-        if self.skip_on_clippy {
-            directives.push("cargo:rerun-if-env-changed=CARGO_CFG_CLIPPY".to_owned());
-        }
-        if self.skip_on_clippy || self.skip_on_rust_analyzer {
-            directives.push("cargo:rerun-if-env-changed=RUSTC_WRAPPER".to_owned());
-            directives.push("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER".to_owned());
-        }
-        directives
+        self.common.skip_env_rerun_directives()
     }
 
     pub(super) fn stub_program_name(&self) -> String {
@@ -674,6 +657,7 @@ impl Crate {
         &self,
         out_dir: &Path,
         rust_module: Option<&SafeRelPath>,
+        embed_source_map: bool,
         reason: &str,
     ) -> Result<CrateArtifacts> {
         fs::create_dir_all(out_dir).map_err(|source| BuildError::Io {
@@ -697,6 +681,7 @@ impl Crate {
             out_dir: out_dir.to_path_buf(),
             chunks: Vec::new(),
             external_imports: Vec::new(),
+            extra_files: Vec::new(),
             manifest_path: None,
             manifest_json: None,
             rust_module: None,
@@ -704,7 +689,7 @@ impl Crate {
         };
 
         if let Some(rel) = rust_module {
-            let module_path = write_rust_module_rel(&artifacts, rel)?;
+            let module_path = write_rust_module_rel(&artifacts, rel, embed_source_map)?;
             artifacts.rust_module = Some(module_path);
         }
 
@@ -823,6 +808,14 @@ impl Crate {
             }));
         }
 
+        if let Some(use_client) = self.use_client {
+            args.push(OsString::from(if use_client {
+                "--use-client"
+            } else {
+                "--no-use-client"
+            }));
+        }
+
         if let Some(npm) = self.npm {
             args.push(OsString::from(if npm { "--npm" } else { "--no-npm" }));
         }
@@ -859,6 +852,7 @@ impl Crate {
         CommonBuildSpec::push_mires_root_arg(&mut args, toolchain_root);
 
         self.features.push_args(&mut args);
+        self.common.push_extra_args(&mut args);
 
         args.push(OsString::from("--message-format"));
         args.push(OsString::from("json"));
@@ -881,8 +875,11 @@ impl Crate {
             let mut rs_files = Vec::new();
             collect_rs_paths(&src_dir, &mut rs_files);
             rs_files.sort();
-            for path in rs_files {
+            for path in &rs_files {
                 directives.push(format!("cargo:rerun-if-changed={}", path.display()));
+            }
+            for asset in collect_included_asset_paths(&rs_files) {
+                directives.push(format!("cargo:rerun-if-changed={}", asset.display()));
             }
         }
 

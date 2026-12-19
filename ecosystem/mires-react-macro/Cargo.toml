@@ -11,6 +11,9 @@ categories = ["web-programming", "gui", "development-tools::procedural-macro-hel
 [lib]
 proc-macro = true
 
+[features]
+direct-dom = []
+
 [dependencies]
 proc-macro2.workspace = true
 quote.workspace = true

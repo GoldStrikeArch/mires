@@ -1,11 +1,14 @@
-//! `cargo mires add`: safely integrate Mires into an existing Rust and/or Vite/React project.
+//! `cargo mires add`: safely integrate Mires into an existing Rust and/or JS bundler project.
 
+use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::cli::AddCliOptions;
 use crate::error::{io_err, MiresError, Result};
 use crate::scaffold::DependencySpecs;
+
+const CHECK_CFG_LINE: &str = "unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(mires)'] }";
 
 /// Summary of one planned or applied file edit during `cargo mires add`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,10 +93,14 @@ pub fn run(opts: &AddCliOptions) -> Result<()> {
 
     println!();
     println!("Next steps:");
-    if opts.vite {
+    if opts.vite || opts.nextjs {
         println!("  npm install");
         println!("  cargo mires types");
         println!("  npm run dev");
+    } else if opts.esbuild {
+        println!("  npm install");
+        println!("  cargo mires types");
+        println!("  node build.mjs");
     } else {
         println!("  cargo test");
         println!("  cargo mires test");
@@ -103,7 +110,16 @@ pub fn run(opts: &AddCliOptions) -> Result<()> {
     Ok(())
 }
 
+struct PlannedWrite {
+    path: PathBuf,
+    content: String,
+}
+
 /// Plan and optionally apply Mires configuration edits to an existing project directory.
+///
+/// All edits are validated and computed in memory before writing any file so a configuration error
+/// (such as a computed `vite.config.*` plugins list or CommonJS config) leaves every manifest
+/// untouched.
 pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
     let root = if opts.path.as_os_str().is_empty() {
         PathBuf::from(".")
@@ -127,24 +143,22 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
 
     let deps = DependencySpecs::resolve(opts.mires_path.as_deref())?;
     let mut actions = Vec::new();
+    let mut planned_writes = Vec::new();
 
-    // 1. Update `Cargo.toml` with Mires dependencies & metadata.
+    // 1. Plan `Cargo.toml` update with Mires dependencies, `[lib]`, `[lints.rust]`, and metadata.
     let old_cargo = fs::read_to_string(&cargo_toml_path).map_err(|err| {
         io_err(
             format!("failed to read `{}`", cargo_toml_path.display()),
             err,
         )
     })?;
-    let (new_cargo, cargo_notes) = patch_cargo_toml(&old_cargo, &deps, opts.react)?;
+    let has_src_lib = root.join("src").join("lib.rs").is_file();
+    let (new_cargo, cargo_notes) = patch_cargo_toml(&old_cargo, &deps, opts.react, has_src_lib)?;
     if new_cargo != old_cargo {
-        if !opts.dry_run {
-            fs::write(&cargo_toml_path, new_cargo.as_bytes()).map_err(|err| {
-                io_err(
-                    format!("failed to write `{}`", cargo_toml_path.display()),
-                    err,
-                )
-            })?;
-        }
+        planned_writes.push(PlannedWrite {
+            path: cargo_toml_path.clone(),
+            content: new_cargo,
+        });
         actions.push(AddAction {
             path: cargo_toml_path,
             status: ActionStatus::Modified,
@@ -158,9 +172,75 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
         });
     }
 
-    // 2. Wire JS/Vite integration when `--vite` is requested.
-    if opts.vite {
-        apply_vite_integration(&root, &deps, opts.react, opts.dry_run, &mut actions)?;
+    // 2. Plan JS bundler integration (walking up parent directories when the Rust crate lives in a
+    // subfolder of an existing JS app).
+    let wants_js_bundler = opts.vite || opts.nextjs || opts.esbuild;
+    let js_location = if wants_js_bundler {
+        Some(locate_js_project_root(&root, opts)?)
+    } else {
+        None
+    };
+
+    if let Some(js_loc) = &js_location {
+        plan_package_json_update(
+            &js_loc.js_root,
+            &deps,
+            opts,
+            &mut actions,
+            &mut planned_writes,
+        )?;
+        if opts.vite {
+            plan_vite_config_update(
+                &js_loc.js_root,
+                &js_loc.crate_dir_posix,
+                &deps,
+                opts.react,
+                &mut actions,
+                &mut planned_writes,
+            )?;
+        }
+        if opts.nextjs {
+            plan_nextjs_config_update(
+                &js_loc.js_root,
+                &js_loc.crate_dir_posix,
+                &deps,
+                &mut actions,
+                &mut planned_writes,
+            )?;
+        }
+        if opts.esbuild {
+            plan_esbuild_config_update(
+                &js_loc.js_root,
+                &js_loc.crate_dir_posix,
+                &deps,
+                &mut actions,
+                &mut planned_writes,
+            )?;
+        }
+    }
+
+    // 3. Plan `.gitignore` update with `mires-env.d.ts` (in JS project root when present, else crate root).
+    let gitignore_dir = js_location
+        .as_ref()
+        .map_or(root.as_path(), |loc| loc.js_root.as_path());
+    plan_gitignore_update(gitignore_dir, &mut actions, &mut planned_writes)?;
+
+    // 4. Commit all validated edits only once the full plan succeeds.
+    if !opts.dry_run {
+        for edit in &planned_writes {
+            if let Some(parent) = edit.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        io_err(
+                            format!("failed to create directory `{}`", parent.display()),
+                            err,
+                        )
+                    })?;
+                }
+            }
+            fs::write(&edit.path, edit.content.as_bytes())
+                .map_err(|err| io_err(format!("failed to write `{}`", edit.path.display()), err))?;
+        }
     }
 
     let has_existing_exports = crate_has_mires_exports(&root);
@@ -171,20 +251,123 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
     })
 }
 
+struct JsProjectLocation {
+    js_root: PathBuf,
+    crate_dir_posix: String,
+}
+
+fn locate_js_project_root(crate_root: &Path, opts: &AddCliOptions) -> Result<JsProjectLocation> {
+    let abs_crate = if crate_root.is_absolute() {
+        normalize_lexical(crate_root)
+    } else {
+        let cwd =
+            env::current_dir().map_err(|err| io_err("failed to read current directory", err))?;
+        normalize_lexical(&cwd.join(crate_root))
+    };
+
+    let mut found_js_root: Option<PathBuf> = None;
+    for ancestor in abs_crate.ancestors() {
+        if dir_has_js_project_markers(ancestor, opts) {
+            found_js_root = Some(ancestor.to_path_buf());
+            break;
+        }
+        // Never walk above the repository root.
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+
+    match found_js_root {
+        Some(js_abs) if js_abs == abs_crate => Ok(JsProjectLocation {
+            js_root: crate_root.to_path_buf(),
+            crate_dir_posix: ".".to_owned(),
+        }),
+        Some(js_abs) => {
+            let rel = abs_crate
+                .strip_prefix(&js_abs)
+                .expect("invariant: js_abs is an ancestor of abs_crate");
+            let mut segs = Vec::new();
+            for comp in rel.components() {
+                if let Component::Normal(s) = comp {
+                    segs.push(s.to_string_lossy().into_owned());
+                }
+            }
+            let crate_dir_posix = if segs.is_empty() {
+                ".".to_owned()
+            } else {
+                format!("./{}", segs.join("/"))
+            };
+            Ok(JsProjectLocation {
+                js_root: js_abs,
+                crate_dir_posix,
+            })
+        }
+        None => Ok(JsProjectLocation {
+            js_root: crate_root.to_path_buf(),
+            crate_dir_posix: ".".to_owned(),
+        }),
+    }
+}
+
+fn dir_has_js_project_markers(dir: &Path, opts: &AddCliOptions) -> bool {
+    if opts.vite && find_existing_vite_config(dir).is_some() {
+        return true;
+    }
+    if opts.nextjs && find_existing_next_config(dir).is_some() {
+        return true;
+    }
+    if opts.esbuild && find_existing_esbuild_config(dir).is_some() {
+        return true;
+    }
+    dir.join("package.json").is_file()
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn patch_cargo_toml(
     raw: &str,
     deps: &DependencySpecs,
     include_react: bool,
+    has_src_lib: bool,
 ) -> Result<(String, Vec<String>)> {
-    if has_toml_section(raw, "[workspace]") && !has_toml_section(raw, "[package]") {
-        return Err(MiresError::Config(
-            "`Cargo.toml` is a virtual workspace root without `[package]`; pass the crate directory (e.g. `cargo mires add crates/client`)"
-                .to_owned(),
-        ));
+    if has_toml_table(raw, &["workspace"]) && !has_toml_table(raw, &["package"]) {
+        let members = extract_workspace_members(raw);
+        let hint = if members.is_empty() {
+            "pass the crate directory (e.g. `cargo mires add crates/client`)".to_owned()
+        } else {
+            let formatted: Vec<String> = members.iter().map(|m| format!("`{m}`")).collect();
+            format!(
+                "pass a workspace member directory (e.g. `cargo mires add {}`; workspace members: {})",
+                members[0],
+                formatted.join(", ")
+            )
+        };
+        return Err(MiresError::Config(format!(
+            "`Cargo.toml` is a virtual workspace root without `[package]`; {hint}"
+        )));
     }
 
     let mut content = raw.to_owned();
     let mut notes = Vec::new();
+
+    if has_src_lib {
+        if let Some((updated, note)) = ensure_lib_cdylib_crate_type(&content) {
+            content = updated;
+            notes.push(note);
+        }
+    }
 
     let mut needed_deps: Vec<(&str, &str)> = vec![("mires", deps.mires.as_str())];
     if include_react {
@@ -194,16 +377,22 @@ fn patch_cargo_toml(
 
     let mut missing_deps = Vec::new();
     for (name, spec) in needed_deps {
-        if !toml_section_has_key(&content, "[dependencies]", name) {
+        if !toml_has_dependency(&content, name) {
             missing_deps.push(format!("{name} = {spec}"));
             notes.push(format!("added `{name}`"));
         }
     }
     if !missing_deps.is_empty() {
-        content = insert_into_toml_section(&content, "[dependencies]", &missing_deps);
+        content =
+            insert_into_toml_table(&content, &["dependencies"], "[dependencies]", &missing_deps);
     }
 
-    if !has_toml_section(&content, "[package.metadata.mires]") {
+    if let Some((updated, note)) = ensure_unexpected_cfgs_lint(&content) {
+        content = updated;
+        notes.push(note);
+    }
+
+    if !has_toml_table(&content, &["package", "metadata", "mires"]) {
         if !content.ends_with('\n') {
             content.push('\n');
         }
@@ -214,25 +403,332 @@ fn patch_cargo_toml(
     Ok((content, notes))
 }
 
-fn has_toml_section(content: &str, header: &str) -> bool {
+fn ensure_lib_cdylib_crate_type(content: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = content.lines().collect();
+    if let Some((start, end)) = find_toml_table_range(&lines, &["lib"]) {
+        for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+            let stripped = strip_toml_comment(line).trim();
+            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
+                if lhs == "crate-type" || lhs == "crate_type" {
+                    if rhs.contains("\"cdylib\"") || rhs.contains("'cdylib'") {
+                        return None;
+                    }
+                    // Single-line array: inject `"cdylib"` cleanly.
+                    if let Some(open) = line.find('[') {
+                        let insert_at = open + 1;
+                        let rest_trimmed = line[insert_at..].trim_start();
+                        let updated_line = if rest_trimmed.starts_with(']') {
+                            format!("{}\"cdylib\"{}", &line[..insert_at], &line[insert_at..])
+                        } else {
+                            format!("{}\"cdylib\", {}", &line[..insert_at], &line[insert_at..])
+                        };
+                        let mut out_lines: Vec<String> =
+                            lines.iter().map(|l| (*l).to_owned()).collect();
+                        out_lines[idx] = updated_line;
+                        return Some((
+                            rejoin_lines(&out_lines, content.ends_with('\n')),
+                            "added `\"cdylib\"` to `[lib].crate-type`".to_owned(),
+                        ));
+                    }
+                    return None;
+                }
+            }
+        }
+        let updated = insert_into_toml_table(
+            content,
+            &["lib"],
+            "[lib]",
+            &["crate-type = [\"cdylib\", \"rlib\"]".to_owned()],
+        );
+        return Some((
+            updated,
+            "added `crate-type = [\"cdylib\", \"rlib\"]` to `[lib]`".to_owned(),
+        ));
+    }
+
+    let updated = insert_into_toml_table(
+        content,
+        &["lib"],
+        "[lib]",
+        &["crate-type = [\"cdylib\", \"rlib\"]".to_owned()],
+    );
+    Some((
+        updated,
+        "added `[lib]` `crate-type = [\"cdylib\", \"rlib\"]`".to_owned(),
+    ))
+}
+
+fn ensure_unexpected_cfgs_lint(content: &str) -> Option<(String, String)> {
+    // Respect workspace-inherited lints (`[lints]\nworkspace = true` or `lints.workspace = true`).
+    let lines: Vec<&str> = content.lines().collect();
+    if let Some((start, end)) = find_toml_table_range(&lines, &["lints"]) {
+        for line in lines.iter().take(end).skip(start + 1) {
+            let stripped = strip_toml_comment(line).trim();
+            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
+                if lhs == "workspace" && rhs.trim() == "true" {
+                    return None;
+                }
+                if lhs == "rust.unexpected_cfgs" && rhs.contains("cfg(mires)") {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if has_toml_table(content, &["lints", "rust", "unexpected_cfgs"]) {
+        return None;
+    }
+
+    if let Some((start, end)) = find_toml_table_range(&lines, &["lints", "rust"]) {
+        for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+            let stripped = strip_toml_comment(line).trim();
+            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
+                if lhs == "unexpected_cfgs" {
+                    if rhs.contains("cfg(mires)") {
+                        return None;
+                    }
+                    if let Some(check_cfg_pos) = line.find("check-cfg") {
+                        if let Some(rel_open) = line[check_cfg_pos..].find('[') {
+                            let insert_at = check_cfg_pos + rel_open + 1;
+                            let rest_trimmed = line[insert_at..].trim_start();
+                            let updated_line = if rest_trimmed.starts_with(']') {
+                                format!("{}'cfg(mires)'{}", &line[..insert_at], &line[insert_at..])
+                            } else {
+                                format!(
+                                    "{}'cfg(mires)', {}",
+                                    &line[..insert_at],
+                                    &line[insert_at..]
+                                )
+                            };
+                            let mut out_lines: Vec<String> =
+                                lines.iter().map(|l| (*l).to_owned()).collect();
+                            out_lines[idx] = updated_line;
+                            return Some((
+                                rejoin_lines(&out_lines, content.ends_with('\n')),
+                                "added `cfg(mires)` to `[lints.rust]`".to_owned(),
+                            ));
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        let updated = insert_into_toml_table(
+            content,
+            &["lints", "rust"],
+            "[lints.rust]",
+            &[CHECK_CFG_LINE.to_owned()],
+        );
+        return Some((updated, "added `cfg(mires)` to `[lints.rust]`".to_owned()));
+    }
+
+    let updated = insert_into_toml_table(
+        content,
+        &["lints", "rust"],
+        "[lints.rust]",
+        &[CHECK_CFG_LINE.to_owned()],
+    );
+    Some((updated, "added `[lints.rust]` `cfg(mires)`".to_owned()))
+}
+
+/// Strip `# ...` comments from a single TOML line while respecting single- and double-quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+            }
+            b'\'' if !in_double => {
+                in_single = !in_single;
+            }
+            b'#' if !in_single && !in_double => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Parse a TOML `[table.header]` (skipping `[[array_of_tables]]`) into normalized path segments.
+fn parse_toml_table_header(stripped: &str) -> Option<Vec<String>> {
+    let trimmed = stripped.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    if trimmed.starts_with("[[") {
+        return None;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    parse_toml_dotted_key(inner)
+}
+
+fn parse_toml_dotted_key(raw: &str) -> Option<Vec<String>> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut parts = Vec::new();
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let seg = if bytes[i] == b'"' {
+            i += 1;
+            let mut buf = String::new();
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                buf.push(bytes[i] as char);
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            buf
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != b'\'' {
+                i += 1;
+            }
+            if i >= len {
+                return None;
+            }
+            let s = raw[start..i].to_owned();
+            i += 1;
+            s
+        } else {
+            let start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'.' {
+                i += 1;
+            }
+            raw[start..i].to_owned()
+        };
+        if seg.is_empty() {
+            return None;
+        }
+        parts.push(seg);
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len {
+            if bytes[i] == b'.' {
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Split `key = value` outside quoted keys (so `target.'cfg(mires)' = ...` splits cleanly).
+fn split_toml_key_value(stripped: &str) -> Option<(&str, &str)> {
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'=' if !in_single && !in_double => {
+                return Some((stripped[..i].trim(), stripped[i + 1..].trim()));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_toml_table(content: &str, expected: &[&str]) -> bool {
     content.lines().any(|line| {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        trimmed == header
+        let stripped = strip_toml_comment(line);
+        parse_toml_table_header(stripped).is_some_and(|segs| {
+            segs.len() == expected.len() && segs.iter().zip(expected).all(|(a, b)| a == b)
+        })
     })
 }
 
-fn toml_section_has_key(content: &str, section_header: &str, key: &str) -> bool {
-    let mut in_section = false;
+fn is_toml_any_header(stripped: &str) -> bool {
+    let trimmed = stripped.trim();
+    trimmed.starts_with('[') && trimmed.ends_with(']')
+}
+
+fn find_toml_table_range(lines: &[&str], expected: &[&str]) -> Option<(usize, usize)> {
+    let mut start = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let stripped = strip_toml_comment(line);
+        if is_toml_any_header(stripped) {
+            if let Some(segs) = parse_toml_table_header(stripped) {
+                if segs.len() == expected.len() && segs.iter().zip(expected).all(|(a, b)| a == b) {
+                    start = Some(idx);
+                    continue;
+                }
+            }
+            if let Some(s) = start {
+                return Some((s, idx));
+            }
+        }
+    }
+    start.map(|s| (s, lines.len()))
+}
+
+/// Returns `true` if `dep_name` is already declared in `[dependencies]`, `[dependencies.<name>]`,
+/// `[target.<cfg>.dependencies]`, or `[target.<cfg>.dependencies.<name>]`.
+fn toml_has_dependency(content: &str, dep_name: &str) -> bool {
+    let mut in_dep_table = false;
     for line in content.lines() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
-        if stripped.starts_with('[') && stripped.ends_with(']') {
-            in_section = stripped == section_header;
+        let stripped = strip_toml_comment(line).trim();
+        if stripped.is_empty() {
             continue;
         }
-        if in_section {
-            if let Some((lhs, _)) = stripped.split_once('=') {
-                if lhs.trim() == key {
-                    return true;
+        if is_toml_any_header(stripped) {
+            in_dep_table = false;
+            if let Some(segs) = parse_toml_table_header(stripped) {
+                let s: Vec<&str> = segs.iter().map(String::as_str).collect();
+                match s.as_slice() {
+                    ["dependencies"] => in_dep_table = true,
+                    ["dependencies", name] if *name == dep_name => return true,
+                    ["target", _, "dependencies"] => in_dep_table = true,
+                    ["target", _, "dependencies", name] if *name == dep_name => return true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if in_dep_table {
+            if let Some((lhs, _)) = split_toml_key_value(stripped) {
+                if let Some(keys) = parse_toml_dotted_key(lhs) {
+                    if keys.first().map(String::as_str) == Some(dep_name) {
+                        return true;
+                    }
                 }
             }
         }
@@ -240,30 +736,77 @@ fn toml_section_has_key(content: &str, section_header: &str, key: &str) -> bool 
     false
 }
 
-fn insert_into_toml_section(content: &str, section_header: &str, entries: &[String]) -> String {
+fn extract_workspace_members(content: &str) -> Vec<String> {
     let lines: Vec<&str> = content.lines().collect();
-    let mut section_start = None;
-    let mut section_end = lines.len();
-
-    for (idx, line) in lines.iter().enumerate() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
-        if stripped.starts_with('[') && stripped.ends_with(']') {
-            if stripped == section_header {
-                section_start = Some(idx);
-            } else if section_start.is_some() {
-                section_end = idx;
+    let Some((start, end)) = find_toml_table_range(&lines, &["workspace"]) else {
+        return Vec::new();
+    };
+    let mut collecting = false;
+    let mut buf = String::new();
+    for line in lines.iter().take(end).skip(start + 1) {
+        let stripped = strip_toml_comment(line).trim();
+        if !collecting {
+            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
+                if lhs == "members" {
+                    buf.push_str(rhs);
+                    if rhs.contains(']') {
+                        break;
+                    }
+                    collecting = true;
+                }
+            }
+        } else {
+            buf.push(' ');
+            buf.push_str(stripped);
+            if stripped.contains(']') {
                 break;
             }
         }
     }
+    let Some(open) = buf.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = buf[open + 1..].find(']') else {
+        return Vec::new();
+    };
+    let inner = &buf[open + 1..open + 1 + close];
+    let mut members = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let s_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            if i <= bytes.len() {
+                let item = inner[s_start..i].trim();
+                if !item.is_empty() {
+                    members.push(item.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    members
+}
 
-    let Some(start) = section_start else {
+fn insert_into_toml_table(
+    content: &str,
+    expected_path: &[&str],
+    header_literal: &str,
+    entries: &[String],
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let Some((start, end)) = find_toml_table_range(&lines, expected_path) else {
         let mut out = content.to_owned();
         if !out.ends_with('\n') {
             out.push('\n');
         }
         out.push('\n');
-        out.push_str(section_header);
+        out.push_str(header_literal);
         out.push('\n');
         for entry in entries {
             out.push_str(entry);
@@ -274,7 +817,7 @@ fn insert_into_toml_section(content: &str, section_header: &str, entries: &[Stri
 
     // Insert right after the last non-blank line inside the existing section.
     let mut insert_at = start + 1;
-    for (idx, line) in lines.iter().enumerate().take(section_end).skip(start + 1) {
+    for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
         if !line.trim().is_empty() {
             insert_at = idx + 1;
         }
@@ -290,45 +833,154 @@ fn insert_into_toml_section(content: &str, section_header: &str, entries: &[Stri
     for line in &lines[insert_at..] {
         out_lines.push((*line).to_owned());
     }
-    let mut joined = out_lines.join("\n");
-    if content.ends_with('\n') || !joined.ends_with('\n') {
+    rejoin_lines(&out_lines, content.ends_with('\n'))
+}
+
+fn rejoin_lines(lines: &[String], had_trailing_newline: bool) -> String {
+    let mut joined = lines.join("\n");
+    if had_trailing_newline || !joined.ends_with('\n') {
         joined.push('\n');
     }
     joined
 }
 
-fn apply_vite_integration(
-    root: &Path,
-    deps: &DependencySpecs,
-    react: bool,
-    dry_run: bool,
+fn plan_gitignore_update(
+    dir: &Path,
     actions: &mut Vec<AddAction>,
+    planned_writes: &mut Vec<PlannedWrite>,
 ) -> Result<()> {
-    let pkg_json_path = root.join("package.json");
-    if pkg_json_path.is_file() {
-        let raw = fs::read_to_string(&pkg_json_path)
-            .map_err(|err| io_err(format!("failed to read `{}`", pkg_json_path.display()), err))?;
-        let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
-            MiresError::Config(format!(
-                "failed to parse `{}`: {err}",
-                pkg_json_path.display()
-            ))
+    let gitignore_path = dir.join(".gitignore");
+    if gitignore_path.is_file() {
+        let raw = fs::read_to_string(&gitignore_path).map_err(|err| {
+            io_err(
+                format!("failed to read `{}`", gitignore_path.display()),
+                err,
+            )
         })?;
-        let mut notes = Vec::new();
-        let obj = parsed.as_object_mut().ok_or_else(|| {
-            MiresError::Config(format!(
-                "`{}` must contain a JSON object",
-                pkg_json_path.display()
-            ))
-        })?;
-        let has_unplugin = obj
-            .get("dependencies")
-            .and_then(|d| d.get("unplugin-mires"))
-            .is_some()
-            || obj
-                .get("devDependencies")
-                .and_then(|d| d.get("unplugin-mires"))
-                .is_some();
+        let already_ignored = raw.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#') && trimmed.contains("mires-env.d.ts")
+        });
+        if already_ignored {
+            actions.push(AddAction {
+                path: gitignore_path,
+                status: ActionStatus::Unchanged,
+                summary: "already ignores `mires-env.d.ts`".to_owned(),
+            });
+        } else {
+            let mut updated = raw;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str("mires-env.d.ts\n");
+            planned_writes.push(PlannedWrite {
+                path: gitignore_path.clone(),
+                content: updated,
+            });
+            actions.push(AddAction {
+                path: gitignore_path,
+                status: ActionStatus::Modified,
+                summary: "added `mires-env.d.ts`".to_owned(),
+            });
+        }
+    } else {
+        planned_writes.push(PlannedWrite {
+            path: gitignore_path.clone(),
+            content: "mires-env.d.ts\n".to_owned(),
+        });
+        actions.push(AddAction {
+            path: gitignore_path,
+            status: ActionStatus::Created,
+            summary: "created `.gitignore` with `mires-env.d.ts`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn plan_package_json_update(
+    js_root: &Path,
+    deps: &DependencySpecs,
+    opts: &AddCliOptions,
+    actions: &mut Vec<AddAction>,
+    planned_writes: &mut Vec<PlannedWrite>,
+) -> Result<()> {
+    let pkg_json_path = js_root.join("package.json");
+    if !pkg_json_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&pkg_json_path)
+        .map_err(|err| io_err(format!("failed to read `{}`", pkg_json_path.display()), err))?;
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        MiresError::Config(format!(
+            "failed to parse `{}`: {err}",
+            pkg_json_path.display()
+        ))
+    })?;
+    let mut notes = Vec::new();
+    let obj = parsed.as_object_mut().ok_or_else(|| {
+        MiresError::Config(format!(
+            "`{}` must contain a JSON object",
+            pkg_json_path.display()
+        ))
+    })?;
+
+    let has_dep_anywhere = |map: &serde_json::Map<String, serde_json::Value>, name: &str| {
+        ["dependencies", "devDependencies", "peerDependencies"]
+            .into_iter()
+            .any(|sec| map.get(sec).and_then(|d| d.get(name)).is_some())
+    };
+
+    let has_unplugin = has_dep_anywhere(obj, "unplugin-mires");
+    let has_react = has_dep_anywhere(obj, "react");
+    let has_react_dom = has_dep_anywhere(obj, "react-dom");
+    let has_esbuild = has_dep_anywhere(obj, "esbuild");
+    let has_vite_react = has_dep_anywhere(obj, "@vitejs/plugin-react")
+        || has_dep_anywhere(obj, "@vitejs/plugin-react-swc");
+
+    if opts.react {
+        // Warn cleanly if an existing React < 19 range is present.
+        if let Some(existing_ver) = ["dependencies", "peerDependencies", "devDependencies"]
+            .into_iter()
+            .find_map(|sec| {
+                obj.get(sec)
+                    .and_then(|d| d.get("react"))
+                    .and_then(serde_json::Value::as_str)
+            })
+        {
+            if parse_semver_major(existing_ver).is_some_and(|major| major < 19) {
+                eprintln!(
+                    "warning: `{}` specifies `react` `{existing_ver}`, but `mires-react` requires React 19+ (`^19.0.0`)",
+                    pkg_json_path.display()
+                );
+            }
+        }
+        if !has_react || !has_react_dom {
+            let deps_val = obj
+                .entry("dependencies".to_owned())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(deps_obj) = deps_val.as_object_mut() {
+                if !has_react {
+                    deps_obj.insert(
+                        "react".to_owned(),
+                        serde_json::Value::String("^19.0.0".to_owned()),
+                    );
+                    notes.push("added `react@^19.0.0`".to_owned());
+                }
+                if !has_react_dom {
+                    deps_obj.insert(
+                        "react-dom".to_owned(),
+                        serde_json::Value::String("^19.0.0".to_owned()),
+                    );
+                    notes.push("added `react-dom@^19.0.0`".to_owned());
+                }
+            }
+        }
+    }
+
+    let need_dev_section = !has_unplugin
+        || (opts.vite && opts.react && !has_vite_react)
+        || (opts.esbuild && !has_esbuild);
+    if need_dev_section {
         let dev_deps = obj
             .entry("devDependencies".to_owned())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -340,91 +992,193 @@ fn apply_vite_integration(
                 );
                 notes.push("added `unplugin-mires`".to_owned());
             }
-            if react
-                && !dev_obj.contains_key("@vitejs/plugin-react")
-                && !dev_obj.contains_key("@vitejs/plugin-react-swc")
-            {
+            if opts.vite && opts.react && !has_vite_react {
                 dev_obj.insert(
                     "@vitejs/plugin-react".to_owned(),
                     serde_json::Value::String("^4.3.0".to_owned()),
                 );
                 notes.push("added `@vitejs/plugin-react`".to_owned());
             }
-        }
-        if !notes.is_empty() {
-            let mut rendered = serde_json::to_string_pretty(&parsed).map_err(|err| {
-                MiresError::Config(format!("failed to serialize `package.json`: {err}"))
-            })?;
-            rendered.push('\n');
-            if !dry_run {
-                fs::write(&pkg_json_path, rendered.as_bytes()).map_err(|err| {
-                    io_err(
-                        format!("failed to write `{}`", pkg_json_path.display()),
-                        err,
-                    )
-                })?;
+            if opts.esbuild && !has_esbuild {
+                dev_obj.insert(
+                    "esbuild".to_owned(),
+                    serde_json::Value::String("^0.25.0".to_owned()),
+                );
+                notes.push("added `esbuild`".to_owned());
             }
-            actions.push(AddAction {
-                path: pkg_json_path,
-                status: ActionStatus::Modified,
-                summary: notes.join(", "),
-            });
-        } else {
-            actions.push(AddAction {
-                path: pkg_json_path,
-                status: ActionStatus::Unchanged,
-                summary: "already has `unplugin-mires`".to_owned(),
-            });
         }
     }
 
-    let existing_vite_cfg = [
+    if !notes.is_empty() {
+        let mut rendered = serde_json::to_string_pretty(&parsed).map_err(|err| {
+            MiresError::Config(format!("failed to serialize `package.json`: {err}"))
+        })?;
+        rendered.push('\n');
+        planned_writes.push(PlannedWrite {
+            path: pkg_json_path.clone(),
+            content: rendered,
+        });
+        actions.push(AddAction {
+            path: pkg_json_path,
+            status: ActionStatus::Modified,
+            summary: notes.join(", "),
+        });
+    } else {
+        actions.push(AddAction {
+            path: pkg_json_path,
+            status: ActionStatus::Unchanged,
+            summary: "already has Mires JS dependencies".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_semver_major(spec: &str) -> Option<u32> {
+    let digits: String = spec
+        .trim()
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+fn find_existing_vite_config(dir: &Path) -> Option<PathBuf> {
+    [
         "vite.config.ts",
         "vite.config.mts",
         "vite.config.js",
         "vite.config.mjs",
+        "vite.config.cjs",
+        "vite.config.cts",
     ]
     .iter()
-    .map(|name| root.join(name))
-    .find(|p| p.is_file());
+    .map(|name| dir.join(name))
+    .find(|p| p.is_file())
+}
 
+fn find_existing_next_config(dir: &Path) -> Option<PathBuf> {
+    [
+        "next.config.ts",
+        "next.config.mts",
+        "next.config.mjs",
+        "next.config.js",
+        "next.config.cjs",
+    ]
+    .iter()
+    .map(|name| dir.join(name))
+    .find(|p| p.is_file())
+}
+
+fn find_existing_esbuild_config(dir: &Path) -> Option<PathBuf> {
+    [
+        "esbuild.config.ts",
+        "esbuild.config.mts",
+        "esbuild.config.mjs",
+        "esbuild.config.js",
+        "esbuild.config.cjs",
+        "build.mjs",
+        "build.ts",
+        "build.js",
+        "build.cjs",
+    ]
+    .iter()
+    .map(|name| dir.join(name))
+    .find(|p| p.is_file())
+}
+
+fn is_commonjs_js_config(path: &Path, raw: &str) -> bool {
+    if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("cjs" | "cts")
+    ) {
+        return true;
+    }
+    let has_cjs =
+        js_contains_code_token(raw, "module.exports") || js_contains_code_token(raw, "require(");
+    let has_esm =
+        js_contains_code_token(raw, "export default") || js_contains_code_token(raw, "import ");
+    has_cjs && !has_esm
+}
+
+fn json_str(value: &str) -> String {
+    serde_json::to_string(value).expect("invariant: serializing Rust &str to JSON cannot fail")
+}
+
+fn plan_vite_config_update(
+    js_root: &Path,
+    crate_dir_posix: &str,
+    deps: &DependencySpecs,
+    react: bool,
+    actions: &mut Vec<AddAction>,
+    planned_writes: &mut Vec<PlannedWrite>,
+) -> Result<()> {
+    let existing_vite_cfg = find_existing_vite_config(js_root);
+    let crate_dir_json = json_str(crate_dir_posix);
     let extra_opts = deps.js_plugin_extra_options("      ");
     let plugin_call = if react {
-        format!("miresVitePlugin({{\n      crateDir: \".\",\n      reactRefresh: \"auto\",{extra_opts}\n    }})")
+        format!("miresVitePlugin({{\n      crateDir: {crate_dir_json},\n      reactRefresh: \"auto\",{extra_opts}\n    }})")
     } else {
-        format!("miresVitePlugin({{\n      crateDir: \".\",{extra_opts}\n    }})")
+        format!("miresVitePlugin({{\n      crateDir: {crate_dir_json},{extra_opts}\n    }})")
     };
 
     match existing_vite_cfg {
         Some(cfg_path) => {
             let raw = fs::read_to_string(&cfg_path)
                 .map_err(|err| io_err(format!("failed to read `{}`", cfg_path.display()), err))?;
-            if raw.contains("unplugin-mires/vite") || raw.contains("vite-plugin-mires") {
+            if is_commonjs_js_config(&cfg_path, &raw) {
+                return Err(MiresError::Config(format!(
+                    "`{}` uses CommonJS (`module.exports`/`require`), but `unplugin-mires/vite` is an ES module (no files were modified); rename it to `vite.config.mts` or load it dynamically via `const {{ miresVitePlugin }} = await import(\"unplugin-mires/vite\")`",
+                    cfg_path.display()
+                )));
+            }
+            let has_mires_plugin =
+                raw.contains("unplugin-mires/vite") || raw.contains("vite-plugin-mires");
+            let needs_react_plugin = react
+                && !raw.contains("@vitejs/plugin-react")
+                && !raw.contains("@vitejs/plugin-react-swc")
+                && !js_contains_code_token(&raw, "react(");
+
+            if has_mires_plugin && !needs_react_plugin {
                 actions.push(AddAction {
                     path: cfg_path,
                     status: ActionStatus::Unchanged,
                     summary: "already registers Mires Vite plugin".to_owned(),
                 });
-            } else if let Some(patched) = patch_vite_config(&raw, &plugin_call) {
-                if !dry_run {
-                    fs::write(&cfg_path, patched.as_bytes()).map_err(|err| {
-                        io_err(format!("failed to write `{}`", cfg_path.display()), err)
-                    })?;
-                }
-                actions.push(AddAction {
-                    path: cfg_path,
-                    status: ActionStatus::Modified,
-                    summary: "registered `miresVitePlugin`".to_owned(),
-                });
             } else {
-                return Err(MiresError::Config(format!(
-                    "could not automatically locate `plugins: [...]` in `{}`; add `miresVitePlugin({{ crateDir: \".\" }})` from `\"unplugin-mires/vite\"` manually",
-                    cfg_path.display()
-                )));
+                let mut imports = Vec::new();
+                let mut entries = Vec::new();
+                let mut notes = Vec::new();
+                if needs_react_plugin {
+                    imports.push("import react from \"@vitejs/plugin-react\";");
+                    entries.push("react()");
+                    notes.push("registered `react()`");
+                }
+                if !has_mires_plugin {
+                    imports.push("import { miresVitePlugin } from \"unplugin-mires/vite\";");
+                    entries.push(plugin_call.as_str());
+                    notes.push("registered `miresVitePlugin`");
+                }
+                if let Some(patched) = patch_plugins_array_config(&raw, &imports, &entries) {
+                    planned_writes.push(PlannedWrite {
+                        path: cfg_path.clone(),
+                        content: patched,
+                    });
+                    actions.push(AddAction {
+                        path: cfg_path,
+                        status: ActionStatus::Modified,
+                        summary: notes.join(", "),
+                    });
+                } else {
+                    return Err(MiresError::Config(format!(
+                        "could not automatically locate a literal `plugins: [...]` array in `{}` (no files were modified); add `miresVitePlugin({{ crateDir: {crate_dir_json} }})` from `\"unplugin-mires/vite\"` manually",
+                        cfg_path.display()
+                    )));
+                }
             }
         }
         None => {
-            let cfg_path = root.join("vite.config.ts");
+            let cfg_path = js_root.join("vite.config.ts");
             let content = if react {
                 format!(
                     "import {{ defineConfig }} from \"vite\";\nimport react from \"@vitejs/plugin-react\";\nimport {{ miresVitePlugin }} from \"unplugin-mires/vite\";\n\nexport default defineConfig({{\n  plugins: [\n    react(),\n    {plugin_call},\n  ],\n}});\n"
@@ -434,11 +1188,10 @@ fn apply_vite_integration(
                     "import {{ defineConfig }} from \"vite\";\nimport {{ miresVitePlugin }} from \"unplugin-mires/vite\";\n\nexport default defineConfig({{\n  plugins: [\n    {plugin_call},\n  ],\n}});\n"
                 )
             };
-            if !dry_run {
-                fs::write(&cfg_path, content.as_bytes()).map_err(|err| {
-                    io_err(format!("failed to write `{}`", cfg_path.display()), err)
-                })?;
-            }
+            planned_writes.push(PlannedWrite {
+                path: cfg_path.clone(),
+                content,
+            });
             actions.push(AddAction {
                 path: cfg_path,
                 status: ActionStatus::Created,
@@ -450,33 +1203,518 @@ fn apply_vite_integration(
     Ok(())
 }
 
-fn patch_vite_config(raw: &str, plugin_call: &str) -> Option<String> {
-    let plugins_idx = raw.find("plugins")?;
-    let bracket_offset = raw[plugins_idx..].find('[')?;
-    let insert_pos = plugins_idx + bracket_offset + 1;
+fn plan_nextjs_config_update(
+    js_root: &Path,
+    crate_dir_posix: &str,
+    deps: &DependencySpecs,
+    actions: &mut Vec<AddAction>,
+    planned_writes: &mut Vec<PlannedWrite>,
+) -> Result<()> {
+    let existing = find_existing_next_config(js_root);
+    let crate_dir_json = json_str(crate_dir_posix);
+    let extra_opts = deps.js_plugin_extra_options("    ");
 
-    let mut out = String::with_capacity(raw.len() + plugin_call.len() + 96);
-    out.push_str("import { miresVitePlugin } from \"unplugin-mires/vite\";\n");
-    out.push_str(&raw[..insert_pos]);
-    out.push('\n');
-    out.push_str("    ");
-    out.push_str(plugin_call);
-    out.push(',');
-    out.push_str(&raw[insert_pos..]);
+    match existing {
+        Some(cfg_path) => {
+            let raw = fs::read_to_string(&cfg_path)
+                .map_err(|err| io_err(format!("failed to read `{}`", cfg_path.display()), err))?;
+            if raw.contains("unplugin-mires/next") || raw.contains("withMires") {
+                actions.push(AddAction {
+                    path: cfg_path,
+                    status: ActionStatus::Unchanged,
+                    summary: "already wraps Next.js config with `withMires`".to_owned(),
+                });
+                return Ok(());
+            }
+            if is_commonjs_js_config(&cfg_path, &raw) {
+                return Err(MiresError::Config(format!(
+                    "`{}` uses CommonJS (`module.exports`), but `unplugin-mires/next` is an ES module (no files were modified); rename it to `next.config.mjs` and wrap your config with `withMires(nextConfig, {{ crateDir: {crate_dir_json} }})`",
+                    cfg_path.display()
+                )));
+            }
+            if let Some(patched) = patch_nextjs_config(&raw, &crate_dir_json, &extra_opts) {
+                planned_writes.push(PlannedWrite {
+                    path: cfg_path.clone(),
+                    content: patched,
+                });
+                actions.push(AddAction {
+                    path: cfg_path,
+                    status: ActionStatus::Modified,
+                    summary: "wrapped Next.js config with `withMires`".to_owned(),
+                });
+            } else {
+                return Err(MiresError::Config(format!(
+                    "could not automatically wrap `export default ...` in `{}` (no files were modified); import `{{ withMires }}` from `\"unplugin-mires/next\"` and wrap your exported Next.js config manually",
+                    cfg_path.display()
+                )));
+            }
+        }
+        None => {
+            let cfg_path = js_root.join("next.config.mjs");
+            let content = format!(
+                "import {{ withMires }} from \"unplugin-mires/next\";\n\nexport default withMires(\n  {{\n    reactStrictMode: true,\n  }},\n  {{\n    crateDir: {crate_dir_json},{extra_opts}\n  }}\n);\n"
+            );
+            planned_writes.push(PlannedWrite {
+                path: cfg_path.clone(),
+                content,
+            });
+            actions.push(AddAction {
+                path: cfg_path,
+                status: ActionStatus::Created,
+                summary: "created `next.config.mjs` with `withMires`".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn plan_esbuild_config_update(
+    js_root: &Path,
+    crate_dir_posix: &str,
+    deps: &DependencySpecs,
+    actions: &mut Vec<AddAction>,
+    planned_writes: &mut Vec<PlannedWrite>,
+) -> Result<()> {
+    let existing = find_existing_esbuild_config(js_root);
+    let crate_dir_json = json_str(crate_dir_posix);
+    let extra_opts = deps.js_plugin_extra_options("      ");
+    let plugin_call =
+        format!("miresEsbuildPlugin({{\n      crateDir: {crate_dir_json},{extra_opts}\n    }})");
+
+    match existing {
+        Some(cfg_path) => {
+            let raw = fs::read_to_string(&cfg_path)
+                .map_err(|err| io_err(format!("failed to read `{}`", cfg_path.display()), err))?;
+            if raw.contains("unplugin-mires/esbuild") || raw.contains("miresEsbuildPlugin") {
+                actions.push(AddAction {
+                    path: cfg_path,
+                    status: ActionStatus::Unchanged,
+                    summary: "already registers `miresEsbuildPlugin`".to_owned(),
+                });
+                return Ok(());
+            }
+            if is_commonjs_js_config(&cfg_path, &raw) {
+                return Err(MiresError::Config(format!(
+                    "`{}` uses CommonJS (`module.exports`/`require`), but `unplugin-mires/esbuild` is an ES module (no files were modified); rename it to `.mjs` and register `miresEsbuildPlugin({{ crateDir: {crate_dir_json} }})`",
+                    cfg_path.display()
+                )));
+            }
+            if let Some(patched) = patch_plugins_array_config(
+                &raw,
+                &["import { miresEsbuildPlugin } from \"unplugin-mires/esbuild\";"],
+                &[plugin_call.as_str()],
+            ) {
+                planned_writes.push(PlannedWrite {
+                    path: cfg_path.clone(),
+                    content: patched,
+                });
+                actions.push(AddAction {
+                    path: cfg_path,
+                    status: ActionStatus::Modified,
+                    summary: "registered `miresEsbuildPlugin`".to_owned(),
+                });
+            } else {
+                return Err(MiresError::Config(format!(
+                    "could not automatically locate a literal `plugins: [...]` array in `{}` (no files were modified); add `miresEsbuildPlugin({{ crateDir: {crate_dir_json} }})` from `\"unplugin-mires/esbuild\"` manually",
+                    cfg_path.display()
+                )));
+            }
+        }
+        None => {
+            let cfg_path = js_root.join("build.mjs");
+            let content = format!(
+                "import * as esbuild from \"esbuild\";\nimport {{ miresEsbuildPlugin }} from \"unplugin-mires/esbuild\";\n\nawait esbuild.build({{\n  entryPoints: [\"src/index.ts\"],\n  bundle: true,\n  format: \"esm\",\n  sourcemap: true,\n  outfile: \"dist/bundle.mjs\",\n  plugins: [\n    {plugin_call},\n  ],\n}});\n"
+            );
+            planned_writes.push(PlannedWrite {
+                path: cfg_path.clone(),
+                content,
+            });
+            actions.push(AddAction {
+                path: cfg_path,
+                status: ActionStatus::Created,
+                summary: "created `build.mjs` with `miresEsbuildPlugin`".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Find byte offset right after leading BOM, shebang, `/// <reference ... />`, header comments,
+/// and `'use strict'` directives so inserted ESM `import` lines stay valid TypeScript/JS.
+fn find_esm_import_insert_offset(raw: &str) -> usize {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    // UTF-8 BOM
+    if raw.starts_with('\u{feff}') {
+        pos = 3;
+    }
+    // Shebang
+    if raw[pos..].starts_with("#!") {
+        pos = advance_past_line(bytes, pos);
+    }
+
+    loop {
+        let before = pos;
+        // Skip horizontal whitespace and empty lines.
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            return before;
+        }
+        // Single-line comment (including `/// <reference ... />` triple-slash directives).
+        if bytes[pos] == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
+            pos = advance_past_line(bytes, pos);
+            continue;
+        }
+        // Block comment.
+        if bytes[pos] == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+            if let Some(end) = skip_block_comment(bytes, pos) {
+                pos = end;
+                if pos < len && bytes[pos] == b'\r' {
+                    pos += 1;
+                }
+                if pos < len && bytes[pos] == b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            return before;
+        }
+        // Directive prologue (`"use strict";` / `'use strict';`).
+        if raw[pos..].starts_with("\"use strict\"") || raw[pos..].starts_with("'use strict'") {
+            pos = advance_past_line(bytes, pos);
+            continue;
+        }
+        return before;
+    }
+}
+
+fn advance_past_line(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] == b'\n' {
+        pos += 1;
+    }
+    pos
+}
+
+fn insert_esm_imports(raw: &str, imports: &[&str]) -> (String, usize) {
+    let offset = find_esm_import_insert_offset(raw);
+    let mut block = String::new();
+    for imp in imports {
+        block.push_str(imp);
+        block.push('\n');
+    }
+    let mut out = String::with_capacity(raw.len() + block.len());
+    out.push_str(&raw[..offset]);
+    out.push_str(&block);
+    out.push_str(&raw[offset..]);
+    (out, block.len())
+}
+
+fn patch_plugins_array_config(raw: &str, imports: &[&str], entries: &[&str]) -> Option<String> {
+    let bracket_pos = find_vite_plugins_array_open(raw)?;
+    let (with_imports, shift) = insert_esm_imports(raw, imports);
+    let insert_pos = bracket_pos + shift + 1;
+
+    let mut out = String::with_capacity(with_imports.len() + 128);
+    out.push_str(&with_imports[..insert_pos]);
+    for entry in entries {
+        out.push('\n');
+        out.push_str("    ");
+        out.push_str(entry);
+        out.push(',');
+    }
+    out.push_str(&with_imports[insert_pos..]);
     Some(out)
+}
+
+#[cfg(test)]
+fn patch_vite_config(raw: &str, plugin_call: &str) -> Option<String> {
+    patch_plugins_array_config(
+        raw,
+        &["import { miresVitePlugin } from \"unplugin-mires/vite\";"],
+        &[plugin_call],
+    )
+}
+
+fn patch_nextjs_config(raw: &str, crate_dir_json: &str, extra_opts: &str) -> Option<String> {
+    let export_pos = find_export_default_offset(raw)?;
+    let expr_start = export_pos + "export default".len();
+    let tail = raw[expr_start..].trim();
+    let expr = tail.strip_suffix(';').unwrap_or(tail).trim();
+    if expr.is_empty() {
+        return None;
+    }
+
+    let mut rewritten = String::with_capacity(raw.len() + 160);
+    rewritten.push_str(&raw[..export_pos]);
+    rewritten.push_str("export default withMires(\n  ");
+    rewritten.push_str(expr);
+    rewritten.push_str(",\n  {\n    crateDir: ");
+    rewritten.push_str(crate_dir_json);
+    rewritten.push(',');
+    rewritten.push_str(extra_opts);
+    rewritten.push_str("\n  }\n);\n");
+
+    let (with_import, _) = insert_esm_imports(
+        &rewritten,
+        &["import { withMires } from \"unplugin-mires/next\";"],
+    );
+    Some(with_import)
+}
+
+/// Find the byte offset of top-level `export default` outside comments and strings.
+fn find_export_default_offset(raw: &str) -> Option<usize> {
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                i = skip_line_comment(b, i);
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i = skip_block_comment(b, i)?;
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
+            }
+            b'`' => {
+                i = skip_template(b, i + 1)?;
+            }
+            c if is_js_ident_start(c) => {
+                let start = i;
+                i += 1;
+                while i < len && is_js_ident_continue(b[i]) {
+                    i += 1;
+                }
+                if &raw[start..i] == "export" {
+                    let after_ws = skip_ws_and_comments(b, i)?;
+                    if raw[after_ws..].starts_with("default") {
+                        let after_def = after_ws + "default".len();
+                        if b.get(after_def).is_none_or(|c| !is_js_ident_continue(*c)) {
+                            return Some(start);
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether a literal code pattern (e.g. `module.exports`, `require(`, `react(`) occurs
+/// outside comments and string/template literals.
+fn js_contains_code_token(raw: &str, needle: &str) -> bool {
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                i = skip_line_comment(b, i);
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                let Some(end) = skip_block_comment(b, i) else {
+                    return false;
+                };
+                i = end;
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                let Some(end) = skip_quoted(b, i + 1, q) else {
+                    return false;
+                };
+                i = end;
+            }
+            b'`' => {
+                let Some(end) = skip_template(b, i + 1) else {
+                    return false;
+                };
+                i = end;
+            }
+            _ => {
+                if raw[i..].starts_with(needle) {
+                    let prev_ok = i == 0 || !is_js_ident_continue(b[i - 1]);
+                    if prev_ok {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Locates the `[` byte index of a literal `plugins: [...]` property in a Vite/esbuild JS/TS config.
+///
+/// Skips comments and string/template literals and requires `:` immediately after `plugins`
+/// followed by `[` so shorthand `{ plugins }` or computed `plugins: getPlugins()` configs are
+/// refused rather than mutating an unrelated array (such as `optimizeDeps.include`).
+fn find_vite_plugins_array_open(raw: &str) -> Option<usize> {
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    let mut prev_sig: u8 = b'{';
+
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                i = skip_line_comment(b, i);
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i = skip_block_comment(b, i)?;
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                let start = i;
+                i = skip_quoted(b, i + 1, q)?;
+                // Allow quoted property name `"plugins": [...]` / `'plugins': [...]`.
+                if &raw[start + 1..i - 1] == "plugins" && matches!(prev_sig, b'{' | b',' | b';') {
+                    if let Some(open) = match_colon_then_open_bracket(b, i) {
+                        return Some(open);
+                    }
+                }
+                prev_sig = q;
+            }
+            b'`' => {
+                i = skip_template(b, i + 1)?;
+                prev_sig = b'`';
+            }
+            c if is_js_ident_start(c) => {
+                let start = i;
+                i += 1;
+                while i < len && is_js_ident_continue(b[i]) {
+                    i += 1;
+                }
+                if &raw[start..i] == "plugins" && matches!(prev_sig, b'{' | b',' | b';') {
+                    if let Some(open) = match_colon_then_open_bracket(b, i) {
+                        return Some(open);
+                    }
+                }
+                prev_sig = b'a';
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            c => {
+                prev_sig = c;
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn match_colon_then_open_bracket(b: &[u8], mut i: usize) -> Option<usize> {
+    i = skip_ws_and_comments(b, i)?;
+    if b.get(i).copied() != Some(b':') {
+        return None;
+    }
+    i = skip_ws_and_comments(b, i + 1)?;
+    (b.get(i).copied() == Some(b'[')).then_some(i)
+}
+
+fn skip_ws_and_comments(b: &[u8], mut i: usize) -> Option<usize> {
+    let len = b.len();
+    while i < len {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if b[i] == b'/' && i + 1 < len && b[i + 1] == b'/' {
+            i = skip_line_comment(b, i);
+        } else if b[i] == b'/' && i + 1 < len && b[i + 1] == b'*' {
+            i = skip_block_comment(b, i)?;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+fn skip_line_comment(b: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < b.len() && b[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(b: &[u8], mut i: usize) -> Option<usize> {
+    i += 2;
+    while i + 1 < b.len() {
+        if b[i] == b'*' && b[i + 1] == b'/' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_quoted(b: &[u8], mut i: usize, quote: u8) -> Option<usize> {
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_template(b: &[u8], mut i: usize) -> Option<usize> {
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'`' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn is_js_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c == b'$'
+}
+
+const fn is_js_ident_continue(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
 fn crate_has_mires_exports(root: &Path) -> bool {
     let src_dir = root.join("src");
-    let Ok(entries) = fs::read_dir(&src_dir) else {
+    if !src_dir.is_dir() {
         return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if text.contains("js_export") || text.contains("component(export") {
-                    return true;
+    }
+    let mut stack = vec![src_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    if text.contains("js_export") || text.contains("component(export") {
+                        return true;
+                    }
                 }
             }
         }
@@ -532,14 +1770,15 @@ mod tests {
             path: root.clone(),
             react: true,
             vite: true,
-            mires_path: None,
             dry_run: true,
+            ..AddCliOptions::default()
         })
         .unwrap();
+        assert_eq!(dry.actions.len(), 4);
         assert!(dry
             .actions
             .iter()
-            .all(|a| a.status == ActionStatus::Modified));
+            .all(|a| matches!(a.status, ActionStatus::Modified | ActionStatus::Created)));
         assert!(!fs::read_to_string(root.join("Cargo.toml"))
             .unwrap()
             .contains("mires ="));
@@ -548,22 +1787,26 @@ mod tests {
             path: root.clone(),
             react: true,
             vite: true,
-            mires_path: None,
-            dry_run: false,
+            ..AddCliOptions::default()
         })
         .unwrap();
-        assert_eq!(applied.actions.len(), 3);
+        assert_eq!(applied.actions.len(), 4);
         assert!(!applied.has_existing_exports);
 
         let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(cargo.contains("serde = \"1\""));
+        assert!(cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"));
         assert!(cargo.contains("mires = \"0.1\""));
         assert!(cargo.contains("mires-react = \"0.1\""));
         assert!(cargo.contains("mires-web = \"0.1\""));
+        assert!(cargo.contains("[lints.rust]"));
+        assert!(cargo.contains("check-cfg = ['cfg(mires)']"));
         assert!(cargo.contains("[package.metadata.mires]"));
 
         let pkg: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
+        assert_eq!(pkg["dependencies"]["react"], "^19.0.0");
+        assert_eq!(pkg["dependencies"]["react-dom"], "^19.0.0");
         assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.1.0");
         assert_eq!(pkg["devDependencies"]["@vitejs/plugin-react"], "^4.3.0");
 
@@ -572,13 +1815,15 @@ mod tests {
         assert!(vite_cfg.contains("miresVitePlugin({"));
         assert!(vite_cfg.contains("react(),"));
 
+        let gitignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(gitignore.contains("mires-env.d.ts"));
+
         // Second run is a complete no-op.
         let second = add_to_project(&AddCliOptions {
             path: root.clone(),
             react: true,
             vite: true,
-            mires_path: None,
-            dry_run: false,
+            ..AddCliOptions::default()
         })
         .unwrap();
         assert!(second
@@ -587,5 +1832,254 @@ mod tests {
             .all(|a| a.status == ActionStatus::Unchanged));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_vite_fails_atomically_on_shorthand_or_computed_plugins() {
+        for (tag, vite_cfg) in [
+            (
+                "shorthand-only",
+                "import { plugins } from \"./plugins\";\nexport default { plugins };\n",
+            ),
+            (
+                "shorthand-with-optimize-deps",
+                "import { plugins } from \"./plugins\";\nexport default { plugins, optimizeDeps: { include: [\"react\"] } };\n",
+            ),
+            (
+                "computed-call",
+                "import { makePlugins } from \"./plugins\";\nexport default { plugins: makePlugins(), resolve: { alias: [] } };\n",
+            ),
+        ] {
+            let root = temp_dir(tag);
+            fs::create_dir_all(root.join("src")).unwrap();
+            let orig_cargo =
+                "[package]\nname = \"existing\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+            let orig_pkg =
+                "{\n  \"name\": \"existing\",\n  \"private\": true,\n  \"devDependencies\": {\n    \"vite\": \"^6.0.0\"\n  }\n}\n";
+            fs::write(root.join("Cargo.toml"), orig_cargo).unwrap();
+            fs::write(root.join("package.json"), orig_pkg).unwrap();
+            fs::write(root.join("vite.config.ts"), vite_cfg).unwrap();
+
+            let err = add_to_project(&AddCliOptions {
+                path: root.clone(),
+                react: true,
+                vite: true,
+                ..AddCliOptions::default()
+            })
+            .expect_err("non-literal plugins config must fail cleanly");
+            assert!(
+                err.to_string().contains("no files were modified"),
+                "{tag}: unexpected error: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+                orig_cargo,
+                "{tag}: Cargo.toml must remain untouched on failure"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("package.json")).unwrap(),
+                orig_pkg,
+                "{tag}: package.json must remain untouched on failure"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("vite.config.ts")).unwrap(),
+                vite_cfg,
+                "{tag}: vite.config.ts must remain untouched on failure"
+            );
+            assert!(
+                !root.join(".gitignore").exists(),
+                "{tag}: .gitignore must not be created on failure"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn patch_vite_config_skips_comments_and_strings_before_real_plugins_array() {
+        let raw = r#"import { defineConfig } from "vite";
+// plugins: [fakeComment()]
+const note = "plugins: [fakeString()]";
+export default defineConfig({
+  plugins: [react()],
+});
+"#;
+        let patched = patch_vite_config(raw, "miresVitePlugin({ crateDir: \".\" })")
+            .expect("real plugins array should match");
+        assert!(patched.contains("// plugins: [fakeComment()]"));
+        assert!(patched.contains("const note = \"plugins: [fakeString()]\";"));
+        assert!(patched.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()],"));
+    }
+
+    #[test]
+    fn walks_up_parent_directory_for_subfolder_crate_and_adds_react_plugin() {
+        let js_root = temp_dir("subfolder-walkup");
+        let crate_dir = js_root.join("crates").join("ui");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("src").join("lib.rs"), "").unwrap();
+        fs::write(
+            js_root.join("package.json"),
+            "{\n  \"name\": \"web-app\",\n  \"devDependencies\": { \"vite\": \"^6.0.0\" }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            js_root.join("vite.config.ts"),
+            "/// <reference types=\"vitest\" />\nimport { defineConfig } from \"vite\";\n\nexport default defineConfig({\n  plugins: [],\n});\n",
+        )
+        .unwrap();
+
+        add_to_project(&AddCliOptions {
+            path: crate_dir,
+            react: true,
+            vite: true,
+            ..AddCliOptions::default()
+        })
+        .unwrap();
+
+        let vite_cfg = fs::read_to_string(js_root.join("vite.config.ts")).unwrap();
+        assert!(
+            vite_cfg.starts_with("/// <reference types=\"vitest\" />\n"),
+            "triple-slash reference must stay at top:\n{vite_cfg}"
+        );
+        assert!(
+            vite_cfg.contains("import react from \"@vitejs/plugin-react\";"),
+            "{vite_cfg}"
+        );
+        assert!(vite_cfg.contains("react(),"), "{vite_cfg}");
+        assert!(
+            vite_cfg.contains("crateDir: \"./crates/ui\""),
+            "expected relative POSIX crateDir:\n{vite_cfg}"
+        );
+        assert!(
+            js_root.join(".gitignore").is_file(),
+            "parent JS root .gitignore should be updated"
+        );
+
+        let _ = fs::remove_dir_all(&js_root);
+    }
+
+    #[test]
+    fn toml_patching_handles_subtables_target_deps_and_virtual_workspaces() {
+        let deps = DependencySpecs::resolve(None).unwrap();
+        let existing = r#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib"] # keep existing comment
+
+[dependencies.mires]
+version = "0.1"
+
+[target.'cfg(mires)'.dependencies]
+mires-web = "0.1"
+
+[lints]
+workspace = true
+"#;
+        let (patched, notes) = patch_cargo_toml(existing, &deps, true, true).unwrap();
+        assert!(
+            patched.contains("crate-type = [\"cdylib\", \"rlib\"]"),
+            "{patched}"
+        );
+        // Should not duplicate `mires` or `mires-web`, only add `mires-react`.
+        assert!(!notes.iter().any(|n| n == "added `mires`"), "{notes:?}");
+        assert!(!notes.iter().any(|n| n == "added `mires-web`"), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n == "added `mires-react`"),
+            "{notes:?}"
+        );
+        // Must not add `[lints.rust]` when `[lints] workspace = true`.
+        assert!(!patched.contains("[lints.rust]"), "{patched}");
+
+        let ws = "[workspace]\nresolver = \"2\"\nmembers = [\n  \"crates/client\",\n  \"crates/shared\",\n]\n";
+        let err = patch_cargo_toml(ws, &deps, false, false)
+            .expect_err("virtual workspace must fail helpfully")
+            .to_string();
+        assert!(err.contains("crates/client"), "{err}");
+        assert!(err.contains("crates/shared"), "{err}");
+    }
+
+    #[test]
+    fn rejects_cjs_configs_atomically_and_supports_nextjs_and_esbuild() {
+        // CJS config fails atomically.
+        let cjs_root = temp_dir("cjs");
+        let orig_cargo =
+            "[package]\nname = \"cjs-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        fs::write(cjs_root.join("Cargo.toml"), orig_cargo).unwrap();
+        fs::write(
+            cjs_root.join("vite.config.cjs"),
+            "module.exports = { plugins: [] };\n",
+        )
+        .unwrap();
+        let err = add_to_project(&AddCliOptions {
+            path: cjs_root.clone(),
+            vite: true,
+            ..AddCliOptions::default()
+        })
+        .expect_err("CJS vite config must error cleanly")
+        .to_string();
+        assert!(err.contains("CommonJS"), "{err}");
+        assert_eq!(
+            fs::read_to_string(cjs_root.join("Cargo.toml")).unwrap(),
+            orig_cargo
+        );
+        let _ = fs::remove_dir_all(&cjs_root);
+
+        // Next.js patches existing next.config.mjs.
+        let next_root = temp_dir("nextjs");
+        fs::write(next_root.join("Cargo.toml"), orig_cargo).unwrap();
+        fs::write(
+            next_root.join("package.json"),
+            "{\"name\": \"next-demo\", \"dependencies\": {\"next\": \"^15.0.0\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            next_root.join("next.config.mjs"),
+            "/** @type {import('next').NextConfig} */\nconst nextConfig = { reactStrictMode: true };\nexport default nextConfig;\n",
+        )
+        .unwrap();
+        add_to_project(&AddCliOptions {
+            path: next_root.clone(),
+            nextjs: true,
+            ..AddCliOptions::default()
+        })
+        .unwrap();
+        let next_cfg = fs::read_to_string(next_root.join("next.config.mjs")).unwrap();
+        assert!(
+            next_cfg.contains("import { withMires } from \"unplugin-mires/next\";"),
+            "{next_cfg}"
+        );
+        assert!(
+            next_cfg.contains("export default withMires(\n  nextConfig,"),
+            "{next_cfg}"
+        );
+        let _ = fs::remove_dir_all(&next_root);
+
+        // esbuild creates build.mjs when missing and updates package.json.
+        let esb_root = temp_dir("esbuild");
+        fs::write(esb_root.join("Cargo.toml"), orig_cargo).unwrap();
+        fs::write(esb_root.join("package.json"), "{\"name\": \"esb-demo\"}\n").unwrap();
+        add_to_project(&AddCliOptions {
+            path: esb_root.clone(),
+            esbuild: true,
+            ..AddCliOptions::default()
+        })
+        .unwrap();
+        let build_mjs = fs::read_to_string(esb_root.join("build.mjs")).unwrap();
+        assert!(build_mjs.contains("unplugin-mires/esbuild"), "{build_mjs}");
+        assert!(build_mjs.contains("miresEsbuildPlugin("), "{build_mjs}");
+        let pkg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(esb_root.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(pkg["devDependencies"]["esbuild"], "^0.25.0");
+        assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.1.0");
+        let _ = fs::remove_dir_all(&esb_root);
     }
 }

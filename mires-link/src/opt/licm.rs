@@ -755,6 +755,7 @@ fn op_may_trap_or_diverge(
         | OpKind::CellLoad(_)
         | OpKind::CellStore { .. }
         | OpKind::SliceView { .. }
+        | OpKind::VtableEq { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. } => false,
         OpKind::NativeMap(m) => m.may_abort(),

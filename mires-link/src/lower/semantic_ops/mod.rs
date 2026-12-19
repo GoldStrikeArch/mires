@@ -695,6 +695,7 @@ pub fn support_of(
         | BodySemantic::StdContainerDrop
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
+        | BodySemantic::JsExportUnchecked
         | BodySemantic::JsExportOut
         | BodySemantic::JsMarshalToJs
         | BodySemantic::JsMarshalFromJs

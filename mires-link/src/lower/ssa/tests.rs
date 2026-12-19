@@ -1487,6 +1487,7 @@ pub(crate) mod check {
                 mix(seed, *off);
                 mix(seed, *len);
             }
+            Value::Dyn { vtable, .. } => mix(seed, u64::from(vtable.0)),
             Value::Fn(name) => mix(seed, u64::from(name.0)),
             Value::Opaque(_) => mix(seed, 7),
         }

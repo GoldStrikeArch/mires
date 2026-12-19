@@ -409,6 +409,8 @@ define_runtime_registry! {
         // Core allocator, uncatchable abort, and unwinding helpers
         // -----------------------------------------------------------------------------------------
         Alloc => ("alloc", WRITE_ALLOC_DIVERGE, true, arity!(2)),
+        AllocRawU8 => ("alloc_raw_u8", WRITE_ALLOC_DIVERGE, true, arity!(2)),
+        AllocRawU8Zeroed => ("alloc_raw_u8_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         Dealloc => ("dealloc", READ_WRITE_DIVERGE, true, arity!(3)),
         Realloc => ("realloc", READ_WRITE_ALLOC_DIVERGE, true, arity!(4)),
         AllocZeroed => ("alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
@@ -425,9 +427,9 @@ define_runtime_registry! {
         // -----------------------------------------------------------------------------------------
         // Memory, byte-buffer, array-repeat, and slot-box helpers
         // -----------------------------------------------------------------------------------------
-        Copy => ("copy", READ_WRITE_DIVERGE, true, arity!(3..=5)),
-        CopyNonoverlapping => ("copy_nonoverlapping", READ_WRITE_DIVERGE, true, arity!(3..=5)),
-        WriteBytes => ("write_bytes", WRITE_DIVERGE, true, arity!(3..=4)),
+        Copy => ("copy", READ_WRITE_DIVERGE, true, arity!(3..=6)),
+        CopyNonoverlapping => ("copy_nonoverlapping", READ_WRITE_DIVERGE, true, arity!(3..=6)),
+        WriteBytes => ("write_bytes", WRITE_DIVERGE, true, arity!(3..=5)),
         CompareBytes => ("compare_bytes", READ_DIVERGE, true, arity!(3)),
         // -----------------------------------------------------------------------------------------
         // Float formatting, parsing, and exponent libm helpers
@@ -498,7 +500,7 @@ define_runtime_registry! {
         Retype => ("retype", READ_WRITE_ALLOC_DIVERGE, true, arity!(3)),
         RetypeRc => ("retype_rc", READ_WRITE_ALLOC_DIVERGE, true, arity!(4)),
         Offset => ("offset", READ_ALLOC_DIVERGE, true, arity!(3)),
-        OffsetFrom => ("offset_from", READ_DIVERGE, true, arity!(2)),
+        OffsetFrom => ("offset_from", READ_DIVERGE, true, arity!(2..=3)),
         PtrEq => ("ptr_eq", READ, true, arity!(2)),
         SlicePtrEq => ("slice_ptr_eq", READ, true, arity!(2)),
         FatPtrEq => ("fat_ptr_eq", READ, true, arity!(2)),
@@ -744,7 +746,7 @@ define_runtime_registry! {
         HostTry => ("host_try", READ_WRITE_ALLOC_THROW, false, arity!(1..=2)),
         HostFuturePromise => ("host_future_promise", READ_WRITE_ALLOC_THROW, false, arity!(2..=3)),
         HostIsError => ("host_is_error", READ_THROW, false, arity!(1)),
-        HostBadRead => ("host_bad_read", ALLOC_THROW_DIVERGE, false, arity!(0)),
+        HostBadRead => ("host_bad_read", ALLOC_THROW_DIVERGE, false, arity!(0..=2)),
         HostLocalWaker => ("host_local_waker", ALLOC_THROW, false, arity!(1)),
         HostTask => ("host_task", ALLOC_THROW, false, arity!(1)),
         Settled => ("settled", WRITE_ALLOC_THROW, false, arity!(2)),
@@ -776,6 +778,7 @@ define_runtime_registry! {
         W2AllocZeroed => ("w2_alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2Realloc => ("w2_realloc", READ_WRITE_ALLOC_DIVERGE, true, arity!(4)),
         W2Dealloc => ("w2_dealloc", READ_WRITE_DIVERGE, true, arity!(3)),
+        W2CheckLive => ("w2_check_live", READ_DIVERGE, true, arity!(1)),
         W2LoadI8 => ("w2_load_i8", READ, true, arity!(1)),
         W2LoadU8 => ("w2_load_u8", READ, true, arity!(1)),
         W2LoadI16 => ("w2_load_i16", READ, true, arity!(1)),
@@ -830,6 +833,16 @@ define_runtime_registry! {
         PodElemViewOf => ("_pod_elem_view_of", READ, false, arity!(none)),
         W2Enable => ("_w2_enable", READ_WRITE_ALLOC, false, arity!(none)),
         W2State => ("_w2", READ_WRITE, false, arity!(none)),
+        W2U8 => ("_w2_u8", READ_WRITE, false, arity!(none)),
+        W2I8 => ("_w2_i8", READ_WRITE, false, arity!(none)),
+        W2I16 => ("_w2_i16", READ_WRITE, false, arity!(none)),
+        W2U16 => ("_w2_u16", READ_WRITE, false, arity!(none)),
+        W2I32 => ("_w2_i32", READ_WRITE, false, arity!(none)),
+        W2U32 => ("_w2_u32", READ_WRITE, false, arity!(none)),
+        W2F32 => ("_w2_f32", READ_WRITE, false, arity!(none)),
+        W2F64 => ("_w2_f64", READ_WRITE, false, arity!(none)),
+        W2Dv => ("_w2_dv", READ_WRITE, false, arity!(none)),
+        W2Live => ("_w2_live", READ, false, arity!(none)),
     }
 
     math {

@@ -76,7 +76,8 @@ pub use containers::{
     is_global_vec_drop_glue, is_global_vec_ty, is_noop_global_vec_drop_glue,
     is_noop_global_vec_drop_glue_with_rcfree, is_string_drop_glue, is_unsafe_cell_descriptor,
     is_vec_len_field, native_vec_drop_glue_elem, native_vec_ta_kind, peeled_typed_array_kind,
-    ta_zero_is_numeric_zero, ty_effectively_needs_drop, view_final_struct_field,
+    ta_zero_is_numeric_zero, ty_effectively_needs_drop, ty_effectively_needs_drop_for_heap,
+    view_final_struct_field,
 };
 
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
@@ -667,6 +668,12 @@ impl HeapPlan {
                     return;
                 }
                 match table.get(peeled).map(|d| &d.kind) {
+                    Some(TypeKind::Adt {
+                        kind: mires_object::jir::types::AdtKind::Opaque,
+                        ..
+                    }) => {
+                        needed = true;
+                    }
                     Some(TypeKind::Adt { def, .. }) => {
                         if self.boxed_defs.contains(def)
                             || self.raw_field_projected_defs.contains(def)
@@ -680,12 +687,25 @@ impl HeapPlan {
                         }
                     }
                     Some(
-                        TypeKind::Tuple(_) | TypeKind::Closure { .. } | TypeKind::Coroutine(_),
+                        TypeKind::Tuple(_)
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. },
                     ) if non_adt_box_key(table, peeled).is_none_or(|key| {
                         self.boxed_non_adt_keys.contains(&key)
                             || self.raw_field_projected_non_adt_keys.contains(&key)
                     }) =>
                     {
+                        needed = true;
+                    }
+                    Some(
+                        TypeKind::Dynamic { .. }
+                        | TypeKind::Opaque
+                        | TypeKind::Foreign(_)
+                        | TypeKind::Slice(_)
+                        | TypeKind::Str,
+                    )
+                    | None => {
                         needed = true;
                     }
                     _ => {}
@@ -757,22 +777,6 @@ impl HeapPlan {
         let peeled = table.peeled(vec_ty);
         !ext.vec_internally_accessed_types.contains(&peeled)
             && !ext.vec_from_raw_disqualified_types.contains(&peeled)
-    }
-
-    /// Returns a fail-closed `HeapPlan` view for whole-program `prune_drops` whenever any `Vec`
-    /// type is per-type disqualified or `Vec::from_raw_parts` fell back to `TDeallocMaybe`.
-    pub(crate) fn for_prune_drops(&self) -> std::borrow::Cow<'_, Self> {
-        if !self.has_disqualified_vecs() && !self.has_vec_from_raw_disqualified() {
-            return std::borrow::Cow::Borrowed(self);
-        }
-        let mut cloned = self.clone();
-        if self.has_disqualified_vecs() {
-            cloned.native_vec_enabled = false;
-        }
-        if self.has_vec_from_raw_disqualified() {
-            cloned.typed_heap_enabled = false;
-        }
-        std::borrow::Cow::Owned(cloned)
     }
 
     /// Whether any specific `Vec<T, Global>` type is disqualified while `native_vec_enabled` stays
@@ -884,19 +888,22 @@ impl HeapPlan {
         if self.native_string_enabled && is_string_drop_glue(item) {
             return true;
         }
-        if self.native_vec_enabled
-            && is_noop_global_vec_drop_glue(
-                item,
-                self.native_string_enabled,
-                self.native_vec_enabled,
-            )
-        {
-            if let Some(vty) = vec_item_ty(item) {
-                if let Some(interns) = item.and_then(|i| i.jir.interns()) {
-                    return self.is_native_vec_ty(&interns.types, vty);
+        if self.native_vec_enabled {
+            if let Some(item) = item {
+                if let Some(BodySemantic::DropGlue { ty, .. }) = item.jir.semantic() {
+                    if let Some(interns) = item.jir.interns() {
+                        let table = &interns.types;
+                        return is_direct_global_vec_ty(table, ty)
+                            && self.is_native_vec_ty(table, ty)
+                            && !ty_effectively_needs_drop_for_heap(
+                                table,
+                                ty,
+                                self,
+                                &BTreeSet::new(),
+                            );
+                    }
                 }
             }
-            return !self.has_disqualified_vecs();
         }
         false
     }
@@ -1356,6 +1363,10 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
             if witness_check_enabled() {
                 verify_ptr_world_plan(&ptr_world, table, funcs, &reachable_all, &analysis.plan)
                     .expect("invariant: ptr_world witness check failed");
+            }
+            if analysis.plan.world2_mode == World2Mode::Off && ptr_world.should_auto_enable_world2()
+            {
+                analysis.plan.world2_mode = World2Mode::Active { all_raw: false };
             }
             analysis.plan.set_ptr_world(ptr_world);
             if debug_enabled() {
@@ -1862,6 +1873,11 @@ impl<'a, F> HeapReachState<'a, F> {
                             }
                             std::ops::ControlFlow::<()>::Continue(())
                         });
+                    }
+                    OpKind::VtableEq { vtable, .. } => {
+                        if let Some(s) = interns.str(*vtable) {
+                            inlined_refs.insert(s);
+                        }
                     }
                     _ => {}
                 }

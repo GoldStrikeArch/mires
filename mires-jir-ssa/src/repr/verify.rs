@@ -1648,6 +1648,38 @@ impl<'a> Verifier<'a> {
                     self.ty(ty, "intrinsic type argument")?;
                 }
             }
+            OpKind::VtableEq { fat, .. } => {
+                let fat_ty = self.func.values[*fat].ty;
+                let Some(pointee) = self.pointee(fat_ty) else {
+                    return Err(Self::err(format!(
+                        "VtableEq: v{} has non-pointer type {:032x}",
+                        fat.0, fat_ty.0
+                    )));
+                };
+                let peeled_pt = self.peeled(pointee);
+                if !matches!(
+                    self.get_type(peeled_pt).map(|d| &d.kind),
+                    Some(TypeKind::Dynamic { .. })
+                ) {
+                    return Err(Self::err(format!(
+                        "VtableEq: v{} pointee {:032x} is not dyn",
+                        fat.0, pointee.0
+                    )));
+                }
+                if let Some(res) = result {
+                    let res_ty = self.func.values[res].ty;
+                    let peeled_res = self.peeled(res_ty);
+                    if !matches!(
+                        self.get_type(peeled_res).map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    ) {
+                        return Err(Self::err(format!(
+                            "VtableEq: result v{} has non-bool type {:032x}",
+                            res.0, res_ty.0
+                        )));
+                    }
+                }
+            }
             OpKind::Const(_)
             | OpKind::Host { .. }
             | OpKind::Assert { .. }
@@ -2327,5 +2359,6 @@ fn op_name(kind: &OpKind) -> &'static str {
         OpKind::SpillRead(_) => "SpillRead",
         OpKind::SpillWrite { .. } => "SpillWrite",
         OpKind::NativeMap(_) => "NativeMap",
+        OpKind::VtableEq { .. } => "VtableEq",
     }
 }

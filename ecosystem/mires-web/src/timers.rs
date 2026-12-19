@@ -1,11 +1,18 @@
-//! Browser timers (`setTimeout`, `setInterval`, `requestAnimationFrame`, `sleep`) and high-resolution time.
+//! Browser timers (`setTimeout`, `setInterval`, `requestAnimationFrame`, `sleep`) and
+//! high-resolution time.
+//!
+//! All timer handles ([`TimeoutHandle`], [`IntervalHandle`], [`AnimationFrameHandle`], and
+//! [`ScheduledInterval`]) follow consistent RAII cleanup semantics: dropping a handle cancels the
+//! underlying browser timer (and disposes any repeating Rust closure). Call `.forget()` when you
+//! intentionally want a timer to keep running after dropping its handle.
 
+use core::fmt;
 use mires::{js_bindings, DisposableCallback, JsFn, JsValue, Promise};
 
-/// Affine handle returned by [`set_timeout`] that cancels the pending timeout when consumed.
+/// RAII handle returned by [`set_timeout`] that cancels the pending timeout on drop or
+/// [`cancel`](Self::cancel).
 ///
-/// `TimeoutHandle` is non-`Copy` so cancelling a recycled browser timer ID twice is a compile-time
-/// error:
+/// `TimeoutHandle` is non-`Copy` so cancelling a timer ID twice is a compile-time error:
 ///
 /// ```compile_fail
 /// use mires_web::set_timeout;
@@ -16,82 +23,73 @@ use mires::{js_bindings, DisposableCallback, JsFn, JsValue, Promise};
 ///     handle.cancel();
 /// }
 /// ```
-#[must_use = "store the TimeoutHandle to cancel later or explicitly ignore it"]
+#[must_use = "dropping TimeoutHandle immediately cancels the timeout; keep it alive or call `.forget()`"]
 #[derive(Debug, PartialEq, Eq)]
-pub struct TimeoutHandle(u32);
+pub struct TimeoutHandle {
+    active: Option<u32>,
+}
 
 impl TimeoutHandle {
-    /// Returns the raw browser timer identifier.
+    /// Returns the raw browser timer identifier, or `0` if already detached.
     #[must_use]
     pub const fn id(&self) -> u32 {
-        self.0
-    }
-
-    /// Cancels this timeout (`clearTimeout`), consuming the handle so it cannot be cancelled twice.
-    pub fn cancel(self) {
-        js_clear_timeout(self.0);
-    }
-}
-
-/// Affine handle returned by [`set_interval`] that stops the repeating timer when consumed.
-#[must_use = "store the IntervalHandle to cancel later (or prefer `schedule_interval` for RAII cleanup)"]
-#[derive(Debug, PartialEq, Eq)]
-pub struct IntervalHandle(u32);
-
-impl IntervalHandle {
-    /// Returns the raw browser interval identifier.
-    #[must_use]
-    pub const fn id(&self) -> u32 {
-        self.0
-    }
-
-    /// Cancels this repeating interval (`clearInterval`), consuming the handle.
-    pub fn cancel(self) {
-        js_clear_interval(self.0);
-    }
-}
-
-/// Affine handle returned by [`request_animation_frame`] that cancels the scheduled frame.
-#[must_use = "store the AnimationFrameHandle to cancel later or explicitly ignore it"]
-#[derive(Debug, PartialEq, Eq)]
-pub struct AnimationFrameHandle(u32);
-
-impl AnimationFrameHandle {
-    /// Returns the raw browser animation-frame identifier.
-    #[must_use]
-    pub const fn id(&self) -> u32 {
-        self.0
-    }
-
-    /// Cancels this animation frame (`cancelAnimationFrame`), consuming the handle.
-    pub fn cancel(self) {
-        js_cancel_animation_frame(self.0);
-    }
-}
-
-/// RAII guard for a repeating browser interval (`setInterval`) backed by a disposable closure.
-///
-/// Dropping a `ScheduledInterval` automatically invokes `clearInterval` and disposes the captured
-/// Rust closure so repeating intervals cannot silently leak. Call [`cancel`](Self::cancel) to stop
-/// early, [`forget`](Self::forget) to let it run until page unload, or
-/// [`into_handle`](Self::into_handle) to detach into an unmanaged [`IntervalHandle`].
-#[must_use = "dropping ScheduledInterval immediately cancels the interval; keep it alive or call `.forget()`"]
-pub struct ScheduledInterval {
-    active: Option<(u32, DisposableCallback<(), ()>)>,
-}
-
-impl ScheduledInterval {
-    /// Schedules a repeating callback every `ms` milliseconds whose browser timer and Rust closure
-    /// are automatically cleaned up when the returned guard is dropped.
-    pub fn new(ms: u32, handler: impl FnMut() + 'static) -> Self {
-        let disposable = JsFn::<(), ()>::new_disposable_mut(handler);
-        let id = js_set_interval(disposable.as_fn(), ms);
-        Self {
-            active: Some((id, disposable)),
+        match self.active {
+            Some(id) => id,
+            None => 0,
         }
     }
 
-    /// Returns the raw browser interval identifier.
+    /// Cancels this timeout (`clearTimeout`), consuming the handle so it cannot be cancelled twice.
+    pub fn cancel(mut self) {
+        if let Some(id) = self.active.take() {
+            js_clear_timeout(id);
+        }
+    }
+
+    /// Detaches this handle from RAII cleanup so the timeout fires normally even after drop.
+    pub fn forget(mut self) {
+        self.active = None;
+    }
+}
+
+impl Drop for TimeoutHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.active.take() {
+            js_clear_timeout(id);
+        }
+    }
+}
+
+/// RAII handle returned by [`set_interval`] backed by a disposable closure.
+///
+/// Dropping an `IntervalHandle` automatically invokes `clearInterval` and disposes its captured
+/// Rust closure so repeating intervals cannot leak. Call [`cancel`](Self::cancel) to stop early or
+/// [`forget`](Self::forget) to let it run until page unload.
+///
+/// ```compile_fail
+/// use mires_web::set_interval;
+///
+/// fn cannot_double_cancel() {
+///     let handle = set_interval(100, || {});
+///     handle.cancel();
+///     handle.cancel();
+/// }
+/// ```
+#[must_use = "dropping IntervalHandle immediately cancels the interval; keep it alive or call `.forget()`"]
+pub struct IntervalHandle {
+    active: Option<(u32, DisposableCallback<(), ()>)>,
+}
+
+impl fmt::Debug for IntervalHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntervalHandle")
+            .field("id", &self.id())
+            .finish()
+    }
+}
+
+impl IntervalHandle {
+    /// Returns the raw browser interval identifier, or `0` if already detached.
     #[must_use]
     pub fn id(&self) -> u32 {
         self.active.as_ref().map_or(0, |(id, _)| *id)
@@ -111,18 +109,9 @@ impl ScheduledInterval {
             let _ = disposable.forget();
         }
     }
-
-    /// Detaches this interval from RAII cleanup and returns an unmanaged [`IntervalHandle`].
-    pub fn into_handle(mut self) -> IntervalHandle {
-        let Some((id, disposable)) = self.active.take() else {
-            return IntervalHandle(0);
-        };
-        let _ = disposable.forget();
-        IntervalHandle(id)
-    }
 }
 
-impl Drop for ScheduledInterval {
+impl Drop for IntervalHandle {
     fn drop(&mut self) {
         if let Some((id, disposable)) = self.active.take() {
             js_clear_interval(id);
@@ -131,16 +120,128 @@ impl Drop for ScheduledInterval {
     }
 }
 
-/// Schedules a one-shot callback after `ms` milliseconds (`setTimeout`).
-pub fn set_timeout(ms: u32, handler: impl FnOnce() + 'static) -> TimeoutHandle {
-    TimeoutHandle(js_set_timeout(JsFn::new_once(handler), ms))
+/// RAII handle returned by [`request_animation_frame`] and [`request_animation_frame_mut`] that
+/// cancels the scheduled frame on drop or [`cancel`](Self::cancel).
+///
+/// ```compile_fail
+/// use mires_web::request_animation_frame;
+///
+/// fn cannot_double_cancel() {
+///     let handle = request_animation_frame(|_| {});
+///     handle.cancel();
+///     handle.cancel();
+/// }
+/// ```
+#[must_use = "dropping AnimationFrameHandle immediately cancels the frame; keep it alive or call `.forget()`"]
+pub struct AnimationFrameHandle {
+    active: Option<u32>,
+    disposable: Option<DisposableCallback<(f64,), ()>>,
 }
 
-/// Schedules an unmanaged repeating callback every `ms` milliseconds (`setInterval`).
+impl fmt::Debug for AnimationFrameHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnimationFrameHandle")
+            .field("id", &self.id())
+            .finish()
+    }
+}
+
+impl AnimationFrameHandle {
+    /// Returns the raw browser animation-frame identifier, or `0` if already detached.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        match self.active {
+            Some(id) => id,
+            None => 0,
+        }
+    }
+
+    /// Cancels this animation frame (`cancelAnimationFrame`) and disposes its closure if managed.
+    pub fn cancel(mut self) {
+        if let Some(id) = self.active.take() {
+            js_cancel_animation_frame(id);
+        }
+        drop(self.disposable.take());
+    }
+
+    /// Detaches this handle from RAII cleanup so the scheduled animation frame fires after drop.
+    pub fn forget(mut self) {
+        self.active = None;
+        if let Some(disposable) = self.disposable.take() {
+            let _ = disposable.forget();
+        }
+    }
+}
+
+impl Drop for AnimationFrameHandle {
+    fn drop(&mut self) {
+        if let Some(id) = self.active.take() {
+            js_cancel_animation_frame(id);
+        }
+        drop(self.disposable.take());
+    }
+}
+
+/// RAII guard for a repeating browser interval (`setInterval`) backed by a disposable closure.
 ///
-/// Prefer [`schedule_interval`] when you want automatic `clearInterval` + closure disposal on drop.
+/// Equivalent to [`IntervalHandle`]; kept for backwards compatibility with existing callers.
+#[must_use = "dropping ScheduledInterval immediately cancels the interval; keep it alive or call `.forget()`"]
+#[derive(Debug)]
+pub struct ScheduledInterval {
+    inner: IntervalHandle,
+}
+
+impl ScheduledInterval {
+    /// Schedules a repeating callback every `ms` milliseconds whose browser timer and Rust closure
+    /// are automatically cleaned up when the returned guard is dropped.
+    pub fn new(ms: u32, handler: impl FnMut() + 'static) -> Self {
+        Self {
+            inner: set_interval(ms, handler),
+        }
+    }
+
+    /// Returns the raw browser interval identifier.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.inner.id()
+    }
+
+    /// Cancels this repeating interval (`clearInterval`) and disposes its Rust closure immediately.
+    pub fn cancel(self) {
+        self.inner.cancel();
+    }
+
+    /// Detaches this interval from RAII cleanup so it keeps running until page unload.
+    pub fn forget(self) {
+        self.inner.forget();
+    }
+
+    /// Unwraps this guard into its underlying RAII [`IntervalHandle`] without leaking the closure.
+    pub fn into_handle(self) -> IntervalHandle {
+        self.inner
+    }
+}
+
+/// Schedules a one-shot callback after `ms` milliseconds (`setTimeout`).
+///
+/// Dropping the returned [`TimeoutHandle`] cancels the timeout unless `.forget()` is called.
+pub fn set_timeout(ms: u32, handler: impl FnOnce() + 'static) -> TimeoutHandle {
+    TimeoutHandle {
+        active: Some(js_set_timeout(JsFn::new_once(handler), ms)),
+    }
+}
+
+/// Schedules a repeating callback every `ms` milliseconds (`setInterval`) backed by a disposable
+/// closure.
+///
+/// Dropping the returned [`IntervalHandle`] automatically calls `clearInterval` and disposes the
+/// captured Rust closure unless `.forget()` is called.
 pub fn set_interval(ms: u32, handler: impl FnMut() + 'static) -> IntervalHandle {
-    IntervalHandle(js_set_interval(JsFn::new_mut(handler), ms))
+    let disposable = JsFn::<(), ()>::new_disposable_mut(handler);
+    let id = js_set_interval(disposable.as_fn(), ms);
+    IntervalHandle {
+        active: Some((id, disposable)),
+    }
 }
 
 /// Schedules a repeating callback every `ms` milliseconds managed by an RAII [`ScheduledInterval`]
@@ -151,13 +252,24 @@ pub fn schedule_interval(ms: u32, handler: impl FnMut() + 'static) -> ScheduledI
 
 /// Schedules a one-shot animation frame callback (`requestAnimationFrame`), receiving the frame
 /// timestamp in milliseconds.
+///
+/// Dropping the returned [`AnimationFrameHandle`] cancels the frame unless `.forget()` is called.
 pub fn request_animation_frame(handler: impl FnOnce(f64) + 'static) -> AnimationFrameHandle {
-    AnimationFrameHandle(js_request_animation_frame(JsFn::new_once(handler)))
+    AnimationFrameHandle {
+        active: Some(js_request_animation_frame(JsFn::new_once(handler))),
+        disposable: None,
+    }
 }
 
-/// Schedules an animation frame callback accepting a reusable `FnMut(f64)` closure.
+/// Schedules an animation frame callback accepting a reusable `FnMut(f64)` closure backed by a
+/// disposable callback.
 pub fn request_animation_frame_mut(handler: impl FnMut(f64) + 'static) -> AnimationFrameHandle {
-    AnimationFrameHandle(js_request_animation_frame(JsFn::new_mut(handler)))
+    let disposable = JsFn::<(f64,), ()>::new_disposable_mut(handler);
+    let id = js_request_animation_frame(disposable.as_fn());
+    AnimationFrameHandle {
+        active: Some(id),
+        disposable: Some(disposable),
+    }
 }
 
 /// Queues a one-shot microtask (`queueMicrotask`).
@@ -230,7 +342,8 @@ mod tests {
     use alloc::string::String;
 
     use super::{
-        queue_microtask, request_animation_frame, schedule_interval, set_interval, set_timeout,
+        queue_microtask, request_animation_frame, request_animation_frame_mut, schedule_interval,
+        set_interval, set_timeout,
     };
 
     #[test]
@@ -243,9 +356,15 @@ mod tests {
             let _ = t.id();
             t.cancel();
 
+            let t_forget = set_timeout(16, || {});
+            t_forget.forget();
+
             let iv = set_interval(100, || {});
             let _ = iv.id();
             iv.cancel();
+
+            let iv_forget = set_interval(100, || {});
+            iv_forget.forget();
 
             let guard = schedule_interval(250, || {});
             let _ = guard.id();
@@ -263,6 +382,12 @@ mod tests {
             });
             let _ = r.id();
             r.cancel();
+
+            let r_forget = request_animation_frame(|_| {});
+            r_forget.forget();
+
+            let r_mut = request_animation_frame_mut(|_| {});
+            r_mut.cancel();
 
             let owned3 = String::from("microtask");
             queue_microtask(move || {

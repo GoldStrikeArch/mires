@@ -1556,6 +1556,7 @@ const fn is_js_boundary_semantic(semantic: BodySemantic) -> bool {
     matches!(
         semantic,
         BodySemantic::JsExport
+            | BodySemantic::JsExportUnchecked
             | BodySemantic::JsExportOut
             | BodySemantic::JsMarshalToJs
             | BodySemantic::JsMarshalFromJs

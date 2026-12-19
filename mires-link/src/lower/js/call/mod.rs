@@ -34,16 +34,20 @@ mod typed_heap;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use crate::jir::decline::OpClass;
 use crate::plan::rc_cell::{
     build_rc_same_alloc_expr, build_rc_slice_copy_stmts, wrap_rc_target, RcPayloadKind,
 };
-use mires_jir_ssa::repr::{Op, OpKind, Proj, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{Dominators, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::CallerLocation;
-use mires_object::jir::semantic::{CallSemantic, DropGlue, ItemId, StandardOperation};
+use mires_object::jir::semantic::{
+    CallSemantic, CastKind, DropGlue, ItemId, StandardOperation, UnaryOp,
+};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::ptr::sequenced;
@@ -210,14 +214,14 @@ impl JsCx<'_> {
 
         match callee {
             RCallee::Direct { item, link_name } => {
-                self.emit_direct_call(op, *item, *link_name, arguments, physical)
+                self.emit_direct_call(op, *item, *link_name, effective_args, arguments, physical)
             }
             RCallee::Foreign { symbol, .. } => {
                 let sym = self.link_name(*symbol)?;
-                if let Some(w2_helper) =
-                    self.try_w2_linear_raw_alloc_helper(&sym, op, effective_args)
+                if let Some(helper) =
+                    self.try_specialized_raw_alloc_helper(&sym, op, effective_args, arguments.len())
                 {
-                    return Ok(Lowered::value(shim_call(w2_helper, arguments)));
+                    return Ok(Lowered::value(shim_call(helper, arguments)));
                 }
                 Ok(Lowered::value(jsast::call(jsast::id(sym), arguments)))
             }
@@ -228,9 +232,15 @@ impl JsCx<'_> {
                 self.expr_of(*function)?,
                 arguments,
             ))),
-            RCallee::Virtual { slot, receiver } => {
-                self.emit_virtual_call(*slot, *receiver, arguments, owned_virtual_receiver)
-            }
+            RCallee::Virtual { slot, receiver } => self.emit_virtual_call_with_op(
+                Some(op),
+                *slot,
+                *receiver,
+                effective_args,
+                op.result,
+                arguments,
+                owned_virtual_receiver,
+            ),
             RCallee::Nop => unreachable!("handled above"),
         }
     }
@@ -1122,6 +1132,7 @@ impl JsCx<'_> {
         op: &Op,
         item: ItemId,
         link_name: StrId,
+        effective_args: &[ValueId],
         arguments: Vec<Expr>,
         physical: Option<&crate::plan::abi_flat::FlatSig>,
     ) -> Res<Lowered> {
@@ -1129,6 +1140,13 @@ impl JsCx<'_> {
             Some(name) => name.as_str().to_owned(),
             None => self.link_name(link_name)?,
         };
+        if physical.is_none() {
+            if let Some(helper) =
+                self.try_specialized_raw_alloc_helper(&name, op, effective_args, arguments.len())
+            {
+                return Ok(Lowered::value(shim_call(helper, arguments)));
+            }
+        }
         let call = jsast::call(jsast::id(name), arguments);
         let tagged = physical
             .and_then(|sig| sig.result.as_ref())
@@ -1248,8 +1266,10 @@ impl JsCx<'_> {
         mut arguments: Vec<Expr>,
     ) -> Res<Lowered> {
         let name = self.link_name(member)?;
-        if let Some(w2_helper) = self.try_w2_linear_raw_alloc_helper(&name, op, args) {
-            return Ok(Lowered::value(shim_call(w2_helper, arguments)));
+        if let Some(helper) =
+            self.try_specialized_raw_alloc_helper(&name, op, args, arguments.len())
+        {
+            return Ok(Lowered::value(shim_call(helper, arguments)));
         }
         if let Some(expr) = super::intrinsics::try_lower_math_runtime_call(&name, &arguments) {
             return Ok(Lowered::value(expr));
@@ -1288,10 +1308,44 @@ impl JsCx<'_> {
     /// receiver's `dyn` principal trait with concrete direct targets at `slot`, emits a guarded
     /// polymorphic inline cache (`m === vt0 ? fn0(d, ...) : ... : m[slot](d, ...)`) so V8/JSC can
     /// inline each monomorphic target while keeping the fallback 100% sound in open worlds.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "test entry point delegating to emit_virtual_call_with_op"
+        )
+    )]
     fn emit_virtual_call(
         &mut self,
         slot: u32,
         receiver_ty: crate::jir::types::TypeId,
+        arg_values: &[ValueId],
+        result: Option<ValueId>,
+        arguments: Vec<Expr>,
+        owned_virtual_receiver: bool,
+    ) -> Res<Lowered> {
+        self.emit_virtual_call_with_op(
+            None,
+            slot,
+            receiver_ty,
+            arg_values,
+            result,
+            arguments,
+            owned_virtual_receiver,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors emit_virtual_call with optional Op handle for block identification"
+    )]
+    fn emit_virtual_call_with_op(
+        &mut self,
+        call_op: Option<&Op>,
+        slot: u32,
+        receiver_ty: crate::jir::types::TypeId,
+        arg_values: &[ValueId],
+        result: Option<ValueId>,
         arguments: Vec<Expr>,
         owned_virtual_receiver: bool,
     ) -> Res<Lowered> {
@@ -1315,81 +1369,122 @@ impl JsCx<'_> {
             Some(mires_object::opts::Profile::ReleaseSpeed)
         ) && slot >= 3
             && !self.vtable_pics.is_empty()
+            && arg_values.len() == arguments.len()
         {
             if let Some(principal) = self.dyn_principal_of(receiver_ty) {
-                if let Some(entries) = self.vtable_pics.get(&principal) {
-                    // Group vtables sharing the exact same method function in deterministic order.
-                    let mut grouped: Vec<(Vec<&str>, &str)> = Vec::new();
-                    for entry in entries {
-                        let Some(method_name) = entry.methods.get(&slot) else {
-                            continue;
-                        };
-                        if let Some((vts, _)) =
-                            grouped.iter_mut().find(|(_, m)| *m == method_name.as_str())
-                        {
-                            vts.push(entry.vtable.as_str());
-                        } else {
-                            grouped.push((vec![entry.vtable.as_str()], method_name.as_str()));
+                if let Some(entries) = self.env.vtable_pics.get(&principal) {
+                    let call_arg_tys: Option<Vec<crate::jir::types::TypeId>> = arg_values
+                        .iter()
+                        .skip(1)
+                        .map(|&v| self.ty_of(v).ok().map(|ty| self.table.peeled(ty)))
+                        .collect();
+                    let call_ret_ty: Option<Option<crate::jir::types::TypeId>> =
+                        result.and_then(|r| {
+                            self.ty_of(r)
+                                .ok()
+                                .map(|ty| (!self.table.is_zst(ty)).then(|| self.table.peeled(ty)))
+                        });
+                    if let Some(call_arg_tys) = call_arg_tys {
+                        let excluded_vtables = excluded_pic_vtables(
+                            &self.env,
+                            call_op,
+                            slot,
+                            receiver_ty,
+                            arg_values,
+                            result,
+                        );
+                        // Filter by call-site parameter arity, non-receiver arg types, and return
+                        // type before enforcing `MAX_VIRTUAL_PIC_TARGETS`, excluding any vtables
+                        // already rejected on dominating SSA `OpKind::VtableEq` false-edges so
+                        // open-world SSA PIC fallbacks never emit duplicate JS ternary checks.
+                        let mut matched_count = 0usize;
+                        let mut grouped: Vec<(Vec<&str>, &str)> = Vec::new();
+                        for entry in entries {
+                            let Some(method) = entry.methods.get(&slot) else {
+                                continue;
+                            };
+                            if !method.matches_call_site(
+                                arguments.len(),
+                                &call_arg_tys,
+                                call_ret_ty,
+                            ) {
+                                continue;
+                            }
+                            if excluded_vtables.contains(entry.vtable.as_str()) {
+                                continue;
+                            }
+                            matched_count += 1;
+                            if matched_count > super::unsize::MAX_VIRTUAL_PIC_TARGETS {
+                                grouped.clear();
+                                break;
+                            }
+                            if let Some((vts, _)) =
+                                grouped.iter_mut().find(|(_, m)| *m == method.name.as_str())
+                            {
+                                vts.push(entry.vtable.as_str());
+                            } else {
+                                grouped.push((vec![entry.vtable.as_str()], method.name.as_str()));
+                            }
                         }
-                    }
-                    if !grouped.is_empty() {
-                        let vt_tmp = self.alloc_temp();
-                        prelude.push(jsast::expr_stmt(jsast::assign(
-                            jsast::AssignTarget::ident(vt_tmp.clone()),
-                            jsast::member(receiver, ptr::META),
-                        )));
-                        let vt_id = jsast::id(vt_tmp);
-
-                        let mut call_args = Vec::with_capacity(1 + rest.len());
-                        let data_arg = if is_trivial_pic_arg(&data) {
-                            data
-                        } else {
-                            let tmp = self.alloc_temp();
+                        if !grouped.is_empty() {
+                            let vt_tmp = self.alloc_temp();
                             prelude.push(jsast::expr_stmt(jsast::assign(
-                                jsast::AssignTarget::ident(tmp.clone()),
-                                data,
+                                jsast::AssignTarget::ident(vt_tmp.clone()),
+                                jsast::member(receiver, ptr::META),
                             )));
-                            jsast::id(tmp)
-                        };
-                        call_args.push(data_arg);
-                        for arg in rest {
-                            if is_trivial_pic_arg(arg) {
-                                call_args.push(arg.clone());
+                            let vt_id = jsast::id(vt_tmp);
+
+                            let mut call_args = Vec::with_capacity(1 + rest.len());
+                            let data_arg = if is_trivial_pic_arg(&data) {
+                                data
                             } else {
                                 let tmp = self.alloc_temp();
                                 prelude.push(jsast::expr_stmt(jsast::assign(
                                     jsast::AssignTarget::ident(tmp.clone()),
-                                    arg.clone(),
+                                    data,
                                 )));
-                                call_args.push(jsast::id(tmp));
+                                jsast::id(tmp)
+                            };
+                            call_args.push(data_arg);
+                            for arg in rest {
+                                if is_trivial_pic_arg(arg) {
+                                    call_args.push(arg.clone());
+                                } else {
+                                    let tmp = self.alloc_temp();
+                                    prelude.push(jsast::expr_stmt(jsast::assign(
+                                        jsast::AssignTarget::ident(tmp.clone()),
+                                        arg.clone(),
+                                    )));
+                                    call_args.push(jsast::id(tmp));
+                                }
                             }
-                        }
 
-                        // Build the guarded PIC ternary right-to-left ending in the exact fallback
-                        // `vt[slot](d, ...args)`.
-                        let mut expr = jsast::call(
-                            jsast::index(vt_id.clone(), jsast::num(f64::from(slot))),
-                            call_args.clone(),
-                        );
-                        for (vts, method_name) in grouped.into_iter().rev() {
-                            let mut test = jsast::binary(
-                                jsast::BinOp::StrictEq,
-                                vt_id.clone(),
-                                jsast::id(vts[0]),
+                            // Build the guarded PIC ternary right-to-left ending in the exact
+                            // fallback `vt[slot](d, ...args)`.
+                            let mut expr = jsast::call(
+                                jsast::index(vt_id.clone(), jsast::num(f64::from(slot))),
+                                call_args.clone(),
                             );
-                            for &vt_name in &vts[1..] {
-                                let eq = jsast::binary(
+                            for (vts, method_name) in grouped.into_iter().rev() {
+                                let mut test = jsast::binary(
                                     jsast::BinOp::StrictEq,
                                     vt_id.clone(),
-                                    jsast::id(vt_name),
+                                    jsast::id(vts[0]),
                                 );
-                                test = jsast::binary(jsast::BinOp::Or, test, eq);
+                                for &vt_name in &vts[1..] {
+                                    let eq = jsast::binary(
+                                        jsast::BinOp::StrictEq,
+                                        vt_id.clone(),
+                                        jsast::id(vt_name),
+                                    );
+                                    test = jsast::binary(jsast::BinOp::Or, test, eq);
+                                }
+                                let direct_call =
+                                    jsast::call(jsast::id(method_name), call_args.clone());
+                                expr = jsast::cond(test, direct_call, expr);
                             }
-                            let direct_call =
-                                jsast::call(jsast::id(method_name), call_args.clone());
-                            expr = jsast::cond(test, direct_call, expr);
+                            return Ok(Lowered::Value(prelude, expr));
                         }
-                        return Ok(Lowered::Value(prelude, expr));
                     }
                 }
             }
@@ -1530,31 +1625,69 @@ impl JsCx<'_> {
         Ok(entry.caller_location)
     }
 
-    /// Maps raw allocator calls (`__rust_alloc*`/`__rg_alloc*`/`alloc*`) whose pointer SSA value
-    /// belongs to a proven `PtrWorldKind::World2Linear` component directly to `ShimHelper::W2*`.
-    fn try_w2_linear_raw_alloc_helper(
+    /// Routes raw allocator calls (`__rust_alloc*` / `__rg_alloc*` / `alloc*` including mangled
+    /// `RCallee::Direct` shims recognized by `is_raw_alloc_shim_name`) based on solved `ptr_world`:
+    /// - `World2Linear` -> `w2_alloc` / `w2_alloc_zeroed` / `w2_realloc` / `w2_dealloc`.
+    /// - `MixedStraddling` with `scalar_only_raw_alloc` -> `alloc_raw_u8` / `alloc_raw_u8_zeroed`
+    ///   (byte-granular `Uint8Array` backing avoiding `_arr_scalar_proxy` Proxies).
+    fn try_specialized_raw_alloc_helper(
         &self,
         name: &str,
         op: &Op,
         args: &[ValueId],
+        arg_count: usize,
     ) -> Option<ShimHelper> {
-        let (helper, ptr_val) = match name {
-            "__rust_alloc" | "__rg_alloc" | "alloc" => (ShimHelper::W2Alloc, op.result),
-            "__rust_alloc_zeroed" | "__rg_alloc_zeroed" | "alloc_zeroed" => {
-                (ShimHelper::W2AllocZeroed, op.result)
-            }
-            "__rust_realloc" | "__rg_realloc" | "realloc" => {
-                (ShimHelper::W2Realloc, args.first().copied().or(op.result))
-            }
-            "__rust_dealloc" | "__rg_dealloc" | "dealloc" => {
-                (ShimHelper::W2Dealloc, args.first().copied())
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Alloc,
+            AllocZeroed,
+            Realloc,
+            Dealloc,
+        }
+        let kind = match name {
+            "__rust_alloc" | "__rg_alloc" | "alloc" => Kind::Alloc,
+            "__rust_alloc_zeroed" | "__rg_alloc_zeroed" | "alloc_zeroed" => Kind::AllocZeroed,
+            "__rust_realloc" | "__rg_realloc" | "realloc" => Kind::Realloc,
+            "__rust_dealloc" | "__rg_dealloc" | "dealloc" => Kind::Dealloc,
+            _ if crate::analysis::ptr_world::is_raw_alloc_shim_name(name) => {
+                if name.contains("dealloc") {
+                    Kind::Dealloc
+                } else if name.contains("realloc") {
+                    Kind::Realloc
+                } else if name.contains("zeroed") {
+                    Kind::AllocZeroed
+                } else {
+                    Kind::Alloc
+                }
             }
             _ => return None,
         };
+        let (expected_arity, ptr_val) = match kind {
+            Kind::Alloc | Kind::AllocZeroed => (2, op.result),
+            Kind::Realloc => (4, args.first().copied().or(op.result)),
+            Kind::Dealloc => (3, args.first().copied()),
+        };
+        if arg_count != expected_arity {
+            return None;
+        }
         let ptr_v = ptr_val?;
-        self.ptr_world_of_val(Some(ptr_v))
-            .is_world2_linear()
-            .then_some(helper)
+        let summary = self.ptr_summary_of_val(Some(ptr_v));
+        if summary.world.is_world2_linear() {
+            return Some(match kind {
+                Kind::Alloc => ShimHelper::W2Alloc,
+                Kind::AllocZeroed => ShimHelper::W2AllocZeroed,
+                Kind::Realloc => ShimHelper::W2Realloc,
+                Kind::Dealloc => ShimHelper::W2Dealloc,
+            });
+        }
+        if summary.scalar_only_raw_alloc {
+            return match kind {
+                Kind::Alloc => Some(ShimHelper::AllocRawU8),
+                Kind::AllocZeroed => Some(ShimHelper::AllocRawU8Zeroed),
+                Kind::Realloc | Kind::Dealloc => None,
+            };
+        }
+        None
     }
 
     /// An interned link name, as a `String`.
@@ -1698,4 +1831,691 @@ pub fn is_trivial_pic_arg(expr: &Expr) -> bool {
 
 fn vtable_slot(receiver: Expr, slot: f64) -> Expr {
     jsast::index(super::ptr::meta(receiver), jsast::num(slot))
+}
+
+fn peel_vtable_receiver(env: &super::LowerEnv<'_>, mut v: ValueId) -> ValueId {
+    for _ in 0..16 {
+        let Some(def) = env.def_of(v) else {
+            break;
+        };
+        match &def.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } => v = *inner,
+            OpKind::Deref(pointer)
+                if env.ty_of(v).ok().is_some_and(|ty| {
+                    matches!(
+                        value::kind(env.table, ty),
+                        Some(mires_object::jir::types::TypeKind::Dynamic { .. })
+                    )
+                }) =>
+            {
+                v = *pointer;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+fn resolve_vtable_eq_scrut(
+    env: &super::LowerEnv<'_>,
+    mut v: ValueId,
+) -> Option<(ValueId, StrId, bool)> {
+    let mut negated = false;
+    for _ in 0..16 {
+        let def = env.def_of(v)?;
+        match &def.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+            OpKind::Unary {
+                op: UnaryOp::Not,
+                v: inner,
+                ..
+            } => {
+                negated = !negated;
+                v = *inner;
+            }
+            OpKind::VtableEq { fat, vtable } => return Some((*fat, *vtable, negated)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn switch_false_vtable_eq(
+    env: &super::LowerEnv<'_>,
+    pred: RBlockId,
+    cur: RBlockId,
+) -> Option<(ValueId, StrId)> {
+    let RTerm::Switch {
+        scrut,
+        scrut_ty,
+        cases,
+        default,
+    } = &env.func.blocks[pred].term
+    else {
+        return None;
+    };
+    let (eq_fat, vtable, negated) = resolve_vtable_eq_scrut(env, *scrut)?;
+    let (false_val, true_val) = if negated {
+        (1u128, 0u128)
+    } else {
+        (0u128, 1u128)
+    };
+    if cases
+        .iter()
+        .any(|c| c.value != false_val && c.target.block == cur)
+    {
+        return None;
+    }
+    let guaranteed_false = if default.block == cur {
+        let is_bool = matches!(
+            env.table.get(env.table.peeled(*scrut_ty)).map(|d| &d.kind),
+            Some(mires_object::jir::types::TypeKind::Bool)
+        );
+        is_bool && cases.iter().any(|c| c.value == true_val)
+    } else {
+        cases
+            .iter()
+            .any(|c| c.value == false_val && c.target.block == cur)
+    };
+    guaranteed_false.then_some((eq_fat, vtable))
+}
+
+fn find_virtual_call_block(
+    env: &super::LowerEnv<'_>,
+    call_op: Option<&Op>,
+    slot: u32,
+    receiver_ty: crate::jir::types::TypeId,
+    arg_values: &[ValueId],
+    result: Option<ValueId>,
+) -> Option<RBlockId> {
+    if let Some(res) = result {
+        if let Some(Some((bi, _))) = env.defs.get(res) {
+            return Some(RBlockId(*bi));
+        }
+    }
+    if let Some(op_ref) = call_op {
+        return env.func.blocks.iter_enumerated().find_map(|(bi, block)| {
+            block
+                .all_ops()
+                .any(|cand| std::ptr::eq(cand, op_ref))
+                .then_some(bi)
+        });
+    }
+    let mut matched: Option<RBlockId> = None;
+    for (bi, block) in env.func.blocks.iter_enumerated() {
+        for op in block.all_ops() {
+            if op.result != result {
+                continue;
+            }
+            if let OpKind::Call {
+                callee: RCallee::Virtual { slot: s, receiver },
+                args,
+                ..
+            } = &op.kind
+            {
+                if *s == slot && *receiver == receiver_ty && args.as_slice() == arg_values {
+                    if matched.is_some() && matched != Some(bi) {
+                        return None;
+                    }
+                    matched = Some(bi);
+                }
+            }
+        }
+    }
+    matched
+}
+
+/// Collects vtable symbols already proven `receiver.$m !== vtable` on dominating single-predecessor
+/// false-arms of `OpKind::VtableEq` switches so Phase-C virtual-call PIC emission skips them.
+fn excluded_pic_vtables<'a>(
+    env: &super::LowerEnv<'a>,
+    call_op: Option<&Op>,
+    slot: u32,
+    receiver_ty: crate::jir::types::TypeId,
+    arg_values: &[ValueId],
+    result: Option<ValueId>,
+) -> BTreeSet<&'a str> {
+    let mut excluded = BTreeSet::new();
+    let Some(&receiver_val) = arg_values.first() else {
+        return excluded;
+    };
+    let has_vtable_eq = env.func.blocks.iter().any(|b| {
+        b.plain_ops
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::VtableEq { .. }))
+    });
+    if !has_vtable_eq {
+        return excluded;
+    }
+    let Some(call_bb) =
+        find_virtual_call_block(env, call_op, slot, receiver_ty, arg_values, result)
+    else {
+        return excluded;
+    };
+    let doms = Dominators::of(env.func);
+    if !doms.is_reachable(call_bb) {
+        return excluded;
+    }
+    let target_fat = peel_vtable_receiver(env, receiver_val);
+    let mut cur = call_bb;
+    for _ in 0..=env.func.blocks.len() {
+        let mut preds = doms.preds[cur]
+            .iter()
+            .copied()
+            .filter(|&p| doms.is_reachable(p));
+        if let (Some(pred), None) = (preds.next(), preds.next()) {
+            if let Some((eq_fat, vt_str)) = switch_false_vtable_eq(env, pred, cur) {
+                if peel_vtable_receiver(env, eq_fat) == target_fat {
+                    if let Some(vt_name) = env.interns.str(vt_str) {
+                        excluded.insert(vt_name);
+                    }
+                }
+            }
+        }
+        match doms.idom[cur] {
+            Some(idom) if idom != cur => cur = idom,
+            _ => break,
+        }
+    }
+    excluded
+}
+
+#[cfg(test)]
+mod pic_suppression_tests {
+    use std::collections::BTreeMap;
+
+    use mires_jir_ssa::repr::{
+        BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RCallee, RTerm, SwitchCase,
+        ValueDef, ValueId,
+    };
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind,
+    };
+    use mires_object::opts::{OptimizerConfig, Opts, Profile};
+
+    use super::super::unsize::{VtablePicEntry, VtablePicIndex, VtablePicMethod};
+    use super::super::{JsCx, ProgramPlans};
+    use super::Lowered;
+
+    fn make_base_interns(principal: DefinitionId) -> (Interns, TypeId, TypeId, TypeId, TypeId) {
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+        let align1 = std::num::NonZeroU64::new(1).expect("non-zero");
+        let base_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        let t_bool = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_dyn = TypeId(3);
+        let t_ref_dyn = TypeId(4);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, align1),
+            js: base_js(t_bool),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..base_js(t_u32)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(principal),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unknown(false),
+            js: base_js(t_dyn),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_dyn,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_dyn,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                pointer_form: Some(PointerForm::FatDyn),
+                ..base_js(t_ref_dyn)
+            },
+        });
+        (interns, t_bool, t_u32, t_dyn, t_ref_dyn)
+    }
+
+    fn render_lowered(lowered: Lowered) -> String {
+        let Lowered::Value(prelude, expr) = lowered else {
+            panic!("expected Lowered::Value");
+        };
+        let mut out = String::new();
+        for stmt in &prelude {
+            out.push_str(&jsast::stmt_to_string(stmt));
+        }
+        out.push_str(&jsast::expr_to_string(&expr));
+        out
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers 2-arm SSA PIC fallback suppression, partial exclusion, flipped 0-arm void call, and post-merge soundness"
+    )]
+    fn double_pic_suppression_excludes_dominating_vtable_eq_false_arms() {
+        let principal = DefinitionId {
+            crate_id: 9,
+            local_hash: 42,
+        };
+        let (mut interns, t_bool, t_u32, t_dyn, t_ref_dyn) = make_base_interns(principal);
+        let vt_a_str = interns.intern_str("vt_a");
+        let vt_b_str = interns.intern_str("vt_b");
+
+        let method_sig = |name: &str, ret_ty: Option<TypeId>| VtablePicMethod {
+            name: name.to_owned(),
+            param_count: 2,
+            arg_tys: vec![t_u32],
+            ret_ty,
+        };
+        let speed_opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let summary = ItemSummary::synthetic_available(JsName::from("dispatch"), None);
+
+        // 1. Standard 2-arm SSA PIC chain (`1 -> direct, default -> next_check/fallback`)
+        //    plus a post-PIC merge block with a second virtual call on the same receiver.
+        //    bb0: c0 = VtableEq(fat, vt_a); Switch(c0) { 1 -> bb_arm_a, default -> bb1 }
+        //    bb1: c1 = VtableEq(fat, vt_b); Switch(c1) { 1 -> bb_arm_b, default -> bb_fb }
+        //    bb_arm_a: Goto(bb_merge)
+        //    bb_arm_b: Goto(bb_merge)
+        //    bb_fb:    r_fb = Call(Virtual(slot 3, fat, x)); Goto(bb_merge)
+        //    bb_merge: r_m  = Call(Virtual(slot 3, fat, x)); Return(r_m)
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_dyn, t_u32],
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: t_ref_dyn,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_bool,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_bool,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::VtableEq {
+                            fat: ValueId(0),
+                            vtable: vt_a_str,
+                        },
+                    }],
+                    term: RTerm::Switch {
+                        scrut: ValueId(2),
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget::bare(RBlockId(2)),
+                        }],
+                        default: BlockTarget::bare(RBlockId(1)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::VtableEq {
+                            fat: ValueId(0),
+                            vtable: vt_b_str,
+                        },
+                    }],
+                    term: RTerm::Switch {
+                        scrut: ValueId(3),
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget::bare(RBlockId(3)),
+                        }],
+                        default: BlockTarget::bare(RBlockId(4)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Goto(BlockTarget::bare(RBlockId(5))),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Goto(BlockTarget::bare(RBlockId(5))),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: t_dyn,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                        },
+                    }],
+                    term: RTerm::Goto(BlockTarget::bare(RBlockId(5))),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: t_dyn,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                        },
+                    }],
+                    term: RTerm::Return(Some(ValueId(5))),
+                },
+            ]),
+        };
+
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &speed_opts);
+
+        // 1a. All CHA targets (`vt_a`, `vt_b`) already checked on the SSA path -> bare fallback!
+        let mut pics_ab = VtablePicIndex::new();
+        pics_ab.insert(
+            principal,
+            vec![
+                VtablePicEntry {
+                    vtable: "vt_a".to_owned(),
+                    methods: BTreeMap::from([(3, method_sig("fn_a", Some(t_u32)))]),
+                },
+                VtablePicEntry {
+                    vtable: "vt_b".to_owned(),
+                    methods: BTreeMap::from([(3, method_sig("fn_b", Some(t_u32)))]),
+                },
+            ],
+        );
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &speed_opts,
+            &summary,
+            ProgramPlans {
+                vtable_pics: &pics_ab,
+                ..ProgramPlans::default()
+            },
+        );
+        let fb_js = render_lowered(
+            cx.emit_virtual_call(
+                3,
+                t_dyn,
+                &[ValueId(0), ValueId(1)],
+                Some(ValueId(4)),
+                vec![jsast::id("r"), jsast::id("x")],
+                false,
+            )
+            .expect("fallback lowers"),
+        );
+        assert!(
+            !fb_js.contains("vt_a") && !fb_js.contains("vt_b") && fb_js.contains(".$m[3]("),
+            "fallback dominated by VtableEq(vt_a)==0 and VtableEq(vt_b)==0 must emit bare dispatch: {fb_js}"
+        );
+
+        // 1b. Post-PIC merge block (multiple predecessors) must NOT exclude `vt_a` or `vt_b`!
+        let merge_js = render_lowered(
+            cx.emit_virtual_call(
+                3,
+                t_dyn,
+                &[ValueId(0), ValueId(1)],
+                Some(ValueId(5)),
+                vec![jsast::id("r"), jsast::id("x")],
+                false,
+            )
+            .expect("merge call lowers"),
+        );
+        assert!(
+            merge_js.contains("vt_a") && merge_js.contains("vt_b"),
+            "post-merge virtual call must retain vt_a and vt_b PIC arms: {merge_js}"
+        );
+
+        // 1c. When `vt_c` was NOT checked on the SSA path, emit ONLY `vt_c` (exclude `vt_a`, `vt_b`).
+        let mut pics_abc = pics_ab.clone();
+        pics_abc.get_mut(&principal).unwrap().push(VtablePicEntry {
+            vtable: "vt_c".to_owned(),
+            methods: BTreeMap::from([(3, method_sig("fn_c", Some(t_u32)))]),
+        });
+        let mut cx_abc = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &speed_opts,
+            &summary,
+            ProgramPlans {
+                vtable_pics: &pics_abc,
+                ..ProgramPlans::default()
+            },
+        );
+        let partial_js = render_lowered(
+            cx_abc
+                .emit_virtual_call(
+                    3,
+                    t_dyn,
+                    &[ValueId(0), ValueId(1)],
+                    Some(ValueId(4)),
+                    vec![jsast::id("r"), jsast::id("x")],
+                    false,
+                )
+                .expect("partial fallback lowers"),
+        );
+        assert!(
+            !partial_js.contains("vt_a")
+                && !partial_js.contains("vt_b")
+                && partial_js.contains("vt_c")
+                && partial_js.contains("fn_c("),
+            "partial exclusion must skip vt_a/vt_b and keep only unchecked vt_c: {partial_js}"
+        );
+
+        // 2. Flipped `Switch(VtableEq(fat, vt_a)) { 0 -> fallback, default -> arm_a }` with a
+        //    void-returning (`result: None`) virtual call lowered via `lower_call`:
+        let void_func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_dyn, t_u32],
+                result: t_u32,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: t_ref_dyn,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_bool,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::VtableEq {
+                            fat: ValueId(0),
+                            vtable: vt_a_str,
+                        },
+                    }],
+                    term: RTerm::Switch {
+                        scrut: ValueId(2),
+                        scrut_ty: t_bool,
+                        cases: vec![SwitchCase {
+                            value: 0,
+                            target: BlockTarget::bare(RBlockId(1)),
+                        }],
+                        default: BlockTarget::bare(RBlockId(2)),
+                    },
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Virtual {
+                                slot: 3,
+                                receiver: t_dyn,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                        },
+                    }],
+                    term: RTerm::Return(None),
+                },
+                RBlock {
+                    params: Vec::new(),
+                    plain_ops: Vec::new(),
+                    term: RTerm::Return(None),
+                },
+            ]),
+        };
+        let void_plan =
+            crate::lower::fuse::plan(&void_func, None, &interns.types, &interns, &speed_opts);
+        let mut void_pics = VtablePicIndex::new();
+        void_pics.insert(
+            principal,
+            vec![
+                VtablePicEntry {
+                    vtable: "vt_a".to_owned(),
+                    methods: BTreeMap::from([(3, method_sig("fn_a", None))]),
+                },
+                VtablePicEntry {
+                    vtable: "vt_b".to_owned(),
+                    methods: BTreeMap::from([(3, method_sig("fn_b", None))]),
+                },
+            ],
+        );
+        let mut void_cx = JsCx::with_plans(
+            &void_func,
+            &void_plan,
+            &interns.types,
+            &interns,
+            &speed_opts,
+            &summary,
+            ProgramPlans {
+                vtable_pics: &void_pics,
+                ..ProgramPlans::default()
+            },
+        );
+        let void_op = &void_func.blocks[RBlockId(1)].plain_ops[0];
+        let void_js = render_lowered(void_cx.lower_call(void_op).expect("void virtual lowers"));
+        assert!(
+            !void_js.contains("vt_a") && void_js.contains("vt_b") && void_js.contains("fn_b("),
+            "flipped 0->fallback switch on void virtual call must exclude vt_a and keep vt_b: {void_js}"
+        );
+    }
 }

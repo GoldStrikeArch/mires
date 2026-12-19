@@ -39,8 +39,8 @@ use mires_object::jir::semantic::{
     VtableMethod,
 };
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, EnumRepr, FieldKey, IntRepr, NominalAbi, PinnedBoundary,
-    RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntRepr, NominalAbi,
+    PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use mires_object::object::ItemKind;
 
@@ -1293,6 +1293,7 @@ fn payload_is_drop_free(
     table: &TypeTable,
     raw_ty: TypeId,
     active_rc: &BTreeSet<TypeId>,
+    committed_native_types: &BTreeSet<TypeId>,
     default_allocator: bool,
     heap: &crate::analysis::heap::HeapPlan,
 ) -> bool {
@@ -1311,15 +1312,56 @@ fn payload_is_drop_free(
         if !desc.layout.needs_drop() {
             continue;
         }
+        let peeled = table.peeled(ty);
+        let is_committed_native =
+            committed_native_types.contains(&ty) || committed_native_types.contains(&peeled);
+        // Check unpeeled standard/host hash maps and sets before `has_own_drop()` so both
+        // `mires_std` (`has_own_drop == false`, Vec-backed) and `std`/`hashbrown`
+        // (`has_own_drop == true`) follow the same drop-freeness proof without bypassing
+        // transparent user newtypes that carry their own `impl Drop`.
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            match desc.boundary_kind() {
+                BoundaryKind::StdHashMap
+                    if args.len() == 3
+                        && desc.allocator() != AllocatorIdentity::Custom
+                        && (!heap.non_rc_raw_alloc_reachable || is_committed_native) =>
+                {
+                    stack.push(args[0]);
+                    stack.push(args[1]);
+                    stack.push(args[2]);
+                    continue;
+                }
+                BoundaryKind::StdHashSet
+                    if args.len() == 2
+                        && desc.allocator() != AllocatorIdentity::Custom
+                        && (!heap.non_rc_raw_alloc_reachable || is_committed_native) =>
+                {
+                    stack.push(args[0]);
+                    stack.push(args[1]);
+                    continue;
+                }
+                BoundaryKind::HostHashMap if args.len() == 2 => {
+                    stack.push(args[0]);
+                    stack.push(args[1]);
+                    continue;
+                }
+                BoundaryKind::HostHashSet if args.len() == 1 => {
+                    stack.push(args[0]);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if desc.layout.has_own_drop() {
-            let peeled = table.peeled(ty);
             if active_rc.contains(&ty) || active_rc.contains(&peeled) {
                 continue;
             }
             match &desc.kind {
                 TypeKind::Adt { args, .. } if desc.allocator() == AllocatorIdentity::Global => {
                     match desc.candidate() {
-                        RepresentationCandidate::String if !heap.non_rc_raw_alloc_reachable => {
+                        RepresentationCandidate::String
+                            if !heap.non_rc_raw_alloc_reachable || heap.native_string_enabled =>
+                        {
                             continue;
                         }
                         RepresentationCandidate::Vec
@@ -1343,7 +1385,38 @@ fn payload_is_drop_free(
                             }
                             return false;
                         }
-                        _ => return false,
+                        RepresentationCandidate::BTreeMap
+                            if !heap.non_rc_raw_alloc_reachable || is_committed_native =>
+                        {
+                            if args.len() >= 2 {
+                                stack.push(args[0]);
+                                stack.push(args[1]);
+                                continue;
+                            }
+                            return false;
+                        }
+                        _ => match desc.boundary_kind() {
+                            BoundaryKind::BTreeMap
+                                if !heap.non_rc_raw_alloc_reachable || is_committed_native =>
+                            {
+                                if args.len() >= 2 {
+                                    stack.push(args[0]);
+                                    stack.push(args[1]);
+                                    continue;
+                                }
+                                return false;
+                            }
+                            BoundaryKind::BTreeSet
+                                if !heap.non_rc_raw_alloc_reachable || is_committed_native =>
+                            {
+                                if let Some(&elem) = args.first() {
+                                    stack.push(elem);
+                                    continue;
+                                }
+                                return false;
+                            }
+                            _ => return false,
+                        },
                     }
                 }
                 _ => return false,
@@ -1634,6 +1707,11 @@ fn reachable_excluding_active<F: Borrow<Func>>(
                             }
                             OpKind::Const(tree) => {
                                 collect_const_tree_links(tree, interns, &mut live_in_func);
+                            }
+                            OpKind::VtableEq { vtable, .. } => {
+                                if let Some(s) = interns.str(*vtable) {
+                                    live_in_func.insert(s);
+                                }
                             }
                             _ => {}
                         }
@@ -3803,6 +3881,7 @@ fn audit_function(
                 },
                 OpKind::Repeat { v, .. }
                 | OpKind::Unary { v, .. }
+                | OpKind::VtableEq { fat: v, .. }
                 | OpKind::SpillWrite { v, .. } => {
                     disq_any_guard(val_guard(*v), disq_cell);
                 }
@@ -5489,6 +5568,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                 &interns.types,
                 cand.payload_ty,
                 &active_rc,
+                &outcome.committed_native_types,
                 default_allocator,
                 cx.heap,
             ) {
@@ -5516,6 +5596,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
                     &interns.types,
                     cand.payload_ty,
                     &active_rc,
+                    &outcome.committed_native_types,
                     default_allocator,
                     cx.heap,
                 ) {
@@ -8995,5 +9076,647 @@ mod tests {
         plan_and_commit(&table, &funcs, &live, &cx_no_vec, true, &mut out_no_vec);
         assert!(!out_no_vec.committed_rcfree_types.contains(&rc_u16));
         assert!(out_no_vec.committed_rcfree_types.contains(&rc_str));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers HashMap/HashSet/BTreeMap/BTreeSet drop-free positive, fail-closed, and end-to-end rcfree commit cases"
+    )]
+    fn payload_is_drop_free_and_rcfree_map_collections() {
+        let mut interns = Interns::default();
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let str_ty = TypeId(3);
+        let rs_ty = TypeId(4);
+        let custom_drop = TypeId(5);
+        let drop_hasher = TypeId(6);
+        let hm_ok = TypeId(7); // StdHashMap<u32, String, RandomState> (has_own_drop=true)
+        let hm_mires_std = TypeId(8); // StdHashMap<u32, String, RandomState> (has_own_drop=false, Vec-backed)
+        let hm_custom_val = TypeId(9); // StdHashMap<u32, CustomDrop, RandomState>
+        let hm_custom_hash = TypeId(10); // StdHashMap<u32, u32, DropHasher>
+        let hs_ok = TypeId(11); // StdHashSet<String, RandomState>
+        let hs_custom = TypeId(12); // StdHashSet<CustomDrop, RandomState>
+        let bt_ok = TypeId(13); // BTreeMap<u32, String, Global>
+        let bt_custom_val = TypeId(14); // BTreeMap<u32, CustomDrop, Global>
+        let bt_custom_alloc = TypeId(15); // BTreeMap<u32, u32, CustomAlloc>
+        let bts_ok = TypeId(16); // BTreeSet<String, Global> wrapping BTreeMap<String, (), Global>
+        let bt_set_inner = TypeId(17); // BTreeMap<String, (), Global>
+        let bts_custom = TypeId(18); // BTreeSet<CustomDrop, Global> (own drop)
+        let host_hm_ok = TypeId(19); // HostHashMap<u32, String>
+        let host_hs_ok = TypeId(20); // HostHashSet<String>
+        let drop_wrap_hm = TypeId(21); // #[repr(transparent)] struct DropWrap(HashMap<u32, String>) with Drop
+        let vec_u8 = TypeId(22);
+        let rc_hm_ok = TypeId(23);
+        let rc_hm_ok_mut = TypeId(24);
+        let rc_hm_ok_ref = TypeId(25);
+        let rc_hm_bad = TypeId(26);
+        let rc_hm_bad_mut = TypeId(27);
+        let rc_hm_bad_ref = TypeId(28);
+        let hm_ok_ref = TypeId(29);
+        let hm_bad_ref = TypeId(30);
+
+        let n_str = interns.intern_str("String");
+        let n_rs = interns.intern_str("RandomState");
+        let n_cd = interns.intern_str("CustomDrop");
+        let n_dh = interns.intern_str("DropHasher");
+        let n_hm = interns.intern_str("HashMap");
+        let n_hs = interns.intern_str("HashSet");
+        let n_bt = interns.intern_str("BTreeMap");
+        let n_bts = interns.intern_str("BTreeSet");
+        let n_wrap = interns.intern_str("DropWrap");
+        let n_vec = interns.intern_str("Vec");
+        let n_rc = interns.intern_str("Rc");
+        let f_map = interns.intern_str("map");
+        let f_ctrl = interns.intern_str("ctrl");
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Tuple(vec![]),
+            0,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            DropKind::None,
+        ));
+        let mut d_str = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: n_str,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+            DropKind::Own,
+        );
+        d_str.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        d_str.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(d_str);
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 4,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: n_rs,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            false,
+            DropKind::None,
+        ));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: n_cd,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+            DropKind::Own,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 6,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: n_dh,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+            DropKind::Own,
+        ));
+        let mut d_vec = mk_desc(
+            22,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 22,
+                },
+                args: vec![u32_ty],
+                kind: AdtKind::Struct {
+                    name: n_vec,
+                    fields: vec![],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+            DropKind::Own,
+        );
+        d_vec.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        d_vec.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(d_vec);
+
+        let insert_map = |interns: &mut Interns,
+                          id: u128,
+                          name: mires_object::jir::StrId,
+                          args: Vec<TypeId>,
+                          fields: Vec<FieldDescriptor>,
+                          drop: DropKind,
+                          bk: BoundaryKind,
+                          cand: RepresentationCandidate,
+                          alloc: AllocatorIdentity| {
+            let mut d = mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: id as u64,
+                    },
+                    args,
+                    kind: AdtKind::Struct { name, fields },
+                    meta: AdtMeta::default(),
+                },
+                24,
+                true,
+                drop,
+            );
+            let m = d.adt_meta_mut().unwrap();
+            m.boundary_kind = bk;
+            m.candidate = cand;
+            m.allocator = alloc;
+            interns.types.insert(d);
+        };
+
+        insert_map(
+            &mut interns,
+            7,
+            n_hm,
+            vec![u32_ty, str_ty, rs_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::StdHashMap,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            8,
+            n_hm,
+            vec![u32_ty, str_ty, rs_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Name(f_ctrl),
+                ty: vec_u8,
+                offset: 0,
+            }],
+            DropKind::Structural,
+            BoundaryKind::StdHashMap,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            9,
+            n_hm,
+            vec![u32_ty, custom_drop, rs_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::StdHashMap,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            10,
+            n_hm,
+            vec![u32_ty, u32_ty, drop_hasher],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::StdHashMap,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            11,
+            n_hs,
+            vec![str_ty, rs_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::StdHashSet,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            12,
+            n_hs,
+            vec![custom_drop, rs_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::StdHashSet,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            13,
+            n_bt,
+            vec![u32_ty, str_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::BTreeMap,
+            RepresentationCandidate::BTreeMap,
+            AllocatorIdentity::Global,
+        );
+        insert_map(
+            &mut interns,
+            14,
+            n_bt,
+            vec![u32_ty, custom_drop],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::BTreeMap,
+            RepresentationCandidate::BTreeMap,
+            AllocatorIdentity::Global,
+        );
+        insert_map(
+            &mut interns,
+            15,
+            n_bt,
+            vec![u32_ty, u32_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::BTreeMap,
+            RepresentationCandidate::BTreeMap,
+            AllocatorIdentity::Custom,
+        );
+        insert_map(
+            &mut interns,
+            17,
+            n_bt,
+            vec![str_ty, unit],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::BTreeMap,
+            RepresentationCandidate::BTreeMap,
+            AllocatorIdentity::Global,
+        );
+        insert_map(
+            &mut interns,
+            16,
+            n_bts,
+            vec![str_ty],
+            vec![FieldDescriptor {
+                key: FieldKey::Name(f_map),
+                ty: bt_set_inner,
+                offset: 0,
+            }],
+            DropKind::Structural,
+            BoundaryKind::BTreeSet,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            18,
+            n_bts,
+            vec![custom_drop],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::BTreeSet,
+            RepresentationCandidate::None,
+            AllocatorIdentity::Global,
+        );
+        insert_map(
+            &mut interns,
+            19,
+            n_hm,
+            vec![u32_ty, str_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::HostHashMap,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        insert_map(
+            &mut interns,
+            20,
+            n_hs,
+            vec![str_ty],
+            vec![],
+            DropKind::Own,
+            BoundaryKind::HostHashSet,
+            RepresentationCandidate::None,
+            AllocatorIdentity::NotApplicable,
+        );
+        // Transparent user wrapper with its own `impl Drop` around `HashMap<u32, String>`.
+        let mut d_wrap = mk_desc(
+            21,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 21,
+                },
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: n_wrap,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: hm_ok,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            24,
+            true,
+            DropKind::Own,
+        );
+        d_wrap.js.peeled = hm_ok;
+        d_wrap.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: 0,
+            ty: hm_ok,
+        });
+        interns.types.insert(d_wrap);
+
+        let empty_rc = BTreeSet::new();
+        let empty_native = BTreeSet::new();
+        let heap_clean = HeapPlan {
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+
+        // Direct drop-free unit checks under default allocator + clean heap.
+        for (ty, label) in [
+            (hm_ok, "StdHashMap<u32, String> (own drop)"),
+            (
+                hm_mires_std,
+                "StdHashMap<u32, String> (mires-std Vec-backed)",
+            ),
+            (hs_ok, "StdHashSet<String>"),
+            (bt_ok, "BTreeMap<u32, String, Global>"),
+            (bts_ok, "BTreeSet<String, Global>"),
+            (host_hm_ok, "HostHashMap<u32, String>"),
+            (host_hs_ok, "HostHashSet<String>"),
+        ] {
+            assert!(
+                payload_is_drop_free(
+                    &interns.types,
+                    ty,
+                    &empty_rc,
+                    &empty_native,
+                    true,
+                    &heap_clean
+                ),
+                "{label} must be drop-free"
+            );
+        }
+        for (ty, label) in [
+            (hm_custom_val, "StdHashMap<u32, CustomDrop>"),
+            (hm_custom_hash, "StdHashMap<u32, u32, DropHasher>"),
+            (hs_custom, "StdHashSet<CustomDrop>"),
+            (bt_custom_val, "BTreeMap<u32, CustomDrop, Global>"),
+            (bt_custom_alloc, "BTreeMap<u32, u32, CustomAlloc>"),
+            (bts_custom, "BTreeSet<CustomDrop, Global>"),
+            (drop_wrap_hm, "transparent DropWrap(HashMap)"),
+        ] {
+            assert!(
+                !payload_is_drop_free(
+                    &interns.types,
+                    ty,
+                    &empty_rc,
+                    &empty_native,
+                    true,
+                    &heap_clean
+                ),
+                "{label} must fail closed (not drop-free)"
+            );
+        }
+
+        // Under `non_rc_raw_alloc_reachable == true`, uncommitted maps fail closed while committed
+        // native maps + native String pass.
+        let heap_raw = HeapPlan {
+            non_rc_raw_alloc_reachable: true,
+            native_string_enabled: true,
+            ..HeapPlan::default()
+        };
+        assert!(!payload_is_drop_free(
+            &interns.types,
+            hm_ok,
+            &empty_rc,
+            &empty_native,
+            true,
+            &heap_raw
+        ));
+        assert!(!payload_is_drop_free(
+            &interns.types,
+            hm_mires_std,
+            &empty_rc,
+            &empty_native,
+            true,
+            &heap_raw
+        ));
+        let committed = BTreeSet::from([hm_ok, hm_mires_std, bt_ok]);
+        assert!(payload_is_drop_free(
+            &interns.types,
+            hm_ok,
+            &empty_rc,
+            &committed,
+            true,
+            &heap_raw
+        ));
+        assert!(payload_is_drop_free(
+            &interns.types,
+            hm_mires_std,
+            &empty_rc,
+            &committed,
+            true,
+            &heap_raw
+        ));
+        assert!(payload_is_drop_free(
+            &interns.types,
+            bt_ok,
+            &empty_rc,
+            &committed,
+            true,
+            &heap_raw
+        ));
+
+        // End-to-end `plan_and_commit`: `Rc<HashMap<u32, String>>` commits to `rcfree` while
+        // `Rc<HashMap<u32, CustomDrop>>` declines fail-closed.
+        let insert_rc = |interns: &mut Interns, id: u128, payload: TypeId| {
+            let mut d = mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: id as u64,
+                    },
+                    args: vec![payload],
+                    kind: AdtKind::Struct {
+                        name: n_rc,
+                        fields: vec![],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                4,
+                true,
+                DropKind::Own,
+            );
+            let m = d.adt_meta_mut().unwrap();
+            m.candidate = RepresentationCandidate::Rc;
+            m.allocator = AllocatorIdentity::Global;
+            interns.types.insert(d);
+        };
+        insert_rc(&mut interns, 23, hm_ok);
+        let _ = mk_ref(&mut interns, 24, rc_hm_ok, true);
+        let _ = mk_ref(&mut interns, 25, rc_hm_ok, false);
+        insert_rc(&mut interns, 26, hm_custom_val);
+        let _ = mk_ref(&mut interns, 27, rc_hm_bad, true);
+        let _ = mk_ref(&mut interns, 28, rc_hm_bad, false);
+        let _ = mk_ref(&mut interns, 29, hm_ok, false);
+        let _ = mk_ref(&mut interns, 30, hm_custom_val, false);
+
+        let entry_sig = mk_sig(vec![], unit, false);
+        let mut eb = FuncBuilder::new(mk_item_id(1), entry_sig.clone());
+        eb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let items = vec![
+            mk_item(
+                "entry",
+                1,
+                &interns,
+                BodySemantic::Ordinary,
+                entry_sig,
+                vec![
+                    "rc_ok_new",
+                    "rc_ok_deref",
+                    "rc_ok_dg",
+                    "rc_bad_new",
+                    "rc_bad_deref",
+                    "rc_bad_dg",
+                ],
+                true,
+            ),
+            mk_item(
+                "rc_ok_new",
+                101,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcNew),
+                mk_sig(vec![hm_ok], rc_hm_ok, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_ok_deref",
+                102,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcDeref),
+                mk_sig(vec![rc_hm_ok_ref], hm_ok_ref, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_ok_dg",
+                103,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_hm_ok,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_hm_ok_mut], unit, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_bad_new",
+                201,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcNew),
+                mk_sig(vec![hm_custom_val], rc_hm_bad, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_bad_deref",
+                202,
+                &interns,
+                BodySemantic::Standard(StandardOperation::RcDeref),
+                mk_sig(vec![rc_hm_bad_ref], hm_bad_ref, false),
+                vec![],
+                false,
+            ),
+            mk_item(
+                "rc_bad_dg",
+                203,
+                &interns,
+                BodySemantic::DropGlue {
+                    ty: rc_hm_bad,
+                    loop_bound: DropGlueLoop::General,
+                },
+                mk_sig(vec![rc_hm_bad_mut], unit, false),
+                vec![],
+                false,
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for item in items {
+            live.insert(item.name.clone());
+            table.insert(item.name.clone(), item);
+        }
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+
+        let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let drop_glue = DropGlueIndex::default();
+        let cx = ReprCx {
+            opts: &opts,
+            drop_glue: &drop_glue,
+            heap: &heap_clean,
+        };
+        let mut outcome = ReprOutcome::default();
+        plan_and_commit(&table, &funcs, &live, &cx, true, &mut outcome);
+        assert!(
+            outcome.committed_rcfree_types.contains(&rc_hm_ok),
+            "Rc<HashMap<u32, String>> must commit to rcfree"
+        );
+        assert!(
+            outcome.noop_drop_glues.contains("rc_ok_dg"),
+            "Rc<HashMap<u32, String>> drop glue must become a no-op"
+        );
+        assert!(
+            !outcome.committed_rcfree_types.contains(&rc_hm_bad),
+            "Rc<HashMap<u32, CustomDrop>> must fail closed and decline rcfree"
+        );
     }
 }

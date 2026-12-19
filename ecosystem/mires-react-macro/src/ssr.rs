@@ -12,7 +12,7 @@ use syn::{Block, Expr, Ident, ItemFn, Stmt, Type};
 
 use crate::rsx::{
     self, AttrValue, ComponentAttr, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxElse,
-    RsxFor, RsxIf, RsxNode,
+    RsxFor, RsxIf, RsxMatch, RsxNode, TextSegment,
 };
 
 /// Returns `true` when `item_fn` can compile to a direct-to-HTML SSR companion function.
@@ -742,10 +742,44 @@ fn expand_rsx_for_ssr(rsx_for: &RsxFor) -> TokenStream {
     }}
 }
 
+fn expand_rsx_match_ssr(rsx_match: &RsxMatch) -> TokenStream {
+    let mut expr = rsx_match.expr.clone();
+    rewrite_expr_for_ssr(&mut expr);
+    let arms = rsx_match.arms.iter().map(|arm| {
+        let pat = &arm.pat;
+        let guard = arm.guard.as_ref().map(|g| {
+            let mut rewritten = g.clone();
+            rewrite_expr_for_ssr(&mut rewritten);
+            quote! { if #rewritten }
+        });
+        let body = expand_ssr_children(&arm.body);
+        quote! { #pat #guard => { #body } }
+    });
+    quote! {
+        match #expr {
+            #(#arms)*
+        }
+    }
+}
+
 fn emit_child_into_parts(child: &RsxChild, parts: &mut SsrParts) {
     match child {
         RsxChild::Node(node) => emit_node_into_parts(node, parts),
         RsxChild::Text(lit) => parts.push_static(&escape_html_static(&lit.value())),
+        RsxChild::InterpolatedText(segments) => {
+            for seg in segments {
+                match seg {
+                    TextSegment::Static(s) => parts.push_static(&escape_html_static(s)),
+                    TextSegment::Expr(expr) => {
+                        let mut rewritten = expr.clone();
+                        rewrite_expr_for_ssr(&mut rewritten);
+                        parts.push_dyn(quote! {
+                            ::mires_react::__private::text_part_ssr(&(#rewritten))
+                        });
+                    }
+                }
+            }
+        }
         RsxChild::Expr(expr) => {
             let mut rewritten = expr.clone();
             rewrite_expr_for_ssr(&mut rewritten);
@@ -753,18 +787,21 @@ fn emit_child_into_parts(child: &RsxChild, parts: &mut SsrParts) {
         }
         RsxChild::If(rsx_if) => parts.push_dyn(expand_rsx_if_ssr(rsx_if)),
         RsxChild::For(rsx_for) => parts.push_dyn(expand_rsx_for_ssr(rsx_for)),
+        RsxChild::Match(rsx_match) => parts.push_dyn(expand_rsx_match_ssr(rsx_match)),
     }
 }
 
 fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
-    if comp
-        .attrs
-        .iter()
-        .any(|a| matches!(a, ComponentAttr::Spread(_)))
-    {
+    if comp.attrs.iter().any(|a| {
+        matches!(
+            a,
+            ComponentAttr::Spread(_) | ComponentAttr::DataOrAria { .. }
+        )
+    }) {
         return quote! { ::mires_react::__private::ssr_bailout() };
     }
     let path = &comp.path;
+    let turbofish = comp.turbofish.as_ref();
     let prop_calls: Vec<TokenStream> = comp
         .attrs
         .iter()
@@ -785,7 +822,9 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
                     AttrValue::BoolTrue(span) => quote_spanned! { *span => .#ident(true) },
                 }
             }
-            ComponentAttr::Spread(_) => unreachable!("component spread bails out above"),
+            ComponentAttr::Spread(_) | ComponentAttr::DataOrAria { .. } => {
+                unreachable!("component spread and data/aria attrs bail out above")
+            }
         })
         .collect();
 
@@ -798,7 +837,7 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
 
     quote! {
         #path::__mires_ssr_render(
-            #path::__mires_props_builder()
+            #path::__mires_props_builder #turbofish()
                 #(#prop_calls)*
                 #children_call
                 .build()

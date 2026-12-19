@@ -10,6 +10,7 @@ mod emit;
 mod lexer;
 mod parser;
 mod resolve;
+mod ts_resolve;
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -44,6 +45,11 @@ pub struct BindgenOptions {
     /// Follow relative `import` / `export ... from` / `/// <reference path="..." />` declarations
     /// across sibling `.d.ts` files (default: `true`).
     pub follow_imports: bool,
+    /// When `true` (default), attempt to expand complex TypeScript utility types (`Omit`, `Pick`,
+    /// `Partial`, `Required`, `infer`, `import("...").Type`, deep `node_modules` re-exports) via
+    /// the installed Node + `typescript` Compiler API, automatically falling back to the pure-Rust
+    /// `.d.ts` parser when `node` or `typescript` is unavailable.
+    pub ts_resolve: bool,
 }
 
 impl Default for BindgenOptions {
@@ -56,6 +62,7 @@ impl Default for BindgenOptions {
             emit_header: false,
             source_name: None,
             follow_imports: true,
+            ts_resolve: true,
         }
     }
 }
@@ -164,13 +171,32 @@ pub fn generate_from_dts(
         .emit())
 }
 
-/// Reads a `.d.ts` file from disk (following relative imports/re-exports when
-/// `options.follow_imports` is `true`) and generates `mires` Rust bindings.
+/// Reads a `.d.ts` file from disk (optionally pre-resolving via the TypeScript Compiler API when
+/// `options.ts_resolve && options.follow_imports`, with automatic fallback to the pure-Rust
+/// multi-file loader) and generates `mires` Rust bindings.
 pub fn generate_from_file(
     path: &Path,
     options: &BindgenOptions,
 ) -> Result<BindgenOutput, BindgenError> {
-    let resolved = ResolvedDtsProgram::load_file(path, options.follow_imports)?;
+    // Verify the entry file is readable up front so missing-file errors surface as `BindgenError::Io`.
+    std::fs::metadata(path).map_err(|source| BindgenError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let resolved = if options.ts_resolve && options.follow_imports {
+        ts_resolve::resolve_with_tsc(path, options.use_mires_react)
+            .and_then(|flattened| ParsedDtsFile::parse_str(&flattened).ok())
+            .map(ParsedDtsFile::resolve_single)
+    } else {
+        None
+    };
+
+    let resolved = match resolved {
+        Some(program) => program,
+        None => ResolvedDtsProgram::load_file(path, options.follow_imports)?,
+    };
+
     if options.source_name.is_some() {
         Ok(resolved.index(options).emit())
     } else {
@@ -426,10 +452,15 @@ mod tests {
                 let _attrs = input.call(syn::Attribute::parse_outer)?;
                 let _vis: syn::Visibility = input.parse()?;
                 let sig: syn::Signature = input.parse()?;
-                if !sig.generics.params.is_empty() {
+                if sig
+                    .generics
+                    .params
+                    .iter()
+                    .any(|p| matches!(p, syn::GenericParam::Lifetime(_)))
+                {
                     return Err(syn::Error::new(
                         sig.ident.span(),
-                        "`extern_components!` does not support generic components",
+                        "`extern_components!` does not support lifetime parameters",
                     ));
                 }
                 let _ = input.parse::<syn::Token![;]>()?;
@@ -501,6 +532,7 @@ mod tests {
                 emit_header: true,
                 source_name: Some("chart.js/dist/types/index.d.ts".to_owned()),
                 follow_imports: true,
+                ts_resolve: true,
             },
         )
         .expect("chart.js bindgen succeeds");
@@ -1861,9 +1893,12 @@ mod tests {
             // Mixed unions stay JsString aliases (not enums).
             "pub type OpenString = JsString;",
             "pub type BrandedString = JsString;",
-            // Nullable string-union enum return attaches `#[js(nullable, ...)]`.
+            // Nullable string-union enum return attaches `#[js(nullable, ...)]`, while enum param
+            // is wired directly via an inline typed wrapper around the private raw binding.
             r#"#[js(nullable, call = "setChart")]"#,
-            "pub fn set_chart(kind: &str) -> Option<JsString>;",
+            "fn __mires_raw_set_chart(kind: &str) -> Option<JsString>;",
+            "pub fn set_chart(kind: ChartType) -> Option<JsString>",
+            "__mires_raw_set_chart(kind.as_str())",
             // Anonymous inline union stays `Option<JsString>` with no synthetic enum.
             "pub align: Option<JsString>,",
         ] {
@@ -2226,16 +2261,24 @@ mod tests {
         );
         assert!(out.code.contains(r#"module = "@acme/ui";"#), "{}", out.code);
 
-        // ForwardRefExoticComponent<ButtonProps & RefAttributes<...>> with inherited HTML attrs + renames.
+        // ForwardRefExoticComponent<ButtonProps & RefAttributes<...>> with #[props(html = "button")] mixin,
+        // direct enum prop `ButtonVariant`, and explicit prop renames.
         assert!(
-            out.code
-                .contains("/// Primary Material button component.\n    pub fn Button("),
+            out.code.contains(
+                "/// Primary Material button component.\n    #[props(html = \"button\")]\n    pub fn Button("
+            ),
             "{}",
             out.code
         );
         assert!(out.code.contains("label: String,"), "{}", out.code);
         assert!(
-            out.code.contains("variant: Option<String>,"),
+            out.code.contains("variant: Option<ButtonVariant>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("impl mires_react::IntoPropValue for ButtonVariant"),
             "{}",
             out.code
         );
@@ -2292,7 +2335,6 @@ mod tests {
             "{}",
             out.code
         );
-        assert!(out.code.contains("disabled: Option<bool>,"), "{}", out.code);
 
         // MemoExoticComponent<React.FC<CardProps>>
         assert!(out.code.contains("pub fn Card("), "{}", out.code);
@@ -2486,7 +2528,13 @@ mod tests {
         );
         assert!(
             out.code
-                .contains("/// Allowed values: `\"automatic\"` | `\"manual\"`\n        activation_mode: Option<String>,"),
+                .contains("activation_mode: Option<ActivationMode>,"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("#[props(html = \"button\")]\n    pub fn DialogTrigger("),
             "{}",
             out.code
         );
@@ -2495,11 +2543,6 @@ mod tests {
             .split("pub fn DialogTrigger(")
             .nth(1)
             .expect("DialogTrigger section");
-        assert!(trigger.contains("disabled: Option<bool>,"), "{trigger}");
-        assert!(
-            trigger.contains("on_click: Option<mires_react::Callback<mires_react::MouseEvent>>,"),
-            "{trigger}"
-        );
         assert!(trigger.contains("as_child: Option<bool>,"), "{trigger}");
     }
 
@@ -2571,6 +2614,12 @@ mod tests {
         .expect("mui-style bindgen succeeds");
 
         assert_valid_generated_rust(&out.code);
+        assert!(
+            out.code
+                .contains("#[props(html = \"a\", html = \"button\")]\n    pub fn ActionButton("),
+            "{}",
+            out.code
+        );
         let btn = out
             .code
             .split("pub fn ActionButton(")
@@ -2584,15 +2633,17 @@ mod tests {
         assert!(btn.contains("disabled: Option<bool>,"), "{btn}");
         assert!(btn.contains("style: Option<mires_react::Style>,"), "{btn}");
         assert!(
-            btn.contains("on_click: Option<mires_react::Callback<mires_react::MouseEvent>>,"),
-            "{btn}"
-        );
-        assert!(
             btn.contains("/// Allowed values: `\"contained\"` | `\"outlined\"` | `\"text\"`")
                 && btn.contains("variant: Option<String>,"),
             "OverridableStringUnion should resolve to String with allowed values doc:\n{btn}"
         );
 
+        assert!(
+            out.code
+                .contains("#[props(html)]\n    pub fn PolymorphicBox("),
+            "{}",
+            out.code
+        );
         let poly = out
             .code
             .split("pub fn PolymorphicBox(")
@@ -2603,11 +2654,6 @@ mod tests {
             .expect("PolymorphicBox params");
         assert!(poly.contains("r#as: Option<String>,"), "{poly}");
         assert!(poly.contains("padding: Option<f64>,"), "{poly}");
-        assert!(poly.contains("class_name: Option<String>,"), "{poly}");
-        assert!(
-            poly.contains("children: Option<mires_react::ReactNode>,"),
-            "{poly}"
-        );
     }
 
     #[test]
@@ -2667,31 +2713,36 @@ mod tests {
 
         let flex = out
             .code
-            .split("pub fn FlexRender(")
+            .split("pub fn FlexRender<TData, TValue>(")
             .nth(1)
-            .expect("FlexRender")
+            .expect("FlexRender<TData, TValue>")
             .split(");")
             .next()
             .expect("FlexRender params");
-        assert!(flex.contains("cell: Option<JsValue>,"), "{flex}");
-        assert!(flex.contains("header: Option<JsValue>,"), "{flex}");
-        assert!(flex.contains("footer: Option<JsValue>,"), "{flex}");
+        assert!(flex.contains("cell: Option<TValue>,"), "{flex}");
+        assert!(flex.contains("header: Option<TData>,"), "{flex}");
+        assert!(flex.contains("footer: Option<TData>,"), "{flex}");
 
         let sub = out
             .code
-            .split("pub fn Subscribe(")
+            .split("pub fn Subscribe<TSource, TSelected>(")
             .nth(1)
-            .expect("Subscribe")
+            .expect("Subscribe<TSource, TSelected>")
             .split(");")
             .next()
             .expect("Subscribe params");
-        assert!(sub.contains("source: JsValue,"), "{sub}");
+        assert!(sub.contains("source: TSource,"), "{sub}");
         assert!(
-            sub.contains("selector: Option<JsFn<(JsValue,), JsValue>>,"),
+            sub.contains("selector: Option<JsFn<(TSource,), TSelected>>,"),
             "{sub}"
         );
         assert!(sub.contains("children: mires_react::ReactNode,"), "{sub}");
 
+        assert!(
+            out.code.contains("#[props(svg)]\n    pub fn CheckIcon("),
+            "{}",
+            out.code
+        );
         let icon = out
             .code
             .split("pub fn CheckIcon(")
@@ -2700,8 +2751,10 @@ mod tests {
             .split(");")
             .next()
             .expect("CheckIcon params");
-        assert!(icon.contains("color: Option<String>,"), "{icon}");
-        assert!(icon.contains("stroke_width: Option<f64>,"), "{icon}");
+        assert!(
+            icon.contains("size: Option<mires_react::NumOrStr>,"),
+            "{icon}"
+        );
         assert!(
             icon.contains("absolute_stroke_width: Option<bool>,"),
             "{icon}"
@@ -3091,16 +3144,469 @@ mod tests {
 
         assert_valid_generated_rust(&radix_out.code);
         assert!(
+            radix_out.code.contains("#[props(html = \"button\")]"),
+            "expected button HTML props mixin from sibling @radix-ui/react-primitive:\n{}",
+            radix_out.code
+        );
+        assert!(
             radix_out.code.contains("as_child: Option<bool>,"),
             "expected inherited `asChild` from sibling @radix-ui/react-primitive:\n{}",
             radix_out.code
         );
+    }
+
+    #[test]
+    fn compound_default_namespace_bundles_recursive_depth_and_generic_components() {
+        let dts = r#"
+            import * as React from "react";
+
+            // 1. `export default` with compound subcomponents + depth > 1 (`Form.Field.Label`)
+            declare const Form: React.FC<{ onSubmit?: () => void }> & {
+                Item: React.FC<{ name: string; label?: string }>;
+                Field: React.FC<{ id?: string }> & {
+                    Label: React.FC<React.LabelHTMLAttributes<HTMLLabelElement> & { required?: boolean }>;
+                };
+            };
+            export default Form;
+
+            // 2. Non-callable namespace-object component bundle (`Dialog = { Root, Trigger }`)
+            export declare const Dialog: {
+                Root: React.FC<{ open?: boolean; onOpenChange?: (open: boolean) => void }>;
+                Trigger: React.ForwardRefExoticComponent<
+                    React.ButtonHTMLAttributes<HTMLButtonElement> & { asChild?: boolean }
+                >;
+            };
+
+            // 3. Framer Motion style lowercase tag bundle (`motion.div`, `motion.button`)
+            type MotionProps = { initial?: unknown; animate?: unknown };
+            export declare const motion: {
+                div: React.FC<React.HTMLAttributes<HTMLDivElement> & MotionProps>;
+                button: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement> & MotionProps>;
+            };
+
+            // 4. Generic external component preserving `<T>`
+            export interface TableProps<T> {
+                rows: T[];
+                onSelect?: (row: T) => void;
+            }
+            export declare function Table<T>(props: TableProps<T>): React.JSX.Element;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("compound-kit".to_owned()),
+                use_mires_react: true,
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("compound + generic bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        for expected in [
+            "#[js(default)]\n    pub fn Form(",
+            r#"#[js(name = "default.Item")]"#,
+            "pub fn FormItem(",
+            r#"#[js(name = "default.Field")]"#,
+            "pub fn FormField(",
+            r#"#[js(name = "default.Field.Label")]"#,
+            "#[props(html = \"label\")]\n    pub fn FormFieldLabel(",
+            r#"#[js(name = "Dialog.Root")]"#,
+            "pub fn DialogRoot(",
+            r#"#[js(name = "Dialog.Trigger")]"#,
+            "#[props(html = \"button\")]\n    pub fn DialogTrigger(",
+            r#"#[js(name = "motion.div")]"#,
+            "#[props(html)]\n    pub fn MotionDiv(",
+            r#"#[js(name = "motion.button")]"#,
+            "#[props(html = \"button\")]\n    pub fn MotionButton(",
+            "pub fn Table<T>(",
+            "rows: JsArray<T>,",
+            "on_select: Option<mires_react::Callback<T>>,",
+        ] {
+            assert!(
+                out.code.contains(expected),
+                "missing `{expected}` in:\n{}",
+                out.code
+            );
+        }
+        // Non-callable bundles (`Dialog`, `motion`) should NOT emit root components.
+        assert!(!out.code.contains("pub fn Dialog("), "{}", out.code);
+        assert!(!out.code.contains("pub fn Motion("), "{}", out.code);
+    }
+
+    #[test]
+    fn typed_arrays_tuples_mapped_optional_preserve_and_tanstack_use_query() {
+        let dts = r#"
+            // 1. TypedArrays & binary builtins
+            export function processBuffers(
+                f32: Float32Array,
+                f64: Float64Array,
+                i32: Int32Array,
+                u32: Uint32Array,
+                u16: Uint16Array,
+                clamped: Uint8ClampedArray,
+                buf: ArrayBuffer,
+                view: DataView,
+            ): Uint8Array;
+
+            // 2. Tuples: homogeneous -> JsArray<T>, heterogeneous -> JsTuple2<A, B>
+            export function getPoint(): [number, number];
+            export function useToggle(initial?: boolean): [boolean, () => void];
+
+            // 3. MappedOptional::Preserve keeps source optionality intact
+            export interface SourceFields {
+                id: string;
+                nickname?: string;
+                score?: number;
+            }
+            export type PreservedMap = { [K in keyof SourceFields]: SourceFields[K] };
+            export type RequiredMap = { [K in keyof SourceFields]-?: SourceFields[K] };
+
+            // 4. TanStack Query generic hook options + discriminated union result
+            type OmitKeyof<TObject, TKey extends keyof TObject> = Omit<TObject, TKey>;
+            export interface QueryOptions<TQueryFnData = unknown, TError = Error, TData = TQueryFnData> {
+                queryKey: readonly string[];
+                queryFn?: () => Promise<TQueryFnData>;
+                staleTime?: number;
+                suspense?: boolean;
+            }
+            export interface QueryObserverOptions<TQueryFnData = unknown, TError = Error, TData = TQueryFnData>
+                extends QueryOptions<TQueryFnData, TError, TData> {
+                enabled?: boolean;
+                select?: (data: TQueryFnData) => TData;
+            }
+            export type UseQueryOptions<TQueryFnData = unknown, TError = Error, TData = TQueryFnData> =
+                OmitKeyof<QueryObserverOptions<TQueryFnData, TError, TData>, "suspense"> & {
+                    throwOnError?: boolean;
+                };
+
+            export interface QueryObserverBaseResult<TData = unknown, TError = Error> {
+                data: TData | undefined;
+                error: TError | null;
+                isLoading: boolean;
+                isError: boolean;
+                isSuccess: boolean;
+            }
+            export type QueryObserverSuccessResult<TData, TError> =
+                QueryObserverBaseResult<TData, TError> & {
+                    data: TData;
+                    isSuccess: true;
+                };
+            export type QueryObserverErrorResult<TData, TError> =
+                QueryObserverBaseResult<TData, TError> & {
+                    error: TError;
+                    isError: true;
+                };
+            export type UseQueryResult<TData = unknown, TError = Error> =
+                | QueryObserverSuccessResult<TData, TError>
+                | QueryObserverErrorResult<TData, TError>;
+
+            export function useQuery<TQueryFnData = unknown, TError = Error, TData = TQueryFnData>(
+                options: UseQueryOptions<TQueryFnData, TError, TData>
+            ): UseQueryResult<TData, TError>;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("data-kit".to_owned()),
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("typed arrays + tuples + mapped + useQuery bindgen succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        for expected in [
+            "use mires::{JsArrayBuffer, JsDataView, JsFloat32Array, JsFloat64Array, JsInt32Array, JsUint16Array, JsUint32Array, JsUint8Array, JsUint8ClampedArray};",
+            "f32: JsFloat32Array",
+            "f64: JsFloat64Array",
+            "i32: JsInt32Array",
+            "u32: JsUint32Array",
+            "u16: JsUint16Array",
+            "clamped: JsUint8ClampedArray",
+            "buf: JsArrayBuffer",
+            "view: JsDataView",
+            ") -> JsUint8Array;",
+            "pub fn get_point() -> JsArray<f64>;",
+            "pub fn use_toggle(initial: Option<bool>) -> JsTuple2<bool, JsFn<(), ()>>;",
+            "pub type JsTuple2<T0, T1>;",
+            "pub fn to_tuple(&self) -> (T0, T1)",
+        ] {
+            assert!(
+                out.code.contains(expected),
+                "missing `{expected}` in:\n{}",
+                out.code
+            );
+        }
+
+        // MappedOptional::Preserve preserves `id` required and `nickname`/`score` optional.
+        let preserved = out
+            .code
+            .split("pub struct PreservedMap {")
+            .nth(1)
+            .expect("PreservedMap")
+            .split('}')
+            .next()
+            .expect("PreservedMap body");
+        assert!(preserved.contains("pub id: JsString,"), "{preserved}");
         assert!(
-            radix_out
-                .code
-                .contains("r#ref: Option<mires_react::NodeRef>,"),
-            "expected preserved `ref` prop:\n{}",
-            radix_out.code
+            preserved.contains("pub nickname: Option<JsString>,"),
+            "{preserved}"
         );
+        assert!(preserved.contains("pub score: Option<f64>,"), "{preserved}");
+
+        // MappedOptional::Remove (`-?`) makes all fields required.
+        let required = out
+            .code
+            .split("pub struct RequiredMap {")
+            .nth(1)
+            .expect("RequiredMap")
+            .split('}')
+            .next()
+            .expect("RequiredMap body");
+        assert!(required.contains("pub id: JsString,"), "{required}");
+        assert!(required.contains("pub nickname: JsString,"), "{required}");
+        assert!(required.contains("pub score: f64,"), "{required}");
+
+        // UseQueryOptions keeps all flattened fields (minus `suspense`) AND generics!
+        let opts = out
+            .code
+            .split("pub struct UseQueryOptions<TQueryFnData, TError, TData> {")
+            .nth(1)
+            .expect("UseQueryOptions")
+            .split('}')
+            .next()
+            .expect("UseQueryOptions body");
+        assert!(opts.contains("pub query_key: JsArray<JsString>,"), "{opts}");
+        assert!(
+            opts.contains("pub query_fn: Option<JsFn<(), TypedPromise<TQueryFnData>>>,")
+                || opts.contains("pub query_fn: Option<JsFn<(), Promise>>,"),
+            "{opts}"
+        );
+        assert!(opts.contains("pub enabled: Option<bool>,"), "{opts}");
+        assert!(opts.contains("pub stale_time: Option<f64>,"), "{opts}");
+        assert!(opts.contains("pub throw_on_error: Option<bool>,"), "{opts}");
+        assert!(
+            opts.contains("pub select: Option<JsFn<(TQueryFnData,), TData>>,"),
+            "{opts}"
+        );
+        assert!(!opts.contains("suspense"), "{opts}");
+
+        // UseQueryResult expands the discriminated union into a full generic #[js_interface]!
+        let res = out
+            .code
+            .split("pub struct UseQueryResult<TData, TError> {")
+            .nth(1)
+            .expect("UseQueryResult")
+            .split('}')
+            .next()
+            .expect("UseQueryResult body");
+        assert!(res.contains("pub data: Option<TData>,"), "{res}");
+        assert!(res.contains("pub error: Option<TError>,"), "{res}");
+        assert!(res.contains("pub is_loading: bool,"), "{res}");
+        assert!(res.contains("pub is_error: bool,"), "{res}");
+        assert!(res.contains("pub is_success: bool,"), "{res}");
+    }
+
+    #[test]
+    fn tsc_resolver_expands_infer_import_types_reexports_and_falls_back_gracefully() {
+        let root = make_temp_test_dir("tsc-resolve");
+        let write_rel = |rel: &str, body: &str| {
+            let full = root.join(rel);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&full, body).expect("write");
+        };
+
+        write_rel(
+            "node_modules/@acme/layer/package.json",
+            r#"{"name": "@acme/layer", "types": "index.d.ts"}"#,
+        );
+        write_rel(
+            "node_modules/@acme/layer/index.d.ts",
+            r#"
+                export interface DismissableLayerProps {
+                    disableOutsidePointerEvents?: boolean;
+                    onEscapeKeyDown?: (event: string) => void;
+                    internalFlag: number;
+                }
+            "#,
+        );
+        write_rel(
+            "types.d.ts",
+            r#"
+                export interface BaseConfig {
+                    endpoint: string;
+                    timeoutMs: number;
+                    secretToken: string;
+                }
+            "#,
+        );
+        write_rel(
+            "index.d.ts",
+            r#"
+                import type { DismissableLayerProps } from "@acme/layer";
+
+                type UnwrapPromise<T> = T extends Promise<infer U> ? U : T;
+                type FirstArg<T> = T extends (arg: infer A) => unknown ? A : never;
+
+                export type PublicConfig = Partial<Omit<import("./types").BaseConfig, "secretToken">>;
+                export type RequiredConfig = Required<Pick<import("./types").BaseConfig, "endpoint" | "timeoutMs">>;
+                export type LayerPublic = Omit<DismissableLayerProps, "internalFlag">;
+                export type ResolvedPayload = UnwrapPromise<Promise<{ ok: boolean; count: number }>>;
+                export type CallbackArg = FirstArg<(x: number) => void>;
+
+                export function configure(cfg: PublicConfig, layer: LayerPublic): ResolvedPayload;
+                export function acceptArg(val: CallbackArg): void;
+            "#,
+        );
+
+        let entry = root.join("index.d.ts");
+
+        // 1. Direct `resolve_with_tsc` returns None cleanly for nonexistent paths.
+        assert!(ts_resolve::resolve_with_tsc(&root.join("missing.d.ts"), false).is_none());
+
+        // 2. When `ts_resolve: true` and Node + TypeScript are installed, `tsc` expands `infer`,
+        //    `import("./types").BaseConfig`, `Omit`/`Pick`/`Partial`/`Required`, and `node_modules`.
+        let with_tsc = generate_from_file(
+            &entry,
+            &BindgenOptions {
+                module: Some("acme-tsc".to_owned()),
+                emit_header: true,
+                ts_resolve: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("bindgen with ts_resolve=true succeeds");
+        assert_valid_generated_rust(&with_tsc.code);
+
+        if ts_resolve::resolve_with_tsc(&entry, false).is_some() {
+            for expected in [
+                "pub struct PublicConfig {",
+                "pub endpoint: Option<JsString>,",
+                "pub timeout_ms: Option<f64>,",
+                "pub struct RequiredConfig {",
+                "pub endpoint: JsString,",
+                "pub timeout_ms: f64,",
+                "pub struct LayerPublic {",
+                "pub disable_outside_pointer_events: Option<bool>,",
+                "pub on_escape_key_down: Option<JsFn<(JsString,), ()>>,",
+                "pub struct ResolvedPayload {",
+                "pub ok: bool,",
+                "pub count: f64,",
+                "pub fn configure(cfg: PublicConfig, layer: LayerPublic) -> ResolvedPayload;",
+                "pub fn accept_arg(val: f64);",
+            ] {
+                assert!(
+                    with_tsc.code.contains(expected),
+                    "expected tsc-expanded `{expected}` in:\n{}",
+                    with_tsc.code
+                );
+            }
+            assert!(!with_tsc.code.contains("secret_token"), "{}", with_tsc.code);
+            assert!(
+                !with_tsc.code.contains("internal_flag"),
+                "{}",
+                with_tsc.code
+            );
+        }
+
+        // 3. React mode with `ts_resolve: true` expands Radix-style `PrimitiveProps` + `asChild`
+        //    + compound namespace bundles (`Dialog = { Root, Trigger }`).
+        write_rel(
+            "react.d.ts",
+            r#"
+                import type { DismissableLayerProps } from "@acme/layer";
+
+                declare namespace React {
+                    type ReactNode = string | number | boolean | null | undefined | ReactElement;
+                    interface ReactElement { type: unknown; props: unknown; key: string | null; }
+                    interface HTMLAttributes<T> { id?: string; className?: string; children?: ReactNode; }
+                    interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> { disabled?: boolean; type?: "button" | "submit" | "reset"; }
+                    type FC<P = {}> = (props: P) => ReactElement | null;
+                }
+
+                type PrimitiveButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> & { asChild?: boolean };
+                export type TriggerProps = Omit<PrimitiveButtonProps, "type"> & {
+                    variant?: "primary" | "ghost";
+                };
+                export type ContentProps = Omit<DismissableLayerProps, "internalFlag"> & {
+                    forceMount?: true;
+                    children?: React.ReactNode;
+                };
+
+                export declare const Dialog: {
+                    Root: React.FC<{ open?: boolean; onOpenChange?: (open: boolean) => void; children?: React.ReactNode }>;
+                    Trigger: React.FC<TriggerProps>;
+                    Content: React.FC<ContentProps>;
+                };
+            "#,
+        );
+        let react_entry = root.join("react.d.ts");
+        let react_with_tsc = generate_from_file(
+            &react_entry,
+            &BindgenOptions {
+                module: Some("@acme/dialog".to_owned()),
+                emit_header: true,
+                use_mires_react: true,
+                ts_resolve: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("react bindgen with ts_resolve=true succeeds");
+        assert_valid_generated_rust(&react_with_tsc.code);
+        assert!(
+            react_with_tsc.code.contains("pub fn DialogRoot("),
+            "{}",
+            react_with_tsc.code
+        );
+        assert!(
+            react_with_tsc.code.contains("pub fn DialogTrigger("),
+            "{}",
+            react_with_tsc.code
+        );
+        assert!(
+            react_with_tsc.code.contains("pub fn DialogContent("),
+            "{}",
+            react_with_tsc.code
+        );
+        assert!(
+            react_with_tsc.code.contains("as_child: Option<bool>"),
+            "{}",
+            react_with_tsc.code
+        );
+        assert!(
+            react_with_tsc
+                .code
+                .contains("on_escape_key_down: Option<mires_react::Callback<String>>"),
+            "{}",
+            react_with_tsc.code
+        );
+        assert!(
+            !react_with_tsc.code.contains("internal_flag"),
+            "{}",
+            react_with_tsc.code
+        );
+
+        // 4. `ts_resolve: false` uses the pure-Rust parser cleanly without invoking Node.
+        let without_tsc = generate_from_file(
+            &entry,
+            &BindgenOptions {
+                module: Some("acme-tsc".to_owned()),
+                emit_header: true,
+                ts_resolve: false,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("bindgen with ts_resolve=false succeeds");
+        assert_valid_generated_rust(&without_tsc.code);
+        assert!(
+            without_tsc.code.contains("pub fn configure("),
+            "{}",
+            without_tsc.code
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

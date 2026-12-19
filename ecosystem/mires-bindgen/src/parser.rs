@@ -1900,8 +1900,12 @@ impl Parser {
     fn parse_tuple_type(&mut self) -> Result<TsType, ParseError> {
         self.expect(&TokenKind::LBracket)?;
         let mut elems = Vec::new();
+        let mut has_rest = false;
         while !self.at_eof() && !self.at(&TokenKind::RBracket) {
-            let _ = self.eat(&TokenKind::DotDotDot);
+            if self.eat(&TokenKind::DotDotDot) {
+                has_rest = true;
+            }
+            let mut optional_elem = false;
             // Skip labeled tuple element prefix: `label:` or `label?:`
             if matches!(self.current().kind, TokenKind::Ident(_))
                 && (self.peek(1).kind == TokenKind::Colon
@@ -1909,18 +1913,25 @@ impl Parser {
                         && self.peek(2).kind == TokenKind::Colon))
             {
                 self.bump();
-                let _ = self.eat(&TokenKind::Question);
+                if self.eat(&TokenKind::Question) {
+                    optional_elem = true;
+                }
                 self.bump(); // `:`
             }
-            let elem = self.parse_type()?;
-            let _ = self.eat(&TokenKind::Question);
+            let mut elem = self.parse_type()?;
+            if self.eat(&TokenKind::Question) {
+                optional_elem = true;
+            }
+            if optional_elem {
+                elem = TsType::Union(vec![elem, TsType::Primitive(TsPrimitive::Undefined)]);
+            }
             elems.push(elem);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RBracket)?;
-        Ok(TsType::Tuple(elems))
+        Ok(TsType::Tuple { elems, has_rest })
     }
 
     fn parse_object_or_mapped_type(&mut self) -> Result<TsType, ParseError> {
@@ -2393,7 +2404,7 @@ impl ReactImportAliases {
             TsType::Array(inner) | TsType::Parenthesized(inner) | TsType::KeyOf(inner) => {
                 self.rewrite_type(inner);
             }
-            TsType::Tuple(elems) | TsType::Union(elems) | TsType::Intersection(elems) => {
+            TsType::Tuple { elems, .. } | TsType::Union(elems) | TsType::Intersection(elems) => {
                 for e in elems {
                     self.rewrite_type(e);
                 }

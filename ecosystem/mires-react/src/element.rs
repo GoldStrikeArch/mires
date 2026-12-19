@@ -55,7 +55,7 @@ impl ReactNode {
     #[must_use]
     pub fn text(text: &str) -> Self {
         if crate::ssr::is_ssr_active() {
-            return Self::from_value(crate::ssr::escape_html_str(text));
+            return Self::from_value(crate::ssr::escape_html_str(text).as_value());
         }
         Self::from_value(JsValue::erase(text))
     }
@@ -476,6 +476,20 @@ impl IntoOptionalString<OptStrOption> for Option<&String> {
     }
 }
 
+impl IntoOptionalString<OptStrSome> for JsString {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        Some(self.as_value())
+    }
+}
+
+impl IntoOptionalString<OptStrOption> for Option<JsString> {
+    #[inline(always)]
+    fn into_optional_string(self) -> Option<JsValue> {
+        self.map(JsString::as_value)
+    }
+}
+
 /// Ergonomic React prop type representing TypeScript's `number | string` union (such as `size`,
 /// `width`, `height`, or `strokeWidth` on Lucide, Recharts, and MUI components).
 #[js_opaque(ts = "number | string")]
@@ -701,6 +715,154 @@ macro_rules! impl_into_key_bigint {
 }
 
 impl_into_key_bigint!(i64, u64);
+
+/// Converts a borrowed value into a single JS string or escaped SSR text fragment for `rsx!`
+/// string interpolation (`"Count: {count}"`) without pulling in `core::fmt`.
+pub trait IntoTextPart {
+    /// Converts `&self` into a JavaScript string [`JsValue`] for React VDOM text nodes.
+    fn to_text_js(&self) -> JsValue;
+
+    /// Converts `&self` into an HTML-escaped [`crate::ssr::SsrHtml`] fragment for compiled SSR.
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml;
+}
+
+impl<T: IntoTextPart + ?Sized> IntoTextPart for &T {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        (**self).to_text_js()
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        (**self).to_text_ssr()
+    }
+}
+
+impl<T: IntoTextPart + ?Sized> IntoTextPart for &mut T {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        (**self).to_text_js()
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        (**self).to_text_ssr()
+    }
+}
+
+impl IntoTextPart for str {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        JsValue::erase(self)
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        crate::ssr::ssr_child(self)
+    }
+}
+
+impl IntoTextPart for String {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        crate::ssr::ssr_child(self.as_str())
+    }
+}
+
+impl IntoTextPart for JsString {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        self.as_value()
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        crate::ssr::ssr_child(*self)
+    }
+}
+
+impl IntoTextPart for NumOrStr {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        JsValue::erase("") + self.as_value()
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        crate::ssr::ssr_child(*self)
+    }
+}
+
+impl IntoTextPart for bool {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        JsValue::erase(if *self { "true" } else { "false" })
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        crate::ssr::ssr_html_from_str(if *self { "true" } else { "false" })
+    }
+}
+
+impl IntoTextPart for char {
+    #[inline(always)]
+    fn to_text_js(&self) -> JsValue {
+        let mut buf = [0_u8; 4];
+        JsValue::erase(self.encode_utf8(&mut buf) as &str)
+    }
+
+    #[inline(always)]
+    fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+        let mut buf = [0_u8; 4];
+        crate::ssr::ssr_child(self.encode_utf8(&mut buf) as &str)
+    }
+}
+
+macro_rules! impl_into_text_part_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoTextPart for $ty {
+                #[inline(always)]
+                fn to_text_js(&self) -> JsValue {
+                    JsValue::erase("") + JsValue::erase(*self)
+                }
+
+                #[inline(always)]
+                fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+                    crate::ssr::ssr_child(*self)
+                }
+            }
+        )*
+    };
+}
+
+impl_into_text_part_number!(i8, i16, i32, isize, u8, u16, u32, usize, f32, f64);
+
+macro_rules! impl_into_text_part_bigint {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoTextPart for $ty {
+                #[inline(always)]
+                fn to_text_js(&self) -> JsValue {
+                    JsString::from_host(*self).as_value()
+                }
+
+                #[inline(always)]
+                fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
+                    crate::ssr::ssr_child(*self)
+                }
+            }
+        )*
+    };
+}
+
+impl_into_text_part_bigint!(i64, u64);
 
 js_bindings! {
     module = "react/jsx-runtime";

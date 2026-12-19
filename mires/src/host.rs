@@ -344,7 +344,7 @@ impl JsValue {
     pub fn read<T: HostValue>(self) -> T {
         match T::accepts(self) {
             true => host_read(self),
-            false => host_bad_read(),
+            false => host_bad_read(self),
         }
     }
 }
@@ -405,7 +405,14 @@ macro_rules! impl_into_js_callback {
             R: HostReturn,
         {
             fn into_js_callback(self) -> JsValue {
-                $cb(move |$($arg),*| self($($arg.read()),*).into_js_value())
+                if core::mem::needs_drop::<Self>() {
+                    let boxed = crate::HostBox::new(self);
+                    $cb(move |$($arg),*| {
+                        boxed.with_ref_fn(|f| f($($arg.read()),*).into_js_value())
+                    })
+                } else {
+                    $cb(move |$($arg),*| self($($arg.read()),*).into_js_value())
+                }
             }
 
             fn into_js_disposable_callback(self) -> JsValue {
@@ -431,11 +438,18 @@ impl_into_js_callback!(
 /// Converts a typed Rust closure taking 0 to 4 [`HostValue`] arguments into a JavaScript callback.
 ///
 /// The closure may return either `()` (producing JavaScript `undefined`) or any [`HostValue`]
-/// (erased via [`JsValue::erase`]).
+/// (erased via [`JsValue::erase`]). When the closure captures Rust values that implement `Drop`,
+/// its capture environment is automatically registered with `FinalizationRegistry` so captured
+/// resources are released when the JavaScript function is garbage-collected.
 ///
-/// The callback has the same host-owned capture contract as `callback0`: its capture
-/// environment is transferred to the host for the rest of the JavaScript realm, and captured Rust
-/// destructors are intentionally not run.
+/// # Choosing a callback API
+///
+/// - [`JsFn`] / [`callback`] / [`callback_mut`]: zero-copy callbacks for [`HostValue`] arguments
+///   and returns, with automatic `FinalizationRegistry` cleanup for `Drop` captures.
+/// - [`JsCallback`](crate::JsCallback): marshaled callbacks for arbitrary Rust arguments and
+///   returns (`String`, `Vec<T>`, `#[js_export]` structs/enums).
+/// - [`DisposableCallback`]: explicit deterministic `.dispose()` cleanup (plus
+///   `FinalizationRegistry` fallback).
 #[must_use]
 pub fn callback<Args, R, F>(f: F) -> JsValue
 where
@@ -476,7 +490,11 @@ macro_rules! impl_into_js_mut_callback {
             R: HostReturn,
         {
             fn into_js_mut_callback(mut self) -> JsValue {
-                $cb(move |$($arg: JsValue),*| self($($arg.read()),*).into_js_value())
+                if core::mem::needs_drop::<Self>() {
+                    $disposable_cb(move |$($arg: JsValue),*| self($($arg.read()),*).into_js_value())
+                } else {
+                    $cb(move |$($arg: JsValue),*| self($($arg.read()),*).into_js_value())
+                }
             }
 
             fn into_js_disposable_mut_callback(mut self) -> JsValue {
@@ -506,7 +524,8 @@ impl_into_js_mut_callback!(
 );
 
 /// Converts a mutable Rust closure (`FnMut`) taking 0 to 4 [`HostValue`] arguments into a
-/// JavaScript callback, guarding mutable captures with a host re-entrancy check.
+/// JavaScript callback, guarding mutable captures with a host re-entrancy check and registering
+/// `FinalizationRegistry` cleanup whenever captures implement `Drop`.
 #[must_use]
 pub fn callback_mut<Args, R, F>(f: F) -> JsValue
 where
@@ -1327,9 +1346,7 @@ macro_rules! js_obj_marker {
         );
     };
     ($(#[$meta:meta])* $name:ident $(, $k:ident, $v:ident)* $(,)?) => {
-        #[doc = concat!(
-            "Constructs a plain JavaScript object literal via `mires.host.objlit`."
-        )]
+        #[doc(hidden)]
         #[must_use]
         $(#[$meta])*
         #[cfg_attr(
@@ -1385,9 +1402,7 @@ macro_rules! js_arr_marker {
         );
     };
     ($(#[$meta:meta])* $name:ident $(, $v:ident)* $(,)?) => {
-        #[doc = concat!(
-            "Constructs a JavaScript array literal via `mires.host.arrlit`."
-        )]
+        #[doc(hidden)]
         #[must_use]
         $(#[$meta])*
         #[cfg_attr(
@@ -1428,7 +1443,7 @@ js_arr_marker!(wide js_arr14, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, 
 js_arr_marker!(wide js_arr15, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14);
 js_arr_marker!(wide js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15);
 
-/// Reads `arr[idx]` directly via `mires.host.slotget`.
+#[doc(hidden)]
 #[must_use]
 #[cfg_attr(
     mires,
@@ -1441,7 +1456,7 @@ pub fn js_slot_get(arr: JsValue, idx: u32) -> JsValue {
     panic!("mires::js_slot_get is only available on the mires JS target")
 }
 
-/// Writes `arr[idx] = val` directly via `mires.host.slotset`.
+#[doc(hidden)]
 #[cfg_attr(
     mires,
     allow(unsafe_code, reason = "host marker link_section lowered by mires")
@@ -1453,7 +1468,7 @@ pub fn js_slot_set(arr: JsValue, idx: u32, val: JsValue) {
     panic!("mires::js_slot_set is only available on the mires JS target")
 }
 
-/// Reads `obj.key` (or `obj[key]`) directly via `mires.host.propget`.
+#[doc(hidden)]
 #[must_use]
 #[cfg_attr(
     mires,
@@ -1466,7 +1481,7 @@ pub fn js_prop_get(obj: JsValue, key: &str) -> JsValue {
     panic!("mires::js_prop_get is only available on the mires JS target")
 }
 
-/// Writes `obj.key = val` (or `obj[key] = val`) directly via `mires.host.propset`.
+#[doc(hidden)]
 #[cfg_attr(
     mires,
     allow(unsafe_code, reason = "host marker link_section lowered by mires")
@@ -1478,9 +1493,7 @@ pub fn js_prop_set(obj: JsValue, key: &str, val: JsValue) {
     panic!("mires::js_prop_set is only available on the mires JS target")
 }
 
-/// Converts an owned `Vec<T>` of opaque host handles into a JavaScript array with zero element
-/// copying in `NativeVec` speed mode via `mires.host.vecarr` (falling back to a safe loop when
-/// `NativeVec` is disabled).
+#[doc(hidden)]
 #[must_use]
 #[cfg_attr(
     mires,
@@ -1575,7 +1588,7 @@ marker!(
     host_bigint_range(value: JsValue, min: JsValue, max: JsValue) -> bool,
     "mires.host.bigintrange"
 );
-marker!(host_bad_read() -> !, "mires.host.badread");
+marker!(host_bad_read(value: JsValue) -> !, "mires.host.badread");
 
 #[cfg_attr(
     mires,

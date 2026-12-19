@@ -6,7 +6,7 @@ use mires_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId, TypeK
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::classify::{
-    field_key_str, has_export_schema, is_string_key_ty, is_tuple_fields, raw_vec_layout,
+    field_key_str, has_export_schema, is_string_key_ty, is_tuple_fields, is_u8_ty, raw_vec_layout,
     string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan, MiresJsHashMapInfo,
     MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
 };
@@ -85,13 +85,7 @@ impl MarshalEmitter<'_, '_> {
                 }
             }
             MarshalPlan::CodecFloat { bits } => self.codec_float_js_to_rust(expr, *bits),
-            MarshalPlan::CodecChar => {
-                if self.is_json_codec() {
-                    self.codec_char_js_to_rust(expr)
-                } else {
-                    self.export_char_js_to_rust(expr)
-                }
-            }
+            MarshalPlan::CodecChar => self.codec_char_js_to_rust(expr),
             MarshalPlan::CodecHostCheck(kind) => self.codec_host_check_js_to_rust(expr, *kind),
             MarshalPlan::StrRef => self.str_ref_js_to_rust(expr),
             MarshalPlan::String { ty } => self.string_js_to_rust(expr, *ty),
@@ -536,19 +530,7 @@ impl MarshalEmitter<'_, '_> {
         let ta_kind = allow_typed_array
             .then(|| info.storage.typed_array())
             .flatten();
-        let b_id = if self.input_policy().wrap_field_errors {
-            let (loop_stmts, out_id) = self.decode_array_loop_codec(a_id, n_id, info.elem_ty, true);
-            stmts.extend(loop_stmts);
-            let mapped = out_id.expect("collect_out is true");
-            match ta_kind {
-                Some(kind) => {
-                    let b_name = self.fresh("b");
-                    stmts.push(jsast::const_(b_name.clone(), kind.new_expr(mapped)));
-                    jsast::id(b_name)
-                }
-                None => mapped,
-            }
-        } else if let Some(u8_name) = u8_flag {
+        let b_id = if let Some(u8_name) = u8_flag {
             let b_name = self.fresh("b");
             let b_id = jsast::id(b_name.clone());
             let from_u8 = if ta_kind.is_some() {
@@ -557,8 +539,18 @@ impl MarshalEmitter<'_, '_> {
                 jsast::method_call(jsast::id("Array"), "from", vec![a_id.clone()])
             };
             let mut else_stmts = Vec::new();
-            let tmp_id =
-                self.emit_mapped_vec_buf(&mut else_stmts, a_id, n_id, info.elem_ty, ta_kind);
+            let tmp_id = if self.input_policy().wrap_field_errors {
+                let (loop_stmts, out_id) =
+                    self.decode_array_loop_codec(a_id, n_id, info.elem_ty, true);
+                else_stmts.extend(loop_stmts);
+                let mapped = out_id.expect("collect_out is true");
+                match ta_kind {
+                    Some(kind) => kind.new_expr(mapped),
+                    None => mapped,
+                }
+            } else {
+                self.emit_mapped_vec_buf(&mut else_stmts, a_id, n_id, info.elem_ty, ta_kind)
+            };
             else_stmts.push(jsast::assign_stmt(
                 jsast::AssignTarget::ident(b_name.clone()),
                 tmp_id,
@@ -573,6 +565,18 @@ impl MarshalEmitter<'_, '_> {
                 else_stmts,
             ));
             b_id
+        } else if self.input_policy().wrap_field_errors {
+            let (loop_stmts, out_id) = self.decode_array_loop_codec(a_id, n_id, info.elem_ty, true);
+            stmts.extend(loop_stmts);
+            let mapped = out_id.expect("collect_out is true");
+            match ta_kind {
+                Some(kind) => {
+                    let b_name = self.fresh("b");
+                    stmts.push(jsast::const_(b_name.clone(), kind.new_expr(mapped)));
+                    jsast::id(b_name)
+                }
+                None => mapped,
+            }
         } else if info.elem_needs {
             self.emit_mapped_vec_buf(stmts, a_id, n_id, info.elem_ty, ta_kind)
         } else {
@@ -1356,43 +1360,32 @@ impl MarshalEmitter<'_, '_> {
             };
         }
         self.iife_block("in", expr, |this, in_id| {
-            let (mut stmts, decoded) =
-                if policy.strict_codec && is_tuple_fields(this.cx, ty, 0, fields) {
-                    this.emit_tuple_fields_codec_js_to_rust(ty, 0, fields, &in_id)
+            let (mut stmts, decoded) = if is_tuple_fields(this.cx, ty, 0, fields) {
+                this.emit_tuple_fields_codec_js_to_rust(ty, 0, fields, &in_id)
+            } else {
+                let (mut body, v_id) = if policy.check_shape {
+                    (vec![guard_plain_object(in_id.clone())], in_id)
                 } else {
-                    let (mut body, v_id) = if policy.check_shape {
-                        (vec![guard_plain_object(in_id.clone())], in_id)
-                    } else {
-                        let v_name = this.fresh("st");
-                        let v_id = jsast::id(v_name.clone());
-                        // Default `null`/`undefined` options objects to `{}` so omitted optional
-                        // properties become `None` rather than throwing a `TypeError` on property read.
-                        let safe_obj = jsast::cond(
-                            is_nullish_loose(in_id.clone()),
-                            jsast::object(Vec::new()),
-                            in_id,
-                        );
-                        (vec![jsast::const_(v_name, safe_obj)], v_id)
-                    };
-                    let (field_stmts, decoded) =
-                        this.emit_named_fields_js_to_rust_stmts(ty, 0, fields, &v_id);
-                    body.extend(field_stmts);
-                    (body, decoded)
+                    let v_name = this.fresh("st");
+                    let v_id = jsast::id(v_name.clone());
+                    // Default `null`/`undefined` options objects to `{}` so omitted optional
+                    // properties become `None` rather than throwing a `TypeError` on property read.
+                    let safe_obj = jsast::cond(
+                        is_nullish_loose(in_id.clone()),
+                        jsast::object(Vec::new()),
+                        in_id,
+                    );
+                    (vec![jsast::const_(v_name, safe_obj)], v_id)
                 };
+                let (field_stmts, decoded) =
+                    this.emit_named_fields_js_to_rust_stmts(ty, 0, fields, &v_id);
+                body.extend(field_stmts);
+                (body, decoded)
+            };
             stmts.push(jsast::ret(this.build_rust_struct_expr(ty, decoded)));
             stmts
         })
     }
-}
-
-fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
-    matches!(
-        table.get(table.peeled(ty)).map(|d| &d.kind),
-        Some(TypeKind::Integer {
-            signed: false,
-            width: mires_object::jir::types::IntWidth::W8,
-        })
-    )
 }
 
 fn map_container_guard_stmt(v_id: &Expr, string_key: bool) -> Stmt {

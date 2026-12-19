@@ -1267,6 +1267,9 @@ impl EstimateCx<'_> {
             OpKind::Const(tree) => {
                 self.collect_const_refs(tree, refs, needs_rt);
             }
+            OpKind::VtableEq { vtable, .. } => {
+                Self::record_ref(refs, self.interns.str(*vtable));
+            }
             OpKind::Cast { kind, from, .. } => {
                 if *kind == CastKind::PointerCoercion {
                     self.collect_callable_type_ref(*from, refs);
@@ -1629,6 +1632,7 @@ impl EstimateCx<'_> {
             }
             OpKind::Binary { op: bin, ty, .. } => self.binary_bytes(*bin, *ty),
             OpKind::Unary { op: un, ty, .. } => self.unary_bytes(*un, *ty),
+            OpKind::VtableEq { vtable, .. } => self.renamed_len(*vtable) + 10,
             OpKind::Cast { kind, from, to, .. } => self.cast_bytes(*kind, *from, *to),
             OpKind::Call {
                 callee,

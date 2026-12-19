@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use mires_marker_abi::export::{
-    try_encode_class_export, try_encode_default_export, ClassExportOp, RenameRule,
-    EXPORT_OUT_SECTION,
+    try_encode_class_drop_with_suffix, try_encode_class_export, try_encode_default_export,
+    ClassExportOp, ExportSection, RenameRule, EXPORT_OUT_SECTION,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -27,6 +27,7 @@ use super::{doc_attrs, reject_non_lifetime_generics};
 /// How an exported `impl` method returns a newly boxed class handle, if at all.
 pub(super) enum CtorReturn {
     Direct,
+    Optional(Box<Type>),
     Fallible(Box<Type>),
 }
 
@@ -40,8 +41,10 @@ pub(super) enum ClassMethodKind {
     Owned,
     AsyncOwned,
     StaticCtor(CtorReturn),
+    StaticOptCtor(Box<Type>),
     Static,
     AsyncStatic,
+    AsyncStaticCtor(CtorReturn),
 }
 
 /// Deduplication key for synthesized JS class members so borrowed/consuming instance methods,
@@ -86,7 +89,43 @@ pub(super) struct ClassContext<'a> {
     pub(super) self_ty: &'a Type,
     pub(super) rt: &'a TokenStream,
     pub(super) rename_all: Option<RenameRule>,
+    pub(super) section: &'a ExportSection,
     pub(super) export_section: &'a str,
+}
+
+fn impl_drop_disambiguator(seen_members: &BTreeSet<ClassMemberKey>) -> String {
+    // Deterministic 64-bit FNV-1a over the sorted exported member keys of this `impl` block.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for key in seen_members {
+        match key {
+            ClassMemberKey::Ctor => mix(b"ctor"),
+            ClassMemberKey::Instance(n) => {
+                mix(b"m");
+                mix(n.as_bytes());
+            }
+            ClassMemberKey::Getter(n) => {
+                mix(b"g");
+                mix(n.as_bytes());
+            }
+            ClassMemberKey::Setter(n) => {
+                mix(b"s");
+                mix(n.as_bytes());
+            }
+            ClassMemberKey::Static(n) => {
+                mix(b"st");
+                mix(n.as_bytes());
+            }
+        }
+    }
+    format!("{hash:016x}")
 }
 
 /// Expands `#[js_export]` on an inherent `impl` block into a JS class wrapper table on `cfg(mires)`.
@@ -133,11 +172,10 @@ pub(super) fn expand_export_impl(
         self_ty: &self_ty,
         rt: &rt,
         rename_all: spec.rename_all,
+        section: &spec.section,
         export_section: &export_section,
     };
     let mut seen_members = BTreeSet::new();
-    let drop_export_name = try_encode_class_export(&wire_class_name, ClassExportOp::Drop)
-        .map_err(|err| syn::Error::new(self_ident.span(), err))?;
 
     let mut method_wrappers = Vec::new();
     for (idx, item) in item_impl.items.iter_mut().enumerate() {
@@ -155,10 +193,17 @@ pub(super) fn expand_export_impl(
             }
             continue;
         }
-        let (js_name_override, accessor) = match method_mode {
+        let (js_name_override, accessor, method_unchecked) = match method_mode {
             Some((_, MethodExportMode::Skip)) => continue,
-            Some((_, MethodExportMode::Export { name, accessor })) => (name, accessor),
-            None => (None, None),
+            Some((
+                _,
+                MethodExportMode::Export {
+                    name,
+                    accessor,
+                    unchecked,
+                },
+            )) => (name, accessor, unchecked),
+            None => (None, None, false),
         };
         method.attrs.push(syn::parse_quote! {
             #[allow(
@@ -171,11 +216,27 @@ pub(super) fn expand_export_impl(
             method,
             js_name_override,
             accessor,
+            method_unchecked,
             &ctx,
             &mut seen_members,
         )?;
         method_wrappers.push(wrapper);
     }
+
+    // Emit the canonical `__mires_cls$<Class>$__drop` symbol on an `impl` block that defines the
+    // constructor (or has no exported methods); otherwise suffix the drop symbol deterministically
+    // from this `impl`'s exported member set so multiple `#[js_export] impl Foo` blocks in the
+    // same crate never collide on `export_name`.
+    let drop_export_name =
+        if seen_members.contains(&ClassMemberKey::Ctor) || seen_members.is_empty() {
+            try_encode_class_export(&wire_class_name, ClassExportOp::Drop)
+        } else {
+            let suffix = impl_drop_disambiguator(&seen_members);
+            try_encode_class_drop_with_suffix(&wire_class_name, &suffix)
+        }
+        .map_err(|err| syn::Error::new(self_ident.span(), err))?;
+
+    let impl_docs = doc_attrs(&item_impl.attrs);
 
     Ok(quote! {
         #item_impl
@@ -184,6 +245,7 @@ pub(super) fn expand_export_impl(
         const _: () = {
             #[cfg(mires)]
             const _: () = {
+                #(#impl_docs)*
                 #[unsafe(export_name = #drop_export_name)]
                 #[unsafe(link_section = #export_section)]
                 fn __mires_cls_drop(__mires_ptr: #rt::HostBox<#self_ty>) {
@@ -251,6 +313,7 @@ pub(super) fn take_method_export_attr(
             syn::Meta::Path(_) => MethodExportMode::Export {
                 name: None,
                 accessor: None,
+                unchecked: false,
             },
             _ => attr.parse_args::<MethodExportMode>()?,
         };
@@ -409,19 +472,17 @@ pub(super) fn classify_class_method(
             Ok((kind, 1usize))
         }
         _ => {
-            if let Some(async_kw) = method.sig.asyncness {
-                if js_method == "new" {
-                    return Err(syn::Error::new(
-                        async_kw.span(),
-                        "`async` constructor `new` inside `#[js_export] impl` is not supported; \
-                         use a static `async fn` factory method instead",
-                    ));
-                }
-                return Ok((ClassMethodKind::AsyncStatic, 0usize));
-            }
             let ctor_ret =
                 classify_ctor_return(&method.sig.output, ctx.self_ident, ctx.self_ty, ctx.rt);
+            if method.sig.asyncness.is_some() {
+                let kind = match ctor_ret {
+                    Some(ctor) => ClassMethodKind::AsyncStaticCtor(ctor),
+                    None => ClassMethodKind::AsyncStatic,
+                };
+                return Ok((kind, 0usize));
+            }
             let kind = match (ctor_ret, js_method) {
+                (Some(CtorReturn::Optional(opt_ty)), _) => ClassMethodKind::StaticOptCtor(opt_ty),
                 (Some(ctor), "new") => ClassMethodKind::Ctor(ctor),
                 (Some(ctor), _) => ClassMethodKind::StaticCtor(ctor),
                 (None, _) => ClassMethodKind::Static,
@@ -437,6 +498,7 @@ pub(super) fn build_class_method_wrapper(
     method: &ImplItemFn,
     js_name_override: Option<String>,
     accessor: Option<MethodAccessor>,
+    method_unchecked: bool,
     ctx: &ClassContext<'_>,
     seen_members: &mut BTreeSet<ClassMemberKey>,
 ) -> syn::Result<TokenStream> {
@@ -470,6 +532,18 @@ pub(super) fn build_class_method_wrapper(
             ClassExportOp::StaticCtor(&js_method),
             ClassMemberKey::Static(js_method.clone()),
         ),
+        ClassMethodKind::StaticOptCtor(_) => (
+            ClassExportOp::StaticOptCtor(&js_method),
+            ClassMemberKey::Static(js_method.clone()),
+        ),
+        ClassMethodKind::AsyncStaticCtor(CtorReturn::Optional(_)) => (
+            ClassExportOp::AsyncStaticOptCtor(&js_method),
+            ClassMemberKey::Static(js_method.clone()),
+        ),
+        ClassMethodKind::AsyncStaticCtor(CtorReturn::Direct | CtorReturn::Fallible(_)) => (
+            ClassExportOp::AsyncStaticCtor(&js_method),
+            ClassMemberKey::Static(js_method.clone()),
+        ),
         ClassMethodKind::Static | ClassMethodKind::AsyncStatic => (
             ClassExportOp::StaticMethod(&js_method),
             ClassMemberKey::Static(js_method.clone()),
@@ -489,7 +563,9 @@ pub(super) fn build_class_method_wrapper(
 
     let param_mode = if matches!(
         kind,
-        ClassMethodKind::AsyncOwned | ClassMethodKind::AsyncStatic
+        ClassMethodKind::AsyncOwned
+            | ClassMethodKind::AsyncStatic
+            | ClassMethodKind::AsyncStaticCtor(_)
     ) {
         ParamMode::Async
     } else {
@@ -504,7 +580,18 @@ pub(super) fn build_class_method_wrapper(
     let wrapper_ident = format_ident!("__mires_cls_m_{idx}");
     let self_ty = ctx.self_ty;
     let rt = ctx.rt;
-    let export_section = ctx.export_section;
+    let method_section_owned = if method_unchecked && !ctx.section.is_unchecked() {
+        Some(
+            ExportSection::from_parts_checked(true, true, ctx.section.chunk().cloned())
+                .expect("marshaled method section")
+                .encode(),
+        )
+    } else {
+        None
+    };
+    let export_section = method_section_owned
+        .as_deref()
+        .unwrap_or(ctx.export_section);
     let generics = &method.sig.generics;
     let where_clause = &method.sig.generics.where_clause;
     let wrapper_params = &prepared.wrapper_params;
@@ -515,27 +602,36 @@ pub(super) fn build_class_method_wrapper(
     let docs = doc_attrs(&method.attrs);
 
     let tokens = match kind {
-        ClassMethodKind::Ctor(CtorReturn::Direct)
-        | ClassMethodKind::StaticCtor(CtorReturn::Direct) => quote! {
-            #(#docs)*
-            #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (#(#wrapper_params),*) -> #rt::HostBox<#self_ty> #where_clause {
-                #rt::HostBox::new(<#self_ty>::#method_ident(#(#call_args),*))
-            }
-        },
-        ClassMethodKind::Ctor(CtorReturn::Fallible(ret_ty))
-        | ClassMethodKind::StaticCtor(CtorReturn::Fallible(ret_ty)) => quote! {
-            #(#docs)*
-            #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (#(#wrapper_params),*) -> #ret_ty #where_clause {
-                ::core::result::Result::map(
-                    <#self_ty>::#method_ident(#(#call_args),*),
-                    #rt::HostBox::new
-                )
-            }
-        },
+        ClassMethodKind::Ctor(ctor_ret) | ClassMethodKind::StaticCtor(ctor_ret) => {
+            emit_sync_ctor_wrapper(
+                &docs,
+                &export_name,
+                export_section,
+                &wrapper_ident,
+                generics,
+                wrapper_params,
+                where_clause,
+                self_ty,
+                method_ident,
+                call_args,
+                rt,
+                ctor_ret,
+            )
+        }
+        ClassMethodKind::StaticOptCtor(ret_ty) => emit_sync_ctor_wrapper(
+            &docs,
+            &export_name,
+            export_section,
+            &wrapper_ident,
+            generics,
+            wrapper_params,
+            where_clause,
+            self_ty,
+            method_ident,
+            call_args,
+            rt,
+            CtorReturn::Optional(ret_ty),
+        ),
         ClassMethodKind::Ref | ClassMethodKind::Getter => {
             let call = prepared_ret.wrap.apply(
                 quote! { <#self_ty>::#method_ident(__mires_self #(, #call_args)*) },
@@ -602,60 +698,201 @@ pub(super) fn build_class_method_wrapper(
                 }
             }
         }
-        ClassMethodKind::AsyncOwned | ClassMethodKind::AsyncStatic => {
-            let out_ident = format_ident!("__mires_cls_m_{idx}_out");
+        ClassMethodKind::AsyncStaticCtor(ctor_ret) => {
+            let (boxed_ty, awaited_expr) =
+                async_ctor_return_parts(ctor_ret, self_ty, method_ident, call_args, rt);
+            emit_async_class_wrapper(AsyncClassWrapper {
+                idx,
+                docs: &docs,
+                export_name: &export_name,
+                export_section,
+                wrapper_ident: &wrapper_ident,
+                wrapper_params,
+                rt,
+                ret_ty: boxed_ty,
+                awaited: awaited_expr,
+                owned_self_ty: None,
+            })
+        }
+        ClassMethodKind::AsyncOwned => {
+            let awaited = prepared_ret.wrap.apply(
+                quote! { <#self_ty>::#method_ident(__mires_owned #(, #call_args)*).await },
+                rt,
+            );
             let ret_ty = &prepared_ret.wrapper_ret_ty;
-            if matches!(kind, ClassMethodKind::AsyncOwned) {
-                let awaited = prepared_ret.wrap.apply(
-                    quote! { <#self_ty>::#method_ident(__mires_owned #(, #call_args)*).await },
-                    rt,
-                );
-                quote! {
-                    #[unsafe(link_section = #EXPORT_OUT_SECTION)]
-                    #[inline(never)]
-                    fn #out_ident(value: #ret_ty) -> #rt::JsValue {
-                        let _ = ::core::mem::ManuallyDrop::new(value);
-                        #rt::JsValue::undefined()
-                    }
-
-                    #(#docs)*
-                    #[unsafe(export_name = #export_name)]
-                    #[unsafe(link_section = #export_section)]
-                    fn #wrapper_ident(
-                        __mires_ptr: #rt::HostBox<#self_ty> #(, #wrapper_params)*
-                    ) -> #rt::TypedPromise<#ret_ty> {
-                        let __mires_owned = __mires_ptr.into_inner();
-                        #rt::TypedPromise::from_raw_future(async move {
-                            ::core::result::Result::Ok(#out_ident(#awaited))
-                        })
-                    }
-                }
-            } else {
-                let awaited = prepared_ret.wrap.apply(
-                    quote! { <#self_ty>::#method_ident(#(#call_args),*).await },
-                    rt,
-                );
-                quote! {
-                    #[unsafe(link_section = #EXPORT_OUT_SECTION)]
-                    #[inline(never)]
-                    fn #out_ident(value: #ret_ty) -> #rt::JsValue {
-                        let _ = ::core::mem::ManuallyDrop::new(value);
-                        #rt::JsValue::undefined()
-                    }
-
-                    #(#docs)*
-                    #[unsafe(export_name = #export_name)]
-                    #[unsafe(link_section = #export_section)]
-                    fn #wrapper_ident(#(#wrapper_params),*) -> #rt::TypedPromise<#ret_ty> {
-                        #rt::TypedPromise::from_raw_future(async move {
-                            ::core::result::Result::Ok(#out_ident(#awaited))
-                        })
-                    }
-                }
-            }
+            emit_async_class_wrapper(AsyncClassWrapper {
+                idx,
+                docs: &docs,
+                export_name: &export_name,
+                export_section,
+                wrapper_ident: &wrapper_ident,
+                wrapper_params,
+                rt,
+                ret_ty: quote! { #ret_ty },
+                awaited,
+                owned_self_ty: Some(self_ty),
+            })
+        }
+        ClassMethodKind::AsyncStatic => {
+            let awaited = prepared_ret.wrap.apply(
+                quote! { <#self_ty>::#method_ident(#(#call_args),*).await },
+                rt,
+            );
+            let ret_ty = &prepared_ret.wrapper_ret_ty;
+            emit_async_class_wrapper(AsyncClassWrapper {
+                idx,
+                docs: &docs,
+                export_name: &export_name,
+                export_section,
+                wrapper_ident: &wrapper_ident,
+                wrapper_params,
+                rt,
+                ret_ty: quote! { #ret_ty },
+                awaited,
+                owned_self_ty: None,
+            })
         }
     };
     Ok(tokens)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders sync constructor/static-factory wrapper tokens shared across CtorReturn shapes"
+)]
+fn emit_sync_ctor_wrapper(
+    docs: &[&Attribute],
+    export_name: &str,
+    export_section: &str,
+    wrapper_ident: &Ident,
+    generics: &syn::Generics,
+    wrapper_params: &[TokenStream],
+    where_clause: &Option<syn::WhereClause>,
+    self_ty: &Type,
+    method_ident: &Ident,
+    call_args: &[TokenStream],
+    rt: &TokenStream,
+    ctor_ret: CtorReturn,
+) -> TokenStream {
+    let (ret_ty, body) = match ctor_ret {
+        CtorReturn::Direct => (
+            quote! { #rt::HostBox<#self_ty> },
+            quote! { #rt::HostBox::new(<#self_ty>::#method_ident(#(#call_args),*)) },
+        ),
+        CtorReturn::Fallible(ret_ty) => (
+            quote! { #ret_ty },
+            quote! {
+                ::core::result::Result::map(
+                    <#self_ty>::#method_ident(#(#call_args),*),
+                    #rt::HostBox::new
+                )
+            },
+        ),
+        CtorReturn::Optional(ret_ty) => (
+            quote! { #ret_ty },
+            quote! {
+                ::core::option::Option::map(
+                    <#self_ty>::#method_ident(#(#call_args),*),
+                    #rt::HostBox::new
+                )
+            },
+        ),
+    };
+    quote! {
+        #(#docs)*
+        #[unsafe(export_name = #export_name)]
+        #[unsafe(link_section = #export_section)]
+        fn #wrapper_ident #generics (#(#wrapper_params),*) -> #ret_ty #where_clause {
+            #body
+        }
+    }
+}
+
+fn async_ctor_return_parts(
+    ctor_ret: CtorReturn,
+    self_ty: &Type,
+    method_ident: &Ident,
+    call_args: &[TokenStream],
+    rt: &TokenStream,
+) -> (TokenStream, TokenStream) {
+    match ctor_ret {
+        CtorReturn::Direct => (
+            quote! { #rt::HostBox<#self_ty> },
+            quote! { #rt::HostBox::new(<#self_ty>::#method_ident(#(#call_args),*).await) },
+        ),
+        CtorReturn::Optional(opt_ty) => (
+            quote! { #opt_ty },
+            quote! {
+                ::core::option::Option::map(
+                    <#self_ty>::#method_ident(#(#call_args),*).await,
+                    #rt::HostBox::new
+                )
+            },
+        ),
+        CtorReturn::Fallible(res_ty) => (
+            quote! { #res_ty },
+            quote! {
+                ::core::result::Result::map(
+                    <#self_ty>::#method_ident(#(#call_args),*).await,
+                    #rt::HostBox::new
+                )
+            },
+        ),
+    }
+}
+
+struct AsyncClassWrapper<'a> {
+    idx: usize,
+    docs: &'a [&'a Attribute],
+    export_name: &'a str,
+    export_section: &'a str,
+    wrapper_ident: &'a Ident,
+    wrapper_params: &'a [TokenStream],
+    rt: &'a TokenStream,
+    ret_ty: TokenStream,
+    awaited: TokenStream,
+    owned_self_ty: Option<&'a Type>,
+}
+
+fn emit_async_class_wrapper(spec: AsyncClassWrapper<'_>) -> TokenStream {
+    let AsyncClassWrapper {
+        idx,
+        docs,
+        export_name,
+        export_section,
+        wrapper_ident,
+        wrapper_params,
+        rt,
+        ret_ty,
+        awaited,
+        owned_self_ty,
+    } = spec;
+    let out_ident = format_ident!("__mires_cls_m_{idx}_out");
+    let (params_tokens, take_owned) = match owned_self_ty {
+        Some(self_ty) => (
+            quote! { __mires_ptr: #rt::HostBox<#self_ty> #(, #wrapper_params)* },
+            quote! { let __mires_owned = __mires_ptr.into_inner(); },
+        ),
+        None => (quote! { #(#wrapper_params),* }, quote! {}),
+    };
+    quote! {
+        #[unsafe(link_section = #EXPORT_OUT_SECTION)]
+        #[inline(never)]
+        fn #out_ident(value: #ret_ty) -> #rt::JsValue {
+            let _ = ::core::mem::ManuallyDrop::new(value);
+            #rt::JsValue::undefined()
+        }
+
+        #(#docs)*
+        #[unsafe(export_name = #export_name)]
+        #[unsafe(link_section = #export_section)]
+        fn #wrapper_ident(#params_tokens) -> #rt::TypedPromise<#ret_ty> {
+            #take_owned
+            #rt::TypedPromise::from_raw_future(async move {
+                ::core::result::Result::Ok(#out_ident(#awaited))
+            })
+        }
+    }
 }
 
 /// Whether `ty` names `Self` or the concrete `impl` target struct `self_ident`.
@@ -675,7 +912,8 @@ pub(super) fn is_self_type(ty: &Type, self_ident: &Ident) -> bool {
     (type_path.path.segments.len() == 1 && last.ident == "Self") || last.ident == *self_ident
 }
 
-/// Recognizes `Self` / `#self_ty` or `Result<Self / #self_ty, E>` return types for constructors.
+/// Recognizes `Self` / `#self_ty`, `Option<Self / #self_ty>`, or `Result<Self / #self_ty, E>`
+/// return types for constructors and static factories.
 pub(super) fn classify_ctor_return(
     output: &ReturnType,
     self_ident: &Ident,
@@ -695,7 +933,9 @@ pub(super) fn classify_ctor_return(
         return None;
     }
     let last = type_path.path.segments.last()?;
-    if last.ident != "Result" {
+    let is_option = last.ident == "Option";
+    let is_result = last.ident == "Result";
+    if !is_option && !is_result {
         return None;
     }
     let PathArguments::AngleBracketed(args) = &last.arguments else {
@@ -705,6 +945,28 @@ pub(super) fn classify_ctor_return(
         GenericArgument::Type(inner) => Some(inner),
         _ => None,
     });
+    if is_option {
+        let (Some(inner_ty), None) = (type_args.next(), type_args.next()) else {
+            return None;
+        };
+        if !is_self_type(inner_ty, self_ident) {
+            return None;
+        }
+        let Type::Path(mut boxed_opt) = substitute_self_type(ty, self_ty) else {
+            return None;
+        };
+        let last_mut = boxed_opt.path.segments.last_mut()?;
+        let PathArguments::AngleBracketed(args_mut) = &mut last_mut.arguments else {
+            return None;
+        };
+        for arg in &mut args_mut.args {
+            if let GenericArgument::Type(inner_slot) = arg {
+                *inner_slot = syn::parse_quote!(#rt::HostBox<#self_ty>);
+                break;
+            }
+        }
+        return Some(CtorReturn::Optional(Box::new(Type::Path(boxed_opt))));
+    }
     let (Some(ok_ty), Some(_err_ty), None) = (type_args.next(), type_args.next(), type_args.next())
     else {
         return None;

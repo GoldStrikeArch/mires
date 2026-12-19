@@ -453,14 +453,14 @@ pub(super) fn extract_arg_deps(
     clippy::too_many_lines,
     reason = "custom-hook memo site planning and transactional SSA cache insertion"
 )]
-pub(super) fn memoize_custom_hooks_with_facts(
+pub(super) fn memoize_custom_hooks_with_stats(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
     heap: &HeapPlan,
     facts: &ProgramReactFacts,
-) -> BTreeSet<JsName> {
+) -> (BTreeSet<JsName>, u32) {
     // Fail closed unless `react/compiler-runtime`'s `c` import is already prepared in `live`;
     // synthesizing an unprepared module import violates the linker's prepared-refs invariant.
     let c_import = JsName::new(mires_jsast::host::extern_import_name(
@@ -468,12 +468,12 @@ pub(super) fn memoize_custom_hooks_with_facts(
         "c",
     ));
     if !live.contains(&c_import) {
-        return BTreeSet::new();
+        return (BTreeSet::new(), 0);
     }
 
     let custom_hooks: Vec<JsName> = facts.unconditional_custom_hooks.iter().cloned().collect();
     if custom_hooks.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), 0);
     }
 
     let interns_map: BTreeMap<JsName, &Interns> = live
@@ -655,11 +655,12 @@ pub(super) fn memoize_custom_hooks_with_facts(
     }
 
     if planned.is_empty() {
-        return BTreeSet::new();
+        return (BTreeSet::new(), 0);
     }
 
     // 4. Commit transactional rewrites for each planned custom hook.
     let mut touched = BTreeSet::new();
+    let mut hooks_memoized = 0u32;
     for (hook_name, sites) in planned {
         let Some(orig_interns) = table.get(&hook_name).and_then(|it| it.jir.interns()) else {
             continue;
@@ -974,8 +975,9 @@ pub(super) fn memoize_custom_hooks_with_facts(
                 item.jir.use_interns(next_interns);
             }
             *func = updated;
+            hooks_memoized = hooks_memoized.saturating_add(1);
             touched.insert(hook_name);
         }
     }
-    touched
+    (touched, hooks_memoized)
 }

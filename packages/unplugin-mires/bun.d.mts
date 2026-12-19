@@ -1,6 +1,15 @@
 import type { MiresBundlerOptions } from "./core.mjs";
 
-export type { MiresBundlerOptions } from "./core.mjs";
+export type {
+  MiresBuildProfile,
+  MiresBundlerOptions,
+  MiresDiscoverChunksMode,
+  MiresEcmaTarget,
+  MiresPanicFmt,
+  MiresPanicMode,
+  MiresRuntimeMode,
+  MiresUseClientMode,
+} from "./core.mjs";
 
 export interface MiresBunOnResolveArgs {
   readonly path: string;
@@ -8,13 +17,30 @@ export interface MiresBunOnResolveArgs {
   readonly namespace?: string;
 }
 
+export interface MiresBunOnLoadArgs {
+  readonly path: string;
+  readonly namespace?: string;
+}
+
+export interface MiresBunOnLoadResult {
+  contents: string;
+  loader: "js";
+}
+
 export interface MiresBunPluginBuilder {
   onStart?(callback: () => void | Promise<void>): void;
+  onDispose?(callback: () => void | Promise<void>): void;
   onResolve(
     options: { filter: RegExp; namespace?: string },
     callback: (
       args: MiresBunOnResolveArgs
     ) => { path: string; namespace?: string } | undefined | Promise<{ path: string; namespace?: string } | undefined>
+  ): void;
+  onLoad?(
+    options: { filter: RegExp; namespace?: string },
+    callback: (
+      args: MiresBunOnLoadArgs
+    ) => MiresBunOnLoadResult | undefined | Promise<MiresBunOnLoadResult | undefined>
   ): void;
 }
 

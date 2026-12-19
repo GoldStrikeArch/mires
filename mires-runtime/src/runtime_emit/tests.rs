@@ -296,6 +296,7 @@ fn emit_runtime_from_manifest_round_trips_and_verifies() {
                 },
             )]),
             artifacts: BTreeMap::from([(program_name.to_owned(), program_artifact)]),
+            react: None,
         };
         let manifest_path = dir.join("prog.js.artifacts.json");
         manifest.write(&manifest_path).expect("write manifest");
@@ -518,6 +519,7 @@ fn emit_runtime_from_manifest_minified_round_trips_and_verifies() {
             },
         )]),
         artifacts: BTreeMap::from([(program_name.to_owned(), program_artifact)]),
+        react: None,
     };
     let manifest_path = dir.join("prog.mjs.artifacts.json");
     manifest.write(&manifest_path).expect("write manifest");

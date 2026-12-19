@@ -94,6 +94,10 @@ pub struct BuildJsonOutput<M = ()> {
     /// External bare/non-local JavaScript module specifiers imported by the bundle.
     #[serde(default)]
     pub external_imports: Vec<String>,
+    /// Additional published asset paths inside `out_dir` (such as crate-local JS assets and
+    /// `--dev-esm` `.parts/` module files).
+    #[serde(default)]
+    pub extra_files: Vec<PathBuf>,
     /// Transitive local dependency and asset file paths for build-script rerun tracking.
     #[serde(default)]
     pub dep_files: Vec<PathBuf>,

@@ -280,9 +280,12 @@ assert.throws(() => devMod.addChecked("not-a-number", 1), TypeError, "dev build 
 assert.throws(() => devMod.greetUser({ userName: 123, age: 1 }), TypeError, "dev build must throw TypeError on bad struct field");
 assert.throws(() => devMod.greetUser(null), TypeError, "dev build must throw TypeError on null struct");
 
-// 7. Release-mode elides overflow checks & debug assertions
+// 7. Release-mode elides overflow checks & debug assertions, while keeping boundary validation ON by default!
 assert.equal(relMod.addChecked(2147483647, 1), -2147483648, "release build wraps on i32 overflow");
 assert.equal(relMod.checkDebugAssert(false), false, "release build elides debug_assert!");
+assert.throws(() => relMod.addChecked("not-a-number", 1), TypeError, "release build must throw TypeError on bad i32 by default");
+assert.throws(() => relMod.greetUser({ userName: 123, age: 1 }), TypeError, "release build must throw TypeError on bad struct field by default");
+assert.throws(() => relMod.greetUser(null), TypeError, "release build must throw TypeError on null struct by default");
 
 // 8. Reexported depBadge is in .d.mts
 const devDts = fs.readFileSync(devReport.dts, "utf8");

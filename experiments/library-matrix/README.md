@@ -24,6 +24,28 @@ See the [setup and review guide](../README.md). Run `npm run matrix` for a fresh
 
 The browser workloads use real host APIs. In the Elm rows, Elm implements the library logic for `idb`, `ky`, `uplot`, `workbox` and `explorer`, while each port's `js/index.js` executes only the documented I/O primitives (IndexedDB events, Fetch, service-worker caches and the Canvas context). The source and bundle figures in the report include the JavaScript host. Each workload's `CONTRACT.md` describes its API coverage and additional verifiers. [IndexedDB](libraries/idb/CONTRACT.md) · [Ky](libraries/ky/CONTRACT.md) · [uPlot](libraries/uplot/CONTRACT.md) · [Workbox](libraries/workbox/CONTRACT.md) · [Explorer](libraries/explorer/CONTRACT.md)
 
+## Runtime regression gate
+
+From the repository root on Linux or macOS with Node 24+ and Rustup, run on a quiet machine.
+
+```sh
+npm ci --ignore-scripts
+npm ci --prefix experiments/library-matrix --ignore-scripts
+npm run test:perf
+npm run perf
+npm run perf -- --full
+```
+
+The smaller run covers the standard diff, MiniSearch, LZ-String and JMESPath cases plus a generated 40k-line diff. The full run covers all 25 Node cases, the 18 [large workloads](#large-workloads), the ASCII and Unicode FingerprintJS hash kernels and the Leptos and Dioxus kernels. The last two check native Rust checksums before measuring JS. Browser startup and DOM rendering are outside the gate. The full run uses `ZED_REPO` or a sibling `zed` checkout. If neither exists it fetches the pinned history from upstream into an ignored bare repository.
+
+[GitHub Actions](../../.github/workflows/runtime-perf.yml) runs the full suite on pull requests and pushes to main. Manual runs can select either suite. Raw samples, checksums, build hashes, attempts and summaries are in `build/runtime-perf/runs/` and the CI artifact. Read the current/baseline ratio as elapsed time, so 1.20 means 20% slower. The JS ratios provide context. Framework kernels have no npm control.
+
+[The runner](../../scripts/runtime-perf.sh) builds a fixed Git revision in a separate cached clone and rebuilds the working tree. Both use release-speed. The reference commit must exist locally. Advance its SHA in a reviewed change only after comparing the new floor against the old one. Review any change in library bindings or case coverage. Avoid other builds in this checkout while timing.
+
+Each case runs two instances of each build in balanced order for 24 samples after six warmups. Standard cases use the matrix protocol with rotating inputs. Large cases isolate each instance in a separate process and check every output. A correctness or build failure stops the run. A candidate is flagged when its median paired slowdown exceeds 15%, the lower quartile exceeds 5% and all four cross-build median slowdowns exceed 10%. A duplicate median ratio outside 0.85–1.18 on either build invalidates the attempt. A clean attempt passes, two flagged attempts fail, and three attempts without a decision fail as inconclusive. Inspect the raw evidence before rerunning a noisy job.
+
+Enable the repository hooks with `bash scripts/fast-gate.sh --install-hooks`. Relevant commits run fast tests of the staged measurement and decision code. Opt in to the full, potentially multi-minute timing run before branch pushes with `git config mires.perfOnPush true`. This requires a clean checkout of the branch being pushed. Disable that local option with `git config --unset mires.perfOnPush`.
+
 ## Large workloads
 
 Use a local Git checkout containing the full first-parent history of

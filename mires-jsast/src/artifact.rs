@@ -23,6 +23,208 @@ pub struct ArtifactManifest {
     pub syntax_ceiling: String,
     pub entries: BTreeMap<String, Entry>,
     pub artifacts: BTreeMap<String, Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub react: Option<ReactArtifactReport>,
+}
+
+pub const REACT_REPORT_SCHEMA: u32 = 1;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactArtifactReport {
+    pub schema: u32,
+    pub browser_dom_only: bool,
+    pub templates_synthesized: u32,
+    pub custom_hooks_memoized: u32,
+    pub callbacks_stabilized: u32,
+    pub zero_copy_slots: u32,
+    pub scalar_states_unboxed: u32,
+    pub plugins: ReactPluginUsage,
+    pub components: Vec<ReactComponentReport>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactPluginUsage {
+    pub ctx: bool,
+    pub portal: bool,
+    pub extra_hooks: bool,
+    pub child: bool,
+    pub svg: bool,
+    pub style: bool,
+    pub bool_attr: bool,
+    pub templates: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReactComponentRole {
+    ExportedRoot,
+    InternalChild,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReactRenderer {
+    DirectDom,
+    HybridDom,
+    ReactVdom,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReactRendererReason {
+    ForcedReactAttr,
+    UnsupportedHook,
+    ErrorOrSuspense,
+    UnsafeForeignComponent,
+    ReturnsForeignComponent,
+    WritesForeignToProps,
+    UnprovidedContext,
+    NoHostElements,
+    SmallForeignIsland,
+    ContainsForeignComponent,
+    NotReachedByDomIsland,
+    HookRewriteRolledBack,
+    MissingAnalysisFacts,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactComponentReport {
+    pub name: String,
+    pub role: ReactComponentRole,
+    pub renderer: ReactRenderer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReactRendererReason>,
+    pub memo_scopes: u32,
+    pub keyed_lists: u32,
+    pub templates: u32,
+    pub callbacks_stabilized: u32,
+    pub direct_hooks: bool,
+}
+
+impl ReactComponentRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExportedRoot => "exported-root",
+            Self::InternalChild => "internal-child",
+        }
+    }
+}
+
+impl ReactRenderer {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectDom => "direct-dom",
+            Self::HybridDom => "hybrid-dom",
+            Self::ReactVdom => "react-vdom",
+        }
+    }
+}
+
+impl ReactRendererReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ForcedReactAttr => "forced-react-attr",
+            Self::UnsupportedHook => "unsupported-hook",
+            Self::ErrorOrSuspense => "error-or-suspense",
+            Self::UnsafeForeignComponent => "unsafe-foreign-component",
+            Self::ReturnsForeignComponent => "returns-foreign-component",
+            Self::WritesForeignToProps => "writes-foreign-to-props",
+            Self::UnprovidedContext => "unprovided-context",
+            Self::NoHostElements => "no-host-elements",
+            Self::SmallForeignIsland => "small-foreign-island",
+            Self::ContainsForeignComponent => "contains-foreign-component",
+            Self::NotReachedByDomIsland => "not-reached-by-dom-island",
+            Self::HookRewriteRolledBack => "hook-rewrite-rolled-back",
+            Self::MissingAnalysisFacts => "missing-analysis-facts",
+        }
+    }
+}
+
+impl ReactArtifactReport {
+    #[must_use]
+    pub fn to_json_string(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+
+    #[must_use]
+    pub fn to_json_pretty(&self) -> Option<String> {
+        serde_json::to_string_pretty(self).ok()
+    }
+
+    #[must_use]
+    pub fn format_table(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let active_plugins: Vec<&'static str> = [
+            (self.plugins.ctx, "ctx"),
+            (self.plugins.portal, "portal"),
+            (self.plugins.extra_hooks, "extra-hooks"),
+            (self.plugins.child, "child"),
+            (self.plugins.svg, "svg"),
+            (self.plugins.style, "style"),
+            (self.plugins.bool_attr, "bool-attr"),
+            (self.plugins.templates, "templates"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, name)| enabled.then_some(name))
+        .collect();
+        let plugins_str = if active_plugins.is_empty() {
+            "none".to_owned()
+        } else {
+            active_plugins.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "React optimization report (browser_dom_only={}, templates={}, custom_hooks={}, callbacks={}, zero_copy={}, scalar_unboxed={}, plugins=[{}]):",
+            self.browser_dom_only,
+            self.templates_synthesized,
+            self.custom_hooks_memoized,
+            self.callbacks_stabilized,
+            self.zero_copy_slots,
+            self.scalar_states_unboxed,
+            plugins_str,
+        );
+        if self.components.is_empty() {
+            out.push_str("  (no React components discovered)\n");
+            return out;
+        }
+        let name_width = self
+            .components
+            .iter()
+            .map(|c| c.name.len())
+            .max()
+            .unwrap_or(9)
+            .max(9);
+        let _ = writeln!(
+            out,
+            "  {:<name_width$}  {:<14}  {:<10}  {:>6}  {:>5}  {:>4}  {:>4}  {:>6}  reason",
+            "component", "role", "renderer", "scopes", "keyed", "tpls", "cbs", "direct"
+        );
+        for c in &self.components {
+            let reason = c.reason.map_or("-", ReactRendererReason::as_str);
+            let direct = if c.direct_hooks { "yes" } else { "no" };
+            let _ = writeln!(
+                out,
+                "  {:<name_width$}  {:<14}  {:<10}  {:>6}  {:>5}  {:>4}  {:>4}  {:>6}  {reason}",
+                c.name,
+                c.role.as_str(),
+                c.renderer.as_str(),
+                c.memo_scopes,
+                c.keyed_lists,
+                c.templates,
+                c.callbacks_stabilized,
+                direct,
+            );
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -339,6 +541,14 @@ fn validate_manifest_ref(manifest: &ArtifactManifest) -> io::Result<()> {
             "unsupported artifact semantic policy or syntax ceiling".to_owned(),
         ));
     }
+    if let Some(react) = &manifest.react {
+        if react.schema != REACT_REPORT_SCHEMA {
+            return Err(invalid(format!(
+                "react report schema {} is unsupported",
+                react.schema
+            )));
+        }
+    }
     for (name, artifact) in &manifest.artifacts {
         ArtifactPath::parse(name).map_err(|err| invalid(err.to_string()))?;
         for (edge, expected) in [
@@ -519,6 +729,7 @@ mod tests {
                 },
             )]),
             artifacts: BTreeMap::from([("app.mjs".to_owned(), program)]),
+            react: None,
         }
     }
 
@@ -637,5 +848,67 @@ mod tests {
         assert!(ValidatedManifest::validate(bad).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn react_artifact_report_omitted_when_none_and_round_trips_when_some() {
+        let js = b"export function App() { return null; }\n";
+        let plain = valid_manifest(js);
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain manifest");
+        assert!(
+            !plain_json.contains("\"react\""),
+            "non-React manifest must omit `react` field: {plain_json}"
+        );
+
+        let mut with_react = valid_manifest(js);
+        with_react.react = Some(ReactArtifactReport {
+            schema: REACT_REPORT_SCHEMA,
+            browser_dom_only: true,
+            templates_synthesized: 2,
+            custom_hooks_memoized: 1,
+            callbacks_stabilized: 3,
+            zero_copy_slots: 4,
+            scalar_states_unboxed: 2,
+            plugins: ReactPluginUsage {
+                templates: true,
+                style: true,
+                ..ReactPluginUsage::default()
+            },
+            components: vec![
+                ReactComponentReport {
+                    name: "App".to_owned(),
+                    role: ReactComponentRole::ExportedRoot,
+                    renderer: ReactRenderer::DirectDom,
+                    reason: None,
+                    memo_scopes: 3,
+                    keyed_lists: 1,
+                    templates: 2,
+                    callbacks_stabilized: 3,
+                    direct_hooks: true,
+                },
+                ReactComponentReport {
+                    name: "InteropPanel".to_owned(),
+                    role: ReactComponentRole::ExportedRoot,
+                    renderer: ReactRenderer::ReactVdom,
+                    reason: Some(ReactRendererReason::ForcedReactAttr),
+                    memo_scopes: 2,
+                    keyed_lists: 0,
+                    templates: 0,
+                    callbacks_stabilized: 0,
+                    direct_hooks: false,
+                },
+            ],
+        });
+        let validated = ValidatedManifest::validate(with_react.clone()).expect("validate react");
+        let encoded = serde_json::to_string(validated.manifest()).expect("encode react");
+        let decoded: ArtifactManifest = serde_json::from_str(&encoded).expect("decode react");
+        assert_eq!(decoded.react, with_react.react);
+        let table = decoded.react.as_ref().unwrap().format_table();
+        assert!(table.contains("App") && table.contains("direct-dom"));
+        assert!(table.contains("InteropPanel") && table.contains("forced-react-attr"));
+
+        let mut bad_schema = with_react;
+        bad_schema.react.as_mut().unwrap().schema = 999;
+        assert!(ValidatedManifest::validate(bad_schema).is_err());
     }
 }

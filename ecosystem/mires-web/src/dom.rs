@@ -1,10 +1,13 @@
-//! Core DOM node, document, element, form control, classList, and style bindings.
+//! Core DOM node, document, element, SVG element, form control, classList, and style bindings.
 
 use alloc::string::{String, ToString};
 use mires::{js_bindings, JsFn, JsString, JsValue};
 
+use crate::blob::FileList;
 use crate::canvas::HtmlCanvasElement;
-use crate::events::{Event, EventListener};
+use crate::events::{dispatch_event, is_instance_of, Event, EventListener, EventListenerOptions};
+
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
 js_bindings! {
     /// An opaque browser `Document` handle.
@@ -25,6 +28,10 @@ js_bindings! {
     /// An opaque browser `HTMLElement` handle.
     #[js(ts = "HTMLElement", extends = Node)]
     pub type Element;
+
+    /// An opaque browser `SVGElement` handle.
+    #[js(ts = "SVGElement", extends = Node)]
+    pub type SvgElement;
 
     /// An opaque browser `HTMLInputElement` handle.
     #[js(ts = "HTMLInputElement", extends(Element, Node))]
@@ -119,6 +126,9 @@ js_bindings! {
         #[js(method = "createElementNS")]
         pub fn create_element_ns(self, namespace: &str, tag: &str) -> Element;
 
+        #[js(method = "createElementNS")]
+        fn raw_create_svg_element(self, namespace: &str, tag: &str) -> SvgElement;
+
         /// Creates a new DOM `Text` node (`document.createTextNode(text)`).
         #[must_use]
         pub fn create_text_node(self, text: &str) -> Text;
@@ -175,6 +185,11 @@ js_bindings! {
         #[js(getter = "textContent", nullable)]
         fn raw_text_content(self) -> Option<&'static str>;
 
+        /// Reads `node.textContent` as a native [`JsString`] without UTF-8 conversion.
+        #[must_use]
+        #[js(getter = "textContent", nullable)]
+        pub fn js_text_content(self) -> Option<JsString>;
+
         /// Sets `node.textContent`.
         #[js(setter)]
         pub fn set_text_content(self, text: &str);
@@ -210,6 +225,11 @@ js_bindings! {
     impl Text {
         #[js(getter = "data")]
         fn raw_data(self) -> &'static str;
+
+        /// Reads `textNode.data` as a native [`JsString`] without UTF-8 conversion.
+        #[must_use]
+        #[js(getter = "data")]
+        pub fn js_data(self) -> JsString;
 
         /// Sets `textNode.data` directly from a native [`JsString`] without UTF-8 re-encoding.
         #[js(setter = "data")]
@@ -250,6 +270,18 @@ js_bindings! {
         #[js(method = "appendChild")]
         pub fn append_element(self, child: Self);
 
+        #[js(method = "append")]
+        fn raw_append(self, node: Node);
+
+        #[js(method = "prepend")]
+        fn raw_prepend(self, node: Node);
+
+        #[js(method = "before")]
+        fn raw_before(self, node: Node);
+
+        #[js(method = "after")]
+        fn raw_after(self, node: Node);
+
         #[js(method = "insertAdjacentHTML")]
         fn raw_insert_adjacent_html(self, position: &str, html: &str);
 
@@ -266,6 +298,11 @@ js_bindings! {
         #[js(getter = "id")]
         fn raw_id(self) -> &'static str;
 
+        /// Reads `element.id` as a native [`JsString`] without UTF-8 conversion.
+        #[must_use]
+        #[js(getter = "id")]
+        pub fn js_id(self) -> JsString;
+
         /// Sets `element.id`.
         #[js(setter)]
         pub fn set_id(self, id: &str);
@@ -273,9 +310,19 @@ js_bindings! {
         #[js(getter = "className")]
         fn raw_class_name(self) -> &'static str;
 
+        /// Reads `element.className` as a native [`JsString`] without UTF-8 conversion.
+        #[must_use]
+        #[js(getter = "className")]
+        pub fn js_class_name(self) -> JsString;
+
         /// Sets `element.className`.
         #[js(setter)]
         pub fn set_class_name(self, class_name: &str);
+
+        /// Reads `element.textContent` as a native [`JsString`] without UTF-8 conversion.
+        #[must_use]
+        #[js(getter = "textContent")]
+        pub fn js_text_content(self) -> JsString;
 
         /// Sets `element.textContent` from a native [`JsString`].
         #[js(setter = "textContent")]
@@ -294,6 +341,11 @@ js_bindings! {
         #[js(method = "getAttribute", nullable)]
         fn raw_get_attribute(self, name: &str) -> Option<&'static str>;
 
+        /// Reads an HTML attribute as a native [`JsString`] (`element.getAttribute(name)`).
+        #[must_use]
+        #[js(method = "getAttribute", nullable)]
+        pub fn js_get_attribute(self, name: &str) -> Option<JsString>;
+
         /// Sets an HTML attribute (`element.setAttribute(name, value)`).
         pub fn set_attribute(self, name: &str, value: &str);
 
@@ -308,6 +360,9 @@ js_bindings! {
         #[must_use]
         pub fn has_attribute(self, name: &str) -> bool;
 
+        #[js(getter = "dataset")]
+        fn raw_dataset(self) -> JsValue;
+
         /// Reads `element.hidden`.
         #[must_use]
         #[js(getter)]
@@ -317,12 +372,22 @@ js_bindings! {
         #[js(setter)]
         pub fn set_hidden(self, hidden: bool);
 
+        /// Reads `element.disabled` (buttons / form controls).
+        #[must_use]
+        #[js(getter)]
+        pub fn disabled(self) -> bool;
+
         /// Sets `element.disabled` (buttons / form controls).
         #[js(setter)]
         pub fn set_disabled(self, disabled: bool);
 
         #[js(getter = "value")]
         fn raw_value(self) -> &'static str;
+
+        /// Reads `element.value` as a native [`JsString`] without UTF-8 conversion.
+        #[must_use]
+        #[js(getter = "value")]
+        pub fn js_value(self) -> JsString;
 
         /// Sets `element.value` (form controls).
         #[js(setter)]
@@ -343,6 +408,9 @@ js_bindings! {
 
         /// Scrolls this element into view (`element.scrollIntoView()`).
         pub fn scroll_into_view(self);
+
+        /// Scrolls this element by relative offset `(x, y)` (`element.scrollBy(x, y)`).
+        pub fn scroll_by(self, x: f64, y: f64);
 
         /// Returns `element.clientWidth` in CSS pixels.
         #[must_use]
@@ -393,6 +461,55 @@ js_bindings! {
         pub fn class_list(self) -> DomTokenList;
 
         /// Returns `element.style`.
+        #[must_use]
+        #[js(getter)]
+        pub fn style(self) -> CssStyleDeclaration;
+    }
+
+    #[js(rename_all = "camelCase")]
+    impl SvgElement {
+        #[js(getter = "tagName")]
+        fn raw_tag_name(self) -> &'static str;
+
+        #[js(getter = "id")]
+        fn raw_id(self) -> &'static str;
+
+        /// Sets `svgElement.id`.
+        #[js(setter)]
+        pub fn set_id(self, id: &str);
+
+        #[js(method = "getAttribute", nullable)]
+        fn raw_get_attribute(self, name: &str) -> Option<&'static str>;
+
+        /// Reads an SVG attribute as a native [`JsString`].
+        #[must_use]
+        #[js(method = "getAttribute", nullable)]
+        pub fn js_get_attribute(self, name: &str) -> Option<JsString>;
+
+        /// Sets an SVG attribute (`svgElement.setAttribute(name, value)`).
+        pub fn set_attribute(self, name: &str, value: &str);
+
+        /// Removes an SVG attribute (`svgElement.removeAttribute(name)`).
+        pub fn remove_attribute(self, name: &str);
+
+        /// Returns whether an SVG attribute is present (`svgElement.hasAttribute(name)`).
+        #[must_use]
+        pub fn has_attribute(self, name: &str) -> bool;
+
+        /// Removes this SVG element from its parent (`svgElement.remove()`).
+        pub fn remove(self);
+
+        /// Returns `svgElement.getBoundingClientRect()`.
+        #[must_use]
+        #[js(method = "getBoundingClientRect")]
+        pub fn bounding_client_rect(self) -> DomRect;
+
+        /// Returns `svgElement.classList`.
+        #[must_use]
+        #[js(getter)]
+        pub fn class_list(self) -> DomTokenList;
+
+        /// Returns `svgElement.style`.
         #[must_use]
         #[js(getter)]
         pub fn style(self) -> CssStyleDeclaration;
@@ -501,10 +618,74 @@ js_bindings! {
 
     #[js(rename_all = "camelCase")]
     impl HtmlInputElement {
+        #[js(getter = "type")]
+        fn raw_input_type(self) -> &'static str;
+
+        /// Sets `input.type` (e.g. `"text"`, `"email"`, `"checkbox"`, `"file"`).
+        #[js(setter = "type")]
+        pub fn set_input_type(self, input_type: &str);
+
+        #[js(getter = "placeholder")]
+        fn raw_placeholder(self) -> &'static str;
+
+        /// Sets `input.placeholder`.
+        #[js(setter)]
+        pub fn set_placeholder(self, placeholder: &str);
+
+        #[js(getter = "name")]
+        fn raw_name(self) -> &'static str;
+
+        /// Sets `input.name`.
+        #[js(setter)]
+        pub fn set_name(self, name: &str);
+
+        #[js(getter = "min")]
+        fn raw_min(self) -> &'static str;
+
+        /// Sets `input.min`.
+        #[js(setter)]
+        pub fn set_min(self, min: &str);
+
+        #[js(getter = "max")]
+        fn raw_max(self) -> &'static str;
+
+        /// Sets `input.max`.
+        #[js(setter)]
+        pub fn set_max(self, max: &str);
+
+        #[js(getter = "step")]
+        fn raw_step(self) -> &'static str;
+
+        /// Sets `input.step`.
+        #[js(setter)]
+        pub fn set_step(self, step: &str);
+
+        /// Reads `input.required`.
+        #[must_use]
+        #[js(getter)]
+        pub fn required(self) -> bool;
+
+        /// Sets `input.required`.
+        #[js(setter)]
+        pub fn set_required(self, required: bool);
+
+        /// Reads `input.readOnly`.
+        #[must_use]
+        #[js(getter)]
+        pub fn read_only(self) -> bool;
+
+        /// Sets `input.readOnly`.
+        #[js(setter)]
+        pub fn set_read_only(self, read_only: bool);
+
         /// Reads `input.valueAsNumber` (for numeric/range/date inputs).
         #[must_use]
         #[js(getter)]
         pub fn value_as_number(self) -> f64;
+
+        /// Sets `input.valueAsNumber`.
+        #[js(setter)]
+        pub fn set_value_as_number(self, value: f64);
 
         /// Reads `input.checked`.
         #[must_use]
@@ -520,7 +701,97 @@ js_bindings! {
         #[js(getter)]
         pub fn disabled(self) -> bool;
 
+        /// Returns the selected files (`input.files`), or `None` for non-file inputs.
+        #[must_use]
+        #[js(getter, nullable)]
+        pub fn files(self) -> Option<FileList>;
+
+        /// Returns the start offset of the current text selection (`input.selectionStart`).
+        #[must_use]
+        #[js(getter, nullable)]
+        pub fn selection_start(self) -> Option<u32>;
+
+        /// Returns the end offset of the current text selection (`input.selectionEnd`).
+        #[must_use]
+        #[js(getter, nullable)]
+        pub fn selection_end(self) -> Option<u32>;
+
         /// Selects the text inside the input (`input.select()`).
+        pub fn select(self);
+    }
+
+    #[js(rename_all = "camelCase")]
+    impl HtmlTextAreaElement {
+        #[js(getter = "placeholder")]
+        fn raw_placeholder(self) -> &'static str;
+
+        /// Sets `textarea.placeholder`.
+        #[js(setter)]
+        pub fn set_placeholder(self, placeholder: &str);
+
+        #[js(getter = "name")]
+        fn raw_name(self) -> &'static str;
+
+        /// Sets `textarea.name`.
+        #[js(setter)]
+        pub fn set_name(self, name: &str);
+
+        /// Reads `textarea.rows`.
+        #[must_use]
+        #[js(getter)]
+        pub fn rows(self) -> u32;
+
+        /// Sets `textarea.rows`.
+        #[js(setter)]
+        pub fn set_rows(self, rows: u32);
+
+        /// Reads `textarea.cols`.
+        #[must_use]
+        #[js(getter)]
+        pub fn cols(self) -> u32;
+
+        /// Sets `textarea.cols`.
+        #[js(setter)]
+        pub fn set_cols(self, cols: u32);
+
+        /// Reads `textarea.disabled`.
+        #[must_use]
+        #[js(getter)]
+        pub fn disabled(self) -> bool;
+
+        /// Sets `textarea.disabled`.
+        #[js(setter)]
+        pub fn set_disabled(self, disabled: bool);
+
+        /// Reads `textarea.readOnly`.
+        #[must_use]
+        #[js(getter)]
+        pub fn read_only(self) -> bool;
+
+        /// Sets `textarea.readOnly`.
+        #[js(setter)]
+        pub fn set_read_only(self, read_only: bool);
+
+        /// Reads `textarea.required`.
+        #[must_use]
+        #[js(getter)]
+        pub fn required(self) -> bool;
+
+        /// Sets `textarea.required`.
+        #[js(setter)]
+        pub fn set_required(self, required: bool);
+
+        /// Returns the start offset of the current text selection (`textarea.selectionStart`).
+        #[must_use]
+        #[js(getter, nullable)]
+        pub fn selection_start(self) -> Option<u32>;
+
+        /// Returns the end offset of the current text selection (`textarea.selectionEnd`).
+        #[must_use]
+        #[js(getter, nullable)]
+        pub fn selection_end(self) -> Option<u32>;
+
+        /// Selects the text inside the textarea (`textarea.select()`).
         pub fn select(self);
     }
 
@@ -552,6 +823,15 @@ js_bindings! {
         #[must_use]
         pub fn report_validity(self) -> bool;
     }
+
+    #[js(index, nullable)]
+    fn dom_string_map_get(map: JsValue, key: &str) -> Option<&'static str>;
+
+    #[js(index_set)]
+    fn dom_string_map_set(map: JsValue, key: &str, value: &str);
+
+    #[js(call = "Reflect.deleteProperty")]
+    fn dom_string_map_delete(map: JsValue, key: &str) -> bool;
 }
 
 /// Position argument for [`Element::insert_adjacent_html`] (`element.insertAdjacentHTML`).
@@ -662,15 +942,36 @@ impl Document {
         self.raw_title().to_string()
     }
 
+    /// Creates a new SVG element (`document.createElementNS("http://www.w3.org/2000/svg", tag)`).
+    #[must_use]
+    pub fn create_svg_element(self, tag: &str) -> SvgElement {
+        self.raw_create_svg_element(SVG_NAMESPACE, tag)
+    }
+
     /// Attaches a disposable event listener on `document` that removes itself and frees its
     /// Rust closure captures when [`EventListener::remove`] is called or the handle is dropped.
     pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
         EventListener::attach_disposable(self, event_type, handler)
     }
 
+    /// Attaches a disposable event listener with [`EventListenerOptions`] on `document`.
+    pub fn on_with_options(
+        self,
+        event_type: &str,
+        options: EventListenerOptions,
+        handler: impl FnMut(Event) + 'static,
+    ) -> EventListener {
+        EventListener::attach_with_options(self, event_type, options, handler)
+    }
+
     /// Attaches a typed [`JsFn`] event listener on `document`.
     pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
         EventListener::attach(self, event_type, listener)
+    }
+
+    /// Dispatches `event` synchronously on `document` (`document.dispatchEvent(event)`).
+    pub fn dispatch_event(self, event: impl Into<Event>) -> bool {
+        dispatch_event(self, event)
     }
 }
 
@@ -716,6 +1017,13 @@ impl Node {
     #[must_use]
     pub fn as_element(self) -> Option<Element> {
         (self.kind() == NodeKind::Element).then(|| Element::from_value_unchecked(self.as_value()))
+    }
+
+    /// Reinterprets this node as an [`SvgElement`] when it is an instance of `SVGElement`.
+    #[must_use]
+    pub fn as_svg_element(self) -> Option<SvgElement> {
+        is_instance_of(self.as_value(), "SVGElement")
+            .then(|| SvgElement::from_value_unchecked(self.as_value()))
     }
 
     /// Reinterprets this node as a [`Text`] node when [`kind`](Self::kind) is [`NodeKind::Text`].
@@ -819,9 +1127,36 @@ impl Element {
         self.into()
     }
 
+    /// Downcasts this element to an [`SvgElement`] if it is an instance of `SVGElement`.
+    #[must_use]
+    pub fn try_as_svg(self) -> Option<SvgElement> {
+        is_instance_of(self.as_value(), "SVGElement")
+            .then(|| SvgElement::from_value_unchecked(self.as_value()))
+    }
+
     /// Appends a child [`Node`] (`element.appendChild`).
     pub fn append_child(self, child: Node) -> Node {
         self.as_node().append_child(child)
+    }
+
+    /// Inserts `node` after the last child of this element (`element.append(node)`).
+    pub fn append(self, node: impl Into<Node>) {
+        self.raw_append(node.into());
+    }
+
+    /// Inserts `node` before the first child of this element (`element.prepend(node)`).
+    pub fn prepend(self, node: impl Into<Node>) {
+        self.raw_prepend(node.into());
+    }
+
+    /// Inserts `node` in this element's parent right before `self` (`element.before(node)`).
+    pub fn before(self, node: impl Into<Node>) {
+        self.raw_before(node.into());
+    }
+
+    /// Inserts `node` in this element's parent right after `self` (`element.after(node)`).
+    pub fn after(self, node: impl Into<Node>) {
+        self.raw_after(node.into());
     }
 
     /// Returns `element.tagName` (uppercase for HTML elements, e.g. `"DIV"`).
@@ -871,6 +1206,22 @@ impl Element {
         self.raw_get_attribute(name).map(str::to_string)
     }
 
+    /// Reads a `data-*` attribute from `element.dataset[key]` (using camelCase key names).
+    #[must_use]
+    pub fn dataset_get(self, key: &str) -> Option<String> {
+        dom_string_map_get(self.raw_dataset(), key).map(str::to_string)
+    }
+
+    /// Sets a `data-*` attribute via `element.dataset[key] = value` (using camelCase key names).
+    pub fn dataset_set(self, key: &str, value: &str) {
+        dom_string_map_set(self.raw_dataset(), key, value);
+    }
+
+    /// Deletes a `data-*` attribute via `delete element.dataset[key]`.
+    pub fn dataset_delete(self, key: &str) -> bool {
+        dom_string_map_delete(self.raw_dataset(), key)
+    }
+
     /// Inserts parsed HTML relative to this element (`element.insertAdjacentHTML`).
     pub fn insert_adjacent_html(self, position: InsertPosition, html: &str) {
         self.raw_insert_adjacent_html(position.as_str(), html);
@@ -883,9 +1234,75 @@ impl Element {
         EventListener::attach_disposable(self, event_type, handler)
     }
 
+    /// Attaches a disposable DOM event listener with [`EventListenerOptions`].
+    pub fn on_with_options(
+        self,
+        event_type: &str,
+        options: EventListenerOptions,
+        handler: impl FnMut(Event) + 'static,
+    ) -> EventListener {
+        EventListener::attach_with_options(self, event_type, options, handler)
+    }
+
     /// Attaches a typed [`JsFn`] DOM event listener and returns a removable handle.
     pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
         EventListener::attach(self, event_type, listener)
+    }
+
+    /// Dispatches `event` synchronously on this element (`element.dispatchEvent(event)`).
+    pub fn dispatch_event(self, event: impl Into<Event>) -> bool {
+        dispatch_event(self, event)
+    }
+}
+
+impl SvgElement {
+    /// Views this SVG element as a generic DOM [`Node`].
+    #[must_use]
+    pub fn as_node(self) -> Node {
+        self.into()
+    }
+
+    /// Returns `svgElement.tagName`.
+    #[must_use]
+    pub fn tag_name(self) -> String {
+        self.raw_tag_name().to_string()
+    }
+
+    /// Reads `svgElement.id`.
+    #[must_use]
+    pub fn id(self) -> String {
+        self.raw_id().to_string()
+    }
+
+    /// Reads an SVG attribute (`svgElement.getAttribute(name)`).
+    #[must_use]
+    pub fn get_attribute(self, name: &str) -> Option<String> {
+        self.raw_get_attribute(name).map(str::to_string)
+    }
+
+    /// Attaches a disposable DOM event listener to this SVG element.
+    pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
+        EventListener::attach_disposable(self, event_type, handler)
+    }
+
+    /// Attaches a disposable DOM event listener with [`EventListenerOptions`] to this SVG element.
+    pub fn on_with_options(
+        self,
+        event_type: &str,
+        options: EventListenerOptions,
+        handler: impl FnMut(Event) + 'static,
+    ) -> EventListener {
+        EventListener::attach_with_options(self, event_type, options, handler)
+    }
+
+    /// Attaches a typed [`JsFn`] DOM event listener to this SVG element.
+    pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
+        EventListener::attach(self, event_type, listener)
+    }
+
+    /// Dispatches `event` synchronously on this SVG element (`svgElement.dispatchEvent(event)`).
+    pub fn dispatch_event(self, event: impl Into<Event>) -> bool {
+        dispatch_event(self, event)
     }
 }
 
@@ -912,12 +1329,26 @@ impl CssStyleDeclaration {
 }
 
 macro_rules! impl_dom_collection {
-    ($ty:ident, $order_doc:literal) => {
+    ($ty:ident, $iter:ident, $order_doc:literal) => {
+        #[doc = concat!("Owning iterator over the elements of a [`", stringify!($ty), "`].")]
+        #[derive(Clone, Copy)]
+        pub struct $iter {
+            list: $ty,
+            front: usize,
+            back: usize,
+        }
+
         impl $ty {
             /// Returns `true` when empty.
             #[must_use]
             pub fn is_empty(self) -> bool {
                 self.len() == 0
+            }
+
+            #[doc = concat!("Returns an iterator over every [`Element`] in ", $order_doc, ".")]
+            #[must_use]
+            pub fn iter(self) -> $iter {
+                self.into_iter()
             }
 
             #[doc = concat!("Invokes `f(index, element)` for every element in ", $order_doc, ".")]
@@ -929,11 +1360,59 @@ macro_rules! impl_dom_collection {
                 }
             }
         }
+
+        impl IntoIterator for $ty {
+            type Item = Element;
+            type IntoIter = $iter;
+
+            fn into_iter(self) -> Self::IntoIter {
+                $iter {
+                    list: self,
+                    front: 0,
+                    back: self.len(),
+                }
+            }
+        }
+
+        impl Iterator for $iter {
+            type Item = Element;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                while self.front < self.back {
+                    let idx = self.front;
+                    self.front += 1;
+                    if let Some(el) = self.list.get(idx) {
+                        return Some(el);
+                    }
+                }
+                None
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let rem = self.back.saturating_sub(self.front);
+                (rem, Some(rem))
+            }
+        }
+
+        impl DoubleEndedIterator for $iter {
+            fn next_back(&mut self) -> Option<Self::Item> {
+                while self.front < self.back {
+                    self.back -= 1;
+                    if let Some(el) = self.list.get(self.back) {
+                        return Some(el);
+                    }
+                }
+                None
+            }
+        }
+
+        impl ExactSizeIterator for $iter {}
+        impl core::iter::FusedIterator for $iter {}
     };
 }
 
-impl_dom_collection!(NodeList, "document order");
-impl_dom_collection!(HtmlCollection, "order");
+impl_dom_collection!(NodeList, NodeListIter, "document order");
+impl_dom_collection!(HtmlCollection, HtmlCollectionIter, "order");
 
 macro_rules! impl_html_element_common {
     ($($ty:ident),* $(,)?) => {
@@ -952,6 +1431,17 @@ macro_rules! impl_html_element_common {
                     handler: impl FnMut(Event) + 'static,
                 ) -> EventListener {
                     self.as_element().on(event_type, handler)
+                }
+
+                /// Attaches a DOM event listener with [`EventListenerOptions`] on this element.
+                pub fn on_with_options(
+                    self,
+                    event_type: &str,
+                    options: EventListenerOptions,
+                    handler: impl FnMut(Event) + 'static,
+                ) -> EventListener {
+                    self.as_element()
+                        .on_with_options(event_type, options, handler)
                 }
             }
         )*
@@ -975,9 +1465,20 @@ macro_rules! impl_value_control {
                     self.as_element().raw_value().to_string()
                 }
 
+                /// Reads `.value` as a native [`JsString`] without UTF-8 conversion.
+                #[must_use]
+                pub fn js_value(self) -> JsString {
+                    self.as_element().js_value()
+                }
+
                 /// Sets `.value`.
                 pub fn set_value(self, value: &str) {
                     self.as_element().set_value(value);
+                }
+
+                /// Sets `.value` from a native [`JsString`].
+                pub fn set_js_value(self, value: JsString) {
+                    self.as_element().set_js_value(value);
                 }
             }
         )*
@@ -987,13 +1488,78 @@ macro_rules! impl_value_control {
 impl_value_control!(HtmlInputElement, HtmlTextAreaElement, HtmlSelectElement);
 
 impl HtmlInputElement {
-    /// Sets `input.value` from a native [`JsString`].
-    pub fn set_js_value(self, value: JsString) {
-        self.as_element().set_js_value(value);
+    /// Reads `input.type` (e.g. `"text"`, `"checkbox"`, `"number"`).
+    #[must_use]
+    pub fn input_type(self) -> String {
+        self.raw_input_type().to_string()
+    }
+
+    /// Reads `input.placeholder`.
+    #[must_use]
+    pub fn placeholder(self) -> String {
+        self.raw_placeholder().to_string()
+    }
+
+    /// Reads `input.name`.
+    #[must_use]
+    pub fn name(self) -> String {
+        self.raw_name().to_string()
+    }
+
+    /// Reads `input.min`.
+    #[must_use]
+    pub fn min(self) -> String {
+        self.raw_min().to_string()
+    }
+
+    /// Reads `input.max`.
+    #[must_use]
+    pub fn max(self) -> String {
+        self.raw_max().to_string()
+    }
+
+    /// Reads `input.step`.
+    #[must_use]
+    pub fn step(self) -> String {
+        self.raw_step().to_string()
     }
 
     /// Sets `input.disabled`.
     pub fn set_disabled(self, disabled: bool) {
         self.as_element().set_disabled(disabled);
+    }
+
+    /// Focuses this input (`input.focus()`).
+    pub fn focus(self) {
+        self.as_element().focus();
+    }
+
+    /// Removes focus from this input (`input.blur()`).
+    pub fn blur(self) {
+        self.as_element().blur();
+    }
+}
+
+impl HtmlTextAreaElement {
+    /// Reads `textarea.placeholder`.
+    #[must_use]
+    pub fn placeholder(self) -> String {
+        self.raw_placeholder().to_string()
+    }
+
+    /// Reads `textarea.name`.
+    #[must_use]
+    pub fn name(self) -> String {
+        self.raw_name().to_string()
+    }
+
+    /// Focuses this textarea (`textarea.focus()`).
+    pub fn focus(self) {
+        self.as_element().focus();
+    }
+
+    /// Removes focus from this textarea (`textarea.blur()`).
+    pub fn blur(self) {
+        self.as_element().blur();
     }
 }

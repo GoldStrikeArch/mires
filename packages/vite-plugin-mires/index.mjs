@@ -10,6 +10,7 @@ try {
 }
 
 export const {
+  extractErrorLocation,
   extractMiresComponentFactories,
   extractReactComponentExports,
   miresPlugin,

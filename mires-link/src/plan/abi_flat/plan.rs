@@ -4187,6 +4187,7 @@ fn canonical_clone_allowed(
             Some(
                 BodySemantic::DropGlue { .. }
                     | BodySemantic::JsExport
+                    | BodySemantic::JsExportUnchecked
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
                     | BodySemantic::JsMarshalFromJs
@@ -4227,6 +4228,7 @@ pub(super) fn refuses(
         Some(
             BodySemantic::DropGlue { .. }
                 | BodySemantic::JsExport
+                | BodySemantic::JsExportUnchecked
                 | BodySemantic::JsExportOut
                 | BodySemantic::JsMarshalToJs
                 | BodySemantic::JsMarshalFromJs

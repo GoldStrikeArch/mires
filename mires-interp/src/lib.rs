@@ -149,6 +149,7 @@ pub fn pointee_snapshots(args: &[Value], heap: &Heap) -> Vec<Value> {
         .filter_map(|arg| match arg {
             Value::Ptr(location) => Some(location),
             Value::Slice { buf, .. } => Some(buf),
+            Value::Dyn { data, .. } => Some(data),
             _ => None,
         })
         .map(|location| {
@@ -221,6 +222,10 @@ impl Canon {
                 buf: self.location(buf),
                 off: *off,
                 len: *len,
+            },
+            Value::Dyn { data, vtable } => Value::Dyn {
+                data: self.location(data),
+                vtable: *vtable,
             },
             Value::Aggregate {
                 ty,
@@ -431,7 +436,7 @@ where
         let args = make_args(&mut heap);
         let tracked: Vec<Value> = args
             .iter()
-            .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. }))
+            .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. } | Value::Dyn { .. }))
             .cloned()
             .collect();
         let (ret, mut trace) = {

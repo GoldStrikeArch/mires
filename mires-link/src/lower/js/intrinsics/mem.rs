@@ -67,7 +67,7 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                     "cap".to_owned(),
                 ]));
             }
-            if cx.heap().native_vec_enabled
+            if cx.heap().is_native_vec_ty(table, peeled)
                 && crate::analysis::heap::is_direct_global_vec_ty(table, peeled)
             {
                 return Some(BareSwapAccess::Props(vec![
@@ -1639,7 +1639,8 @@ impl Intrinsic<'_, '_> {
                 } else {
                     pointee
                 };
-                Outcome::Done(self.cx.deref_write(store_ty, pointer, value)?)
+                let ptr_val = self.args.first().copied();
+                Outcome::Done(self.cx.deref_write_val(store_ty, pointer, ptr_val, value)?)
             }
             "typed_swap_nonoverlapping" => self.typed_swap()?,
             "transmute" | "transmute_unchecked" => {
@@ -1665,8 +1666,9 @@ impl Intrinsic<'_, '_> {
             "write_bytes" | "volatile_set_memory" => match self.pointee_of(0)? {
                 None => self.not_a_pointer(name),
                 Some(pointee) => {
+                    let dst_val = self.args.first().copied();
                     let (dst, byte, count) = (self.arg(0)?, self.arg(1)?, self.arg(2)?);
-                    Outcome::Done(self.write_bytes(pointee, dst, byte, count))
+                    Outcome::Done(self.write_bytes(pointee, dst, dst_val, byte, count))
                 }
             },
             "compare_bytes" => self.compare_bytes()?,
@@ -1678,10 +1680,8 @@ impl Intrinsic<'_, '_> {
     /// `read_via_copy(p)`: a **copy** of the pointee that shares nothing with it.
     fn read_via_copy(&mut self) -> Res<Expr> {
         let pointee = self.type_at(0)?;
-        let is_direct = self
-            .args
-            .first()
-            .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
+        let ptr_val = self.args.first().copied();
+        let is_direct = ptr_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let ptr = self.arg(0)?;
         if !is_direct {
             if let Some(inlined) = self.cx.deref_read_copy_pod_flat(pointee, ptr.clone()) {
@@ -1691,7 +1691,7 @@ impl Intrinsic<'_, '_> {
         let read = if is_direct {
             ptr
         } else {
-            self.cx.deref_read(pointee, ptr)
+            self.cx.deref_read_val(pointee, ptr, ptr_val)
         };
         Ok(if self.cx.table.needs_clone(pointee) {
             self.cx.clone_value(pointee, read)
@@ -1750,11 +1750,64 @@ impl Intrinsic<'_, '_> {
     /// `compare_bytes(a, b, count)`: lexicographic byte comparison with a Tier-A `Uint8Array`
     /// inline fast path when raw byte views and non-Rc raw allocations are absent.
     fn compare_bytes(&mut self) -> Res<Outcome> {
+        let a_val = self.args.first().copied();
+        let b_val = self.args.get(1).copied();
         let a = self.arg(0)?;
         let b = self.arg(1)?;
         let n = self.arg(2)?;
         if self.constant_u32(2) == Some(0) {
             return Ok(Outcome::Value(jsast::num(0)));
+        }
+        if self
+            .cx
+            .ptr_summary_of_val_or_expr(a_val, &a)
+            .world
+            .is_world2_linear()
+            && self
+                .cx
+                .ptr_summary_of_val_or_expr(b_val, &b)
+                .world
+                .is_world2_linear()
+        {
+            let ao = self.temp(jsast::binary(BinOp::BitAnd, a, jsast::num(0x7fff_ffff_u32)));
+            let bo = self.temp(jsast::binary(BinOp::BitAnd, b, jsast::num(0x7fff_ffff_u32)));
+            let n = if matches!(n, Expr::Ident(_) | Expr::Num(_)) {
+                n
+            } else {
+                self.temp(n)
+            };
+            let res = self.temp_var(jsast::num(0));
+            let (bind_i, idx_name) = self.cx.temp_var(jsast::num(0));
+            let idx = jsast::id(idx_name.clone());
+            let w2_u8 = || jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name());
+            let (bind_d, d) = self.cx.temp(jsast::binary(
+                BinOp::Sub,
+                jsast::index(w2_u8(), jsast::binary(BinOp::Add, ao.clone(), idx.clone())),
+                jsast::index(w2_u8(), jsast::binary(BinOp::Add, bo.clone(), idx.clone())),
+            ));
+            let loop_body = vec![
+                bind_d,
+                jsast::if_(
+                    jsast::binary(BinOp::StrictNe, d.clone(), jsast::num(0)),
+                    vec![
+                        jsast::assign_stmt(jsast::AssignTarget::ident(res.clone()), d),
+                        Stmt::Break(None),
+                    ],
+                ),
+                jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::ident(idx_name),
+                    jsast::num(1),
+                )),
+            ];
+            self.prelude.push(jsast::if_(
+                jsast::binary(BinOp::StrictNe, ao, bo),
+                vec![
+                    bind_i,
+                    jsast::while_(jsast::binary(BinOp::Lt, idx, n), loop_body),
+                ],
+            ));
+            return Ok(Outcome::Value(jsast::id(res)));
         }
         let heap = self.cx.heap();
         if !(self.cx.opts.is_optimized()
@@ -1904,15 +1957,52 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `write_bytes` (`ptr.rs::write_bytes`).
-    fn write_bytes(&mut self, pointee: TypeId, dst: Expr, byte: Expr, count: Expr) -> Vec<Stmt> {
+    fn write_bytes(
+        &mut self,
+        pointee: TypeId,
+        dst: Expr,
+        dst_val: Option<ValueId>,
+        byte: Expr,
+        count: Expr,
+    ) -> Vec<Stmt> {
         let table = self.cx.table;
         if table.is_zst(pointee) {
             return Vec::new();
         }
         let peeled = table.peeled(pointee);
-        let one_byte = value::size_of(table, peeled) == Some(1)
-            && (table.int_info(peeled).is_some() || value::is_bool(table, peeled));
-        let args = if one_byte {
+        let size = value::size_of(table, peeled).unwrap_or(1);
+        let dst_w = self.cx.ptr_summary_of_val_or_expr(dst_val, &dst).world;
+        if dst_w.is_world2_linear() {
+            if count == jsast::num(0) {
+                return Vec::new();
+            }
+            let (bind_d, doff) = self.cx.temp(jsast::binary(
+                BinOp::BitAnd,
+                dst,
+                jsast::num(0x7fff_ffff_u32),
+            ));
+            let bytes = if size == 1 {
+                count
+            } else {
+                jsast::call(
+                    jsast::member(jsast::id("Math"), "imul"),
+                    vec![count, jsast::num(size as f64)],
+                )
+            };
+            let fill = jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name()),
+                "fill",
+                vec![
+                    jsast::binary(BinOp::BitAnd, byte, jsast::num(255)),
+                    doff.clone(),
+                    jsast::binary(BinOp::Add, doff, bytes),
+                ],
+            ));
+            return vec![bind_d, fill];
+        }
+        let one_byte =
+            size == 1 && (table.int_info(peeled).is_some() || value::is_bool(table, peeled));
+        let mut args = if one_byte {
             let value = if value::is_bool(table, peeled) {
                 jsast::not(jsast::not(byte))
             } else {
@@ -1934,6 +2024,9 @@ impl Intrinsic<'_, '_> {
             };
             vec![dst, byte, count, zero]
         };
+        if size > 1 && dst_w.needs_w2_guard() {
+            args.push(jsast::num(size as f64));
+        }
         vec![jsast::expr_stmt(shim_call(ShimHelper::WriteBytes, args))]
     }
 

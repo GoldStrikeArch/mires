@@ -69,6 +69,7 @@
     "esbuild.d.mts",
     "webpack.mjs",
     "webpack.d.mts",
+    "webpack-loader.cjs",
     "next.mjs",
     "next.d.mts",
     "turbopack-loader.cjs",

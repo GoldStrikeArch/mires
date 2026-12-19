@@ -243,25 +243,37 @@ pub(super) fn prepare_wrapper_return(
     identity(raw_ty)
 }
 
-/// Whether `ty` is a non-`'static` immutable `&str` reference that needs owning for `async move`.
-pub(super) fn is_non_static_str_ref(ty: &Type) -> bool {
+/// Classification of a non-`'static` immutable reference parameter on a `#[js_export] async fn`
+/// that can be safely promoted to an owned wrapper parameter and re-borrowed inside `async move`.
+enum AsyncBorrowedParam<'a> {
+    Str,
+    Slice(&'a Type),
+    Value(&'a Type),
+}
+
+fn classify_async_borrowed_param(ty: &Type) -> Option<AsyncBorrowedParam<'_>> {
     let Type::Reference(reference) = unwrap_type_group(ty) else {
-        return false;
+        return None;
     };
     if reference.mutability.is_some() {
-        return false;
+        return None;
     }
     if reference
         .lifetime
         .as_ref()
         .is_some_and(|lt| lt.ident == "static")
     {
-        return false;
+        return None;
     }
-    let Type::Path(elem_path) = unwrap_type_group(&reference.elem) else {
-        return false;
-    };
-    elem_path.qself.is_none() && elem_path.path.is_ident("str")
+    let elem = unwrap_type_group(&reference.elem);
+    match elem {
+        Type::Path(elem_path) if elem_path.qself.is_none() && elem_path.path.is_ident("str") => {
+            Some(AsyncBorrowedParam::Str)
+        }
+        Type::Slice(slice) => Some(AsyncBorrowedParam::Slice(&slice.elem)),
+        Type::Path(_) | Type::Tuple(_) | Type::Array(_) => Some(AsyncBorrowedParam::Value(elem)),
+        _ => None,
+    }
 }
 
 /// Prepared parameter list and forwarded call expressions for a generated `mires` export wrapper.
@@ -324,13 +336,27 @@ pub(super) fn prepare_wrapper_params<'a>(
                 continue;
             }
         }
-        if mode == ParamMode::Async && is_non_static_str_ref(&param_ty) {
-            wrapper_params.push(quote! { #param_ident: #rt::String });
-            call_args.push(quote! { #param_ident.as_str() });
-        } else {
-            wrapper_params.push(quote! { #param_ident: #param_ty });
-            call_args.push(quote! { #param_ident });
+        if mode == ParamMode::Async {
+            if let Some(borrowed) = classify_async_borrowed_param(&param_ty) {
+                match borrowed {
+                    AsyncBorrowedParam::Str => {
+                        wrapper_params.push(quote! { #param_ident: #rt::String });
+                        call_args.push(quote! { #param_ident.as_str() });
+                    }
+                    AsyncBorrowedParam::Slice(elem_ty) => {
+                        wrapper_params.push(quote! { #param_ident: #rt::Vec<#elem_ty> });
+                        call_args.push(quote! { #param_ident.as_slice() });
+                    }
+                    AsyncBorrowedParam::Value(inner_ty) => {
+                        wrapper_params.push(quote! { #param_ident: #inner_ty });
+                        call_args.push(quote! { &#param_ident });
+                    }
+                }
+                continue;
+            }
         }
+        wrapper_params.push(quote! { #param_ident: #param_ty });
+        call_args.push(quote! { #param_ident });
     }
 
     Ok(PreparedParams {

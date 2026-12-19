@@ -33,20 +33,52 @@ use super::{is_raw_alloc_shim_name, item_std_op, peel_ptr_pointee, ReachOutcome}
 enum AdtTarget {
     Struct(DefinitionId),
     Enum(TypeId),
+    Union(TypeId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum AdtField {
+enum AdtFieldBase {
     Struct(DefinitionId, u32),
     Enum(TypeId, u32, u32),
+    Union(TypeId, u32),
 }
 
-impl AdtField {
+impl AdtFieldBase {
     const fn target(self) -> AdtTarget {
         match self {
             Self::Struct(def, _) => AdtTarget::Struct(def),
             Self::Enum(ty, _, _) => AdtTarget::Enum(ty),
+            Self::Union(ty, _) => AdtTarget::Union(ty),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct AdtField {
+    base: AdtFieldBase,
+    /// Optional tuple element index when `base` has `TypeKind::Tuple` (e.g. a union's heap
+    /// variant holding `(NonNull<T>, usize)` where element `0` is the heap pointer and element
+    /// `1` is the mutable length).
+    tuple_elem: Option<u32>,
+}
+
+impl AdtField {
+    const fn plain(base: AdtFieldBase) -> Self {
+        Self {
+            base,
+            tuple_elem: None,
+        }
+    }
+
+    const fn with_tuple_elem(base: AdtFieldBase, elem: u32) -> Self {
+        Self {
+            base,
+            tuple_elem: Some(elem),
+        }
+    }
+
+    const fn target(self) -> AdtTarget {
+        self.base.target()
     }
 }
 
@@ -628,9 +660,9 @@ fn is_wide_to_byte_scale_cast(
         && !ty_is_all_byte_fields(table, from_peeled)
 }
 
-/// Returns `(target, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct or an
-/// explicitly-variant-indexed enum. Structs are keyed by `DefinitionId`; enums are keyed by
-/// monomorphic `TypeId` so generic enums (`Option<NonNull<u8>>` vs `Option<T>`) stay separate.
+/// Returns `(target, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct, an
+/// explicitly-variant-indexed enum, or a union. Structs are keyed by `DefinitionId`; enums and
+/// unions are keyed by monomorphic `TypeId` so generic instantiations stay separate.
 fn adt_target_and_single_field(
     table: &TypeTable,
     ty: TypeId,
@@ -650,29 +682,46 @@ fn adt_target_and_single_field(
             kind: AdtKind::Enum { .. },
             ..
         } if variant.is_some() => Some((AdtTarget::Enum(peeled), false)),
+        TypeKind::Adt {
+            kind: AdtKind::Union { fields, .. },
+            ..
+        } if variant.is_none() => {
+            let non_zst_count = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
+            Some((AdtTarget::Union(peeled), non_zst_count == 1))
+        }
+        _ => None,
+    }
+}
+
+fn make_adt_field_base(
+    target: AdtTarget,
+    variant: Option<u32>,
+    field: u32,
+) -> Option<AdtFieldBase> {
+    match (target, variant) {
+        (AdtTarget::Struct(def), None) => Some(AdtFieldBase::Struct(def, field)),
+        (AdtTarget::Enum(ty), Some(v)) => Some(AdtFieldBase::Enum(ty, v, field)),
+        (AdtTarget::Union(ty), None) => Some(AdtFieldBase::Union(ty, field)),
         _ => None,
     }
 }
 
 fn make_adt_field(target: AdtTarget, variant: Option<u32>, field: u32) -> Option<AdtField> {
-    match (target, variant) {
-        (AdtTarget::Struct(def), None) => Some(AdtField::Struct(def, field)),
-        (AdtTarget::Enum(ty), Some(v)) => Some(AdtField::Enum(ty, v, field)),
-        _ => None,
-    }
+    make_adt_field_base(target, variant, field).map(AdtField::plain)
 }
 
 /// Returns `(def, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct.
 fn struct_def_and_single_field(table: &TypeTable, ty: TypeId) -> Option<(DefinitionId, bool)> {
     match adt_target_and_single_field(table, ty, None)? {
         (AdtTarget::Struct(def), single) => Some((def, single)),
-        (AdtTarget::Enum(_), _) => None,
+        (AdtTarget::Enum(_) | AdtTarget::Union(_), _) => None,
     }
 }
 
-/// Resolves the struct or enum-variant `(adt_def, variant, field_idx)` read by dereferencing a
-/// `BorrowView`/`RawView`, stepping past trailing single-non-ZST-field wrapper fields (e.g.
-/// `NonNull::pointer`).
+/// Resolves the struct, enum-variant, or union `(adt_def, variant, field_idx[, tuple_elem])`
+/// read by dereferencing a `BorrowView`/`RawView`, stepping past trailing single-non-ZST-field
+/// wrapper fields (e.g. `NonNull::pointer`) and tracking one tuple element projection on tuple
+/// ADT fields (e.g. `union.heap.0`).
 fn view_adt_field_origin(
     func: &Func,
     table: &TypeTable,
@@ -700,6 +749,19 @@ fn view_adt_field_origin(
                     if !(origin.is_some() && is_single_wrapper) {
                         origin = make_adt_field(target, downcast, *field);
                     }
+                } else if downcast.is_none()
+                    && matches!(
+                        value::kind(table, table.peeled(cur)),
+                        Some(TypeKind::Tuple(_))
+                    )
+                {
+                    origin = match origin {
+                        Some(AdtField {
+                            base,
+                            tuple_elem: None,
+                        }) => Some(AdtField::with_tuple_elem(base, *field)),
+                        _ => None,
+                    };
                 } else {
                     origin = None;
                 }
@@ -723,30 +785,64 @@ fn view_adt_field_origin(
     origin
 }
 
-/// Whether `path` from `root` projects through any struct or enum-variant field in `targets`.
+/// Classifies whether `path` from `root` crosses any isolated ADT field in `targets`,
+/// distinguishing whole-tuple views (`&mut union.heap`) from exact tuple-element views
+/// (`&mut union.heap.0`) so disjoint sibling tuple elements (`&mut union.heap.1`) stay unflagged.
 fn place_crosses_any_adt_field(
     func: &Func,
     table: &TypeTable,
     root: &Root,
     path: &[Proj],
     targets: &BTreeSet<AdtField>,
-) -> Option<AdtField> {
-    let mut cur = func.root_ty(*root)?;
+) -> IsolatedFieldView {
+    let Some(mut cur) = func.root_ty(*root) else {
+        return IsolatedFieldView::None;
+    };
     let mut downcast: Option<u32> = None;
-    for proj in path {
-        match proj {
+    let mut idx = 0usize;
+    while idx < path.len() {
+        match &path[idx] {
             Proj::Deref => {
                 downcast = None;
-                cur = value::pointee_of(table, table.peeled(cur))?;
+                let Some(pt) = value::pointee_of(table, table.peeled(cur)) else {
+                    return IsolatedFieldView::None;
+                };
+                cur = pt;
             }
             Proj::Downcast { variant } => {
                 downcast = Some(*variant);
             }
             Proj::Field { field, ty } => {
                 if let Some((target, _)) = adt_target_and_single_field(table, cur, downcast) {
-                    if let Some(af) = make_adt_field(target, downcast, *field) {
-                        if targets.contains(&af) {
-                            return Some(af);
+                    if let Some(base) = make_adt_field_base(target, downcast, *field) {
+                        let plain = AdtField::plain(base);
+                        if targets.contains(&plain) {
+                            return IsolatedFieldView::Exact(plain);
+                        }
+                        if matches!(
+                            value::kind(table, table.peeled(*ty)),
+                            Some(TypeKind::Tuple(_))
+                        ) {
+                            let has_tuple_target = targets
+                                .iter()
+                                .any(|t| t.base == base && t.tuple_elem.is_some());
+                            if has_tuple_target {
+                                if let Some(Proj::Field {
+                                    field: elem,
+                                    ty: elem_ty,
+                                }) = path.get(idx + 1)
+                                {
+                                    let sub = AdtField::with_tuple_elem(base, *elem);
+                                    if targets.contains(&sub) {
+                                        return IsolatedFieldView::Exact(sub);
+                                    }
+                                    downcast = None;
+                                    cur = *elem_ty;
+                                    idx += 2;
+                                    continue;
+                                }
+                                return IsolatedFieldView::WholeTuple(base);
+                            }
                         }
                     }
                 }
@@ -757,15 +853,16 @@ fn place_crosses_any_adt_field(
                 downcast = None;
                 cur = match value::kind(table, table.peeled(cur)) {
                     Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
-                    _ => return None,
+                    _ => return IsolatedFieldView::None,
                 };
             }
             Proj::Subslice { .. } => {
                 downcast = None;
             }
         }
+        idx += 1;
     }
-    None
+    IsolatedFieldView::None
 }
 
 fn ty_matches_target(table: &TypeTable, cur: TypeId, target: AdtTarget) -> bool {
@@ -775,8 +872,49 @@ fn ty_matches_target(table: &TypeTable, cur: TypeId, target: AdtTarget) -> bool 
             value::kind(table, peeled),
             Some(TypeKind::Adt { def, .. }) if *def == def_target
         ),
-        AdtTarget::Enum(ty_target) => peeled == ty_target,
+        AdtTarget::Enum(ty_target) | AdtTarget::Union(ty_target) => peeled == ty_target,
     }
+}
+
+/// Conservative over-approximation of `emit/places.rs::try_emit_union_field_pun`: returns `true`
+/// whenever a dynamic `OpKind::Field` read of `dst_ty` on a multi-field union could reinterpret
+/// another active non-ZST field `other_ty` via `try_transmute`.
+fn may_union_field_pun(table: &TypeTable, other_ty: TypeId, dst_ty: TypeId) -> bool {
+    let op = table.peeled(other_ty);
+    let dp = table.peeled(dst_ty);
+    if op == dp {
+        return true;
+    }
+    let (Some(os), Some(ds)) = (value::size_of(table, op), value::size_of(table, dp)) else {
+        return true;
+    };
+    if os != ds {
+        return false;
+    }
+    let is_multi_array = |ty: TypeId| {
+        matches!(
+            value::kind(table, ty),
+            Some(TypeKind::Array { length, .. }) if *length != 1
+        )
+    };
+    let is_non_fat_struct_or_tuple = |ty: TypeId| {
+        matches!(
+            value::kind(table, ty),
+            Some(
+                TypeKind::Tuple(_)
+                    | TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    }
+            )
+        )
+    };
+    // `try_transmute` never converts a multi-element `[T; N]` (`N != 1`) to a pointer-bearing
+    // struct/tuple (neither `transmute_structural_aggregate`, `transmute_fat_ptr_aggregate`, nor
+    // `pod_transmute` matches).
+    !(is_multi_array(op)
+        && is_non_fat_struct_or_tuple(dp)
+        && super::addr_free::ty_may_contain_ptr(table, dp))
 }
 
 fn ty_contains_adt_by_value(table: &TypeTable, ty: TypeId, target: AdtTarget) -> bool {
@@ -900,6 +1038,45 @@ fn is_same_field_reborrow(func: &Func, table: &TypeTable, rv: ValueId, path: &[P
     true
 }
 
+/// If `path` on a pointer `rv` whose pointee is a `TypeKind::Tuple` projects `[Proj::Deref,
+/// Proj::Field { field: elem, .. }, ...]` with only single-non-ZST-field struct wrappers after
+/// the tuple element, returns `Some(elem)`.
+fn tuple_elem_reborrow_index(
+    func: &Func,
+    table: &TypeTable,
+    rv: ValueId,
+    path: &[Proj],
+) -> Option<u32> {
+    let (Proj::Deref, rest) = path.split_first()? else {
+        return None;
+    };
+    let (Proj::Field { field: elem, ty }, tail) = rest.split_first()? else {
+        return None;
+    };
+    let pt = func
+        .ty(rv)
+        .and_then(|t| value::pointee_of(table, table.peeled(t)))?;
+    if !matches!(
+        value::kind(table, table.peeled(pt)),
+        Some(TypeKind::Tuple(_))
+    ) {
+        return None;
+    }
+    let mut cur = *ty;
+    for proj in tail {
+        match proj {
+            Proj::Field { ty: next_ty, .. } => {
+                if !struct_def_and_single_field(table, cur).is_some_and(|(_, single)| single) {
+                    return None;
+                }
+                cur = *next_ty;
+            }
+            _ => return None,
+        }
+    }
+    Some(*elem)
+}
+
 /// Precomputed per-function RPO block order and direct (`path.is_empty()`) alias / field-view
 /// tables for intra-procedural [`PtrProv`] fixed-point evaluation.
 ///
@@ -915,6 +1092,10 @@ struct FnProvInfo {
     cell_addr_escaped: Vec<bool>,
     /// Values whose mutable/raw empty-path view escapes past tracked in-function ops.
     val_addr_escaped: Vec<bool>,
+    /// Defining `(block, op_idx)` for each SSA value defined by an op.
+    op_defs: Vec<Option<(RBlockId, usize)>>,
+    /// Whether any `OpKind::SetField` mutates this SSA value in place.
+    set_field_mutated: Vec<bool>,
 }
 
 impl FnProvInfo {
@@ -938,6 +1119,8 @@ impl FnProvInfo {
         // Track mutable/raw views rooted at local cells/values so opaque escapes poison them.
         let mut tracked_mut_cell: Vec<Option<(CellId, bool)>> = vec![None; n_vals];
         let mut tracked_mut_val: Vec<Option<ValueId>> = vec![None; n_vals];
+        let mut op_defs: Vec<Option<(RBlockId, usize)>> = vec![None; n_vals];
+        let mut set_field_mutated: Vec<bool> = vec![false; n_vals];
 
         // Block parameters (excluding entry function parameters) start at `Bot` and join over
         // all incoming reachable edges.
@@ -959,9 +1142,17 @@ impl FnProvInfo {
             let Some(block) = func.blocks.get(b_id) else {
                 continue;
             };
-            for op in block.all_ops() {
+            for (op_idx, op) in block.all_ops().enumerate() {
+                if let OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } =
+                    &op.kind
+                {
+                    if let Some(slot) = set_field_mutated.get_mut(base.0 as usize) {
+                        *slot = true;
+                    }
+                }
                 let Some(res) = op.result else { continue };
                 let r = res.0 as usize;
+                op_defs[r] = Some((b_id, op_idx));
                 match &op.kind {
                     OpKind::BorrowView {
                         root,
@@ -996,6 +1187,10 @@ impl FnProvInfo {
                                     cell_state[r] = AliasState::Bot;
                                     val_state[r] = AliasState::Bot;
                                     field_state[r] = AliasState::Bot;
+                                } else if tuple_elem_reborrow_index(func, table, *rv, path)
+                                    .is_some()
+                                {
+                                    field_state[r] = AliasState::Bot;
                                 }
                             }
                         }
@@ -1024,6 +1219,10 @@ impl FnProvInfo {
                                 if is_same_field_reborrow(func, table, *rv, path) {
                                     cell_state[r] = AliasState::Bot;
                                     val_state[r] = AliasState::Bot;
+                                    field_state[r] = AliasState::Bot;
+                                } else if tuple_elem_reborrow_index(func, table, *rv, path)
+                                    .is_some()
+                                {
                                     field_state[r] = AliasState::Bot;
                                 }
                             }
@@ -1106,6 +1305,30 @@ impl FnProvInfo {
                         if tracked_mut_val[r].is_none() && tracked_mut_val[vi].is_some() {
                             tracked_mut_val[r] = tracked_mut_val[vi];
                             changed = true;
+                        }
+                    } else if let OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } = &op.kind
+                    {
+                        if view_adt_field_origin(func, table, &Root::Value(*rv), path).is_none() {
+                            if let Some(elem) = tuple_elem_reborrow_index(func, table, *rv, path) {
+                                let lifted = match field_state[rv.0 as usize] {
+                                    AliasState::Bot => AliasState::Bot,
+                                    AliasState::Exact(AdtField {
+                                        base,
+                                        tuple_elem: None,
+                                    }) => AliasState::Exact(AdtField::with_tuple_elem(base, elem)),
+                                    AliasState::Exact(_) | AliasState::Top => AliasState::Top,
+                                };
+                                changed |= field_state[r].join(lifted);
+                            }
                         }
                     }
                 }
@@ -1288,8 +1511,178 @@ impl FnProvInfo {
             view_field,
             cell_addr_escaped,
             val_addr_escaped,
+            op_defs,
+            set_field_mutated,
         }
     }
+}
+
+/// Traces `v` through `Copy`/`Move` (refusing any value mutated in-place by `SetField`) to check
+/// whether it was constructed by a union `OpKind::Aggregate` with a statically known `active_field`.
+fn trace_union_active_field(func: &Func, info: &FnProvInfo, mut v: ValueId) -> Option<u32> {
+    for _ in 0..8 {
+        if info
+            .set_field_mutated
+            .get(v.0 as usize)
+            .copied()
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let (bb, oi) = info.op_defs.get(v.0 as usize).copied().flatten()?;
+        match &func.blocks[bb].op(oi)?.kind {
+            OpKind::Copy(x) | OpKind::Move(x) => v = *x,
+            OpKind::Aggregate {
+                active_field: Some(active),
+                ..
+            } => return Some(*active),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Traces `base` through `Copy`/`Move` (refusing any value mutated in-place by
+/// `SetField`/`SetDiscriminant` or whose mutable/raw address escaped) to a local
+/// `OpKind::Aggregate` with `active_field: None` and matching variant, returning the operand
+/// stored at `field`.
+fn trace_immutable_aggregate_field(
+    func: &Func,
+    info: &FnProvInfo,
+    mut base: ValueId,
+    variant: Option<u32>,
+    field: u32,
+) -> Option<ValueId> {
+    for _ in 0..8 {
+        if info
+            .set_field_mutated
+            .get(base.0 as usize)
+            .copied()
+            .unwrap_or(true)
+            || info
+                .val_addr_escaped
+                .get(base.0 as usize)
+                .copied()
+                .unwrap_or(true)
+        {
+            return None;
+        }
+        let (bb, oi) = info.op_defs.get(base.0 as usize).copied().flatten()?;
+        match &func.blocks[bb].op(oi)?.kind {
+            OpKind::Copy(x) | OpKind::Move(x) => base = *x,
+            OpKind::Aggregate {
+                variant: av,
+                active_field: None,
+                fields,
+                ..
+            } => {
+                if variant.is_none() || variant == Some(*av) {
+                    return fields.get(field as usize).copied();
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Refines a whole-tuple `PtrProv` by projecting tuple element `elem`: every `AdtField` with
+/// `tuple_elem: None` becomes `tuple_elem: Some(elem)`; fails closed to `Top` if already sub-indexed.
+fn refine_prov_tuple_elem(prov: &PtrProv, elem: u32) -> PtrProv {
+    match prov {
+        PtrProv::Top => PtrProv::Top,
+        PtrProv::Finite(known) => {
+            let mut fields = BTreeSet::new();
+            for &af in &known.fields {
+                if af.tuple_elem.is_some() {
+                    return PtrProv::Top;
+                }
+                fields.insert(AdtField::with_tuple_elem(af.base, elem));
+            }
+            let mut scaled_fields = BTreeSet::new();
+            for &af in &known.scaled_fields {
+                if af.tuple_elem.is_some() {
+                    return PtrProv::Top;
+                }
+                scaled_fields.insert(AdtField::with_tuple_elem(af.base, elem));
+            }
+            PtrProv::Finite(KnownProv {
+                raw_alloc: known.raw_alloc,
+                const_or_dangling: known.const_or_dangling,
+                scaled_top: known.scaled_top,
+                fields,
+                scaled_fields,
+                params: known.params,
+                scaled_params: known.scaled_params,
+            })
+        }
+    }
+}
+
+/// Resolves the provenance of tuple element `elem` of `v` without mixing sibling tuple elements
+/// (such as `len: usize` in `SmallVecData::heap: (NonNull<T>, usize)`). Fails closed to
+/// `val_prov[v]` whenever `v` is mutated or does not trace cleanly to a tuple `Aggregate`/`Deref`.
+fn resolve_tuple_elem_prov(
+    func: &Func,
+    table: &TypeTable,
+    info: &FnProvInfo,
+    val_prov: &[PtrProv],
+    v: ValueId,
+    elem: u32,
+    depth: u8,
+) -> PtrProv {
+    if depth >= 8
+        || info
+            .set_field_mutated
+            .get(v.0 as usize)
+            .copied()
+            .unwrap_or(true)
+    {
+        return val_prov[v.0 as usize].clone();
+    }
+    if let Some((bb, oi)) = info.op_defs.get(v.0 as usize).copied().flatten() {
+        if let Some(op) = func.blocks[bb].op(oi) {
+            match &op.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => {
+                    return resolve_tuple_elem_prov(
+                        func,
+                        table,
+                        info,
+                        val_prov,
+                        *x,
+                        elem,
+                        depth + 1,
+                    );
+                }
+                OpKind::Aggregate {
+                    ty,
+                    active_field: None,
+                    fields,
+                    ..
+                } if matches!(
+                    value::kind(table, table.peeled(*ty)),
+                    Some(TypeKind::Tuple(_))
+                ) =>
+                {
+                    return fields
+                        .get(elem as usize)
+                        .map_or(PtrProv::Top, |&f| val_prov[f.0 as usize].clone());
+                }
+                OpKind::Deref(ptr) => {
+                    if let Some(AdtField {
+                        base,
+                        tuple_elem: None,
+                    }) = info.view_field[ptr.0 as usize]
+                    {
+                        return PtrProv::field(AdtField::with_tuple_elem(base, elem));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    refine_prov_tuple_elem(&val_prov[v.0 as usize], elem)
 }
 
 /// Intra-function pointer-provenance least-fixpoint solver over RPO reachable blocks of `func`,
@@ -1430,15 +1823,40 @@ fn compute_func_ptr_prov(
                                 adt_target_and_single_field(table, base_ty, *variant)
                             {
                                 let af = make_adt_field(target, *variant, *field);
-                                if is_single_wrapper {
+                                if matches!(target, AdtTarget::Union(_)) && !is_single_wrapper {
+                                    if trace_union_active_field(func, info, *base)
+                                        .is_some_and(|active| active != *field)
+                                    {
+                                        PtrProv::Top
+                                    } else {
+                                        af.map_or(PtrProv::Top, PtrProv::field)
+                                    }
+                                } else if is_single_wrapper {
                                     if val_prov[base.0 as usize].is_non_empty_finite() {
                                         val_prov[base.0 as usize].clone()
+                                    } else {
+                                        af.map_or(PtrProv::Top, PtrProv::field)
+                                    }
+                                } else if matches!(target, AdtTarget::Enum(_)) {
+                                    if let Some(f_val) = trace_immutable_aggregate_field(
+                                        func, info, *base, *variant, *field,
+                                    ) {
+                                        val_prov[f_val.0 as usize].clone()
                                     } else {
                                         af.map_or(PtrProv::Top, PtrProv::field)
                                     }
                                 } else {
                                     af.map_or(PtrProv::Top, PtrProv::field)
                                 }
+                            } else if variant.is_none()
+                                && matches!(
+                                    value::kind(table, table.peeled(base_ty)),
+                                    Some(TypeKind::Tuple(_))
+                                )
+                            {
+                                resolve_tuple_elem_prov(
+                                    func, table, info, &val_prov, *base, *field, 0,
+                                )
                             } else {
                                 val_prov[base.0 as usize].clone()
                             }
@@ -1669,20 +2087,1575 @@ fn check_prov_at_sink(
     }
 }
 
+const MAX_REFINE_CALL_DEPTH: u8 = 2;
+const MAX_CONST_CALL_DEPTH: u8 = 4;
+
+struct RefineCx<'a, F> {
+    link_table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    policy: InterceptedOpPolicy,
+    prov_info_map: &'a BTreeMap<JsName, FnProvInfo>,
+    val_prov_map: &'a BTreeMap<JsName, Vec<PtrProv>>,
+    pod_flat: Option<&'a PodFlatPlan>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredOrigin {
+    DerefSite(RBlockId, usize),
+    EntryParam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StructuralFieldPred {
+    base_ptr: ValueId,
+    pointee_ty: TypeId,
+    origin: PredOrigin,
+    field_idx: u32,
+    int_ty: (bool, IntWidth),
+    cmp_op: BinaryOp,
+    rhs_const: u128,
+    expect_true: bool,
+}
+
+fn build_param_defs(func: &Func) -> Vec<Option<(RBlockId, usize)>> {
+    let mut param_defs: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (p_idx, &bp) in block.params.iter().enumerate() {
+            param_defs[bp.0 as usize] = Some((bb, p_idx));
+        }
+    }
+    param_defs
+}
+
+fn single_pred_incoming_arg(
+    func: &Func,
+    cfg: &Cfg,
+    param_defs: &[Option<(RBlockId, usize)>],
+    v: ValueId,
+) -> Option<ValueId> {
+    let (blk, pos) = param_defs.get(v.0 as usize).copied().flatten()?;
+    if blk == RBlockId(0) || cfg.preds[blk].len() != 1 {
+        return None;
+    }
+    let pred = cfg.preds[blk][0];
+    if pred == blk {
+        return None;
+    }
+    let mut unique_arg: Option<ValueId> = None;
+    for (target, args) in func.blocks[pred].term.edges() {
+        if target == blk {
+            let &arg = args.get(pos)?;
+            match unique_arg {
+                None => unique_arg = Some(arg),
+                Some(prev) if prev == arg => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    unique_arg
+}
+
+fn eval_pure_const_0arg_callee<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    callee_name: &str,
+    depth: u8,
+) -> Option<u128> {
+    if depth >= MAX_CONST_CALL_DEPTH {
+        return None;
+    }
+    let item = cx.link_table.get(callee_name)?;
+    if item_std_op(Some(item)).is_some_and(|sop| cx.policy.is_dead_hook_item(sop)) {
+        return None;
+    }
+    let interns = item.jir.interns()?;
+    let func: &Func = cx.funcs.get(callee_name)?.as_ref().ok()?.borrow();
+    let prov_info = cx.prov_info_map.get(callee_name)?;
+    if !func.params().is_empty() {
+        return None;
+    }
+    let mut returns: Vec<ValueId> = Vec::new();
+    for &b_id in &prov_info.rpo_blocks {
+        let block = func.blocks.get(b_id)?;
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Call {
+                    callee: callee @ RCallee::Direct { link_name, .. },
+                    args,
+                    semantic,
+                    ..
+                } if args.is_empty()
+                    && !is_intercepted_tier_a_call(
+                        semantic,
+                        callee,
+                        interns,
+                        cx.link_table,
+                        cx.policy,
+                    ) =>
+                {
+                    let nested = interns.str(*link_name)?;
+                    eval_pure_const_0arg_callee(cx, nested, depth + 1)?;
+                }
+                _ => return None,
+            }
+        }
+        match &block.term {
+            RTerm::Goto(_) | RTerm::Unreachable => {}
+            RTerm::Return(Some(ret_v)) => returns.push(*ret_v),
+            _ => return None,
+        }
+    }
+    if returns.is_empty() {
+        return None;
+    }
+    let cfg = Cfg::of(func);
+    let param_defs = build_param_defs(func);
+    let mut result: Option<u128> = None;
+    for ret_v in returns {
+        let c = eval_const_u128(
+            cx,
+            func,
+            interns,
+            &cfg,
+            &prov_info.op_defs,
+            &param_defs,
+            ret_v,
+            depth + 1,
+        )?;
+        match result {
+            None => result = Some(c),
+            Some(prev) if prev == c => {}
+            Some(_) => return None,
+        }
+    }
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded constant scalar evaluator across Copy/Move, single-pred params, and pure 0-arg callees"
+)]
+fn eval_const_u128<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    op_defs: &[Option<(RBlockId, usize)>],
+    param_defs: &[Option<(RBlockId, usize)>],
+    mut cur: ValueId,
+    call_depth: u8,
+) -> Option<u128> {
+    let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+    for _ in 0..12 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if let Some((bb, oi)) = op_defs.get(cur.0 as usize).copied().flatten() {
+            match &func.blocks[bb].op(oi)?.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => cur = *x,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits, bytes }) => {
+                    return Some(crate::opt::cfg::mask(*bits, *bytes));
+                }
+                OpKind::Call {
+                    callee: callee @ RCallee::Direct { link_name, .. },
+                    args,
+                    semantic,
+                    ..
+                } if args.is_empty()
+                    && !is_intercepted_tier_a_call(
+                        semantic,
+                        callee,
+                        interns,
+                        cx.link_table,
+                        cx.policy,
+                    ) =>
+                {
+                    return eval_pure_const_0arg_callee(cx, interns.str(*link_name)?, call_depth);
+                }
+                _ => return None,
+            }
+        } else {
+            cur = single_pred_incoming_arg(func, cfg, param_defs, cur)?;
+        }
+    }
+    None
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "boolean normalizer peeling Copy/Move, single-pred params, and boolean negation ops"
+)]
+fn normalize_bool_val<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    op_defs: &[Option<(RBlockId, usize)>],
+    param_defs: &[Option<(RBlockId, usize)>],
+    mut v: ValueId,
+    mut expect_true: bool,
+) -> (ValueId, bool) {
+    let types = &interns.types;
+    let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+    for _ in 0..16 {
+        if !visited.insert(v) {
+            break;
+        }
+        let Some((bb, oi)) = op_defs.get(v.0 as usize).copied().flatten() else {
+            if let Some(incoming) = single_pred_incoming_arg(func, cfg, param_defs, v) {
+                v = incoming;
+                continue;
+            }
+            break;
+        };
+        let Some(op) = func.blocks[bb].op(oi) else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(x) | OpKind::Move(x) => v = *x,
+            OpKind::Unary {
+                op: mires_object::jir::semantic::UnaryOp::Not,
+                v: inner,
+                ..
+            } if matches!(
+                func.ty(*inner)
+                    .and_then(|t| value::kind(types, types.peeled(t))),
+                Some(TypeKind::Bool)
+            ) =>
+            {
+                v = *inner;
+                expect_true = !expect_true;
+            }
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l,
+                r,
+                ..
+            } if matches!(
+                func.ty(*l)
+                    .and_then(|t| value::kind(types, types.peeled(t))),
+                Some(TypeKind::Bool)
+            ) =>
+            {
+                if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *r, 0) == Some(1) {
+                    v = *l;
+                    expect_true = !expect_true;
+                } else if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *l, 0)
+                    == Some(1)
+                {
+                    v = *r;
+                    expect_true = !expect_true;
+                } else {
+                    break;
+                }
+            }
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l,
+                r,
+                ..
+            } if matches!(
+                func.ty(*l)
+                    .and_then(|t| value::kind(types, types.peeled(t))),
+                Some(TypeKind::Bool)
+            ) =>
+            {
+                if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *r, 0) == Some(0) {
+                    v = *l;
+                    expect_true = !expect_true;
+                } else if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *l, 0)
+                    == Some(0)
+                {
+                    v = *r;
+                    expect_true = !expect_true;
+                } else if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *r, 0)
+                    == Some(1)
+                {
+                    v = *l;
+                } else if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *l, 0)
+                    == Some(1)
+                {
+                    v = *r;
+                } else {
+                    break;
+                }
+            }
+            OpKind::Binary {
+                op: BinaryOp::Ne,
+                l,
+                r,
+                ..
+            } if matches!(
+                func.ty(*l)
+                    .and_then(|t| value::kind(types, types.peeled(t))),
+                Some(TypeKind::Bool)
+            ) =>
+            {
+                if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *r, 0) == Some(0) {
+                    v = *l;
+                } else if eval_const_u128(cx, func, interns, cfg, op_defs, param_defs, *l, 0)
+                    == Some(0)
+                {
+                    v = *r;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (v, expect_true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extracts normalized boolean switch constraint for a single CFG edge"
+)]
+fn edge_bool_fact_fn<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    op_defs: &[Option<(RBlockId, usize)>],
+    param_defs: &[Option<(RBlockId, usize)>],
+    pred: RBlockId,
+    target: RBlockId,
+) -> Option<(ValueId, bool)> {
+    let types = &interns.types;
+    let RTerm::Switch {
+        scrut,
+        scrut_ty,
+        cases,
+        default,
+    } = &func.blocks[pred].term
+    else {
+        return None;
+    };
+    if !matches!(
+        value::kind(types, types.peeled(*scrut_ty)),
+        Some(TypeKind::Bool)
+    ) || cases.len() != 1
+    {
+        return None;
+    }
+    let case_val = cases[0].value;
+    if case_val > 1 {
+        return None;
+    }
+    let in_case = cases[0].target.block == target;
+    let in_def = default.block == target;
+    if in_case == in_def {
+        return None;
+    }
+    let scrut_is_true = if in_case {
+        case_val != 0
+    } else {
+        case_val == 0
+    };
+    Some(normalize_bool_val(
+        cx,
+        func,
+        interns,
+        cfg,
+        op_defs,
+        param_defs,
+        *scrut,
+        scrut_is_true,
+    ))
+}
+
+fn canonical_ptr_root(
+    func: &Func,
+    cfg: &Cfg,
+    op_defs: &[Option<(RBlockId, usize)>],
+    param_defs: &[Option<(RBlockId, usize)>],
+    mut v: ValueId,
+) -> ValueId {
+    let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+    for _ in 0..12 {
+        if !visited.insert(v) {
+            break;
+        }
+        if let Some((bb, oi)) = op_defs.get(v.0 as usize).copied().flatten() {
+            let Some(op) = func.blocks[bb].op(oi) else {
+                break;
+            };
+            match &op.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => v = *x,
+                OpKind::BorrowView {
+                    root: Root::Value(rv),
+                    path,
+                    ..
+                } if path.as_slice() == [Proj::Deref] => v = *rv,
+                _ => break,
+            }
+        } else if let Some(incoming) = single_pred_incoming_arg(func, cfg, param_defs, v) {
+            v = incoming;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+fn flip_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Eq => Some(BinaryOp::Eq),
+        BinaryOp::Ne => Some(BinaryOp::Ne),
+        BinaryOp::Lt => Some(BinaryOp::Gt),
+        BinaryOp::Le => Some(BinaryOp::Ge),
+        BinaryOp::Gt => Some(BinaryOp::Lt),
+        BinaryOp::Ge => Some(BinaryOp::Le),
+        _ => None,
+    }
+}
+
+fn negate_int_cmp(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Eq => Some(BinaryOp::Ne),
+        BinaryOp::Ne => Some(BinaryOp::Eq),
+        BinaryOp::Lt => Some(BinaryOp::Ge),
+        BinaryOp::Le => Some(BinaryOp::Gt),
+        BinaryOp::Gt => Some(BinaryOp::Le),
+        BinaryOp::Ge => Some(BinaryOp::Lt),
+        _ => None,
+    }
+}
+
+fn eval_cmp_implication(
+    known_op: BinaryOp,
+    known_rhs: u128,
+    known_true: bool,
+    query_op: BinaryOp,
+    query_rhs: u128,
+) -> Option<bool> {
+    let eff_known = if known_true {
+        known_op
+    } else {
+        negate_int_cmp(known_op)?
+    };
+    if known_rhs != query_rhs {
+        return None;
+    }
+    if eff_known == query_op {
+        Some(true)
+    } else if negate_int_cmp(eff_known) == Some(query_op) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_deref_field_load(
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    prov_info: &FnProvInfo,
+    param_defs: &[Option<(RBlockId, usize)>],
+    mut v: ValueId,
+) -> Option<(ValueId, TypeId, (RBlockId, usize), u32)> {
+    let op_defs = &prov_info.op_defs;
+    let mut visited: BTreeSet<ValueId> = BTreeSet::new();
+    let (field_base, field_idx) = loop {
+        if !visited.insert(v) || visited.len() > 12 {
+            return None;
+        }
+        if let Some((bb, oi)) = op_defs.get(v.0 as usize).copied().flatten() {
+            match &func.blocks[bb].op(oi)?.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => v = *x,
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } => break (*base, *field),
+                _ => return None,
+            }
+        } else {
+            v = single_pred_incoming_arg(func, cfg, param_defs, v)?;
+        }
+    };
+
+    let mut cur = field_base;
+    visited.clear();
+    let (deref_site, deref_ptr) = loop {
+        if !visited.insert(cur) || visited.len() > 12 {
+            return None;
+        }
+        if prov_info
+            .set_field_mutated
+            .get(cur.0 as usize)
+            .copied()
+            .unwrap_or(true)
+            || prov_info
+                .val_addr_escaped
+                .get(cur.0 as usize)
+                .copied()
+                .unwrap_or(true)
+        {
+            return None;
+        }
+        if let Some((bb, oi)) = op_defs.get(cur.0 as usize).copied().flatten() {
+            match &func.blocks[bb].op(oi)?.kind {
+                OpKind::Copy(x) | OpKind::Move(x) => cur = *x,
+                OpKind::Deref(ptr) => break ((bb, oi), *ptr),
+                _ => return None,
+            }
+        } else {
+            cur = single_pred_incoming_arg(func, cfg, param_defs, cur)?;
+        }
+    };
+
+    let base_ptr = canonical_ptr_root(func, cfg, op_defs, param_defs, deref_ptr);
+    let pointee_ty = func
+        .ty(base_ptr)
+        .and_then(|t| peel_ptr_pointee(&interns.types, t))?;
+    let deref_pt = func
+        .ty(deref_ptr)
+        .and_then(|t| peel_ptr_pointee(&interns.types, t))?;
+    if deref_pt != pointee_ty {
+        return None;
+    }
+    Some((base_ptr, pointee_ty, deref_site, field_idx))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extracts structural integer field comparison predicate from a normalized boolean SSA value"
+)]
+fn extract_structural_field_pred<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    func: &Func,
+    interns: &Interns,
+    cfg: &Cfg,
+    prov_info: &FnProvInfo,
+    param_defs: &[Option<(RBlockId, usize)>],
+    bool_val: ValueId,
+    expect_true: bool,
+) -> Option<StructuralFieldPred> {
+    let (bb, oi) = prov_info
+        .op_defs
+        .get(bool_val.0 as usize)
+        .copied()
+        .flatten()?;
+    let OpKind::Binary { op, l, r, ty } = &func.blocks[bb].op(oi)?.kind else {
+        return None;
+    };
+    let flipped_op = flip_cmp_op(*op)?;
+    let Some(TypeKind::Integer { signed, width }) =
+        value::kind(&interns.types, interns.types.peeled(*ty))
+    else {
+        return None;
+    };
+    if let (Some((base_ptr, pointee_ty, deref_site, field_idx)), Some(rhs_const)) = (
+        extract_deref_field_load(func, interns, cfg, prov_info, param_defs, *l),
+        eval_const_u128(
+            cx,
+            func,
+            interns,
+            cfg,
+            &prov_info.op_defs,
+            param_defs,
+            *r,
+            0,
+        ),
+    ) {
+        return Some(StructuralFieldPred {
+            base_ptr,
+            pointee_ty,
+            origin: PredOrigin::DerefSite(deref_site.0, deref_site.1),
+            field_idx,
+            int_ty: (*signed, *width),
+            cmp_op: *op,
+            rhs_const,
+            expect_true,
+        });
+    }
+    if let (Some((base_ptr, pointee_ty, deref_site, field_idx)), Some(rhs_const)) = (
+        extract_deref_field_load(func, interns, cfg, prov_info, param_defs, *r),
+        eval_const_u128(
+            cx,
+            func,
+            interns,
+            cfg,
+            &prov_info.op_defs,
+            param_defs,
+            *l,
+            0,
+        ),
+    ) {
+        return Some(StructuralFieldPred {
+            base_ptr,
+            pointee_ty,
+            origin: PredOrigin::DerefSite(deref_site.0, deref_site.1),
+            field_idx,
+            int_ty: (*signed, *width),
+            cmp_op: flipped_op,
+            rhs_const,
+            expect_true,
+        });
+    }
+    None
+}
+
+fn op_is_non_mutating_for_pred<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    interns: &Interns,
+    op: &mires_jir_ssa::repr::Op,
+    allowed_reborrow_val: Option<ValueId>,
+) -> bool {
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Deref(_)
+        | OpKind::SliceView { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Assert { .. }
+        | OpKind::VtableEq { .. }
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        }
+        | OpKind::BorrowView { mutable: false, .. } => true,
+        OpKind::BorrowView {
+            root: Root::Value(_),
+            path,
+            mutable: true,
+        } => {
+            path.as_slice() == [Proj::Deref]
+                && allowed_reborrow_val.is_some()
+                && op.result == allowed_reborrow_val
+        }
+        OpKind::Call {
+            callee: callee @ RCallee::Direct { link_name, .. },
+            args,
+            semantic,
+            ..
+        } if args.is_empty()
+            && !is_intercepted_tier_a_call(semantic, callee, interns, cx.link_table, cx.policy) =>
+        {
+            interns
+                .str(*link_name)
+                .and_then(|s| eval_pure_const_0arg_callee(cx, s, 0))
+                .is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Fail-closed check that every execution path from `origin` (a dominating `Deref` site or
+/// function entry `bb0`) to `(end_bb, end_before_oi)` contains exclusively `is_allowed` ops and
+/// never cycles back through `end_bb` without re-executing `origin`.
+fn no_mutation_between(
+    func: &Func,
+    cfg: &Cfg,
+    origin: PredOrigin,
+    end_bb: RBlockId,
+    end_before_oi: usize,
+    is_allowed: impl Fn(&mires_jir_ssa::repr::Op) -> bool,
+) -> bool {
+    let (start_bb, start_after_oi) = match origin {
+        PredOrigin::DerefSite(bb, oi) => (bb, Some(oi)),
+        PredOrigin::EntryParam => (RBlockId(0), None),
+    };
+    if start_after_oi.is_none() && !cfg.preds[RBlockId(0)].is_empty() {
+        return false;
+    }
+    if !cfg.doms.dominates(start_bb, end_bb) {
+        return false;
+    }
+    if start_bb == end_bb {
+        let lo = match start_after_oi {
+            Some(oi) if oi < end_before_oi => oi + 1,
+            Some(_) => return false,
+            None => 0,
+        };
+        for op in func.blocks[start_bb]
+            .all_ops()
+            .skip(lo)
+            .take(end_before_oi - lo)
+        {
+            if !is_allowed(op) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for op in func.blocks[end_bb].all_ops().take(end_before_oi) {
+        if !is_allowed(op) {
+            return false;
+        }
+    }
+    if cfg.preds[end_bb].is_empty() {
+        return false;
+    }
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut work: Vec<RBlockId> = Vec::new();
+    for &p in &cfg.preds[end_bb] {
+        if p == end_bb {
+            return false;
+        }
+        if visited.insert(p) {
+            work.push(p);
+        }
+    }
+    while let Some(b) = work.pop() {
+        if b == end_bb {
+            return false;
+        }
+        if b == start_bb {
+            let lo = start_after_oi.map_or(0, |oi| oi + 1);
+            for op in func.blocks[b].all_ops().skip(lo) {
+                if !is_allowed(op) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        for op in func.blocks[b].all_ops() {
+            if !is_allowed(op) {
+                return false;
+            }
+        }
+        if cfg.preds[b].is_empty() {
+            return false;
+        }
+        for &p in &cfg.preds[b] {
+            if p == end_bb {
+                return false;
+            }
+            if visited.insert(p) {
+                work.push(p);
+            }
+        }
+    }
+    true
+}
+
+struct FnRefineState<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    prov_info: &'a FnProvInfo,
+    cfg: &'a Cfg,
+    param_defs: &'a [Option<(RBlockId, usize)>],
+    val_prov: &'a [PtrProv],
+    known_bool: BTreeMap<ValueId, bool>,
+    structural_preds: Vec<StructuralFieldPred>,
+    reachable_filter: Option<&'a BTreeSet<RBlockId>>,
+}
+
+impl<'a> FnRefineState<'a> {
+    fn bool_fact_contradicts<F: std::borrow::Borrow<Func>>(
+        &self,
+        cx: &RefineCx<'_, F>,
+        bv: ValueId,
+        expect: bool,
+    ) -> bool {
+        if self.known_bool.get(&bv) == Some(&!expect) {
+            return true;
+        }
+        if self.structural_preds.is_empty() {
+            return false;
+        }
+        let Some(q) = extract_structural_field_pred(
+            cx,
+            self.func,
+            self.interns,
+            self.cfg,
+            self.prov_info,
+            self.param_defs,
+            bv,
+            true,
+        ) else {
+            return false;
+        };
+        let PredOrigin::DerefSite(q_bb, q_oi) = q.origin else {
+            return false;
+        };
+        let q_deref_ptr = match self.func.blocks[q_bb].op(q_oi).map(|o| &o.kind) {
+            Some(OpKind::Deref(ptr)) => Some(*ptr),
+            _ => None,
+        };
+        for sp in &self.structural_preds {
+            if q.base_ptr != sp.base_ptr
+                || q.pointee_ty != sp.pointee_ty
+                || q.field_idx != sp.field_idx
+                || q.int_ty != sp.int_ty
+            {
+                continue;
+            }
+            if eval_cmp_implication(
+                sp.cmp_op,
+                sp.rhs_const,
+                sp.expect_true,
+                q.cmp_op,
+                q.rhs_const,
+            ) != Some(!expect)
+            {
+                continue;
+            }
+            if sp.origin == q.origin {
+                return true;
+            }
+            if no_mutation_between(self.func, self.cfg, sp.origin, q_bb, q_oi, |o| {
+                op_is_non_mutating_for_pred(cx, self.interns, o, q_deref_ptr)
+            }) {
+                return true;
+            }
+            if let PredOrigin::DerefSite(sp_bb, sp_oi) = sp.origin {
+                let sp_deref_ptr = match self.func.blocks[sp_bb].op(sp_oi).map(|o| &o.kind) {
+                    Some(OpKind::Deref(ptr)) => Some(*ptr),
+                    _ => None,
+                };
+                if no_mutation_between(self.func, self.cfg, q.origin, sp_bb, sp_oi, |o| {
+                    op_is_non_mutating_for_pred(cx, self.interns, o, sp_deref_ptr)
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn edge_infeasible<F: std::borrow::Borrow<Func>>(
+        &self,
+        cx: &RefineCx<'_, F>,
+        pred: RBlockId,
+        join_blk: RBlockId,
+    ) -> bool {
+        if self.reachable_filter.is_some_and(|rf| !rf.contains(&pred)) {
+            return true;
+        }
+        // A loop backedge (`join_blk` dominates `pred`) carries values from an earlier iteration
+        // than predicates holding at `sink_blk`; never prune backedges using current-iteration facts.
+        if self.cfg.doms.dominates(join_blk, pred) {
+            return false;
+        }
+        let op_defs = &self.prov_info.op_defs;
+        if let Some((bv, expect)) = edge_bool_fact_fn(
+            cx,
+            self.func,
+            self.interns,
+            self.cfg,
+            op_defs,
+            self.param_defs,
+            pred,
+            join_blk,
+        ) {
+            if self.bool_fact_contradicts(cx, bv, expect) {
+                return true;
+            }
+        }
+        let mut b = pred;
+        while b != RBlockId(0) {
+            if self.cfg.preds[b].len() == 1 {
+                let p = self.cfg.preds[b][0];
+                if let Some((bv, expect)) = edge_bool_fact_fn(
+                    cx,
+                    self.func,
+                    self.interns,
+                    self.cfg,
+                    op_defs,
+                    self.param_defs,
+                    p,
+                    b,
+                ) {
+                    if self.bool_fact_contradicts(cx, bv, expect) {
+                        return true;
+                    }
+                }
+            }
+            let Some(idom) = self.cfg.doms.idom[b] else {
+                break;
+            };
+            if idom == b {
+                break;
+            }
+            b = idom;
+        }
+        false
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "bounded inter-procedural predicate-correlated callee return refinement"
+)]
+fn refine_direct_call_with_preds<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    st: &FnRefineState<'_>,
+    sink_blk: RBlockId,
+    call_bb: RBlockId,
+    call_oi: usize,
+    callee_name: &str,
+    args: &[ValueId],
+    proj_tuple_elem: Option<u32>,
+    depth: u8,
+    call_depth: u8,
+) -> Option<PtrProv> {
+    if call_depth >= MAX_REFINE_CALL_DEPTH || st.structural_preds.is_empty() {
+        return None;
+    }
+    let callee_item = cx.link_table.get(callee_name)?;
+    let callee_interns = callee_item.jir.interns()?;
+    let callee_func: &Func = cx.funcs.get(callee_name)?.as_ref().ok()?.borrow();
+    let callee_prov_info = cx.prov_info_map.get(callee_name)?;
+    let callee_val_prov = cx.val_prov_map.get(callee_name)?;
+
+    // Map caller structural predicates whose base pointer matches an argument and is provably
+    // unmutated between the field load (or entry) and the call site.
+    let mut callee_entry_preds: Vec<StructuralFieldPred> = Vec::new();
+    for sp in &st.structural_preds {
+        for (arg_idx, &arg) in args.iter().enumerate() {
+            let arg_root =
+                canonical_ptr_root(st.func, st.cfg, &st.prov_info.op_defs, st.param_defs, arg);
+            if arg_root != sp.base_ptr {
+                continue;
+            }
+            let Some(&callee_param) = callee_func.params().get(arg_idx) else {
+                continue;
+            };
+            let callee_pt = callee_func
+                .ty(callee_param)
+                .and_then(|t| peel_ptr_pointee(&callee_interns.types, t));
+            if callee_pt != Some(sp.pointee_ty) {
+                continue;
+            }
+            if !no_mutation_between(st.func, st.cfg, sp.origin, call_bb, call_oi, |o| {
+                op_is_non_mutating_for_pred(cx, st.interns, o, Some(arg))
+            }) {
+                continue;
+            }
+            callee_entry_preds.push(StructuralFieldPred {
+                base_ptr: callee_param,
+                pointee_ty: sp.pointee_ty,
+                origin: PredOrigin::EntryParam,
+                field_idx: sp.field_idx,
+                int_ty: sp.int_ty,
+                cmp_op: sp.cmp_op,
+                rhs_const: sp.rhs_const,
+                expect_true: sp.expect_true,
+            });
+        }
+    }
+    if callee_entry_preds.is_empty() {
+        return None;
+    }
+
+    let callee_cfg = Cfg::of(callee_func);
+    let callee_param_defs = build_param_defs(callee_func);
+    let mut callee_known_bool: BTreeMap<ValueId, bool> = BTreeMap::new();
+    let mut has_forwarding_call = false;
+
+    for &cb_id in &callee_prov_info.rpo_blocks {
+        let Some(cblock) = callee_func.blocks.get(cb_id) else {
+            continue;
+        };
+        for cop in cblock.all_ops() {
+            match &cop.kind {
+                OpKind::Binary { .. } => {
+                    let Some(res) = cop.result else { continue };
+                    let Some(q) = extract_structural_field_pred(
+                        cx,
+                        callee_func,
+                        callee_interns,
+                        &callee_cfg,
+                        callee_prov_info,
+                        &callee_param_defs,
+                        res,
+                        true,
+                    ) else {
+                        continue;
+                    };
+                    let PredOrigin::DerefSite(dbb, doi) = q.origin else {
+                        continue;
+                    };
+                    for mp in &callee_entry_preds {
+                        if q.base_ptr == mp.base_ptr
+                            && q.pointee_ty == mp.pointee_ty
+                            && q.field_idx == mp.field_idx
+                            && q.int_ty == mp.int_ty
+                        {
+                            if let Some(implied) = eval_cmp_implication(
+                                mp.cmp_op,
+                                mp.rhs_const,
+                                mp.expect_true,
+                                q.cmp_op,
+                                q.rhs_const,
+                            ) {
+                                if no_mutation_between(
+                                    callee_func,
+                                    &callee_cfg,
+                                    PredOrigin::EntryParam,
+                                    dbb,
+                                    doi,
+                                    |o| op_is_non_mutating_for_pred(cx, callee_interns, o, None),
+                                ) {
+                                    callee_known_bool.entry(res).or_insert(implied);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee: callee @ RCallee::Direct { .. },
+                    args: cargs,
+                    semantic,
+                    ..
+                } if call_depth + 1 < MAX_REFINE_CALL_DEPTH
+                    && !has_forwarding_call
+                    && !is_intercepted_tier_a_call(
+                        semantic,
+                        callee,
+                        callee_interns,
+                        cx.link_table,
+                        cx.policy,
+                    ) =>
+                {
+                    for &ca in cargs {
+                        let root = canonical_ptr_root(
+                            callee_func,
+                            &callee_cfg,
+                            &callee_prov_info.op_defs,
+                            &callee_param_defs,
+                            ca,
+                        );
+                        if callee_entry_preds.iter().any(|mp| mp.base_ptr == root) {
+                            has_forwarding_call = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if callee_known_bool.is_empty() && !has_forwarding_call {
+        return None;
+    }
+
+    // Filter the callee's CFG by skipping any boolean switch edge contradicting `callee_known_bool`.
+    let mut callee_reachable: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut bfs: VecDeque<RBlockId> = VecDeque::new();
+    callee_reachable.insert(RBlockId(0));
+    bfs.push_back(RBlockId(0));
+    while let Some(b) = bfs.pop_front() {
+        let Some(block) = callee_func.blocks.get(b) else {
+            continue;
+        };
+        if let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        {
+            if matches!(
+                value::kind(
+                    &callee_interns.types,
+                    callee_interns.types.peeled(*scrut_ty)
+                ),
+                Some(TypeKind::Bool)
+            ) {
+                let (norm_v, expect_true) = normalize_bool_val(
+                    cx,
+                    callee_func,
+                    callee_interns,
+                    &callee_cfg,
+                    &callee_prov_info.op_defs,
+                    &callee_param_defs,
+                    *scrut,
+                    true,
+                );
+                if let Some(&known_val) = callee_known_bool.get(&norm_v) {
+                    let scrut_val = u128::from(known_val == expect_true);
+                    let target = cases
+                        .iter()
+                        .find(|c| c.value == scrut_val)
+                        .map_or(default.block, |c| c.target.block);
+                    if callee_reachable.insert(target) {
+                        bfs.push_back(target);
+                    }
+                    continue;
+                }
+            }
+        }
+        for (target, _) in block.term.edges() {
+            if callee_reachable.insert(target) {
+                bfs.push_back(target);
+            }
+        }
+    }
+
+    let mut acc = PtrProv::bottom();
+    for &ret_blk in &callee_reachable {
+        let Some(block) = callee_func.blocks.get(ret_blk) else {
+            continue;
+        };
+        let RTerm::Return(ret_opt) = &block.term else {
+            continue;
+        };
+        match ret_opt {
+            None => {
+                acc.join(&PtrProv::const_or_dangling());
+            }
+            Some(ret_v) => {
+                let mut ret_known_bool = callee_known_bool.clone();
+                let mut cur_b = ret_blk;
+                while cur_b != RBlockId(0) {
+                    if callee_cfg.preds[cur_b].len() == 1 {
+                        let pred = callee_cfg.preds[cur_b][0];
+                        if let Some((bv, expect)) = edge_bool_fact_fn(
+                            cx,
+                            callee_func,
+                            callee_interns,
+                            &callee_cfg,
+                            &callee_prov_info.op_defs,
+                            &callee_param_defs,
+                            pred,
+                            cur_b,
+                        ) {
+                            ret_known_bool.entry(bv).or_insert(expect);
+                        }
+                    }
+                    let Some(idom) = callee_cfg.doms.idom[cur_b] else {
+                        break;
+                    };
+                    if idom == cur_b {
+                        break;
+                    }
+                    cur_b = idom;
+                }
+                let mut ret_preds = callee_entry_preds.clone();
+                for (&bv, &expect) in &ret_known_bool {
+                    if let Some(sp) = extract_structural_field_pred(
+                        cx,
+                        callee_func,
+                        callee_interns,
+                        &callee_cfg,
+                        callee_prov_info,
+                        &callee_param_defs,
+                        bv,
+                        expect,
+                    ) {
+                        ret_preds.push(sp);
+                    }
+                }
+                let callee_state = FnRefineState {
+                    func: callee_func,
+                    interns: callee_interns,
+                    prov_info: callee_prov_info,
+                    cfg: &callee_cfg,
+                    param_defs: &callee_param_defs,
+                    val_prov: callee_val_prov,
+                    known_bool: ret_known_bool,
+                    structural_preds: ret_preds,
+                    reachable_filter: Some(&callee_reachable),
+                };
+                let callee_ret = resolve_val(
+                    cx,
+                    &callee_state,
+                    ret_blk,
+                    *ret_v,
+                    proj_tuple_elem,
+                    0,
+                    call_depth + 1,
+                );
+                let mapped = match callee_ret {
+                    PtrProv::Top => PtrProv::Top,
+                    PtrProv::Finite(known) => {
+                        let mut out = PtrProv::Finite(KnownProv {
+                            raw_alloc: known.raw_alloc,
+                            const_or_dangling: known.const_or_dangling,
+                            scaled_top: known.scaled_top,
+                            fields: known.fields,
+                            scaled_fields: known.scaled_fields,
+                            params: 0,
+                            scaled_params: 0,
+                        });
+                        let mut mask = known.params;
+                        while mask != 0 {
+                            let idx = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if let Some(&arg) = args.get(idx) {
+                                let ap =
+                                    resolve_val(cx, st, sink_blk, arg, None, depth + 1, call_depth);
+                                out.join(&ap);
+                            } else {
+                                out.join(&PtrProv::Top);
+                            }
+                        }
+                        let mut smask = known.scaled_params;
+                        while smask != 0 {
+                            let idx = smask.trailing_zeros() as usize;
+                            smask &= smask - 1;
+                            if let Some(&arg) = args.get(idx) {
+                                let ap =
+                                    resolve_val(cx, st, sink_blk, arg, None, depth + 1, call_depth);
+                                out.join(&PtrProv::scaled_from(&ap));
+                            } else {
+                                out.join(&PtrProv::scaled_from(&PtrProv::Top));
+                            }
+                        }
+                        out
+                    }
+                };
+                acc.join(&mapped);
+            }
+        }
+    }
+    Some(acc)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "recursive bounded value provenance refinement across SSA ops, phis, and predicate-correlated calls"
+)]
+fn resolve_val<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
+    st: &FnRefineState<'_>,
+    sink_blk: RBlockId,
+    v: ValueId,
+    proj_tuple_elem: Option<u32>,
+    depth: u8,
+    call_depth: u8,
+) -> PtrProv {
+    let cur = &st.val_prov[v.0 as usize];
+    let fallback = || match proj_tuple_elem {
+        Some(elem) => refine_prov_tuple_elem(cur, elem),
+        None => cur.clone(),
+    };
+    let needs_refine =
+        matches!(cur, PtrProv::Top) || matches!(cur, PtrProv::Finite(known) if known.scaled_top);
+    if (!needs_refine && proj_tuple_elem.is_none()) || depth >= 12 {
+        return fallback();
+    }
+    let types = &st.interns.types;
+    if let Some((join_blk, pos)) = st.param_defs[v.0 as usize] {
+        if join_blk != RBlockId(0) && st.cfg.doms.dominates(join_blk, sink_blk) {
+            let is_single_pred =
+                st.cfg.preds[join_blk].len() == 1 && st.cfg.preds[join_blk][0] != join_blk;
+            let mut filtered_any = false;
+            let mut acc = PtrProv::bottom();
+            for &pred in &st.cfg.preds[join_blk] {
+                if st.edge_infeasible(cx, pred, join_blk) {
+                    filtered_any = true;
+                    continue;
+                }
+                if st.cfg.doms.dominates(join_blk, pred) {
+                    acc = PtrProv::Top;
+                    continue;
+                }
+                let mut edge_hits = 0usize;
+                let mut check_target = |t: &mires_jir_ssa::repr::BlockTarget| {
+                    if t.block == join_blk {
+                        edge_hits += 1;
+                        if let Some(&arg) = t.args.get(pos) {
+                            let ap = resolve_val(
+                                cx,
+                                st,
+                                sink_blk,
+                                arg,
+                                proj_tuple_elem,
+                                depth + 1,
+                                call_depth,
+                            );
+                            acc.join(&ap);
+                        } else {
+                            acc = PtrProv::Top;
+                        }
+                    }
+                };
+                match &st.func.blocks[pred].term {
+                    RTerm::Goto(t) => check_target(t),
+                    RTerm::Switch { cases, default, .. } => {
+                        for c in cases {
+                            check_target(&c.target);
+                        }
+                        check_target(default);
+                    }
+                    RTerm::Invoke { normal, unwind, .. } => {
+                        check_target(normal);
+                        check_target(unwind);
+                    }
+                    _ => {}
+                }
+                if edge_hits == 0 {
+                    acc = PtrProv::Top;
+                }
+            }
+            if filtered_any || is_single_pred {
+                return acc;
+            }
+        }
+        return fallback();
+    }
+    let Some((bb, oi)) = st.prov_info.op_defs[v.0 as usize] else {
+        return fallback();
+    };
+    let Some(op) = st.func.blocks[bb].op(oi) else {
+        return fallback();
+    };
+    match &op.kind {
+        OpKind::Copy(x) | OpKind::Move(x) => {
+            resolve_val(cx, st, sink_blk, *x, proj_tuple_elem, depth + 1, call_depth)
+        }
+        OpKind::SliceView { ptr: x, .. }
+        | OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: x,
+            ..
+        } if proj_tuple_elem.is_none() => {
+            resolve_val(cx, st, sink_blk, *x, None, depth + 1, call_depth)
+        }
+        OpKind::Deref(ptr) => {
+            if let Some(af) = st.prov_info.view_field[ptr.0 as usize] {
+                let p = PtrProv::field(af);
+                return match proj_tuple_elem {
+                    Some(elem) => refine_prov_tuple_elem(&p, elem),
+                    None => p,
+                };
+            }
+            // Correlated phi of field-view pointers (e.g. `if spilled { &self.data.heap.0 } else { ... }`).
+            if let Some((join_blk, pos)) = st.param_defs[ptr.0 as usize] {
+                if join_blk != RBlockId(0) && st.cfg.doms.dominates(join_blk, sink_blk) {
+                    let mut filtered_any = false;
+                    let mut acc = PtrProv::bottom();
+                    for &pred in &st.cfg.preds[join_blk] {
+                        if st.edge_infeasible(cx, pred, join_blk) {
+                            filtered_any = true;
+                            continue;
+                        }
+                        if st.cfg.doms.dominates(join_blk, pred) {
+                            acc = PtrProv::Top;
+                            continue;
+                        }
+                        let mut edge_hits = 0usize;
+                        let mut check_target = |t: &mires_jir_ssa::repr::BlockTarget| {
+                            if t.block == join_blk {
+                                edge_hits += 1;
+                                if let Some(&arg) = t.args.get(pos) {
+                                    let ap =
+                                        if let Some(af) = st.prov_info.view_field[arg.0 as usize] {
+                                            let p = PtrProv::field(af);
+                                            match proj_tuple_elem {
+                                                Some(elem) => refine_prov_tuple_elem(&p, elem),
+                                                None => p,
+                                            }
+                                        } else {
+                                            PtrProv::Top
+                                        };
+                                    acc.join(&ap);
+                                } else {
+                                    acc = PtrProv::Top;
+                                }
+                            }
+                        };
+                        match &st.func.blocks[pred].term {
+                            RTerm::Goto(t) => check_target(t),
+                            RTerm::Switch { cases, default, .. } => {
+                                for c in cases {
+                                    check_target(&c.target);
+                                }
+                                check_target(default);
+                            }
+                            RTerm::Invoke { normal, unwind, .. } => {
+                                check_target(normal);
+                                check_target(unwind);
+                            }
+                            _ => {}
+                        }
+                        if edge_hits == 0 {
+                            acc = PtrProv::Top;
+                        }
+                    }
+                    if filtered_any {
+                        return acc;
+                    }
+                }
+            }
+            fallback()
+        }
+        OpKind::Cast {
+            kind,
+            v: x,
+            from,
+            to,
+            ..
+        } if proj_tuple_elem.is_none() => {
+            if is_wide_to_byte_scale_cast(types, cx.pod_flat, *kind, *from, *to) {
+                let inner = resolve_val(cx, st, sink_blk, *x, None, depth + 1, call_depth);
+                PtrProv::scaled_from(&inner)
+            } else if matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion)
+                || (*kind == CastKind::Transmute
+                    && peel_ptr_pointee(types, *from).is_some()
+                    && peel_ptr_pointee(types, *to).is_some())
+            {
+                resolve_val(cx, st, sink_blk, *x, None, depth + 1, call_depth)
+            } else {
+                fallback()
+            }
+        }
+        OpKind::Aggregate {
+            ty,
+            active_field: None,
+            fields,
+            ..
+        } if proj_tuple_elem.is_some()
+            && !st
+                .prov_info
+                .set_field_mutated
+                .get(v.0 as usize)
+                .copied()
+                .unwrap_or(true)
+            && matches!(
+                value::kind(types, types.peeled(*ty)),
+                Some(TypeKind::Tuple(_))
+            ) =>
+        {
+            let elem = proj_tuple_elem.expect("checked Some");
+            match fields.get(elem as usize) {
+                Some(&f) => resolve_val(cx, st, sink_blk, f, None, depth + 1, call_depth),
+                None => PtrProv::Top,
+            }
+        }
+        OpKind::Aggregate { ty, fields, .. }
+            if proj_tuple_elem.is_none()
+                && struct_def_and_single_field(types, *ty).is_some_and(|(_, s)| s) =>
+        {
+            let mut acc = PtrProv::bottom();
+            for &f in fields {
+                if st.func.ty(f).is_none_or(|t| !types.is_zst(t)) {
+                    let fp = resolve_val(cx, st, sink_blk, f, None, depth + 1, call_depth);
+                    acc.join(&fp);
+                }
+            }
+            acc
+        }
+        OpKind::Field {
+            base,
+            variant,
+            field,
+        } if proj_tuple_elem.is_none() => {
+            if let Some(bt) = st.func.ty(*base) {
+                if let Some((target, is_single)) = adt_target_and_single_field(types, bt, *variant)
+                {
+                    if is_single {
+                        return resolve_val(cx, st, sink_blk, *base, None, depth + 1, call_depth);
+                    }
+                    if matches!(target, AdtTarget::Enum(_)) {
+                        if let Some(f_val) = trace_immutable_aggregate_field(
+                            st.func,
+                            st.prov_info,
+                            *base,
+                            *variant,
+                            *field,
+                        ) {
+                            return resolve_val(
+                                cx,
+                                st,
+                                sink_blk,
+                                f_val,
+                                None,
+                                depth + 1,
+                                call_depth,
+                            );
+                        }
+                    }
+                }
+                if variant.is_none()
+                    && matches!(
+                        value::kind(types, types.peeled(bt)),
+                        Some(TypeKind::Tuple(_))
+                    )
+                {
+                    return resolve_val(
+                        cx,
+                        st,
+                        sink_blk,
+                        *base,
+                        Some(*field),
+                        depth + 1,
+                        call_depth,
+                    );
+                }
+            }
+            fallback()
+        }
+        OpKind::Intrinsic { name, args, .. }
+            if proj_tuple_elem.is_none()
+                && matches!(
+                    st.interns.str(*name),
+                    Some("offset" | "arith_offset" | "ptr_mask")
+                ) =>
+        {
+            args.first().map_or_else(fallback, |&a| {
+                resolve_val(cx, st, sink_blk, a, None, depth + 1, call_depth)
+            })
+        }
+        OpKind::Call {
+            callee: callee @ RCallee::Direct { link_name, .. },
+            args,
+            semantic,
+            ..
+        } if !is_intercepted_tier_a_call(
+            semantic,
+            callee,
+            st.interns,
+            cx.link_table,
+            cx.policy,
+        ) =>
+        {
+            if let Some(cname) = st.interns.str(*link_name) {
+                if let Some(refined) = refine_direct_call_with_preds(
+                    cx,
+                    st,
+                    sink_blk,
+                    bb,
+                    oi,
+                    cname,
+                    args,
+                    proj_tuple_elem,
+                    depth,
+                    call_depth,
+                ) {
+                    return refined;
+                }
+            }
+            fallback()
+        }
+        _ => fallback(),
+    }
+}
+
 /// Path-sensitive correlated-branch refinement for `dealloc`/`realloc` sinks: when a value has
 /// `Top` (or `scaled_top`) flow-insensitive provenance because it passed through a merge block
 /// split on a boolean `Switch(b)` (e.g. `SmallVec`'s `if spilled { heap_ptr } else { inline_ptr }`)
-/// and the sink block `sink_blk` is dominated by a correlated `Switch` on `b` or `!b` that makes
-/// the non-heap predecessor provably infeasible along every path to `sink_blk`, evaluates `val`
-/// using only the feasible incoming edge(s).
-#[expect(
-    clippy::too_many_lines,
-    reason = "path-sensitive boolean dominator refinement for correlated phi provenance"
-)]
-fn refine_dealloc_prov_at_block(
+/// or a predicate-correlated direct callee (e.g. `SmallVec::triple_mut`), and the sink block
+/// `sink_blk` is dominated by a correlated `Switch` on `b` or `!b` that makes the non-heap
+/// predecessor provably infeasible along every path to `sink_blk`, evaluates `val` using only the
+/// feasible incoming edge(s).
+fn refine_dealloc_prov_at_block<F: std::borrow::Borrow<Func>>(
+    cx: &RefineCx<'_, F>,
     func: &Func,
     interns: &Interns,
-    pod_flat: Option<&PodFlatPlan>,
+    prov_info: &FnProvInfo,
     sink_blk: RBlockId,
     val: ValueId,
     val_prov: &[PtrProv],
@@ -1694,162 +3667,7 @@ fn refine_dealloc_prov_at_block(
         return base.clone();
     }
     let cfg = Cfg::of(func);
-    let types = &interns.types;
-    let mut op_defs: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
-    let mut param_defs: Vec<Option<(RBlockId, usize)>> = vec![None; func.values.len()];
-    for (bb, block) in func.blocks.iter_enumerated() {
-        for (p_idx, &bp) in block.params.iter().enumerate() {
-            param_defs[bp.0 as usize] = Some((bb, p_idx));
-        }
-        for (op_idx, op) in block.all_ops().enumerate() {
-            if let Some(res) = op.result {
-                op_defs[res.0 as usize] = Some((bb, op_idx));
-            }
-        }
-    }
-
-    let const_u128 = |v: ValueId| -> Option<u128> {
-        let mut cur = v;
-        for _ in 0..8 {
-            let (bb, oi) = op_defs[cur.0 as usize]?;
-            match &func.blocks[bb].op(oi)?.kind {
-                OpKind::Copy(x) | OpKind::Move(x) => cur = *x,
-                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits, bytes }) => {
-                    return Some(crate::opt::cfg::mask(*bits, *bytes));
-                }
-                _ => return None,
-            }
-        }
-        None
-    };
-
-    let normalize_bool = |mut v: ValueId, mut expect_true: bool| -> (ValueId, bool) {
-        for _ in 0..12 {
-            let Some((bb, oi)) = op_defs[v.0 as usize] else {
-                break;
-            };
-            let Some(op) = func.blocks[bb].op(oi) else {
-                break;
-            };
-            match &op.kind {
-                OpKind::Copy(x) | OpKind::Move(x) => v = *x,
-                OpKind::Unary {
-                    op: mires_object::jir::semantic::UnaryOp::Not,
-                    v: inner,
-                    ..
-                } if matches!(
-                    func.ty(*inner)
-                        .and_then(|t| value::kind(types, types.peeled(t))),
-                    Some(TypeKind::Bool)
-                ) =>
-                {
-                    v = *inner;
-                    expect_true = !expect_true;
-                }
-                OpKind::Binary {
-                    op: BinaryOp::BitXor,
-                    l,
-                    r,
-                    ..
-                } if matches!(
-                    func.ty(*l)
-                        .and_then(|t| value::kind(types, types.peeled(t))),
-                    Some(TypeKind::Bool)
-                ) =>
-                {
-                    if const_u128(*r) == Some(1) {
-                        v = *l;
-                        expect_true = !expect_true;
-                    } else if const_u128(*l) == Some(1) {
-                        v = *r;
-                        expect_true = !expect_true;
-                    } else {
-                        break;
-                    }
-                }
-                OpKind::Binary {
-                    op: BinaryOp::Eq,
-                    l,
-                    r,
-                    ..
-                } if matches!(
-                    func.ty(*l)
-                        .and_then(|t| value::kind(types, types.peeled(t))),
-                    Some(TypeKind::Bool)
-                ) =>
-                {
-                    if const_u128(*r) == Some(0) {
-                        v = *l;
-                        expect_true = !expect_true;
-                    } else if const_u128(*l) == Some(0) {
-                        v = *r;
-                        expect_true = !expect_true;
-                    } else if const_u128(*r) == Some(1) {
-                        v = *l;
-                    } else if const_u128(*l) == Some(1) {
-                        v = *r;
-                    } else {
-                        break;
-                    }
-                }
-                OpKind::Binary {
-                    op: BinaryOp::Ne,
-                    l,
-                    r,
-                    ..
-                } if matches!(
-                    func.ty(*l)
-                        .and_then(|t| value::kind(types, types.peeled(t))),
-                    Some(TypeKind::Bool)
-                ) =>
-                {
-                    if const_u128(*r) == Some(0) {
-                        v = *l;
-                    } else if const_u128(*l) == Some(0) {
-                        v = *r;
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-        (v, expect_true)
-    };
-
-    let edge_bool_fact = |pred: RBlockId, target: RBlockId| -> Option<(ValueId, bool)> {
-        let RTerm::Switch {
-            scrut,
-            scrut_ty,
-            cases,
-            default,
-        } = &func.blocks[pred].term
-        else {
-            return None;
-        };
-        if !matches!(
-            value::kind(types, types.peeled(*scrut_ty)),
-            Some(TypeKind::Bool)
-        ) || cases.len() != 1
-        {
-            return None;
-        }
-        let case_val = cases[0].value;
-        if case_val > 1 {
-            return None;
-        }
-        let in_case = cases[0].target.block == target;
-        let in_def = default.block == target;
-        if in_case == in_def {
-            return None;
-        }
-        let scrut_is_true = if in_case {
-            case_val != 0
-        } else {
-            case_val == 0
-        };
-        Some(normalize_bool(*scrut, scrut_is_true))
-    };
+    let param_defs = build_param_defs(func);
 
     // Collect every dominating boolean switch constraint holding on all paths to `sink_blk`.
     let mut known_bool: BTreeMap<ValueId, bool> = BTreeMap::new();
@@ -1857,7 +3675,16 @@ fn refine_dealloc_prov_at_block(
     while cur_b != RBlockId(0) {
         if cfg.preds[cur_b].len() == 1 {
             let pred = cfg.preds[cur_b][0];
-            if let Some((bv, expect)) = edge_bool_fact(pred, cur_b) {
+            if let Some((bv, expect)) = edge_bool_fact_fn(
+                cx,
+                func,
+                interns,
+                &cfg,
+                &prov_info.op_defs,
+                &param_defs,
+                pred,
+                cur_b,
+            ) {
                 known_bool.entry(bv).or_insert(expect);
             }
         }
@@ -1873,270 +3700,34 @@ fn refine_dealloc_prov_at_block(
         return base.clone();
     }
 
-    let edge_infeasible = |pred: RBlockId, join_blk: RBlockId| -> bool {
-        if let Some((bv, expect)) = edge_bool_fact(pred, join_blk) {
-            if known_bool.get(&bv) == Some(&!expect) {
-                return true;
-            }
-        }
-        let mut b = pred;
-        while b != RBlockId(0) {
-            if cfg.preds[b].len() == 1 {
-                let p = cfg.preds[b][0];
-                if let Some((bv, expect)) = edge_bool_fact(p, b) {
-                    if known_bool.get(&bv) == Some(&!expect) {
-                        return true;
-                    }
-                }
-            }
-            let Some(idom) = cfg.doms.idom[b] else {
-                break;
-            };
-            if idom == b {
-                break;
-            }
-            b = idom;
-        }
-        false
-    };
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "recursive bounded value provenance refinement under dominating boolean constraints"
-    )]
-    fn resolve_val(
-        func: &Func,
-        interns: &Interns,
-        pod_flat: Option<&PodFlatPlan>,
-        cfg: &Cfg,
-        sink_blk: RBlockId,
-        op_defs: &[Option<(RBlockId, usize)>],
-        param_defs: &[Option<(RBlockId, usize)>],
-        val_prov: &[PtrProv],
-        edge_infeasible: &impl Fn(RBlockId, RBlockId) -> bool,
-        v: ValueId,
-        depth: u8,
-    ) -> PtrProv {
-        let cur = &val_prov[v.0 as usize];
-        let needs_refine = matches!(cur, PtrProv::Top)
-            || matches!(cur, PtrProv::Finite(known) if known.scaled_top);
-        if !needs_refine || depth >= 12 {
-            return cur.clone();
-        }
-        let types = &interns.types;
-        if let Some((join_blk, pos)) = param_defs[v.0 as usize] {
-            if join_blk != RBlockId(0) && cfg.doms.dominates(join_blk, sink_blk) {
-                let mut filtered_any = false;
-                let mut acc = PtrProv::bottom();
-                for &pred in &cfg.preds[join_blk] {
-                    if edge_infeasible(pred, join_blk) {
-                        filtered_any = true;
-                        continue;
-                    }
-                    let mut edge_hits = 0usize;
-                    let mut check_target = |t: &mires_jir_ssa::repr::BlockTarget| {
-                        if t.block == join_blk {
-                            edge_hits += 1;
-                            if let Some(&arg) = t.args.get(pos) {
-                                let ap = resolve_val(
-                                    func,
-                                    interns,
-                                    pod_flat,
-                                    cfg,
-                                    sink_blk,
-                                    op_defs,
-                                    param_defs,
-                                    val_prov,
-                                    edge_infeasible,
-                                    arg,
-                                    depth + 1,
-                                );
-                                acc.join(&ap);
-                            } else {
-                                acc = PtrProv::Top;
-                            }
-                        }
-                    };
-                    match &func.blocks[pred].term {
-                        RTerm::Goto(t) => check_target(t),
-                        RTerm::Switch { cases, default, .. } => {
-                            for c in cases {
-                                check_target(&c.target);
-                            }
-                            check_target(default);
-                        }
-                        RTerm::Invoke { normal, unwind, .. } => {
-                            check_target(normal);
-                            check_target(unwind);
-                        }
-                        _ => {}
-                    }
-                    if edge_hits == 0 {
-                        acc = PtrProv::Top;
-                    }
-                }
-                if filtered_any {
-                    return acc;
-                }
-            }
-            return cur.clone();
-        }
-        let Some((bb, oi)) = op_defs[v.0 as usize] else {
-            return cur.clone();
-        };
-        let Some(op) = func.blocks[bb].op(oi) else {
-            return cur.clone();
-        };
-        match &op.kind {
-            OpKind::Copy(x)
-            | OpKind::Move(x)
-            | OpKind::SliceView { ptr: x, .. }
-            | OpKind::Binary {
-                op: BinaryOp::Offset,
-                l: x,
-                ..
-            } => resolve_val(
-                func,
-                interns,
-                pod_flat,
-                cfg,
-                sink_blk,
-                op_defs,
-                param_defs,
-                val_prov,
-                edge_infeasible,
-                *x,
-                depth + 1,
-            ),
-            OpKind::Cast {
-                kind,
-                v: x,
-                from,
-                to,
-                ..
-            } => {
-                if is_wide_to_byte_scale_cast(types, pod_flat, *kind, *from, *to) {
-                    let inner = resolve_val(
-                        func,
-                        interns,
-                        pod_flat,
-                        cfg,
-                        sink_blk,
-                        op_defs,
-                        param_defs,
-                        val_prov,
-                        edge_infeasible,
-                        *x,
-                        depth + 1,
-                    );
-                    PtrProv::scaled_from(&inner)
-                } else if matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion)
-                    || (*kind == CastKind::Transmute
-                        && peel_ptr_pointee(types, *from).is_some()
-                        && peel_ptr_pointee(types, *to).is_some())
-                {
-                    resolve_val(
-                        func,
-                        interns,
-                        pod_flat,
-                        cfg,
-                        sink_blk,
-                        op_defs,
-                        param_defs,
-                        val_prov,
-                        edge_infeasible,
-                        *x,
-                        depth + 1,
-                    )
-                } else {
-                    cur.clone()
-                }
-            }
-            OpKind::Aggregate { ty, fields, .. }
-                if struct_def_and_single_field(types, *ty).is_some_and(|(_, s)| s) =>
-            {
-                let mut acc = PtrProv::bottom();
-                for &f in fields {
-                    if func.ty(f).is_none_or(|t| !types.is_zst(t)) {
-                        let fp = resolve_val(
-                            func,
-                            interns,
-                            pod_flat,
-                            cfg,
-                            sink_blk,
-                            op_defs,
-                            param_defs,
-                            val_prov,
-                            edge_infeasible,
-                            f,
-                            depth + 1,
-                        );
-                        acc.join(&fp);
-                    }
-                }
-                acc
-            }
-            OpKind::Field { base, variant, .. }
-                if func.ty(*base).is_some_and(|bt| {
-                    adt_target_and_single_field(types, bt, *variant).is_some_and(|(_, s)| s)
-                }) =>
-            {
-                resolve_val(
-                    func,
-                    interns,
-                    pod_flat,
-                    cfg,
-                    sink_blk,
-                    op_defs,
-                    param_defs,
-                    val_prov,
-                    edge_infeasible,
-                    *base,
-                    depth + 1,
-                )
-            }
-            OpKind::Intrinsic { name, args, .. }
-                if matches!(
-                    interns.str(*name),
-                    Some("offset" | "arith_offset" | "ptr_mask")
-                ) =>
-            {
-                args.first().map_or_else(
-                    || cur.clone(),
-                    |&a| {
-                        resolve_val(
-                            func,
-                            interns,
-                            pod_flat,
-                            cfg,
-                            sink_blk,
-                            op_defs,
-                            param_defs,
-                            val_prov,
-                            edge_infeasible,
-                            a,
-                            depth + 1,
-                        )
-                    },
-                )
-            }
-            _ => cur.clone(),
+    let mut structural_preds: Vec<StructuralFieldPred> = Vec::new();
+    for (&bv, &expect) in &known_bool {
+        if let Some(sp) = extract_structural_field_pred(
+            cx,
+            func,
+            interns,
+            &cfg,
+            prov_info,
+            &param_defs,
+            bv,
+            expect,
+        ) {
+            structural_preds.push(sp);
         }
     }
 
-    resolve_val(
+    let st = FnRefineState {
         func,
         interns,
-        pod_flat,
-        &cfg,
-        sink_blk,
-        &op_defs,
-        &param_defs,
+        prov_info,
+        cfg: &cfg,
+        param_defs: &param_defs,
         val_prov,
-        &edge_infeasible,
-        val,
-        0,
-    )
+        known_bool,
+        structural_preds,
+        reachable_filter: None,
+    };
+    resolve_val(cx, &st, sink_blk, val, None, 0, 0)
 }
 
 /// Whether a pointer cast `from_pt -> to_pt` is a layout-preserving structural coercion
@@ -2641,7 +4232,11 @@ fn cast_result_only_non_mutating_dealloc_or_expose<F: std::borrow::Borrow<Func>>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IsolatedFieldView {
     None,
-    Single(AdtField),
+    /// Directly addresses the isolated ADT field (or exact isolated tuple element).
+    Exact(AdtField),
+    /// Addresses a whole tuple ADT field whose element(s) include one or more required
+    /// `AdtField { base, tuple_elem: Some(k) }` targets (e.g. `&mut self.data.heap`).
+    WholeTuple(AdtFieldBase),
     Multi,
 }
 
@@ -2653,8 +4248,9 @@ impl IsolatedFieldView {
                 *self = x;
                 true
             }
-            (Self::Single(a), Self::Single(b)) if a == b => false,
-            (Self::Single(_), _) => {
+            (Self::Exact(a), Self::Exact(b)) if a == b => false,
+            (Self::WholeTuple(a), Self::WholeTuple(b)) if a == b => false,
+            (Self::Exact(_) | Self::WholeTuple(_), _) => {
                 *self = Self::Multi;
                 true
             }
@@ -2747,8 +4343,8 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                         OpKind::Aggregate {
                             ty,
                             variant,
+                            active_field,
                             fields,
-                            ..
                         } => {
                             let eff_variant = matches!(
                                 value::kind(types, types.peeled(*ty)),
@@ -2762,11 +4358,30 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                 adt_target_and_single_field(types, *ty, eff_variant)
                             {
                                 if required_defs.contains(&target) {
-                                    for (f_idx, f_val) in fields.iter().enumerate() {
-                                        if let Some(af) =
-                                            make_adt_field(target, eff_variant, f_idx as u32)
+                                    let field_writes: Vec<(u32, ValueId)> = match *active_field {
+                                        Some(active) => {
+                                            if fields.len() > 1 {
+                                                return Err(format!(
+                                                    "{name}: malformed multi-operand active_field Aggregate"
+                                                ));
+                                            }
+                                            fields
+                                                .first()
+                                                .map(|&v| (active, v))
+                                                .into_iter()
+                                                .collect()
+                                        }
+                                        None => fields
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, &v)| (i as u32, v))
+                                            .collect(),
+                                    };
+                                    for (f_idx, f_val) in field_writes {
+                                        if let Some(af_base) =
+                                            make_adt_field_base(target, eff_variant, f_idx)
                                         {
-                                            if required.contains(&af) {
+                                            if required.contains(&AdtField::plain(af_base)) {
                                                 let mask =
                                                     param_writes.entry(name.clone()).or_insert(0);
                                                 check_prov_at_sink(
@@ -2776,6 +4391,32 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                                     &mut required,
                                                     mask,
                                                     &format!("{name}: Aggregate field {f_idx}"),
+                                                )?;
+                                            }
+                                            let tuple_elems: Vec<u32> = required
+                                                .iter()
+                                                .filter_map(|af| {
+                                                    (af.base == af_base)
+                                                        .then_some(af.tuple_elem)
+                                                        .flatten()
+                                                })
+                                                .collect();
+                                            for elem in tuple_elems {
+                                                let elem_prov = resolve_tuple_elem_prov(
+                                                    func, types, prov_info, val_prov, f_val, elem,
+                                                    0,
+                                                );
+                                                let mask =
+                                                    param_writes.entry(name.clone()).or_insert(0);
+                                                check_prov_at_sink(
+                                                    &elem_prov,
+                                                    false,
+                                                    caller_ext,
+                                                    &mut required,
+                                                    mask,
+                                                    &format!(
+                                                        "{name}: Aggregate field {f_idx}.{elem}"
+                                                    ),
                                                 )?;
                                             }
                                         }
@@ -2794,8 +4435,10 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                 if let Some((target, _)) =
                                     adt_target_and_single_field(types, base_ty, *variant)
                                 {
-                                    if let Some(af) = make_adt_field(target, *variant, *field) {
-                                        if required.contains(&af) {
+                                    if let Some(af_base) =
+                                        make_adt_field_base(target, *variant, *field)
+                                    {
+                                        if required.contains(&AdtField::plain(af_base)) {
                                             let mask =
                                                 param_writes.entry(name.clone()).or_insert(0);
                                             check_prov_at_sink(
@@ -2807,6 +4450,89 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                                 &format!("{name}: SetField {field}"),
                                             )?;
                                         }
+                                        let tuple_elems: Vec<u32> = required
+                                            .iter()
+                                            .filter_map(|af| {
+                                                (af.base == af_base)
+                                                    .then_some(af.tuple_elem)
+                                                    .flatten()
+                                            })
+                                            .collect();
+                                        for elem in tuple_elems {
+                                            let elem_prov = resolve_tuple_elem_prov(
+                                                func, types, prov_info, val_prov, *v, elem, 0,
+                                            );
+                                            let mask =
+                                                param_writes.entry(name.clone()).or_insert(0);
+                                            check_prov_at_sink(
+                                                &elem_prov,
+                                                false,
+                                                caller_ext,
+                                                &mut required,
+                                                mask,
+                                                &format!("{name}: SetField {field}.{elem}"),
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        } => {
+                            // Guard against union field punning (`try_emit_union_field_pun`): reading
+                            // an isolated field of a multi-field union via `OpKind::Field` is sound
+                            // only if the union value statically activates `field` or no other
+                            // non-ZST union field can transmute into `field`.
+                            if let Some(base_ty) = func.ty(*base) {
+                                let peeled_base = types.peeled(base_ty);
+                                if let Some(TypeKind::Adt {
+                                    kind:
+                                        AdtKind::Union {
+                                            fields: ufields, ..
+                                        },
+                                    ..
+                                }) = value::kind(types, peeled_base)
+                                {
+                                    let af_base = AdtFieldBase::Union(peeled_base, *field);
+                                    if required.iter().any(|af| af.base == af_base) {
+                                        let non_zst_count =
+                                            ufields.iter().filter(|f| !types.is_zst(f.ty)).count();
+                                        if non_zst_count > 1 {
+                                            match trace_union_active_field(func, prov_info, *base) {
+                                                Some(active) if active == *field => {}
+                                                Some(_) => {
+                                                    return Err(format!(
+                                                        "{name}: inactive union field {field} read on isolated union"
+                                                    ));
+                                                }
+                                                None => {
+                                                    let dst_ty =
+                                                        ufields.get(*field as usize).map(|f| f.ty);
+                                                    let Some(dst_ty) = dst_ty else {
+                                                        return Err(format!(
+                                                            "{name}: out-of-bounds union field {field}"
+                                                        ));
+                                                    };
+                                                    for (other_idx, other) in
+                                                        ufields.iter().enumerate()
+                                                    {
+                                                        if other_idx != *field as usize
+                                                            && !types.is_zst(other.ty)
+                                                            && may_union_field_pun(
+                                                                types, other.ty, dst_ty,
+                                                            )
+                                                        {
+                                                            return Err(format!(
+                                                                "{name}: dynamic union field {field} read may pun field {other_idx}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2817,11 +4543,11 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                             mutable: true,
                         }
                         | OpKind::RawView { root, path, .. } => {
-                            if let Some(af) =
-                                place_crosses_any_adt_field(func, types, root, path, &required)
-                            {
+                            let fv =
+                                place_crosses_any_adt_field(func, types, root, path, &required);
+                            if fv.is_some() {
                                 if let Some(res) = op.result {
-                                    field_views[res.0 as usize] = IsolatedFieldView::Single(af);
+                                    field_views[res.0 as usize] = fv;
                                     any_field_views = true;
                                 }
                             }
@@ -3200,6 +4926,30 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                             if let Some(src) = src_opt {
                                 let fv = field_views[src.0 as usize];
                                 fv_changed |= field_views[res.0 as usize].join(fv);
+                            } else if let OpKind::BorrowView {
+                                root: Root::Value(rv),
+                                path,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Value(rv),
+                                path,
+                                ..
+                            } = &op.kind
+                            {
+                                if let IsolatedFieldView::WholeTuple(base) =
+                                    field_views[rv.0 as usize]
+                                {
+                                    if let Some(elem) =
+                                        tuple_elem_reborrow_index(func, types, *rv, path)
+                                    {
+                                        let sub = AdtField::with_tuple_elem(base, elem);
+                                        if required.contains(&sub) {
+                                            fv_changed |= field_views[res.0 as usize]
+                                                .join(IsolatedFieldView::Exact(sub));
+                                        }
+                                    }
+                                }
                             }
                         }
                         for (target, edge_args) in block.term.edges() {
@@ -3272,21 +5022,82 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                 } if *rv == u
                                     && op.result.is_some()
                                     && is_same_field_reborrow(func, types, *rv, path) => {}
+                                OpKind::BorrowView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                } if *rv == u
+                                    && op.result.is_some()
+                                    && matches!(
+                                        field_views[u.0 as usize],
+                                        IsolatedFieldView::WholeTuple(_)
+                                    )
+                                    && tuple_elem_reborrow_index(func, types, *rv, path)
+                                        .is_some() =>
+                                {
+                                    // Safe borrow of an element of a whole-tuple isolated view:
+                                    // required elements propagated into `field_views[res]` above;
+                                    // disjoint sibling elements (e.g. `&mut self.data.heap.1`)
+                                    // cannot mutate the isolated pointer element.
+                                }
+                                OpKind::RawView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                } if *rv == u
+                                    && op.result.is_some()
+                                    && matches!(
+                                        field_views[u.0 as usize],
+                                        IsolatedFieldView::WholeTuple(base)
+                                            if tuple_elem_reborrow_index(func, types, *rv, path)
+                                                .is_some_and(|elem| {
+                                                    required
+                                                        .contains(&AdtField::with_tuple_elem(base, elem))
+                                                })
+                                    ) => {}
                                 OpKind::Deref(ptr) if *ptr == u => {}
                                 OpKind::Drop {
                                     glue: DropGlue::None,
                                     ..
                                 } => {}
                                 OpKind::StoreThrough { ptr, v } if *ptr == u && *v != u => {
-                                    let mask = param_writes.entry(name.clone()).or_insert(0);
-                                    check_prov_at_sink(
-                                        &val_prov[v.0 as usize],
-                                        false,
-                                        caller_ext,
-                                        &mut required,
-                                        mask,
-                                        &format!("{name}: StoreThrough isolated field"),
-                                    )?;
+                                    if let IsolatedFieldView::WholeTuple(base) =
+                                        field_views[u.0 as usize]
+                                    {
+                                        let elems: Vec<u32> = required
+                                            .iter()
+                                            .filter_map(|af| {
+                                                (af.base == base).then_some(af.tuple_elem).flatten()
+                                            })
+                                            .collect();
+                                        for elem in elems {
+                                            let elem_prov = resolve_tuple_elem_prov(
+                                                func, types, prov_info, val_prov, *v, elem, 0,
+                                            );
+                                            let mask =
+                                                param_writes.entry(name.clone()).or_insert(0);
+                                            check_prov_at_sink(
+                                                &elem_prov,
+                                                false,
+                                                caller_ext,
+                                                &mut required,
+                                                mask,
+                                                &format!(
+                                                    "{name}: StoreThrough isolated tuple field.{elem}"
+                                                ),
+                                            )?;
+                                        }
+                                    } else {
+                                        let mask = param_writes.entry(name.clone()).or_insert(0);
+                                        check_prov_at_sink(
+                                            &val_prov[v.0 as usize],
+                                            false,
+                                            caller_ext,
+                                            &mut required,
+                                            mask,
+                                            &format!("{name}: StoreThrough isolated field"),
+                                        )?;
+                                    }
                                 }
                                 OpKind::Intrinsic {
                                     name: iname, args, ..
@@ -3302,15 +5113,43 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                     && args[0] == u
                                     && args[1] != u =>
                                 {
-                                    let mask = param_writes.entry(name.clone()).or_insert(0);
-                                    check_prov_at_sink(
-                                        &val_prov[args[1].0 as usize],
-                                        false,
-                                        caller_ext,
-                                        &mut required,
-                                        mask,
-                                        &format!("{name}: write_via_move isolated field"),
-                                    )?;
+                                    if let IsolatedFieldView::WholeTuple(base) =
+                                        field_views[u.0 as usize]
+                                    {
+                                        let elems: Vec<u32> = required
+                                            .iter()
+                                            .filter_map(|af| {
+                                                (af.base == base).then_some(af.tuple_elem).flatten()
+                                            })
+                                            .collect();
+                                        for elem in elems {
+                                            let elem_prov = resolve_tuple_elem_prov(
+                                                func, types, prov_info, val_prov, args[1], elem, 0,
+                                            );
+                                            let mask =
+                                                param_writes.entry(name.clone()).or_insert(0);
+                                            check_prov_at_sink(
+                                                &elem_prov,
+                                                false,
+                                                caller_ext,
+                                                &mut required,
+                                                mask,
+                                                &format!(
+                                                    "{name}: write_via_move isolated tuple field.{elem}"
+                                                ),
+                                            )?;
+                                        }
+                                    } else {
+                                        let mask = param_writes.entry(name.clone()).or_insert(0);
+                                        check_prov_at_sink(
+                                            &val_prov[args[1].0 as usize],
+                                            false,
+                                            caller_ext,
+                                            &mut required,
+                                            mask,
+                                            &format!("{name}: write_via_move isolated field"),
+                                        )?;
+                                    }
                                 }
                                 OpKind::Intrinsic {
                                     name: iname, args, ..
@@ -3335,7 +5174,10 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                     if args[0] != args[1] {
                                         let other = if args[0] == u { args[1] } else { args[0] };
                                         let other_prov = match field_views[other.0 as usize] {
-                                            IsolatedFieldView::Single(af) => PtrProv::field(af),
+                                            IsolatedFieldView::Exact(af) => PtrProv::field(af),
+                                            IsolatedFieldView::WholeTuple(other_base) => {
+                                                PtrProv::field(AdtField::plain(other_base))
+                                            }
                                             IsolatedFieldView::Multi => PtrProv::Top,
                                             IsolatedFieldView::None => {
                                                 if let Some(af) =
@@ -3355,17 +5197,55 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                                 }
                                             }
                                         };
-                                        let mask = param_writes.entry(name.clone()).or_insert(0);
-                                        check_prov_at_sink(
-                                            &other_prov,
-                                            false,
-                                            caller_ext,
-                                            &mut required,
-                                            mask,
-                                            &format!(
-                                                "{name}: typed_swap_nonoverlapping isolated field"
-                                            ),
-                                        )?;
+                                        if let IsolatedFieldView::WholeTuple(base) =
+                                            field_views[u.0 as usize]
+                                        {
+                                            let elems: Vec<u32> = required
+                                                .iter()
+                                                .filter_map(|af| {
+                                                    (af.base == base)
+                                                        .then_some(af.tuple_elem)
+                                                        .flatten()
+                                                })
+                                                .collect();
+                                            for elem in elems {
+                                                let ep = if let Some(v) =
+                                                    prov_info.val_alias[other.0 as usize]
+                                                {
+                                                    resolve_tuple_elem_prov(
+                                                        func, types, prov_info, val_prov, v, elem,
+                                                        0,
+                                                    )
+                                                } else {
+                                                    refine_prov_tuple_elem(&other_prov, elem)
+                                                };
+                                                let mask =
+                                                    param_writes.entry(name.clone()).or_insert(0);
+                                                check_prov_at_sink(
+                                                    &ep,
+                                                    false,
+                                                    caller_ext,
+                                                    &mut required,
+                                                    mask,
+                                                    &format!(
+                                                        "{name}: typed_swap_nonoverlapping isolated tuple field.{elem}"
+                                                    ),
+                                                )?;
+                                            }
+                                        } else {
+                                            let mask =
+                                                param_writes.entry(name.clone()).or_insert(0);
+                                            check_prov_at_sink(
+                                                &other_prov,
+                                                false,
+                                                caller_ext,
+                                                &mut required,
+                                                mask,
+                                                &format!(
+                                                    "{name}: typed_swap_nonoverlapping isolated field"
+                                                ),
+                                            )?;
+                                        }
                                     }
                                 }
                                 _ => {
@@ -3508,6 +5388,15 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                 .is_some_and(|item| item.linkage.is_root() || item.linkage.is_exported())
     };
 
+    let refine_cx = RefineCx {
+        link_table: table,
+        funcs,
+        policy,
+        prov_info_map: &prov_info_map,
+        val_prov_map: &val_prov_map,
+        pod_flat,
+    };
+
     // Collect direct dealloc/realloc and byte-retype sink demands.
     let mut dealloc_fields: BTreeSet<AdtField> = BTreeSet::new();
     let mut retype_fields: BTreeSet<AdtField> = BTreeSet::new();
@@ -3548,7 +5437,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                         if let Some(&ptr_arg) = args.first() {
                             let mask = param_reaches_dealloc.entry(name.clone()).or_insert(0);
                             let refined = refine_dealloc_prov_at_block(
-                                func, interns, pod_flat, b_id, ptr_arg, val_prov,
+                                &refine_cx, func, interns, prov_info, b_id, ptr_arg, val_prov,
                             );
                             if let Err(err) = check_prov_at_sink(
                                 &refined,
@@ -3656,7 +5545,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                                 let entry = param_reaches_dealloc.entry(name.clone()).or_insert(0);
                                 let prev_mask = *entry;
                                 let refined = refine_dealloc_prov_at_block(
-                                    func, interns, pod_flat, b_id, arg, val_prov,
+                                    &refine_cx, func, interns, prov_info, b_id, arg, val_prov,
                                 );
                                 if let Err(err) = check_prov_at_sink(
                                     &refined,
