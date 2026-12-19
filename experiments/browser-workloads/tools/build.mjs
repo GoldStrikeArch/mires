@@ -34,8 +34,8 @@ for (const name of workloads) {
   })
   const facade = resolve(dir, 'facade.js')
   await writeFile(facade, name.startsWith('workbox')
-    ? `import { workload_register } from './${crate}.mjs'; workload_register()\n`
-    : `export { workload_run as run } from './${crate}.mjs'\n`)
+    ? `import { workloadRegister } from './${crate}.mjs'; workloadRegister()\n`
+    : `export { workloadRun as run } from './${crate}.mjs'\n`)
   const { code, warnings } = await rollupBundle(facade)
   if (warnings.length) throw Error(warnings.join('\n'))
   const min = await minify(code, { ecma: 2018, module: true, safari10: true, format: { comments: false } })

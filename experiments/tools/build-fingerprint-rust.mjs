@@ -94,8 +94,16 @@ export async function buildFingerprint(artifactRoot) {
   }
 }
 
+function toCamelCase(name) {
+  return name.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase())
+}
+
 function makeFacade(exportManifest) {
   const roots = [...exportManifest.map(([, root]) => root), 'fp_sources']
+  const imports = roots.map((root) => {
+    const exported = toCamelCase(root)
+    return exported === root ? root : `${exported} as ${root}`
+  })
   const wrappers = exportManifest.map(([name, root, arity, defaultAt, localName = name]) => {
     const arguments_ = ['a', 'b', 'c', 'd'].slice(0, arity)
     const parameters = arguments_.map((argument, index) =>
@@ -112,7 +120,7 @@ function makeFacade(exportManifest) {
     'sources',
   ].sort()
   return [
-    `import { ${roots.join(', ')} } from './program.js'`,
+    `import { ${imports.join(', ')} } from './program.js'`,
     '',
     wrappers,
     aliases,

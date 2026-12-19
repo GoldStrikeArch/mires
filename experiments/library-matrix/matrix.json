@@ -10,7 +10,7 @@
   "languages": {
     "rust": {
       "label": "Rust (mires)",
-      "runtimeGlobals": ["@@mires.abort-errors.v1", "@@mires.panic-errors.v1", "@@mires.unwind-state.v1"],
+      "runtimeGlobals": ["@@mires.abort-errors.v1", "@@mires.drop-fr.v1", "@@mires.panic-errors.v1", "@@mires.unwind-state.v1"],
       "builder": "languages/rust/build.mjs",
       "production": "cargo-mires release-speed, abort, inline runtime, Rollup, Terser ecma 2020",
       "sources": { "extensions": [".rs"], "lineComment": "//", "blockComment": ["/*", "*/"] }

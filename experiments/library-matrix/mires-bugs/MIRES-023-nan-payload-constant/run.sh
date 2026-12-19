@@ -28,4 +28,4 @@ args="js-profile=release-size js-opt=on js-ecma-target=2018 js-cleanup=off"
   scripts/compile_core.sh "$here/port/src/lib.rs" "$inline/program.js" --crate-name mires_bug_nan_payload_const \
   --extern "mires_js=$compile/libmires_js.rlib" --search "$compile/proc-macro" --search "$compile")
 (cd "$inline" && node "$repo/scripts/minimal-shim.mjs" --module --manifest "$inline/program.js.artifacts.json" "$repo/runtime/shim.js" "$inline/shim.js")
-node --input-type=module -e "const { matrix_run } = await import('$inline/program.js'); console.log('JSC_RUST_MIR_INLINE=on:', matrix_run({ text: 'x' }))"
+node --input-type=module -e "const { matrixRun } = await import('$inline/program.js'); console.log('JSC_RUST_MIR_INLINE=on:', matrixRun({ text: 'x' }))"

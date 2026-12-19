@@ -15,7 +15,7 @@ await main(async () => {
   const dir = resolve(port.workDir, 'compile')
   const { program, compiler, args, settings } = buildMires({ dir, entry, name, profile })
   const facade = resolve(dir, 'facade.js')
-  writeFileSync(facade, `export { matrix_run as run } from './${name}.mjs'\n`)
+  writeFileSync(facade, `export { matrixRun as run } from './${name}.mjs'\n`)
   const bundle = await rollupBundle(facade)
   if (bundle.warnings.length) throw Error(bundle.warnings.join('\n'))
   const minifier = { ecma: settings.ecma, module: true, safari10: true, format: { comments: false } }

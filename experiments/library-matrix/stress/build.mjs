@@ -52,6 +52,6 @@ pub fn create_session(options: JsValue, documents: JsValue) -> JsValue {
 }
 `)
   const { compiler } = buildMires({ dir, entry, name: 'search_session' })
-  const facade = save('session/facade.mjs', "export {create_session as createSession} from './search_session.mjs'\n")
+  const facade = save('session/facade.mjs', "export {createSession} from './search_session.mjs'\n")
   return { path: await bundle(facade, 'session'), compiler, reference: resolve(source, 'session.mjs'), form: 'json' }
 }
