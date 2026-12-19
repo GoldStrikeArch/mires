@@ -193,16 +193,25 @@ if (mainRet && typeof mainRet.then === 'function') {
   await mainRet;
 }
 let prevPromise = null;
-while (
-  globalThis.__mires_test_promise &&
-  typeof globalThis.__mires_test_promise.then === 'function' &&
-  globalThis.__mires_test_promise !== prevPromise
-) {
-  prevPromise = globalThis.__mires_test_promise;
-  await prevPromise;
-}
-if (Array.isArray(globalThis.__mires_test_pending_promises) && globalThis.__mires_test_pending_promises.length > 0) {
-  await Promise.all(globalThis.__mires_test_pending_promises);
+while (true) {
+  const next = globalThis.__mires_test_promise;
+  if (next && typeof next.then === 'function' && next !== prevPromise) {
+    prevPromise = next;
+    await next;
+    continue;
+  }
+  const pending = globalThis.__mires_test_pending_promise;
+  if (pending && typeof pending.then === 'function') {
+    globalThis.__mires_test_pending_promise = null;
+    await pending;
+    continue;
+  }
+  if (Array.isArray(globalThis.__mires_test_pending_promises) && globalThis.__mires_test_pending_promises.length > 0) {
+    const batch = globalThis.__mires_test_pending_promises.splice(0);
+    await Promise.all(batch);
+    continue;
+  }
+  break;
 }
 if (typeof globalThis.__mires_test_exit_code === 'number' && globalThis.__mires_test_exit_code !== 0) {
   process.exitCode = globalThis.__mires_test_exit_code;
@@ -2337,5 +2346,88 @@ cfgs = ["from_meta"]
             resolve_binary_manifest_dir(&opts, &bin_without_manifest, &cwd),
             cwd.join("other")
         );
+    }
+
+    #[test]
+    fn node_test_runner_awaits_chained_and_pending_async_test_promises_and_sets_exit_code() {
+        assert!(NODE_TEST_RUNNER_JS.contains("globalThis.__mires_test_promise"));
+        assert!(NODE_TEST_RUNNER_JS.contains("globalThis.__mires_test_pending_promise"));
+        assert!(NODE_TEST_RUNNER_JS.contains("globalThis.__mires_test_exit_code"));
+
+        let dir = env::temp_dir().join(format!("mires-async-runner-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let run_case = |filename: &str, module_src: &str| {
+            let mod_path = dir.join(filename);
+            fs::write(&mod_path, module_src).unwrap();
+            let out = Command::new("node")
+                .arg("--input-type=module")
+                .arg("-e")
+                .arg(NODE_TEST_RUNNER_JS)
+                .env("MIRES_TEST_MODULE", &mod_path)
+                .output()
+                .expect("node executable must be available");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+        // 1. Chained `globalThis.__mires_test_promise` across two async tests completes cleanly.
+        let (code, stdout, stderr) = run_case(
+            "chained_pass.mjs",
+            r#"
+export function main() {
+  globalThis.__mires_test_promise = new Promise((r) => setTimeout(r, 10)).then(() => {
+    console.log("step-1");
+    globalThis.__mires_test_promise = new Promise((r) => setTimeout(r, 10)).then(() => {
+      console.log("step-2");
+      globalThis.__mires_test_exit_code = 0;
+    });
+  });
+  return 0;
+}
+"#,
+        );
+        assert_eq!(code, Some(0), "stderr: {stderr}");
+        assert!(
+            stdout.contains("step-1") && stdout.contains("step-2"),
+            "runner must await entire __mires_test_promise chain: {stdout}"
+        );
+
+        // 2. Failing async test propagates `__mires_test_exit_code = 101` after settlement.
+        let (code, stdout, stderr) = run_case(
+            "chained_fail.mjs",
+            r#"
+export function main() {
+  globalThis.__mires_test_promise = new Promise((r) => setTimeout(r, 10)).then(() => {
+    console.log("async-failed");
+    globalThis.__mires_test_exit_code = 101;
+  });
+  return 0;
+}
+"#,
+        );
+        assert_eq!(code, Some(101), "stderr: {stderr}");
+        assert!(stdout.contains("async-failed"), "{stdout}");
+
+        // 3. Singular `globalThis.__mires_test_pending_promise` (e.g. custom harness) is awaited.
+        let (code, stdout, stderr) = run_case(
+            "pending_single.mjs",
+            r#"
+export function main() {
+  globalThis.__mires_test_pending_promise = new Promise((r) => setTimeout(r, 10)).then(() => {
+    console.log("pending-done");
+  });
+  return 0;
+}
+"#,
+        );
+        assert_eq!(code, Some(0), "stderr: {stderr}");
+        assert!(stdout.contains("pending-done"), "{stdout}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

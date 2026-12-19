@@ -31,6 +31,7 @@ struct CompoundSubcomponent {
     js_segments: Vec<String>,
     type_params: Vec<TsTypeParam>,
     props_ty: Option<TsType>,
+    untyped_wrapper: Option<&'static str>,
 }
 
 struct ComponentShape {
@@ -39,6 +40,7 @@ struct ComponentShape {
     is_callable: bool,
     type_params: Vec<TsTypeParam>,
     props_ty: Option<TsType>,
+    untyped_wrapper: Option<&'static str>,
     compounds: Vec<CompoundSubcomponent>,
 }
 
@@ -71,6 +73,10 @@ pub(super) struct DetectedReactComponent {
     pub(super) is_default_export: bool,
     pub(super) type_params: Vec<TsTypeParam>,
     pub(super) props_ty: Option<TsType>,
+    /// Set when the component came from a bare typed React wrapper (`ForwardRefExoticComponent`,
+    /// `MemoExoticComponent`, `ExoticComponent`, `FC`, `FunctionComponent`, `ComponentType`, ...)
+    /// without props type arguments, so emission can surface a diagnostic warning.
+    pub(super) untyped_wrapper: Option<&'static str>,
 }
 
 /// Returns `true` when `cls` explicitly extends `React.Component`, `React.PureComponent`, or
@@ -129,6 +135,7 @@ pub(super) fn is_react_element_return_type(
         TsType::Reference(r) => {
             is_react_element_type_ref(r, react_namespaces)
                 || is_react_return_type_helper(r, react_namespaces)
+                || is_react_node_container_ref(r, react_namespaces)
         }
         TsType::Array(inner) => is_react_element_return_type(inner, react_namespaces),
         TsType::Union(members) => {
@@ -195,9 +202,14 @@ fn is_react_node_container_ref(r: &TsTypeRef, react_namespaces: &BTreeSet<String
 fn is_react_element_type_ref(r: &TsTypeRef, react_namespaces: &BTreeSet<String>) -> bool {
     let segs: Vec<&str> = r.path.iter().map(String::as_str).collect();
     match segs.as_slice() {
-        ["JSX", "Element"] | ["ReactElement"] | ["ReactNode"] | ["ReactPortal"] => true,
+        ["JSX", "Element"]
+        | ["ReactElement"]
+        | ["ReactNode"]
+        | ["AwaitedReactNode"]
+        | ["ReactPortal"]
+        | ["ReactFragment"] => true,
         [ns, "JSX", "Element"] => is_react_namespace_ident(ns, react_namespaces),
-        [ns, "ReactElement" | "ReactNode" | "ReactPortal"] => {
+        [ns, "ReactElement" | "ReactNode" | "AwaitedReactNode" | "ReactPortal" | "ReactFragment"] => {
             is_react_namespace_ident(ns, react_namespaces)
         }
         _ => false,
@@ -316,6 +328,7 @@ impl IndexedProgram {
                 is_default_export: is_default,
                 type_params: shape.type_params,
                 props_ty: shape.props_ty,
+                untyped_wrapper: shape.untyped_wrapper,
             });
         }
 
@@ -334,6 +347,7 @@ impl IndexedProgram {
                 is_default_export: false,
                 type_params: sub.type_params,
                 props_ty: sub.props_ty,
+                untyped_wrapper: sub.untyped_wrapper,
             });
         }
 
@@ -374,6 +388,7 @@ impl IndexedProgram {
             is_default_export: f.export.is_default(),
             type_params: kept_params,
             props_ty,
+            untyped_wrapper: None,
         })
     }
 
@@ -404,6 +419,7 @@ impl IndexedProgram {
             is_default_export: cls.export.is_default(),
             type_params: kept_params,
             props_ty,
+            untyped_wrapper: None,
         })
     }
 
@@ -437,18 +453,26 @@ impl IndexedProgram {
                         | "ExoticComponent"
                         | "ForwardRefExoticComponent"
                         | "JSXElementConstructor" => {
+                            let props_ty = r.type_args.first().cloned();
+                            let untyped_wrapper =
+                                props_ty.is_none().then(|| static_react_wrapper_name(name));
                             return Some(ComponentShape {
                                 is_callable: true,
                                 type_params: Vec::new(),
-                                props_ty: r.type_args.first().cloned(),
+                                props_ty,
+                                untyped_wrapper,
                                 compounds: Vec::new(),
                             });
                         }
                         "ForwardRefRenderFunction" => {
+                            let props_ty = r.type_args.get(1).cloned();
+                            let untyped_wrapper =
+                                props_ty.is_none().then_some("ForwardRefRenderFunction");
                             return Some(ComponentShape {
                                 is_callable: true,
                                 type_params: Vec::new(),
-                                props_ty: r.type_args.get(1).cloned(),
+                                props_ty,
+                                untyped_wrapper,
                                 compounds: Vec::new(),
                             });
                         }
@@ -464,6 +488,7 @@ impl IndexedProgram {
                                 is_callable: true,
                                 type_params: Vec::new(),
                                 props_ty: None,
+                                untyped_wrapper: Some(static_react_wrapper_name(name)),
                                 compounds: Vec::new(),
                             });
                         }
@@ -530,6 +555,7 @@ impl IndexedProgram {
                                     shape.is_callable = true;
                                     shape.type_params = base.type_params;
                                     shape.props_ty = base.props_ty;
+                                    shape.untyped_wrapper = base.untyped_wrapper;
                                 }
                                 shape.compounds.append(&mut base.compounds);
                             }
@@ -594,6 +620,7 @@ impl IndexedProgram {
                     is_callable: true,
                     type_params: kept_params,
                     props_ty,
+                    untyped_wrapper: None,
                     compounds: Vec::new(),
                 })
             }
@@ -611,6 +638,7 @@ impl IndexedProgram {
             TsType::Intersection(parts) => {
                 let mut overload_props: Vec<TsType> = Vec::new();
                 let mut primary_type_params: Option<Vec<TsTypeParam>> = None;
+                let mut primary_untyped_wrapper: Option<&'static str> = None;
                 let mut multi_call = false;
                 let mut saw_primary = false;
                 let mut compounds = Vec::new();
@@ -623,6 +651,9 @@ impl IndexedProgram {
                                 multi_call = true;
                             }
                             saw_primary = true;
+                            if primary_untyped_wrapper.is_none() {
+                                primary_untyped_wrapper = shape.untyped_wrapper;
+                            }
                             if primary_type_params.is_none() {
                                 primary_type_params = Some(shape.type_params);
                             } else if !shape.type_params.is_empty() {
@@ -667,10 +698,16 @@ impl IndexedProgram {
                     1 => overload_props.pop(),
                     _ => Some(TsType::Union(overload_props)),
                 };
+                let untyped_wrapper = if props_ty.is_none() {
+                    primary_untyped_wrapper
+                } else {
+                    None
+                };
                 Some(ComponentShape {
                     is_callable: saw_primary,
                     type_params,
                     props_ty,
+                    untyped_wrapper,
                     compounds,
                 })
             }
@@ -753,6 +790,7 @@ impl IndexedProgram {
             is_callable: saw_call,
             type_params,
             props_ty,
+            untyped_wrapper: None,
             compounds,
         })
     }
@@ -782,6 +820,7 @@ impl IndexedProgram {
                             js_segments: vec![name.clone()],
                             type_params: sub_shape.type_params,
                             props_ty: sub_shape.props_ty,
+                            untyped_wrapper: sub_shape.untyped_wrapper,
                         });
                     }
                     for mut nested in sub_shape.compounds {
@@ -1554,6 +1593,14 @@ impl<'a> EmitContext<'a> {
             return false;
         }
 
+        if comp.props_ty.is_none() {
+            if let Some(wrapper) = comp.untyped_wrapper {
+                self.sink.warnings.push(format!(
+                    "React component `{js_path}` arrived as bare `{wrapper}` without props type arguments; emitting zero-prop binding"
+                ));
+            }
+        }
+
         let rust_ident = allocate_component_ident(&comp.rust_base_name, used_type_ns);
         let pad = " ".repeat(indent);
 
@@ -1749,6 +1796,26 @@ fn promote_degraded_children_to_react_node(ty: RustType) -> RustType {
             RustType::Option(Box::new(react_node()))
         }
         other => other,
+    }
+}
+
+fn static_react_wrapper_name(name: &str) -> &'static str {
+    match name {
+        "FC" => "FC",
+        "FunctionComponent" => "FunctionComponent",
+        "VFC" => "VFC",
+        "VoidFunctionComponent" => "VoidFunctionComponent",
+        "ComponentType" => "ComponentType",
+        "StatelessComponent" => "StatelessComponent",
+        "SFC" => "SFC",
+        "NamedExoticComponent" => "NamedExoticComponent",
+        "ExoticComponent" => "ExoticComponent",
+        "ForwardRefExoticComponent" => "ForwardRefExoticComponent",
+        "JSXElementConstructor" => "JSXElementConstructor",
+        "ForwardRefRenderFunction" => "ForwardRefRenderFunction",
+        "MemoExoticComponent" => "MemoExoticComponent",
+        "LazyExoticComponent" => "LazyExoticComponent",
+        _ => "ComponentType",
     }
 }
 

@@ -5,8 +5,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use mires::{
-    js_bindings, js_opaque, marshal_from_js, marshal_to_json_js, to_json_js, FromJs, HostHandle,
-    JsError, JsFn, JsObject, JsString, JsUint8Array, JsValue, Promise, ToJs,
+    js_bindings, js_opaque, marshal_from_js_json, marshal_to_json_js, to_json_js, FromJs,
+    HostHandle, JsError, JsFn, JsObject, JsString, JsUint8Array, JsValue, Promise, ToJs,
 };
 
 use crate::abort::AbortSignal;
@@ -673,14 +673,15 @@ impl Response {
     }
 
     /// Parses the response body as JSON and unmarshals `T` via compiler-driven
-    /// [`marshal_from_js`] (no `#[derive]` required), consuming `self`.
+    /// [`marshal_from_js_json`] (no `#[derive]` required, matching [`RequestInit::body_json`]'s
+    /// JSON wire format), consuming `self`.
     ///
     /// # Errors
     ///
     /// Returns [`JsError`] if reading, JSON parsing, or unmarshaling fails.
     pub async fn json<T>(self) -> Result<T, JsError> {
         let value = self.json_value().await?;
-        marshal_from_js(value)
+        marshal_from_js_json(value)
     }
 
     /// Parses the response body as JSON and decodes `T` via [`FromJs`], consuming `self`.
@@ -757,7 +758,7 @@ async fn fetch_json_with_codec<B, Resp: FromJs>(
 }
 
 /// Performs an HTTP `GET`, verifies a 2xx status, and decodes the JSON response via
-/// compiler-driven [`marshal_from_js`] (no `#[derive]` required).
+/// compiler-driven [`marshal_from_js_json`] (no `#[derive]` required).
 ///
 /// # Errors
 ///
@@ -786,7 +787,7 @@ pub async fn get_json_codec<T: FromJs>(url: &str) -> Result<T, JsError> {
 }
 
 /// Performs an HTTP `POST` with a JSON body marshaled via compiler-driven [`marshal_to_json_js`],
-/// verifies a 2xx status, and decodes `R` via [`marshal_from_js`] (no `#[derive]` required).
+/// verifies a 2xx status, and decodes `R` via [`marshal_from_js_json`] (no `#[derive]` required).
 ///
 /// # Errors
 ///
@@ -811,7 +812,7 @@ pub async fn post_json_codec<B: ToJs + ?Sized, R: FromJs>(
 }
 
 /// Performs an HTTP `PUT` with a JSON body marshaled via compiler-driven [`marshal_to_json_js`],
-/// verifies a 2xx status, and decodes `R` via [`marshal_from_js`] (no `#[derive]` required).
+/// verifies a 2xx status, and decodes `R` via [`marshal_from_js_json`] (no `#[derive]` required).
 ///
 /// # Errors
 ///
@@ -836,7 +837,7 @@ pub async fn put_json_codec<B: ToJs + ?Sized, R: FromJs>(
 }
 
 /// Performs an HTTP `DELETE`, verifies a 2xx status, and decodes `R` via compiler-driven
-/// [`marshal_from_js`] (no `#[derive]` required).
+/// [`marshal_from_js_json`] (no `#[derive]` required).
 ///
 /// # Errors
 ///

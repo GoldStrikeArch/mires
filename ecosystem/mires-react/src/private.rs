@@ -304,6 +304,15 @@ mires::js_bindings! {
 
     #[js(new = "TypeError", global)]
     fn js_new_type_error(msg: &str) -> mires::JsValue;
+
+    #[js(new = "TypeError", global)]
+    fn js_new_type_error_val(msg: mires::JsValue) -> mires::JsValue;
+
+    #[js(global, get = "TypeError.prototype")]
+    fn js_type_error_prototype() -> mires::JsValue;
+
+    #[js(method = "isPrototypeOf")]
+    fn js_is_prototype_of(proto: mires::JsValue, value: mires::JsValue) -> bool;
 }
 
 /// Validates fail-closed that `raw` is a non-null, non-array JS object (throwing a standard
@@ -322,11 +331,76 @@ pub fn assert_props_object(raw: mires::JsValue) {
     }
 }
 
+/// Validates fail-closed that `raw` is a non-null, non-array JS object, throwing
+/// `TypeError: <component>: React component props must be an object` otherwise.
+#[inline(always)]
+pub fn assert_props_object_named(raw: mires::JsValue, component: &str) {
+    #[cfg(mires)]
+    {
+        if !raw.is_object() || raw.is_null() || js_is_array(raw) {
+            let msg = mires::JsValue::erase(component)
+                + mires::JsValue::erase(": React component props must be an object");
+            mires::throw_value(js_new_type_error_val(msg));
+        }
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (raw, component);
+    }
+}
+
 /// Decodes a single JS prop value into `T` via compiler-driven marshaling.
 #[inline(always)]
 #[must_use]
 pub fn export_decode_prop<T>(raw: mires::JsValue) -> T {
     mires::marshal_from_js_unchecked(raw)
+}
+
+#[cfg(mires)]
+#[cold]
+#[inline(never)]
+fn rethrow_prop_decode_error(component: &str, prop: &str, err: mires::JsValue) -> ! {
+    if js_is_prototype_of(js_type_error_prototype(), err) {
+        let msg = mires::js_prop_get(err, "message");
+        if msg.is_string() {
+            let prefixed = mires::JsValue::erase(component)
+                + mires::JsValue::erase(".")
+                + mires::JsValue::erase(prop)
+                + mires::JsValue::erase(": ")
+                + msg;
+            mires::js_prop_set(err, "message", prefixed);
+        }
+    }
+    mires::throw_value(err)
+}
+
+/// Decodes a single JS prop value into `T` via compiler-driven marshaling, prepending
+/// `"{component}.{prop}: "` to any thrown `TypeError` message for diagnostics.
+///
+/// Kept `#[inline(never)]` so the enclosing React component body stays straight-line for SSA
+/// memoization (`react_memo`) and Direct-DOM island lowering while remaining `render_pure`.
+#[inline(never)]
+#[must_use]
+pub fn export_decode_prop_named<T>(raw: mires::JsValue, component: &str, prop: &str) -> T {
+    #[cfg(mires)]
+    {
+        let out: core::cell::Cell<Option<T>> = core::cell::Cell::new(None);
+        match mires::try_host(|| {
+            out.set(Some(mires::marshal_from_js_unchecked::<T>(raw)));
+            mires::JsValue::undefined()
+        }) {
+            Ok(_) => match out.into_inner() {
+                Some(val) => val,
+                None => mires::abort("export_decode_prop_named produced no value"),
+            },
+            Err(err) => rethrow_prop_decode_error(component, prop, err),
+        }
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (component, prop);
+        mires::marshal_from_js_unchecked(raw)
+    }
 }
 
 #[doc(hidden)]
@@ -846,5 +920,19 @@ pub fn mark_hook_sig(marker: &str) {
     #[cfg(not(all(mires, debug_assertions)))]
     {
         let _ = marker;
+    }
+}
+
+#[cfg(all(not(mires), test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_export_prop_helpers_type_check_on_host() {
+        fn check_types(raw: mires::JsValue) {
+            assert_props_object_named(raw, "GreetingCard");
+            let _: i32 = export_decode_prop_named::<i32>(raw, "GreetingCard", "count");
+        }
+        let _keep: fn(mires::JsValue) = check_types;
     }
 }

@@ -23189,3 +23189,2950 @@ fn keyed_peer_element_producer_callee_both_instrumented() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies default react-vdom ReactArtifactReport attribution across exported wrappers, inlined duplicates, 0-scope exports, non-React exports, and registered children"
+)]
+fn vdom_react_report_attributes_exported_wrappers_dedups_inlined_and_names_children() {
+    let mut env = KeyedPhase2Env::new();
+    let s_analytics_inner = env.interns.intern_str("analytics_inner");
+    let s_reg_raw = env.interns.intern_str("register_component_raw");
+    let s_field_body = env.interns.intern_str("field_body");
+    let s_cb1 = env
+        .interns
+        .intern_str(HostIntrinsic::Callback1.section_name());
+    let s_display_name = env.interns.intern_str("displayName");
+    let s_refresh_reg = env.interns.intern_str("__miresRefreshRegister");
+    let s_field_label = env.interns.intern_str("Field");
+    let s_field_id = env.interns.intern_str("app::form::Field");
+
+    let d_analytics = DefinitionId {
+        crate_id: 48,
+        local_hash: 1,
+    };
+    let d_analytics_inner = DefinitionId {
+        crate_id: 48,
+        local_hash: 2,
+    };
+    let d_sheet = DefinitionId {
+        crate_id: 48,
+        local_hash: 3,
+    };
+    let d_sheet_dead = DefinitionId {
+        crate_id: 48,
+        local_hash: 4,
+    };
+    let d_badge = DefinitionId {
+        crate_id: 48,
+        local_hash: 5,
+    };
+    let d_math = DefinitionId {
+        crate_id: 48,
+        local_hash: 6,
+    };
+    let d_non_react = DefinitionId {
+        crate_id: 48,
+        local_hash: 7,
+    };
+    let d_reg_raw = DefinitionId {
+        crate_id: 48,
+        local_hash: 8,
+    };
+    let d_field_clos = DefinitionId {
+        crate_id: 48,
+        local_hash: 9,
+    };
+    let d_field_body = DefinitionId {
+        crate_id: 48,
+        local_hash: 10,
+    };
+
+    // Closure type for `field_clos` passed via `Callback1` to `register_component_raw`.
+    let field_clos_ty = TypeId(2460);
+    env.interns.intern_type(TypeDescriptor {
+        id: field_clos_ty,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_field_clos,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: field_clos_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mk_dts = |ret: &str| mires_object::dts::Dts {
+        params: Vec::new(),
+        ret: ret.to_owned(),
+        types: BTreeMap::new(),
+        type_imports: BTreeSet::new(),
+        rust: String::new(),
+        throws: None,
+        docs: Vec::new(),
+    };
+
+    // 1. `register_component_raw(fn_val, name, id, dom_eligible) -> JsValue`
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_reg_raw,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![JS_VAL, env.ref_str, env.ref_str, BOOL], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let fn_val = b.param(JS_VAL, O);
+        let _n = b.param(env.ref_str, O);
+        let _id = b.param(env.ref_str, O);
+        let _elig = b.param(BOOL, O);
+        let _dn = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(s_display_name)),
+            env.ref_str,
+            O,
+        );
+        let _rr = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(s_refresh_reg)),
+            env.ref_str,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(fn_val)));
+        env.add_fn(
+            "register_component_raw",
+            d_reg_raw,
+            vec![JS_VAL, env.ref_str, env.ref_str, BOOL],
+            JS_VAL,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // Helper to build a `c(0)` component body with one memoizable `<div>` scope.
+    let build_c0_body = |env: &KeyedPhase2Env, def: DefinitionId, salt: u64| -> Func {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(U32, O);
+        let _c = env.emit_c0(&mut b, e, salt);
+        let k_ch = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(salt + 1),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_ch, p],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, salt + 2),
+            },
+            JS_VAL,
+            O,
+        );
+        let null_k = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(salt + 3),
+                    link_name: env.s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_null, salt + 4),
+            },
+            JS_VAL,
+            O,
+        );
+        let el = env.emit_react_el(&mut b, e, env.s_div, null_k, props, salt + 10);
+        b.terminate(e, RTerm::Return(Some(el)));
+        b.finish()
+    };
+
+    // 2. Registered child: `field_body` (with `c(0)`) <- `field_clos` (registration closure).
+    {
+        let f = build_c0_body(&env, d_field_body, 4810);
+        env.add_fn("field_body", d_field_body, vec![U32], JS_VAL, f, &[]);
+        env.table
+            .get_mut(&JsName::from("field_body"))
+            .unwrap()
+            .debug_path = "app::form::Field".to_owned();
+    }
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_field_clos,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![field_clos_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let _env = b.param(field_clos_ty, O);
+        let p = b.param(U32, O);
+        let r = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_field_body,
+                        instantiation: 0,
+                    },
+                    link_name: s_field_body,
+                },
+                args: vec![p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(r)));
+        env.add_fn(
+            "field_clos",
+            d_field_clos,
+            vec![field_clos_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["field_body"],
+        );
+        // Real JIR-R keys closure `ItemId`s by `instantiation = closure_ty.0`.
+        let clos_entry = env
+            .item_map
+            .get(&ItemId {
+                definition: d_field_clos,
+                instantiation: 0,
+            })
+            .cloned()
+            .unwrap();
+        env.item_map.insert(
+            ItemId {
+                definition: d_field_clos,
+                instantiation: field_clos_ty.0,
+            },
+            clos_entry,
+        );
+    }
+
+    // 3. Exported wrapper `Analytics` -> internal `analytics_inner` (also registers `Field`).
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_analytics_inner,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(U32, O);
+        let _c = env.emit_c0(&mut b, e, 4820);
+        let clos_agg = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: field_clos_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![],
+            },
+            field_clos_ty,
+            O,
+        );
+        let cb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4821),
+                    link_name: s_cb1,
+                },
+                args: vec![clos_agg],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(s_cb1, 4822),
+            },
+            JS_VAL,
+            O,
+        );
+        let lbl = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(s_field_label)),
+            env.ref_str,
+            O,
+        );
+        let fid = b.op(e, OpKind::Const(ConstTree::Str(s_field_id)), env.ref_str, O);
+        let tr = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            BOOL,
+            O,
+        );
+        let field_ctor = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_reg_raw,
+                        instantiation: 0,
+                    },
+                    link_name: s_reg_raw,
+                },
+                args: vec![cb, lbl, fid, tr],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let k_ch = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4823),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_ch, p],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 4824),
+            },
+            JS_VAL,
+            O,
+        );
+        let null_k = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4825),
+                    link_name: env.s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_null, 4826),
+            },
+            JS_VAL,
+            O,
+        );
+        let _keep_ctor = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4827),
+                    link_name: env.s_arrlit,
+                },
+                args: vec![field_ctor],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 4828),
+            },
+            JS_VAL,
+            O,
+        );
+        let el = env.emit_react_el(&mut b, e, env.s_div, null_k, props, 4830);
+        b.terminate(e, RTerm::Return(Some(el)));
+        env.add_fn(
+            "analytics_inner",
+            d_analytics_inner,
+            vec![U32],
+            JS_VAL,
+            b.finish(),
+            &["register_component_raw", "field_clos"],
+        );
+        env.table
+            .get_mut(&JsName::from("analytics_inner"))
+            .unwrap()
+            .debug_path = "analytics::_::__mires_export_Analytics".to_owned();
+    }
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_analytics,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(U32, O);
+        let r = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_analytics_inner,
+                        instantiation: 0,
+                    },
+                    link_name: s_analytics_inner,
+                },
+                args: vec![p],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(r)));
+        env.add_fn(
+            "Analytics",
+            d_analytics,
+            vec![U32],
+            JS_VAL,
+            b.finish(),
+            &["analytics_inner"],
+        );
+        let item = env.table.get_mut(&JsName::from("Analytics")).unwrap();
+        item.linkage = Linkage::exported(JsName::from("Analytics"));
+        item.dts = Some(mk_dts("React.ReactElement"));
+    }
+
+    // 4. Inlined exported root `Sheet` + dead pre-inline internal copy `sheet_dead` still in `live`.
+    {
+        let f = build_c0_body(&env, d_sheet, 4840);
+        env.add_fn("Sheet", d_sheet, vec![U32], JS_VAL, f, &[]);
+        let item = env.table.get_mut(&JsName::from("Sheet")).unwrap();
+        item.linkage = Linkage::exported(JsName::from("Sheet"));
+        item.dts = Some(mk_dts("React.ReactElement"));
+    }
+    {
+        let f = build_c0_body(&env, d_sheet_dead, 4850);
+        env.add_fn("sheet_dead", d_sheet_dead, vec![U32], JS_VAL, f, &[]);
+        env.table
+            .get_mut(&JsName::from("sheet_dead"))
+            .unwrap()
+            .debug_path = "sheet::_::__mires_export_Sheet".to_owned();
+    }
+
+    // 5. Exported React component `Badge` with 0 memo scopes (no `c(0)`).
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_badge,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(U32, O);
+        let k_ch = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4861),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_ch, p],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 4862),
+            },
+            JS_VAL,
+            O,
+        );
+        let null_k = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4863),
+                    link_name: env.s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_null, 4864),
+            },
+            JS_VAL,
+            O,
+        );
+        let el = env.emit_react_el(&mut b, e, env.s_span, null_k, props, 4865);
+        b.terminate(e, RTerm::Return(Some(el)));
+        env.add_fn("Badge", d_badge, vec![U32], JS_VAL, b.finish(), &[]);
+        let item = env.table.get_mut(&JsName::from("Badge")).unwrap();
+        item.linkage = Linkage::exported(JsName::from("Badge"));
+        item.dts = Some(mk_dts("React.ReactElement"));
+    }
+
+    // 6. Non-React `#[js_export]` items (must NOT appear in React report).
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_math,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32], U32),
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        b.terminate(e, RTerm::Return(Some(x)));
+        env.add_fn("helper_math", d_math, vec![U32], U32, b.finish(), &[]);
+        let item = env.table.get_mut(&JsName::from("helper_math")).unwrap();
+        item.linkage = Linkage::exported(JsName::from("helper_math"));
+        item.dts = Some(mk_dts("number"));
+    }
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_non_react,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![JS_VAL], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(JS_VAL, O);
+        b.terminate(e, RTerm::Return(Some(x)));
+        env.add_fn(
+            "opaque_non_react",
+            d_non_react,
+            vec![JS_VAL],
+            JS_VAL,
+            b.finish(),
+            &[],
+        );
+        let item = env
+            .table
+            .get_mut(&JsName::from("opaque_non_react"))
+            .unwrap();
+        item.linkage = Linkage::exported(JsName::from("opaque_non_react"));
+        item.dts = Some(mk_dts("MyHandle"));
+    }
+
+    let heap = native_heap_plan();
+    let outcome = super::run(
+        &mut env.table,
+        &mut env.funcs,
+        &env.live,
+        &env.item_map,
+        &heap,
+    );
+    let report = outcome
+        .report
+        .expect("default react-vdom mode must emit ReactArtifactReport");
+    assert!(!report.browser_dom_only);
+
+    let summary: Vec<(&str, ReactComponentRole, ReactRenderer, bool)> = report
+        .components
+        .iter()
+        .map(|c| (c.name.as_str(), c.role, c.renderer, c.memo_scopes > 0))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Analytics", ReactComponentRole::ExportedRoot, ReactRenderer::ReactVdom, true),
+            ("Badge", ReactComponentRole::ExportedRoot, ReactRenderer::ReactVdom, false),
+            ("Sheet", ReactComponentRole::ExportedRoot, ReactRenderer::ReactVdom, true),
+            ("Field", ReactComponentRole::InternalChild, ReactRenderer::ReactVdom, true),
+        ],
+        "vdom report must attribute exported wrappers once, drop dead pre-inline copies, include 0-scope exports, exclude non-React exports, and keep clean registered child names: {summary:#?}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Form 2 SESE keyed-callee child-list memoization with rustc String { vec: Vec<u8> }, post-exit CellAlloc, hoisted Once, Assert, pure Intrinsic, cold panic/unwind blocks, and VecArr"
+)]
+fn keyed_callee_nested_token_loop_handles_rustc_string_cold_blocks_and_post_exit_cells() {
+    let mut env = KeyedPhase2Env::new();
+    let s_editor_line = env.interns.intern_str("EditorLine");
+    let s_next_tok = env.interns.intern_str("iter_next_tok");
+    let s_render_lines = env.interns.intern_str("render_editor_lines");
+    let s_once = env.interns.intern_str(HostIntrinsic::Once.section_name());
+    let s_assume = env.interns.intern_str("assume");
+    let s_warning = env.interns.intern_str("warning");
+    let s_error = env.interns.intern_str("error");
+    let s_ok = env.interns.intern_str("ok");
+
+    // Real rustc `alloc::string::String` layout: field 0 is `Vec<u8>` (NOT `is_direct_strict_eq_slot_ty`),
+    // forcing `materialize_keyed_dep` to project `.s` via `RawToJs` + `PropGet("s")`.
+    let vec_u8_ty = TypeId(2470);
+    let rustc_str_ty = TypeId(2471);
+    let mut_ref_u32_ty = TypeId(2472);
+    let plain_js = |id: TypeId, indirect: bool, clone: bool| JsFacts {
+        int: None,
+        is_indirect: indirect,
+        needs_clone: clone,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let s_vec = env.interns.intern_str("Vec");
+    let s_string = env.interns.intern_str("String");
+    let mut vec_u8_desc = TypeDescriptor {
+        id: vec_u8_ty,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 49,
+                local_hash: 100,
+            },
+            args: vec![U32],
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: crate::jir::types::AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(vec_u8_ty, true, true),
+    };
+    vec_u8_desc.layout.drop = crate::jir::types::DropKind::Own;
+    env.interns.intern_type(vec_u8_desc);
+
+    let mut rustc_str_desc = TypeDescriptor {
+        id: rustc_str_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 49,
+                local_hash: 101,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: vec_u8_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::String,
+                allocator: crate::jir::types::AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            fields: vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: vec_u8_ty,
+                offset: 0,
+            }],
+            ..plain_js(rustc_str_ty, true, true)
+        },
+    };
+    rustc_str_desc.layout.drop = crate::jir::types::DropKind::Own;
+    env.interns.intern_type(rustc_str_desc);
+
+    env.interns.intern_type(TypeDescriptor {
+        id: mut_ref_u32_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(mut_ref_u32_ty, false, false),
+    });
+
+    let d_next_tok = DefinitionId {
+        crate_id: 49,
+        local_hash: 1,
+    };
+    let d_editor_line = DefinitionId {
+        crate_id: 49,
+        local_hash: 2,
+    };
+    let d_render_lines = DefinitionId {
+        crate_id: 49,
+        local_hash: 3,
+    };
+    let d_app = DefinitionId {
+        crate_id: 49,
+        local_hash: 4,
+    };
+
+    // 1. `iter_next_tok(state: &mut u32, text_str: &str) -> JsValue` (arg_mut_pure JSX helper!)
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_next_tok,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![mut_ref_u32_ty, env.ref_str], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let st = b.param(mut_ref_u32_ty, O);
+        let txt = b.param(env.ref_str, O);
+        let cur = b.op(e, OpKind::Deref(st), U32, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let nxt = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cur,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.effect(e, OpKind::StoreThrough { ptr: st, v: nxt }, O);
+        let k_ch = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4901),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_ch, txt],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 4902),
+            },
+            JS_VAL,
+            O,
+        );
+        let el = env.emit_react_el(&mut b, e, env.s_span, cur, props, 4903);
+        b.terminate(e, RTerm::Return(Some(el)));
+        env.add_fn(
+            "iter_next_tok",
+            d_next_tok,
+            vec![mut_ref_u32_ty, env.ref_str],
+            JS_VAL,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // 2. `EditorLine(text: String, severity: u32) -> JsValue`:
+    //    - Entry block allocates `c_post` (used AFTER `exit_bb` for severity class) AND `c_iter`
+    //      (used ONLY inside `R` + unwind block), runs `Once` leaf used AFTER `exit_bb`, runs
+    //      `Assert` + `Intrinsic("assume")`, and ends in `Invoke(iter_next_tok(&mut c_iter, &text))`
+    //      whose unwind block drops `c_iter` and throws!
+    //    - Loop has a cold bounds-check panic block (`!can_reach_ret`, `RTerm::Unreachable`) and
+    //      pushes `<span>` tokens into `Vec<Element>`, merging at `exit_bb(tokens: Vec<Element>)`.
+    //    - After `exit_bb`: `switch(severity)` writes `c_post`, calls `VecArr(tokens)`, wraps in
+    //      `<div className={class}>{tokens_arr}</div>`!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_editor_line,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![rustc_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let bb_after_first = b.block();
+        let bb_unwind = b.block();
+        let bb_empty = b.block();
+        let bb_nonempty = b.block();
+        let bb_loop_hdr = b.block();
+        let bb_loop_body = b.block();
+        let bb_cold_panic = b.block();
+        let bb_exit = b.block();
+        let bb_sev_warn = b.block();
+        let bb_sev_err = b.block();
+        let bb_sev_ok = b.block();
+        let bb_div = b.block();
+
+        let text = b.param(rustc_str_ty, O);
+        let severity = b.param(U32, O);
+
+        let c_post = b.cell(env.ref_str, false, O);
+        let c_iter = b.cell(U32, false, O);
+        b.effect(e, OpKind::CellAlloc(c_post), O);
+        b.effect(e, OpKind::CellAlloc(c_iter), O);
+
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_iter,
+                v: zero,
+            },
+            O,
+        );
+        let txt_str = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4910),
+                    link_name: env.s_std_op,
+                },
+                args: vec![text],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+            },
+            env.ref_str,
+            O,
+        );
+        // Hoisted pure `Once` interleaved in `entry_bb` and used AFTER `exit_bb`.
+        let once_tag = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4911),
+                    link_name: s_once,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(s_once, 4912),
+            },
+            JS_VAL,
+            O,
+        );
+        let tr = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            BOOL,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond: tr,
+                expected: true,
+                msg: crate::jir::repr::RAssertMessage::BoundsCheck {
+                    length: zero,
+                    index: zero,
+                },
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Intrinsic {
+                name: s_assume,
+                args: vec![tr],
+                types: vec![],
+                fallback: None,
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        let iter_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c_iter),
+                path: vec![],
+                mutable: true,
+            },
+            mut_ref_u32_ty,
+            O,
+        );
+        let first_tok = b.invoke_op(
+            e,
+            crate::jir::repr::ThrowingOpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_next_tok,
+                        instantiation: 0,
+                    },
+                    link_name: s_next_tok,
+                },
+                args: vec![iter_ref, txt_str],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+            BlockTarget::bare(bb_after_first),
+            BlockTarget::bare(bb_unwind),
+        );
+
+        // `bb_unwind`: private cold unwind block (`!can_reach_ret`) dropping `c_iter`.
+        b.effect(
+            bb_unwind,
+            OpKind::Drop {
+                root: Root::Cell(c_iter),
+                path: vec![],
+                glue: DropGlue::None,
+            },
+            O,
+        );
+        let err_v = b.op(
+            bb_unwind,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(bb_unwind, RTerm::Throw(Some(err_v)));
+
+        // `bb_after_first`: branch empty vs nonempty based on `c_iter == 0`.
+        let cur_cnt = b.op(bb_after_first, OpKind::CellLoad(c_iter), U32, O);
+        let is_zero = b.op(
+            bb_after_first,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: cur_cnt,
+                r: zero,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            bb_after_first,
+            RTerm::Switch {
+                scrut: is_zero,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_empty),
+                }],
+                default: BlockTarget::bare(bb_nonempty),
+            },
+        );
+
+        // `bb_empty`: build empty `Vec<Element>` -> `bb_exit(empty_vec)`.
+        let empty_vec = b.op(
+            bb_empty,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4913),
+                    link_name: env.s_std_op,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecNew),
+            },
+            env.native_vec_el_ty,
+            O,
+        );
+        b.terminate(
+            bb_empty,
+            RTerm::Goto(BlockTarget {
+                block: bb_exit,
+                args: vec![empty_vec],
+            }),
+        );
+
+        // `bb_nonempty`: allocate `Vec<Element>`, push `first_tok`, enter loop.
+        let vec_v = b.op(
+            bb_nonempty,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4914),
+                    link_name: env.s_std_op,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecNew),
+            },
+            env.native_vec_el_ty,
+            O,
+        );
+        let vref0 = b.op(
+            bb_nonempty,
+            OpKind::BorrowView {
+                root: Root::Value(vec_v),
+                path: vec![],
+                mutable: true,
+            },
+            env.mut_ref_vec_el_ty,
+            O,
+        );
+        b.effect(
+            bb_nonempty,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4915),
+                    link_name: env.s_std_op,
+                },
+                args: vec![vref0, first_tok],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            O,
+        );
+        let one = b.op(
+            bb_nonempty,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(
+            bb_nonempty,
+            RTerm::Goto(BlockTarget {
+                block: bb_loop_hdr,
+                args: vec![one],
+            }),
+        );
+
+        // `bb_loop_hdr(i)`: 0 => cold panic (unreachable!), 4 => exit(vec_v), else => loop_body.
+        let i = b.block_param(bb_loop_hdr, U32, O);
+        b.terminate(
+            bb_loop_hdr,
+            RTerm::Switch {
+                scrut: i,
+                scrut_ty: U32,
+                cases: vec![
+                    SwitchCase {
+                        value: 0,
+                        target: BlockTarget::bare(bb_cold_panic),
+                    },
+                    SwitchCase {
+                        value: 4,
+                        target: BlockTarget {
+                            block: bb_exit,
+                            args: vec![vec_v],
+                        },
+                    },
+                ],
+                default: BlockTarget::bare(bb_loop_body),
+            },
+        );
+        b.terminate(bb_cold_panic, RTerm::Unreachable);
+
+        // `bb_loop_body`: create `<span>`, push to `vec_v`, increment `i`.
+        let k_ch = b.op(
+            bb_loop_body,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let sp_props = b.op(
+            bb_loop_body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4916),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_ch, txt_str],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 4917),
+            },
+            JS_VAL,
+            O,
+        );
+        let sp = env.emit_react_el(&mut b, bb_loop_body, env.s_span, i, sp_props, 4918);
+        let vref1 = b.op(
+            bb_loop_body,
+            OpKind::BorrowView {
+                root: Root::Value(vec_v),
+                path: vec![],
+                mutable: true,
+            },
+            env.mut_ref_vec_el_ty,
+            O,
+        );
+        b.effect(
+            bb_loop_body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4920),
+                    link_name: env.s_std_op,
+                },
+                args: vec![vref1, sp],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            O,
+        );
+        let i_next = b.op(
+            bb_loop_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            bb_loop_body,
+            RTerm::Goto(BlockTarget {
+                block: bb_loop_hdr,
+                args: vec![i_next],
+            }),
+        );
+
+        // `bb_exit(tokens: Vec<Element>)`: switch on `severity`, store into `c_post`, build `<div>`.
+        let tokens = b.block_param(bb_exit, env.native_vec_el_ty, O);
+        b.terminate(
+            bb_exit,
+            RTerm::Switch {
+                scrut: severity,
+                scrut_ty: U32,
+                cases: vec![
+                    SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_sev_warn),
+                    },
+                    SwitchCase {
+                        value: 2,
+                        target: BlockTarget::bare(bb_sev_err),
+                    },
+                ],
+                default: BlockTarget::bare(bb_sev_ok),
+            },
+        );
+        let s_w = b.op(
+            bb_sev_warn,
+            OpKind::Const(ConstTree::Str(s_warning)),
+            env.ref_str,
+            O,
+        );
+        b.effect(
+            bb_sev_warn,
+            OpKind::CellStore {
+                cell: c_post,
+                v: s_w,
+            },
+            O,
+        );
+        b.terminate(bb_sev_warn, RTerm::Goto(BlockTarget::bare(bb_div)));
+
+        let s_e = b.op(
+            bb_sev_err,
+            OpKind::Const(ConstTree::Str(s_error)),
+            env.ref_str,
+            O,
+        );
+        b.effect(
+            bb_sev_err,
+            OpKind::CellStore {
+                cell: c_post,
+                v: s_e,
+            },
+            O,
+        );
+        b.terminate(bb_sev_err, RTerm::Goto(BlockTarget::bare(bb_div)));
+
+        let s_o = b.op(
+            bb_sev_ok,
+            OpKind::Const(ConstTree::Str(s_ok)),
+            env.ref_str,
+            O,
+        );
+        b.effect(
+            bb_sev_ok,
+            OpKind::CellStore {
+                cell: c_post,
+                v: s_o,
+            },
+            O,
+        );
+        b.terminate(bb_sev_ok, RTerm::Goto(BlockTarget::bare(bb_div)));
+
+        let cls = b.op(bb_div, OpKind::CellLoad(c_post), env.ref_str, O);
+        let tokens_arr = b.op(
+            bb_div,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4925),
+                    link_name: env.s_vecarr,
+                },
+                args: vec![tokens],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_vecarr, 4926),
+            },
+            JS_VAL,
+            O,
+        );
+        let k_cls = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_class)),
+            env.ref_str,
+            O,
+        );
+        let k_ch_d = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let d_props = b.op(
+            bb_div,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4927),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_cls, cls, k_ch_d, tokens_arr],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 4928),
+            },
+            JS_VAL,
+            O,
+        );
+        let k_typeof = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_typeof)),
+            env.ref_str,
+            O,
+        );
+        let k_type = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_type)),
+            env.ref_str,
+            O,
+        );
+        let v_div = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_div)),
+            env.ref_str,
+            O,
+        );
+        let k_key = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_key)),
+            env.ref_str,
+            O,
+        );
+        let k_ref = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_ref)),
+            env.ref_str,
+            O,
+        );
+        let k_props = b.op(
+            bb_div,
+            OpKind::Const(ConstTree::Str(env.s_k_props)),
+            env.ref_str,
+            O,
+        );
+        let v_null = b.op(
+            bb_div,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4929),
+                    link_name: env.s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_null, 4930),
+            },
+            JS_VAL,
+            O,
+        );
+        let div_el = b.op(
+            bb_div,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4931),
+                    link_name: env.s_objlit,
+                },
+                args: vec![
+                    k_typeof, once_tag, k_type, v_div, k_key, v_null, k_ref, v_null, k_props,
+                    d_props,
+                ],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 4932),
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(bb_div, RTerm::Return(Some(div_el)));
+        env.add_fn(
+            "EditorLine",
+            d_editor_line,
+            vec![rustc_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["iter_next_tok"],
+        );
+    }
+
+    // 3. Outer keyed list `render_editor_lines(n: u32, text: String, severity: u32) -> JsValue`
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_render_lines,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32, rustc_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let n = b.param(U32, O);
+        let text = b.param(rustc_str_ty, O);
+        let severity = b.param(U32, O);
+        let out_arr = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4940),
+                    link_name: env.s_arrlit,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 4941),
+            },
+            JS_VAL,
+            O,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![zero],
+            }),
+        );
+
+        let idx = b.block_param(hdr, U32, O);
+        let done = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: idx,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(exit),
+                }],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let el = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_editor_line,
+                        instantiation: 0,
+                    },
+                    link_name: s_editor_line,
+                },
+                args: vec![text, severity],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let k_key = b.op(
+            body,
+            OpKind::Const(ConstTree::Str(env.s_k_key)),
+            env.ref_str,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4942),
+                    link_name: env.s_propset,
+                },
+                args: vec![el, k_key, idx],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_propset, 4943),
+            },
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(4944),
+                    link_name: env.s_arr_push,
+                },
+                args: vec![out_arr, el],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+            },
+            O,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![next],
+            }),
+        );
+        b.terminate(exit, RTerm::Return(Some(out_arr)));
+        env.add_fn(
+            "render_editor_lines",
+            d_render_lines,
+            vec![U32, rustc_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["EditorLine"],
+        );
+    }
+
+    // 4. `EditorApp` owner with `c(0)` calling `render_editor_lines`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_app,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32, rustc_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let n = b.param(U32, O);
+        let text = b.param(rustc_str_ty, O);
+        let sev = b.param(U32, O);
+        let _c = env.emit_c0(&mut b, e, 4950);
+        let list = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_render_lines,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_lines,
+                },
+                args: vec![n, text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(list)));
+        env.add_fn(
+            "EditorApp",
+            d_app,
+            vec![U32, rustc_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["render_editor_lines"],
+        );
+    }
+
+    let heap = native_heap_plan();
+    let (touched, counts) = env.run_keyed(&heap);
+    assert_eq!(counts.get(&JsName::from("EditorApp")), Some(&1));
+    assert!(
+        touched.contains(&JsName::from("EditorLine")),
+        "EditorLine Form 2 SESE token loop must be memoized despite rustc String layout, cold panic/unwind blocks, Assert/Intrinsic, Once, and post-exit CellAlloc"
+    );
+
+    // Outer list must allocate a 2-slot `slot_box` (`[text.s, tokens]` — proves NO bogus 2nd scope on `<div>`!).
+    let rl_fn = env.funcs[&JsName::from("render_editor_lines")]
+        .as_ref()
+        .unwrap();
+    let rl_ins = env.table[&JsName::from("render_editor_lines")]
+        .jir
+        .interns()
+        .unwrap();
+    let has_slot_box_2 = rl_fn.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+        call_host_intrinsic(op, rl_ins) == Some(HostIntrinsic::ArrLit)
+            && matches!(&op.kind, OpKind::Call { args, .. } if args.len() == 2)
+    });
+    assert!(
+        has_slot_box_2,
+        "render_editor_lines must allocate exact 2-slot slot_box (`[text.s, tokens]`) for EditorLine"
+    );
+
+    // `EditorLine` must project `text.s` via `PropGet("s")`, cache `tokens` via `RawToJs`/`RawFromJs`,
+    // and NEVER compare against `severity` (`params[1]`).
+    let ln_fn = env.funcs[&JsName::from("EditorLine")].as_ref().unwrap();
+    let ln_ins = env.table[&JsName::from("EditorLine")]
+        .jir
+        .interns()
+        .unwrap();
+    let ln_sev = ln_fn.blocks[RBlockId(0)].params[1];
+    let has_propget_s = ln_fn.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+        if call_host_intrinsic(op, ln_ins) != Some(HostIntrinsic::PropGet) {
+            return false;
+        }
+        let OpKind::Call { args, .. } = &op.kind else { return false };
+        args.get(1).is_some_and(|&k| {
+            ln_fn.blocks.iter().flat_map(|blk| blk.all_ops()).any(|kop| {
+                kop.result == Some(k)
+                    && matches!(kop.kind, OpKind::Const(ConstTree::Str(sid)) if ln_ins.str(sid) == Some("s"))
+            })
+        })
+    });
+    assert!(
+        has_propget_s,
+        "EditorLine must project rustc String dep via PropGet(\"s\")"
+    );
+    let checks_sev = ln_fn.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+        call_host_intrinsic(op, ln_ins) == Some(HostIntrinsic::StrictEq)
+            && matches!(&op.kind, OpKind::Call { args, .. } if args.contains(&ln_sev))
+    });
+    assert!(
+        !checks_sev,
+        "EditorLine Form 2 SESE sub-scope must NOT depend on `severity`"
+    );
+    // `CellAlloc(c_post)` stays in `RBlockId(0)` (before cache check), while `Invoke` moved out of `RBlockId(0)`.
+    assert!(
+        matches!(ln_fn.blocks[RBlockId(0)].term, RTerm::Switch { .. }),
+        "EditorLine entry block must branch on slot_box before entering token Invoke/loop"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Shape B non-inlined collect_spans fallback to Form 1 sub-scope when Round 1 NestedListPlan is pruned"
+)]
+fn keyed_callee_non_inlined_collect_falls_back_to_form1_when_nested_list_pruned() {
+    let mut env = KeyedPhase2Env::new();
+    let s_make_word = env.interns.intern_str("next_word");
+    let s_collect = env.interns.intern_str("collect_tokens");
+    let s_line = env.interns.intern_str("LineCollect");
+    let s_render = env.interns.intern_str("render_collect_lines");
+
+    let mut_ref_u32_ty = TypeId(2480);
+    env.interns.intern_type(TypeDescriptor {
+        id: mut_ref_u32_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: mut_ref_u32_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let d_make_word = DefinitionId {
+        crate_id: 50,
+        local_hash: 0,
+    };
+    let d_collect = DefinitionId {
+        crate_id: 50,
+        local_hash: 1,
+    };
+    let d_line = DefinitionId {
+        crate_id: 50,
+        local_hash: 2,
+    };
+    let d_render = DefinitionId {
+        crate_id: 50,
+        local_hash: 3,
+    };
+    let d_app = DefinitionId {
+        crate_id: 50,
+        local_hash: 4,
+    };
+
+    // 0. `next_word(cursor: &mut u32, text: String) -> OpaqueUncacheable`: arg_mut_pure iterator
+    //    step (like `Split::next(&mut iter) -> &str`) that cannot be absorbed into an inner keyed
+    //    `<span>` `miss_bb` and returns an incomparable value, causing Round 1 to fail & prune.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_make_word,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![mut_ref_u32_ty, env.native_str_ty], env.opaque_ty),
+        );
+        let e = FuncBuilder::ENTRY;
+        let cur_ptr = b.param(mut_ref_u32_ty, O);
+        let _text = b.param(env.native_str_ty, O);
+        let cur = b.op(e, OpKind::Deref(cur_ptr), U32, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let nxt = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cur,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: cur_ptr,
+                v: nxt,
+            },
+            O,
+        );
+        let opq = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: env.opaque_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![cur],
+            },
+            env.opaque_ty,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(opq)));
+        env.add_fn(
+            "next_word",
+            d_make_word,
+            vec![mut_ref_u32_ty, env.native_str_ty],
+            env.opaque_ty,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // 1. `collect_tokens(text: String) -> Vec<Element>`: non-inlined list producer whose inner
+    //    keyed `<span>` depends on `next_word(&mut c_cur, text): opaque_ty` (causing Round 1 nested
+    //    keyed site to fail and prune!).
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_collect,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![env.native_str_ty], env.native_vec_el_ty),
+        );
+        let e = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let text = b.param(env.native_str_ty, O);
+        let c_cur = b.cell(U32, false, O);
+        b.effect(e, OpKind::CellAlloc(c_cur), O);
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_cur,
+                v: zero,
+            },
+            O,
+        );
+        let vec_v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5001),
+                    link_name: env.s_std_op,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecNew),
+            },
+            env.native_vec_el_ty,
+            O,
+        );
+        let four = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![zero],
+            }),
+        );
+
+        let i = b.block_param(hdr, U32, O);
+        let done = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: i,
+                r: four,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(exit),
+                }],
+                default: BlockTarget::bare(body),
+            },
+        );
+        // Inner `<span>` depends on stateful iterator step returning `opaque_ty`, so Round 1 declines.
+        let cur_ref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Cell(c_cur),
+                path: vec![],
+                mutable: true,
+            },
+            mut_ref_u32_ty,
+            O,
+        );
+        let opq = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_make_word,
+                        instantiation: 0,
+                    },
+                    link_name: s_make_word,
+                },
+                args: vec![cur_ref, text],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            env.opaque_ty,
+            O,
+        );
+        let k_ch = b.op(
+            body,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5002),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_ch, opq],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 5003),
+            },
+            JS_VAL,
+            O,
+        );
+        let sp = env.emit_react_el(&mut b, body, env.s_span, i, props, 5004);
+        let vref = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Value(vec_v),
+                path: vec![],
+                mutable: true,
+            },
+            env.mut_ref_vec_el_ty,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5005),
+                    link_name: env.s_std_op,
+                },
+                args: vec![vref, sp],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            O,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![next],
+            }),
+        );
+        b.terminate(exit, RTerm::Return(Some(vec_v)));
+        env.add_fn(
+            "collect_tokens",
+            d_collect,
+            vec![env.native_str_ty],
+            env.native_vec_el_ty,
+            b.finish(),
+            &["next_word"],
+        );
+    }
+
+    // 2. `LineCollect(text: String, severity: u32) -> JsValue`
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_line,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![env.native_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let text = b.param(env.native_str_ty, O);
+        let severity = b.param(U32, O);
+        let tokens = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_collect,
+                        instantiation: 0,
+                    },
+                    link_name: s_collect,
+                },
+                args: vec![text],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            env.native_vec_el_ty,
+            O,
+        );
+        let tokens_arr = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5010),
+                    link_name: env.s_vecarr,
+                },
+                args: vec![tokens],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_vecarr, 5011),
+            },
+            JS_VAL,
+            O,
+        );
+        let k_cls = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_k_class)),
+            env.ref_str,
+            O,
+        );
+        let k_ch = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_k_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5012),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_cls, severity, k_ch, tokens_arr],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_objlit, 5013),
+            },
+            JS_VAL,
+            O,
+        );
+        let null_k = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5014),
+                    link_name: env.s_null,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_null, 5015),
+            },
+            JS_VAL,
+            O,
+        );
+        let div = env.emit_react_el(&mut b, e, env.s_div, null_k, props, 5016);
+        b.terminate(e, RTerm::Return(Some(div)));
+        env.add_fn(
+            "LineCollect",
+            d_line,
+            vec![env.native_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["collect_tokens"],
+        );
+    }
+
+    // 3. Outer keyed list `render_collect_lines` + owner `CollectApp`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_render,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32, env.native_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let n = b.param(U32, O);
+        let text = b.param(env.native_str_ty, O);
+        let sev = b.param(U32, O);
+        let out_arr = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5020),
+                    link_name: env.s_arrlit,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 5021),
+            },
+            JS_VAL,
+            O,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![zero],
+            }),
+        );
+        let idx = b.block_param(hdr, U32, O);
+        let done = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: idx,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(exit),
+                }],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let el = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_line,
+                        instantiation: 0,
+                    },
+                    link_name: s_line,
+                },
+                args: vec![text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let k_key = b.op(
+            body,
+            OpKind::Const(ConstTree::Str(env.s_k_key)),
+            env.ref_str,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5022),
+                    link_name: env.s_propset,
+                },
+                args: vec![el, k_key, idx],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_propset, 5023),
+            },
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5024),
+                    link_name: env.s_arr_push,
+                },
+                args: vec![out_arr, el],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+            },
+            O,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![next],
+            }),
+        );
+        b.terminate(exit, RTerm::Return(Some(out_arr)));
+        env.add_fn(
+            "render_collect_lines",
+            d_render,
+            vec![U32, env.native_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["LineCollect"],
+        );
+    }
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_app,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32, env.native_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let n = b.param(U32, O);
+        let text = b.param(env.native_str_ty, O);
+        let sev = b.param(U32, O);
+        let _c = env.emit_c0(&mut b, e, 5030);
+        let list = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_render,
+                        instantiation: 0,
+                    },
+                    link_name: s_render,
+                },
+                args: vec![n, text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(list)));
+        env.add_fn(
+            "CollectApp",
+            d_app,
+            vec![U32, env.native_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &["render_collect_lines"],
+        );
+    }
+
+    let heap = native_heap_plan();
+    let (touched, counts) = env.run_keyed(&heap);
+    assert_eq!(counts.get(&JsName::from("CollectApp")), Some(&1));
+    assert!(
+        !touched.contains(&JsName::from("collect_tokens")),
+        "inner collect_tokens must fail Round 1 so NestedListPlan is pruned"
+    );
+    assert!(
+        touched.contains(&JsName::from("LineCollect")),
+        "when Round 1 NestedListPlan is pruned, LineCollect must fall back to Form 1 prop-subset memoization"
+    );
+    let rc_fn = env.funcs[&JsName::from("render_collect_lines")]
+        .as_ref()
+        .unwrap();
+    let rc_ins = env.table[&JsName::from("render_collect_lines")]
+        .jir
+        .interns()
+        .unwrap();
+    let has_slot_box_2 = rc_fn.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+        call_host_intrinsic(op, rc_ins) == Some(HostIntrinsic::ArrLit)
+            && matches!(&op.kind, OpKind::Call { args, .. } if args.len() == 2)
+    });
+    assert!(
+        has_slot_box_2,
+        "render_collect_lines must allocate exact 2-slot slot_box (`[text.s, tokens]`) after pruning NestedListPlan"
+    );
+    let ln_fn = env.funcs[&JsName::from("LineCollect")].as_ref().unwrap();
+    let ln_ins = env.table[&JsName::from("LineCollect")]
+        .jir
+        .interns()
+        .unwrap();
+    let ln_sev = ln_fn.blocks[RBlockId(0)].params[1];
+    assert!(
+        ln_fn
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| { call_host_intrinsic(op, ln_ins) == Some(HostIntrinsic::RawToJs) }),
+        "LineCollect must cache Vec<Element> via RawToJs"
+    );
+    let checks_sev = ln_fn.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+        call_host_intrinsic(op, ln_ins) == Some(HostIntrinsic::StrictEq)
+            && matches!(&op.kind, OpKind::Call { args, .. } if args.contains(&ln_sev))
+    });
+    assert!(
+        !checks_sev,
+        "LineCollect Form 1 sub-scope must NOT depend on `severity`"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies negative soundness cases: keyed callee sub-scopes reject hooks, external state mutations, and all-param dependencies"
+)]
+fn keyed_callee_sub_scopes_reject_hooks_side_effects_and_all_param_deps() {
+    let mut env = KeyedPhase2Env::new();
+    let s_use_state = env.interns.intern_str("useState");
+    let use_state_bytes = env
+        .interns
+        .intern_bytes(&encode_extern("react", "useState"));
+    let s_impure_log = env.interns.intern_str("impure_log");
+    let impure_log_bytes = env
+        .interns
+        .intern_bytes(&encode_extern("side_effects", "log"));
+
+    let d_hook_line = DefinitionId {
+        crate_id: 51,
+        local_hash: 1,
+    };
+    let d_impure_line = DefinitionId {
+        crate_id: 51,
+        local_hash: 2,
+    };
+    let d_all_params_line = DefinitionId {
+        crate_id: 51,
+        local_hash: 3,
+    };
+    let d_render_hook = DefinitionId {
+        crate_id: 51,
+        local_hash: 4,
+    };
+    let d_render_impure = DefinitionId {
+        crate_id: 51,
+        local_hash: 5,
+    };
+    let d_render_all = DefinitionId {
+        crate_id: 51,
+        local_hash: 6,
+    };
+    let d_app = DefinitionId {
+        crate_id: 51,
+        local_hash: 7,
+    };
+
+    let s_hook_line = env.interns.intern_str("HookLine");
+    let s_impure_line = env.interns.intern_str("ImpureLine");
+    let s_all_line = env.interns.intern_str("AllParamsLine");
+    let s_render_hook = env.interns.intern_str("render_hook_lines");
+    let s_render_impure = env.interns.intern_str("render_impure_lines");
+    let s_render_all = env.interns.intern_str("render_all_lines");
+
+    // Helper building a keyed loop calling `callee_name(text, severity)`.
+    let add_outer_list = |env: &mut KeyedPhase2Env,
+                          list_name: &str,
+                          list_def: DefinitionId,
+                          callee_name: &str,
+                          callee_def: DefinitionId,
+                          callee_sid: StrId,
+                          salt: u64| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: list_def,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32, env.native_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let n = b.param(U32, O);
+        let text = b.param(env.native_str_ty, O);
+        let sev = b.param(U32, O);
+        let out_arr = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(salt),
+                    link_name: env.s_arrlit,
+                },
+                args: vec![],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, salt + 1),
+            },
+            JS_VAL,
+            O,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            O,
+        );
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![zero],
+            }),
+        );
+        let idx = b.block_param(hdr, U32, O);
+        let done = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: idx,
+                r: n,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(exit),
+                }],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let el = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: callee_def,
+                        instantiation: 0,
+                    },
+                    link_name: callee_sid,
+                },
+                args: vec![text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let k_key = b.op(
+            body,
+            OpKind::Const(ConstTree::Str(env.s_k_key)),
+            env.ref_str,
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(salt + 2),
+                    link_name: env.s_propset,
+                },
+                args: vec![el, k_key, idx],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_propset, salt + 3),
+            },
+            O,
+        );
+        b.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(salt + 4),
+                    link_name: env.s_arr_push,
+                },
+                args: vec![out_arr, el],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.push_bytes)),
+            },
+            O,
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(
+            body,
+            RTerm::Goto(BlockTarget {
+                block: hdr,
+                args: vec![next],
+            }),
+        );
+        b.terminate(exit, RTerm::Return(Some(out_arr)));
+        env.add_fn(
+            list_name,
+            list_def,
+            vec![U32, env.native_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &[callee_name],
+        );
+    };
+
+    // Helper building a keyed callee loop with one configurable extra op inside the loop body.
+    enum LoopFlavor {
+        Hook,
+        Impure,
+        AllParams,
+    }
+    let build_neg_callee =
+        |env: &KeyedPhase2Env, def: DefinitionId, flavor: LoopFlavor, salt: u64| -> Func {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: def,
+                    instantiation: 0,
+                },
+                KeyedPhase2Env::mk_sig(vec![env.native_str_ty, U32], JS_VAL),
+            );
+            let e = FuncBuilder::ENTRY;
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let text = b.param(env.native_str_ty, O);
+            let sev = b.param(U32, O);
+
+            let vec_v = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt),
+                        link_name: env.s_std_op,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecNew),
+                },
+                env.native_vec_el_ty,
+                O,
+            );
+            let zero = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                O,
+            );
+            let limit = match flavor {
+                LoopFlavor::AllParams => sev,
+                LoopFlavor::Hook | LoopFlavor::Impure => b.op(
+                    e,
+                    OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+                    U32,
+                    O,
+                ),
+            };
+            b.terminate(
+                e,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![zero],
+                }),
+            );
+
+            let i = b.block_param(hdr, U32, O);
+            let done = b.op(
+                hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: i,
+                    r: limit,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: done,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(exit),
+                    }],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            match flavor {
+                LoopFlavor::Hook => {
+                    let _st = b.op(
+                        body,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_id(salt + 1),
+                                link_name: s_use_state,
+                            },
+                            args: vec![i],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(use_state_bytes)),
+                        },
+                        JS_VAL,
+                        O,
+                    );
+                }
+                LoopFlavor::Impure => {
+                    b.effect(
+                        body,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: mk_id(salt + 2),
+                                link_name: s_impure_log,
+                            },
+                            args: vec![i],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Host(HostPayload::Extern(impure_log_bytes)),
+                        },
+                        O,
+                    );
+                }
+                LoopFlavor::AllParams => {}
+            }
+            let txt_str = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt + 3),
+                        link_name: env.s_std_op,
+                    },
+                    args: vec![text],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
+                },
+                env.ref_str,
+                O,
+            );
+            let k_ch = b.op(
+                body,
+                OpKind::Const(ConstTree::Str(env.s_k_children)),
+                env.ref_str,
+                O,
+            );
+            let sp_props = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt + 4),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_ch, txt_str],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, salt + 5),
+                },
+                JS_VAL,
+                O,
+            );
+            let sp = env.emit_react_el(&mut b, body, env.s_span, i, sp_props, salt + 6);
+            let vref = b.op(
+                body,
+                OpKind::BorrowView {
+                    root: Root::Value(vec_v),
+                    path: vec![],
+                    mutable: true,
+                },
+                env.mut_ref_vec_el_ty,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt + 8),
+                        link_name: env.s_std_op,
+                    },
+                    args: vec![vref, sp],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                },
+                O,
+            );
+            let one = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                U32,
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                body,
+                RTerm::Goto(BlockTarget {
+                    block: hdr,
+                    args: vec![next],
+                }),
+            );
+
+            let tokens_arr = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt + 9),
+                        link_name: env.s_vecarr,
+                    },
+                    args: vec![vec_v],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_vecarr, salt + 10),
+                },
+                JS_VAL,
+                O,
+            );
+            let k_cls = b.op(
+                exit,
+                OpKind::Const(ConstTree::Str(env.s_k_class)),
+                env.ref_str,
+                O,
+            );
+            let k_ch2 = b.op(
+                exit,
+                OpKind::Const(ConstTree::Str(env.s_k_children)),
+                env.ref_str,
+                O,
+            );
+            let props = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt + 11),
+                        link_name: env.s_objlit,
+                    },
+                    args: vec![k_cls, sev, k_ch2, tokens_arr],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_objlit, salt + 12),
+                },
+                JS_VAL,
+                O,
+            );
+            let null_k = b.op(
+                exit,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(salt + 13),
+                        link_name: env.s_null,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: KeyedPhase2Env::mk_marker(env.s_null, salt + 14),
+                },
+                JS_VAL,
+                O,
+            );
+            let div = env.emit_react_el(&mut b, exit, env.s_div, null_k, props, salt + 15);
+            b.terminate(exit, RTerm::Return(Some(div)));
+            b.finish()
+        };
+
+    let f_hook = build_neg_callee(&env, d_hook_line, LoopFlavor::Hook, 5100);
+    env.add_fn(
+        "HookLine",
+        d_hook_line,
+        vec![env.native_str_ty, U32],
+        JS_VAL,
+        f_hook,
+        &[],
+    );
+    let f_impure = build_neg_callee(&env, d_impure_line, LoopFlavor::Impure, 5120);
+    env.add_fn(
+        "ImpureLine",
+        d_impure_line,
+        vec![env.native_str_ty, U32],
+        JS_VAL,
+        f_impure,
+        &[],
+    );
+    let f_all = build_neg_callee(&env, d_all_params_line, LoopFlavor::AllParams, 5140);
+    env.add_fn(
+        "AllParamsLine",
+        d_all_params_line,
+        vec![env.native_str_ty, U32],
+        JS_VAL,
+        f_all,
+        &[],
+    );
+
+    add_outer_list(
+        &mut env,
+        "render_hook_lines",
+        d_render_hook,
+        "HookLine",
+        d_hook_line,
+        s_hook_line,
+        5160,
+    );
+    add_outer_list(
+        &mut env,
+        "render_impure_lines",
+        d_render_impure,
+        "ImpureLine",
+        d_impure_line,
+        s_impure_line,
+        5170,
+    );
+    add_outer_list(
+        &mut env,
+        "render_all_lines",
+        d_render_all,
+        "AllParamsLine",
+        d_all_params_line,
+        s_all_line,
+        5180,
+    );
+
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: d_app,
+                instantiation: 0,
+            },
+            KeyedPhase2Env::mk_sig(vec![U32, env.native_str_ty, U32], JS_VAL),
+        );
+        let e = FuncBuilder::ENTRY;
+        let n = b.param(U32, O);
+        let text = b.param(env.native_str_ty, O);
+        let sev = b.param(U32, O);
+        let _c = env.emit_c0(&mut b, e, 5190);
+        let a1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_render_hook,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_hook,
+                },
+                args: vec![n, text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let a2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_render_impure,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_impure,
+                },
+                args: vec![n, text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let a3 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: d_render_all,
+                        instantiation: 0,
+                    },
+                    link_name: s_render_all,
+                },
+                args: vec![n, text, sev],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: mk_id(5191),
+                    link_name: env.s_arrlit,
+                },
+                args: vec![a1, a2, a3],
+                track_caller: CallerLocation::None,
+                semantic: KeyedPhase2Env::mk_marker(env.s_arrlit, 5192),
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        env.add_fn(
+            "NegApp",
+            d_app,
+            vec![U32, env.native_str_ty, U32],
+            JS_VAL,
+            b.finish(),
+            &[
+                "render_hook_lines",
+                "render_impure_lines",
+                "render_all_lines",
+            ],
+        );
+    }
+
+    let heap = native_heap_plan();
+    let (touched, _counts) = env.run_keyed(&heap);
+    for forbidden in ["HookLine", "ImpureLine", "AllParamsLine"] {
+        assert!(
+            !touched.contains(&JsName::from(forbidden)),
+            "{forbidden} must NOT be split into a keyed callee sub-scope"
+        );
+    }
+}
+
+#[test]
+fn cleanup_c0_cfg_and_params_respects_shared_borrow_interior_mutability() {
+    // Regression test for `Cell<Option<T>>` initialized to `None`, shared-borrowed (`&out`,
+    // `mutable: false`) into a closure / host call (`try_host`), then loaded and switched on its
+    // discriminant. Interior mutability can mutate the cell through `&out`, so constant-switch
+    // folding MUST NOT collapse the `Switch` to the initial `None` branch.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![JS_VAL],
+            result: JS_VAL,
+            abi: AbiSignature::default(),
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let bb_none = b.block();
+    let bb_some = b.block();
+    let raw = b.param(JS_VAL, O);
+    let cell = b.cell(JS_VAL, true, O);
+    b.effect(e, OpKind::CellAlloc(cell), O);
+    let none_opt = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: JS_VAL,
+            variant: 0,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        JS_VAL,
+        O,
+    );
+    let cell_wrap = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: JS_VAL,
+            variant: 0,
+            active_field: None,
+            fields: vec![none_opt],
+        },
+        JS_VAL,
+        O,
+    );
+    b.effect(e, OpKind::CellStore { cell, v: cell_wrap }, O);
+    // Shared borrow `&out` (`mutable: false`), matching `Cell::set(&self, val)` via `try_host`.
+    let shared_ref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        JS_VAL,
+        O,
+    );
+    let _ = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 99,
+                        local_hash: 2,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            args: vec![shared_ref, raw],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        UNIT,
+        O,
+    );
+    let loaded = b.op(e, OpKind::CellLoad(cell), JS_VAL, O);
+    let inner = b.op(
+        e,
+        OpKind::Field {
+            base: loaded,
+            variant: None,
+            field: 0,
+        },
+        JS_VAL,
+        O,
+    );
+    let discr = b.op(e, OpKind::Discriminant(inner), U32, O);
+    b.terminate(
+        e,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: U32,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget {
+                    block: bb_none,
+                    args: Vec::new(),
+                },
+            }],
+            default: BlockTarget {
+                block: bb_some,
+                args: Vec::new(),
+            },
+        },
+    );
+    b.terminate(bb_none, RTerm::Unreachable);
+    b.terminate(bb_some, RTerm::Return(Some(raw)));
+
+    let mut func = b.finish();
+    let changed = super::scopes::cleanup_c0_cfg_and_params(&mut func);
+    assert!(
+        !changed,
+        "shared-borrowed cell must NOT have its post-call discriminant switch constant-folded"
+    );
+    assert!(
+        matches!(func.blocks[FuncBuilder::ENTRY].term, RTerm::Switch { .. }),
+        "Switch on cell loaded after shared borrow must remain intact"
+    );
+}

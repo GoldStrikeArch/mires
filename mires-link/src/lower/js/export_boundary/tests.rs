@@ -22,11 +22,11 @@ use super::classify::{
 use super::helpers::MarshalEmitter;
 use super::{
     build_js_export_wrapper, build_js_export_wrapper_with_checks,
-    find_unsupported_nested_collection, lower_codec_from_js_body, lower_codec_to_js_body,
-    lower_export_out_body, lower_marshal_from_js_body, lower_marshal_from_js_body_with_checks,
-    lower_marshal_from_json_body, lower_marshal_to_js_body, lower_marshal_to_json_body,
-    needs_js_export_wrapper, needs_js_export_wrapper_with_checks, needs_js_to_rust,
-    needs_rust_to_js, BoundaryCx, FinalizedMarshalPool, MarshalRecorder,
+    find_unsupported_nested_collection, format_boundary_export_name, lower_codec_from_js_body,
+    lower_codec_to_js_body, lower_export_out_body, lower_marshal_from_js_body,
+    lower_marshal_from_js_body_with_checks, lower_marshal_from_json_body, lower_marshal_to_js_body,
+    lower_marshal_to_json_body, needs_js_export_wrapper, needs_js_export_wrapper_with_checks,
+    needs_js_to_rust, needs_rust_to_js, BoundaryCx, FinalizedMarshalPool, MarshalRecorder,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -6365,4 +6365,359 @@ fn unsupported_export_boundary_types_fail_closed() {
     let wrap_err = find_unsupported_nested_collection(&cx3, &mk_arg_sig(wrapper_ty))
         .expect("raw-pointer wrapper must fail closed");
     assert!(wrap_err.contains("HostBox"), "{wrap_err}");
+
+    // 4. Trait objects (`Box<dyn Trait>`, `Box<dyn Fn()>`, `&dyn Trait`) fail closed with guidance
+    let dyn_trait = tt.id();
+    let trait_def = tt.def();
+    let dyn_trait_name = tt.interns.intern_str("dyn MyTrait");
+    tt.insert(TypeDescriptor {
+        id: dyn_trait,
+        name: Some(dyn_trait_name),
+        kind: TypeKind::Dynamic {
+            principal: Some(trait_def),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: dyn_trait,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let box_dyn_trait = tt.box_ty(dyn_trait);
+
+    let dyn_fn = tt.id();
+    let fn_trait_def = tt.def();
+    let dyn_fn_name = tt.interns.intern_str("dyn core::ops::Fn()");
+    tt.insert(TypeDescriptor {
+        id: dyn_fn,
+        name: Some(dyn_fn_name),
+        kind: TypeKind::Dynamic {
+            principal: Some(fn_trait_def),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: dyn_fn,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let box_dyn_fn = tt.box_ty(dyn_fn);
+
+    // 5. Function pointer (`fn(i32) -> i32`) fails closed with JsCallback/HostBox guidance
+    let fn_sig_id = tt
+        .interns
+        .intern_sig(mires_object::jir::types::SigDescriptor {
+            inputs: vec![i32_ty],
+            output: i32_ty,
+            abi: mires_object::jir::types::SigAbi::Rust,
+            track_caller: false,
+            unwind: true,
+        });
+    let fn_ptr = tt.id();
+    let fn_ptr_name = tt.interns.intern_str("fn(i32) -> i32");
+    tt.insert(TypeDescriptor {
+        id: fn_ptr,
+        name: Some(fn_ptr_name),
+        kind: TypeKind::FnPtr { sig: fn_sig_id },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: fn_ptr,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    // 6. Unsized `Box<str>` and `Box<[u8]>` remain accepted (not rejected as trait objects).
+    let str_unsized = tt.id();
+    tt.insert(TypeDescriptor {
+        id: str_unsized,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: str_unsized,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let box_str = tt.box_ty(str_unsized);
+    let u8_ty = tt.int(false, 8);
+    let slice_u8_unsized = tt.id();
+    tt.insert(TypeDescriptor {
+        id: slice_u8_unsized,
+        name: None,
+        kind: TypeKind::Slice(u8_ty),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: slice_u8_unsized,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: true,
+            fields: Vec::new(),
+        },
+    });
+    let box_slice_u8 = tt.box_ty(slice_u8_unsized);
+
+    let cx4 = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+
+    let dyn_trait_err = find_unsupported_nested_collection(&cx4, &mk_arg_sig(box_dyn_trait))
+        .expect("Box<dyn Trait> must fail closed at #[js_export]");
+    assert!(dyn_trait_err.contains("trait object"), "{dyn_trait_err}");
+    assert!(dyn_trait_err.contains("HostBox"), "{dyn_trait_err}");
+    assert!(dyn_trait_err.contains("JsCallback"), "{dyn_trait_err}");
+
+    let dyn_fn_err = find_unsupported_nested_collection(&cx4, &mk_arg_sig(box_dyn_fn))
+        .expect("Box<dyn Fn()> must fail closed at #[js_export]");
+    assert!(dyn_fn_err.contains("trait object"), "{dyn_fn_err}");
+    assert!(dyn_fn_err.contains("HostBox"), "{dyn_fn_err}");
+    assert!(dyn_fn_err.contains("JsCallback"), "{dyn_fn_err}");
+
+    let fn_ptr_err = find_unsupported_nested_collection(&cx4, &mk_arg_sig(fn_ptr))
+        .expect("fn(i32) -> i32 must fail closed at #[js_export]");
+    assert!(fn_ptr_err.contains("function pointer"), "{fn_ptr_err}");
+    assert!(fn_ptr_err.contains("JsCallback"), "{fn_ptr_err}");
+    assert!(fn_ptr_err.contains("HostBox"), "{fn_ptr_err}");
+
+    assert_eq!(
+        find_unsupported_nested_collection(&cx4, &mk_arg_sig(box_str)),
+        None,
+        "Box<str> must not be rejected by trait-object/fn-ptr validation"
+    );
+    assert_eq!(
+        find_unsupported_nested_collection(&cx4, &mk_arg_sig(box_slice_u8)),
+        None,
+        "Box<[u8]> must not be rejected by trait-object/fn-ptr validation"
+    );
+}
+
+#[test]
+fn class_export_boundary_errors_demangle_constructor_and_member_names() {
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$new"),
+        "new Counter"
+    );
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$__static_ctor$fromZero"),
+        "Counter.fromZero"
+    );
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$__get$count"),
+        "Counter.count"
+    );
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$__set$count"),
+        "Counter.count"
+    );
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$add"),
+        "Counter.add"
+    );
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$__take$intoInner"),
+        "Counter.intoInner"
+    );
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$Counter$__static$version"),
+        "Counter.version"
+    );
+    assert_eq!(format_boundary_export_name("__mires_default$App"), "App");
+    assert_eq!(
+        format_boundary_export_name("__mires_cls$19$__mires_default$App$new"),
+        "new App"
+    );
+    assert_eq!(format_boundary_export_name("greet"), "greet");
+
+    let mut tt = TestTypes::new();
+    let i32_ty = tt.int(true, 32);
+    let unit = tt.unit();
+    let sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![i32_ty],
+        result: unit,
+    };
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+
+    let mut recorder = MarshalRecorder::new().with_boundary_checks(true);
+    recorder.record_signature(&cx, &sig);
+    let mut pool = recorder.finalize();
+    let param_names = vec!["start".to_owned()];
+    let wrapper = pool
+        .build_export_wrapper_named_with_checks(
+            &cx,
+            "__mires_cls$Counter$new",
+            "inner_ctor",
+            &sig,
+            Some(&param_names),
+            None,
+            true,
+        )
+        .expect("checked constructor wrapper");
+    let mut stmts: Vec<Stmt> = pool.finish().into_iter().map(|(_, s)| s).collect();
+    stmts.push(wrapper);
+    let program_src = jsast::program_to_string(&stmts);
+
+    let script = format!(
+        r#"
+        function inner_ctor(x) {{ return x; }}
+        {program_src}
+        assert.throws(
+          () => __mires_cls$Counter$new("bad"),
+          (err) => err instanceof TypeError && err.message.startsWith("new Counter(start): ")
+        );
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn json_wire_roundtrip_u64_and_data_carrying_enum_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let u64_ty = tt.int(false, 64);
+    let i32_ty = tt.int(true, 32);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let event_ty = tt.tagged_enum(
+        EnumRepr::Tag { fieldless: false },
+        None,
+        &[
+            ("Idle", &[]),
+            ("Loaded", &[("label", str_ty), ("count", i32_ty)]),
+        ],
+    );
+    let envelope_ty = tt.plain_struct("Envelope", &[("id", u64_ty), ("event", event_ty)]);
+    let ref_envelope = tt.shared_ref(envelope_ty, PointerForm::Thin);
+    let json_ref_envelope = tt.plain_struct("__MiresJsonRef", &[("_0", ref_envelope)]);
+    let ref_json_ref_envelope = tt.shared_ref(json_ref_envelope, PointerForm::Thin);
+    let json_owned_envelope = tt.plain_struct("__MiresJsonOwned", &[("_0", envelope_ty)]);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::HostUtf16,
+    };
+
+    let fn_to_json = jsast::function(
+        "to_json_envelope",
+        vec!["$p0".to_owned()],
+        lower_marshal_to_json_body(&cx, "$p0", ref_envelope),
+    );
+    let fn_from_json = jsast::function(
+        "from_json_envelope",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_json_body(&cx, "$p0", envelope_ty),
+    );
+    let fn_via_ref = jsast::function(
+        "marshal_to_json_js_envelope",
+        vec!["$p0".to_owned()],
+        lower_marshal_to_js_body(&cx, "$p0", ref_json_ref_envelope),
+    );
+    let fn_via_owned = jsast::function(
+        "marshal_from_js_json_envelope",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body(&cx, "$p0", json_owned_envelope),
+    );
+    let program_src =
+        jsast::program_to_string(&[fn_to_json, fn_from_json, fn_via_ref, fn_via_owned]);
+
+    let script = format!(
+        r#"
+        {program_src}
+
+        const original = {{
+          id: 9007199254740991n,
+          event: {{ TAG: "Loaded", label: {{ s: "ok", cap: 2 }}, count: 42 }},
+        }};
+        const wireText = JSON.stringify(to_json_envelope(original));
+        const parsed = JSON.parse(wireText);
+        assert.strictEqual(typeof parsed.id, "number");
+        assert.strictEqual(parsed.id, 9007199254740991);
+        assert.deepStrictEqual(parsed.event, {{ Loaded: {{ label: "ok", count: 42 }} }});
+
+        const roundTripped = from_json_envelope(parsed);
+        assert.strictEqual(roundTripped.id, 9007199254740991n);
+        assert.strictEqual(roundTripped.event.TAG, "Loaded");
+        assert.strictEqual(roundTripped.event.label.s, "ok");
+        assert.strictEqual(roundTripped.event.count, 42);
+
+        // Also verify the exact `marshal_to_json_js` -> `JSON.stringify`/`JSON.parse` ->
+        // `marshal_from_js_json` path used by `mires-web` `RequestInit::body_json` & `Response::json`.
+        const fetchWire = JSON.parse(JSON.stringify(marshal_to_json_js_envelope({{ _0: original }})));
+        const fetchDecoded = marshal_from_js_json_envelope(fetchWire)._0;
+        assert.strictEqual(fetchDecoded.id, 9007199254740991n);
+        assert.strictEqual(fetchDecoded.event.TAG, "Loaded");
+        assert.strictEqual(fetchDecoded.event.label.s, "ok");
+        assert.strictEqual(fetchDecoded.event.count, 42);
+
+        const idleOrig = {{ id: 0n, event: {{ TAG: "Idle" }} }};
+        const idleParsed = JSON.parse(JSON.stringify(to_json_envelope(idleOrig)));
+        assert.strictEqual(idleParsed.event, "Idle");
+        const idleBack = from_json_envelope(idleParsed);
+        assert.strictEqual(idleBack.id, 0n);
+        assert.deepStrictEqual(idleBack.event, {{ TAG: "Idle" }});
+        "#
+    );
+    run_node_script(&script);
 }

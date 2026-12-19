@@ -34,6 +34,22 @@ function sanitizeSentinelSegment(raw) {
     .replace(/^-+|-+$/g, "");
 }
 
+function canonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isPathInsideDir(parentDir, targetPath) {
+  const resolvedParent = canonicalPath(parentDir);
+  const resolvedTarget = canonicalPath(targetPath);
+  const rel = path.relative(resolvedParent, resolvedTarget);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 function writeSentinelIfChanged(filePath, content) {
   try {
     if (fs.existsSync(filePath) && fs.readFileSync(filePath, "utf8") === content) {
@@ -200,13 +216,23 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
     configKey,
   });
 
+  let turbopackLoader = TURBOPACK_LOADER_PATH;
+  if (!isPathInsideDir(projectRoot, TURBOPACK_LOADER_PATH)) {
+    const localLoaderPath = path.join(sentinelDir, "turbopack-loader.cjs");
+    writeSentinelIfChanged(
+      localLoaderPath,
+      `module.exports = require(${JSON.stringify(TURBOPACK_LOADER_PATH)});\n`
+    );
+    turbopackLoader = toPosixRelativeImport(projectRoot, localLoaderPath);
+  }
+
   return {
     resolveAlias: aliases,
     rules: {
       "*.mires-entry": {
         loaders: [
           {
-            loader: TURBOPACK_LOADER_PATH,
+            loader: turbopackLoader,
             options: loaderOptions,
           },
         ],

@@ -135,8 +135,29 @@ fn normalize_virtual_id(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Resolve the default `mires-env.d.ts` output path: `<manifest_dir>/src/mires-env.d.ts`
-/// when `src/` exists, otherwise `<manifest_dir>/mires-env.d.ts`.
+const PARENT_JS_CONFIG_FILES: &[&str] = &[
+    "vite.config.ts",
+    "vite.config.mts",
+    "vite.config.js",
+    "vite.config.mjs",
+    "vite.config.cjs",
+    "vite.config.cts",
+    "next.config.ts",
+    "next.config.mts",
+    "next.config.js",
+    "next.config.mjs",
+    "next.config.cjs",
+];
+
+/// Resolve the default `mires-env.d.ts` output path.
+///
+/// When `explicit` is `None`:
+/// - If `manifest_dir` already contains `tsconfig.json` or `package.json`, place the shim in
+///   `<manifest_dir>/src/mires-env.d.ts` (if `src/` exists) or `<manifest_dir>/mires-env.d.ts`.
+/// - Otherwise walk up ancestor directories (stopping after checking the VCS `.git` root) for a
+///   parent JS/TS project root containing `tsconfig.json` (or `package.json` alongside
+///   `vite.config.*` / `next.config.*` / `src/`), and place the shim under `<js_root>/src/` or
+///   `<js_root>/`.
 pub fn resolve_shim_path(explicit: Option<&Path>, manifest_dir: &Path) -> PathBuf {
     if let Some(path) = explicit {
         return if path.is_absolute() {
@@ -145,12 +166,53 @@ pub fn resolve_shim_path(explicit: Option<&Path>, manifest_dir: &Path) -> PathBu
             manifest_dir.join(path)
         };
     }
-    let src_dir = manifest_dir.join("src");
+    let shim_root = detect_shim_root(manifest_dir);
+    let src_dir = shim_root.join("src");
     if src_dir.is_dir() {
         src_dir.join("mires-env.d.ts")
     } else {
-        manifest_dir.join("mires-env.d.ts")
+        shim_root.join("mires-env.d.ts")
     }
+}
+
+fn detect_shim_root(manifest_dir: &Path) -> PathBuf {
+    if manifest_dir.join("tsconfig.json").is_file() || manifest_dir.join("package.json").is_file() {
+        return manifest_dir.to_path_buf();
+    }
+    if manifest_dir.join(".git").exists() {
+        return manifest_dir.to_path_buf();
+    }
+
+    let search_start = if manifest_dir.is_absolute() {
+        manifest_dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(manifest_dir)
+    } else {
+        return manifest_dir.to_path_buf();
+    };
+
+    for ancestor in search_start.ancestors().skip(1) {
+        if is_parent_js_ts_root(ancestor) {
+            return ancestor.to_path_buf();
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    manifest_dir.to_path_buf()
+}
+
+fn is_parent_js_ts_root(dir: &Path) -> bool {
+    if dir.join("tsconfig.json").is_file() {
+        return true;
+    }
+    if !dir.join("package.json").is_file() {
+        return false;
+    }
+    dir.join("src").is_dir()
+        || PARENT_JS_CONFIG_FILES
+            .iter()
+            .any(|name| dir.join(name).is_file())
 }
 
 fn is_auto_generated_shim(existing: &str) -> bool {
@@ -270,11 +332,33 @@ fn strip_ambient_declare_modifier(line: &str) -> String {
     line.to_owned()
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for seg in suffix.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 fn relative_import_comment(from_dir: &Path, target: &Path) -> String {
     use std::path::Component;
 
-    let from_abs = fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.to_path_buf());
-    let to_abs = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let from_abs = canonicalize_best_effort(from_dir);
+    let to_abs = canonicalize_best_effort(target);
     let from_comps: Vec<Component<'_>> = from_abs.components().collect();
     let to_comps: Vec<Component<'_>> = to_abs.components().collect();
 
@@ -408,5 +492,82 @@ mod tests {
         assert_eq!(build_opts.dts, Some(true));
         assert_eq!(build_opts.source_map, Some(false));
         assert_eq!(build_opts.npm, Some(false));
+    }
+
+    #[test]
+    fn resolve_shim_path_handles_standalone_and_nested_crates_respecting_git_root() {
+        // 1. Standalone crate with `tsconfig.json` keeps `<manifest_dir>/src/mires-env.d.ts`.
+        let standalone = temp_dir("standalone");
+        fs::create_dir_all(standalone.join("src")).unwrap();
+        fs::write(standalone.join("tsconfig.json"), "{}\n").unwrap();
+        assert_eq!(
+            resolve_shim_path(None, &standalone),
+            standalone.join("src").join("mires-env.d.ts")
+        );
+        let _ = fs::remove_dir_all(&standalone);
+
+        // 2. Nested `rust/Cargo.toml` under a root React/TS app with `tsconfig.json` + `src/`
+        //    places the shim in `<app_root>/src/mires-env.d.ts` and emits a clean relative source comment.
+        let app_root = temp_dir("nested-app");
+        let app_src = app_root.join("src");
+        let rust_dir = app_root.join("rust");
+        let rust_src = rust_dir.join("src");
+        let rust_out = rust_dir.join("target").join("mires");
+        fs::create_dir_all(&app_src).unwrap();
+        fs::create_dir_all(&rust_src).unwrap();
+        fs::create_dir_all(&rust_out).unwrap();
+        fs::create_dir_all(app_root.join(".git")).unwrap();
+        fs::write(app_root.join("tsconfig.json"), "{}\n").unwrap();
+        fs::write(
+            rust_dir.join("Cargo.toml"),
+            "[package]\nname = \"app_rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let entry_dts = rust_out.join("app_rust.d.mts");
+        fs::write(
+            &entry_dts,
+            "// Generated by mires\nexport declare function greet(name: string): string;\n",
+        )
+        .unwrap();
+
+        let shim_path = resolve_shim_path(None, &rust_dir);
+        assert_eq!(shim_path, app_src.join("mires-env.d.ts"));
+
+        let rendered = render_virtual_dts_shim("virtual:mires", &shim_path, Some(&entry_dts), &[])
+            .unwrap()
+            .unwrap();
+        assert!(
+            rendered.contains("// Source: ../rust/target/mires/app_rust.d.mts"),
+            "expected clean relative source path from app/src to rust/target/mires:\n{rendered}"
+        );
+        assert!(rendered.contains("  export function greet(name: string): string;"));
+        let _ = fs::remove_dir_all(&app_root);
+
+        // 3. Nested crate under a JS app with `package.json` + `vite.config.ts` (no `src/`)
+        //    places the shim at `<js_root>/mires-env.d.ts`.
+        let vite_app = temp_dir("nested-vite-nosrc");
+        let crate_dir = vite_app.join("crates").join("core");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::create_dir_all(vite_app.join(".git")).unwrap();
+        fs::write(vite_app.join("package.json"), "{\"name\": \"vite-app\"}\n").unwrap();
+        fs::write(vite_app.join("vite.config.ts"), "export default {};\n").unwrap();
+        assert_eq!(
+            resolve_shim_path(None, &crate_dir),
+            vite_app.join("mires-env.d.ts")
+        );
+        let _ = fs::remove_dir_all(&vite_app);
+
+        // 4. Ancestor walk stops at `.git` boundary and does not escape into an outer JS project.
+        let outer = temp_dir("git-boundary");
+        fs::write(outer.join("tsconfig.json"), "{}\n").unwrap();
+        let inner_repo = outer.join("inner-repo");
+        let inner_crate = inner_repo.join("crates").join("lib");
+        fs::create_dir_all(inner_repo.join(".git")).unwrap();
+        fs::create_dir_all(inner_crate.join("src")).unwrap();
+        assert_eq!(
+            resolve_shim_path(None, &inner_crate),
+            inner_crate.join("src").join("mires-env.d.ts")
+        );
+        let _ = fs::remove_dir_all(&outer);
     }
 }

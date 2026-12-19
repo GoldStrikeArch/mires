@@ -303,6 +303,38 @@ const REACT_TYPE_NAMES = new Set([
   "ElementType",
 ]);
 
+const REACT_GENERIC_ARG_PRESERVE_NAMES = new Set([
+  "Ref",
+  "RefObject",
+  "MutableRefObject",
+  "LegacyRef",
+  "ForwardedRef",
+  "Context",
+  "Dispatch",
+  "SetStateAction",
+  "FC",
+  "FunctionComponent",
+  "VFC",
+  "VoidFunctionComponent",
+  "SFC",
+  "StatelessComponent",
+  "ComponentType",
+  "ForwardRefExoticComponent",
+  "MemoExoticComponent",
+  "NamedExoticComponent",
+  "ExoticComponent",
+  "LazyExoticComponent",
+  "ForwardRefRenderFunction",
+  "JSXElementConstructor",
+  "ElementType",
+  "PropsWithChildren",
+  "PropsWithRef",
+  "PropsWithoutRef",
+  "ComponentProps",
+  "ComponentPropsWithRef",
+  "ComponentPropsWithoutRef",
+]);
+
 const KNOWN_HTML_TAGS = new Set([
   "a", "article", "aside", "button", "canvas", "circle", "code", "div",
   "fieldset", "footer", "form", "g", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -436,8 +468,72 @@ function isStringLiteralUnion(t) {
   return { lits, hasNullish };
 }
 
+function getTypeArguments(t) {
+  if (!t) return null;
+  if (t.aliasTypeArguments && t.aliasTypeArguments.length > 0) {
+    return t.aliasTypeArguments;
+  }
+  if (t.typeArguments && t.typeArguments.length > 0) {
+    return t.typeArguments;
+  }
+  if (
+    checker.getTypeArguments &&
+    (t.flags & ts.TypeFlags.Object) &&
+    (t.objectFlags & ts.ObjectFlags.Reference)
+  ) {
+    const args = checker.getTypeArguments(t);
+    if (args && args.length > 0) return args;
+  }
+  return null;
+}
+
+function isJsxElementDecl(decl) {
+  const sf = decl.getSourceFile();
+  if (sf && isReactTypeFile(sf.fileName)) return true;
+  let cur = decl.parent;
+  while (cur) {
+    if (ts.isModuleDeclaration(cur) && cur.name && cur.name.text === "JSX") {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
 function isReactElementType(t, depth = 0) {
-  if (!t || depth > 4) return false;
+  if (!t || depth > 6) return false;
+  for (const sym of [t.aliasSymbol, t.getSymbol()]) {
+    if (!sym) continue;
+    const name = sym.getName();
+    if (
+      name === "ReactElement" ||
+      name === "ReactNode" ||
+      name === "AwaitedReactNode" ||
+      name === "ReactPortal" ||
+      name === "ReactFragment" ||
+      name === "ReactNodeArray"
+    ) {
+      return true;
+    }
+    if (name === "Element") {
+      const decls = sym.getDeclarations() || [];
+      if (decls.some(isJsxElementDecl)) {
+        return true;
+      }
+    }
+    if (
+      name === "Iterable" ||
+      name === "Promise" ||
+      name === "PromiseLike" ||
+      name === "Array" ||
+      name === "ReadonlyArray"
+    ) {
+      const typeArgs = getTypeArguments(t);
+      if (typeArgs && typeArgs.length > 0 && isReactElementType(typeArgs[0], depth + 1)) {
+        return true;
+      }
+    }
+  }
   if (t.flags & ts.TypeFlags.Union) {
     let sawEl = false;
     for (const arm of t.types) {
@@ -445,6 +541,7 @@ function isReactElementType(t, depth = 0) {
         arm.flags &
         (ts.TypeFlags.Null |
           ts.TypeFlags.Undefined |
+          ts.TypeFlags.Never |
           ts.TypeFlags.StringLike |
           ts.TypeFlags.NumberLike |
           ts.TypeFlags.BigIntLike |
@@ -459,18 +556,6 @@ function isReactElementType(t, depth = 0) {
       }
     }
     return sawEl;
-  }
-  const sym = t.aliasSymbol || t.getSymbol();
-  if (!sym) return false;
-  const name = sym.getName();
-  if (name === "ReactElement" || name === "ReactNode" || name === "ReactPortal" || name === "Element") {
-    const decls = sym.getDeclarations() || [];
-    if (decls.some((d) => isReactTypeFile(d.getSourceFile().fileName))) {
-      return true;
-    }
-    if (name === "ReactElement" || name === "ReactNode" || name === "ReactPortal") {
-      return true;
-    }
   }
   return false;
 }
@@ -556,7 +641,7 @@ function isNominalTypeSymbol(sym) {
       ) ||
       checker.isArrayType(aliasType) ||
       checker.isTupleType(aliasType) ||
-      (aliasType.getCallSignatures && aliasType.getCallSignatures().length > 0 && props.length === 0);
+      (aliasType.getCallSignatures && aliasType.getCallSignatures().length > 0);
     return !isPrimOrTupleOrArrayOrFn && props.length > 0;
   }
   return false;
@@ -727,6 +812,45 @@ function tryPreserveNominalTypeNode(typeNode, resolvedType, enclosingNode) {
   return null;
 }
 
+function getReactTypeAndArgs(t, skipAlias) {
+  if (!t) return null;
+  if (!skipAlias && t.aliasSymbol) {
+    const n = t.aliasSymbol.getName();
+    const decls = t.aliasSymbol.getDeclarations() || [];
+    if (
+      (REACT_TYPE_NAMES.has(n) ||
+        REACT_GENERIC_ARG_PRESERVE_NAMES.has(n) ||
+        REACT_DOM_ATTR_INTERFACES.has(n)) &&
+      decls.some((d) => isReactTypeFile(d.getSourceFile().fileName))
+    ) {
+      return { name: n, args: t.aliasTypeArguments || null };
+    }
+  }
+  const sym = t.getSymbol();
+  if (sym) {
+    const n = sym.getName();
+    const decls = sym.getDeclarations() || [];
+    if (
+      (REACT_TYPE_NAMES.has(n) ||
+        REACT_GENERIC_ARG_PRESERVE_NAMES.has(n) ||
+        REACT_DOM_ATTR_INTERFACES.has(n)) &&
+      decls.some((d) => isReactTypeFile(d.getSourceFile().fileName))
+    ) {
+      let args = t.typeArguments || null;
+      if (
+        (!args || args.length === 0) &&
+        checker.getTypeArguments &&
+        (t.flags & ts.TypeFlags.Object) &&
+        (t.objectFlags & ts.ObjectFlags.Reference)
+      ) {
+        args = checker.getTypeArguments(t);
+      }
+      return { name: n, args };
+    }
+  }
+  return null;
+}
+
 function typeToCleanString(t, enclosingNode, opts = {}) {
   if (!t) return "unknown";
   if (isErrorType(t)) return "unknown";
@@ -750,20 +874,22 @@ function typeToCleanString(t, enclosingNode, opts = {}) {
       }
     }
   }
-  // Preserve `React.CSSProperties`, `React.ReactNode`, `React.ReactElement`, `React.Ref`, etc.
-  const aliasOrSym = t.aliasSymbol || t.getSymbol();
-  if (aliasOrSym) {
-    const n = aliasOrSym.getName();
-    const decls = aliasOrSym.getDeclarations() || [];
-    if (REACT_TYPE_NAMES.has(n) && decls.some((d) => isReactTypeFile(d.getSourceFile().fileName))) {
-      sawReactImport = true;
-      const args = t.aliasTypeArguments || t.typeArguments;
-      if (args && args.length > 0 && (n === "Ref" || n === "RefObject" || n === "MutableRefObject" || n === "Context" || n === "FC" || n === "FunctionComponent")) {
-        const renderedArgs = args.map((a) => typeToCleanString(a, enclosingNode)).join(", ");
-        return `React.${n}<${renderedArgs}>`;
-      }
-      return `React.${n}`;
+  // Preserve `React.CSSProperties`, `React.ReactNode`, `React.ReactElement`, `React.Ref`,
+  // `React.ForwardRefExoticComponent<P>`, `React.MemoExoticComponent<T>`, etc.
+  const depth = opts._depth || 0;
+  const reactMatch = getReactTypeAndArgs(t, Boolean(opts.inTypeAlias));
+  if (reactMatch) {
+    sawReactImport = true;
+    const { name: n, args } = reactMatch;
+    const preserveArgs =
+      REACT_GENERIC_ARG_PRESERVE_NAMES.has(n) || REACT_DOM_ATTR_INTERFACES.has(n);
+    if (preserveArgs && args && args.length > 0 && depth < 8) {
+      const renderedArgs = args
+        .map((a) => typeToCleanString(a, enclosingNode, { _depth: depth + 1 }))
+        .join(", ");
+      return `React.${n}<${renderedArgs}>`;
     }
+    return `React.${n}`;
   }
   const flags = opts.inTypeAlias ? ALIAS_RHS_FORMAT_FLAGS : REF_FORMAT_FLAGS;
   const raw = checker.typeToString(t, enclosingNode || sourceFile, flags);
@@ -1279,7 +1405,7 @@ function emitSymbol(out, exportName, sym, isExported, indent = "") {
       ) ||
       checker.isArrayType(aliasType) ||
       checker.isTupleType(aliasType) ||
-      (aliasType.getCallSignatures && aliasType.getCallSignatures().length > 0 && props.length === 0);
+      (aliasType.getCallSignatures && aliasType.getCallSignatures().length > 0);
 
     if (!isPrimOrTupleOrArrayOrFn && props.length > 0) {
       emitInterfaceFromType(

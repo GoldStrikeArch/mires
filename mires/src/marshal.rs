@@ -139,7 +139,7 @@ pub fn marshal_to_json<T: ?Sized>(value: &T) -> Result<String, JsDecodeError> {
 }
 
 /// Parses a native [`JsString`] via `JSON.parse` and unmarshals the result into `T` via
-/// [`marshal_from_js`], without requiring any trait bounds or `#[derive(...)]` on `T`.
+/// [`marshal_from_js_json`], without requiring any trait bounds or `#[derive(...)]` on `T`.
 ///
 /// # Errors
 ///
@@ -186,24 +186,48 @@ pub fn marshal_from_json<T>(json: &str) -> Result<T, JsDecodeError> {
     }
 }
 
+/// Converts a JSON-parsed JavaScript [`JsValue`] (for example from `JSON.parse` or Fetch
+/// `response.json()`) into any Rust type `T` via JSON-safe `MarshalPool` lowering, without
+/// requiring any trait bounds or `#[derive(...)]` on `T`.
+///
+/// Unlike [`marshal_from_js`], this matches the JSON wire format produced by
+/// [`marshal_to_json_js`] / [`marshal_to_json`] (`i64`/`u64` from finite JS numbers, `Vec<u8>`
+/// from plain JSON arrays, `Option::None` from `null`, `char` from 1-character strings, and
+/// serde-JSON-compatible enum/tuple shapes).
+///
+/// # Errors
+///
+/// Returns [`JsDecodeError`] if JavaScript throws during unmarshaling (for example a `TypeError`
+/// when reading an unexpected JSON shape).
+///
+/// # Panics
+///
+/// Panics when called on a non-`mires` native host target.
+pub fn marshal_from_js_json<T>(value: JsValue) -> Result<T, JsDecodeError> {
+    #[cfg(mires)]
+    {
+        let out: Cell<Option<T>> = Cell::new(None);
+        crate::try_host(|| {
+            let wrapped: __MiresJsonOwned<T> = __mires_marshal_from_js(value);
+            out.set(Some(wrapped.0));
+            JsValue::undefined()
+        })
+        .map_err(|err| JsDecodeError::from_js_exception("marshal_from_json failed", err))?;
+        out.into_inner()
+            .ok_or_else(|| JsDecodeError::new("marshal_from_json produced no value"))
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = value;
+        panic!("mires::marshal_from_js_json is only available on the mires JS target")
+    }
+}
+
 #[cfg(mires)]
 struct __MiresJsonRef<'a, T: ?Sized>(&'a T);
 
 #[cfg(mires)]
 struct __MiresJsonOwned<T>(T);
-
-#[cfg(mires)]
-fn marshal_from_js_json<T>(value: JsValue) -> Result<T, JsDecodeError> {
-    let out: Cell<Option<T>> = Cell::new(None);
-    crate::try_host(|| {
-        let wrapped: __MiresJsonOwned<T> = __mires_marshal_from_js(value);
-        out.set(Some(wrapped.0));
-        JsValue::undefined()
-    })
-    .map_err(|err| JsDecodeError::from_js_exception("marshal_from_json failed", err))?;
-    out.into_inner()
-        .ok_or_else(|| JsDecodeError::new("marshal_from_json produced no value"))
-}
 
 #[cfg(mires)]
 #[allow(
@@ -261,6 +285,7 @@ mod tests {
             let _ = marshal_to_json("hello");
             let _ = marshal_to_json_js(val);
             let _: Result<ForeignNoDerives, JsDecodeError> = marshal_from_js(raw);
+            let _: Result<ForeignNoDerives, JsDecodeError> = marshal_from_js_json(raw);
             let _: ForeignNoDerives = marshal_from_js_unchecked(raw);
             let _: Result<ForeignNoDerives, JsDecodeError> = marshal_from_json("{}");
             let _: Result<ForeignNoDerives, JsDecodeError> = marshal_from_json_js(js_str);
@@ -298,5 +323,13 @@ mod tests {
     #[should_panic(expected = "mires::marshal_from_json is only available on the mires JS target")]
     fn marshal_from_json_panics_cleanly_on_host() {
         let _ = marshal_from_json::<i32>("42");
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "mires::marshal_from_js_json is only available on the mires JS target"
+    )]
+    fn marshal_from_js_json_panics_cleanly_on_host() {
+        let _ = marshal_from_js_json::<i32>(JsValue::from_raw(0));
     }
 }

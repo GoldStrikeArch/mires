@@ -3609,4 +3609,375 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    const REACT19_TYPES_DTS: &str = r#"
+        export = React;
+        export as namespace React;
+        declare namespace React {
+            type JSXElementConstructor<P> = (props: P) => ReactNode;
+            interface ReactElement<P = any, T extends string | JSXElementConstructor<any> = string | JSXElementConstructor<any>> {
+                type: T;
+                props: P;
+                key: string | null;
+            }
+            interface ReactPortal extends ReactElement {
+                children: ReactNode;
+            }
+            type ReactFragment = Iterable<ReactNode>;
+            type AwaitedReactNode =
+                | ReactElement
+                | string
+                | number
+                | bigint
+                | Iterable<ReactNode>
+                | ReactPortal
+                | boolean
+                | null
+                | undefined;
+            type ReactNode =
+                | ReactElement
+                | string
+                | number
+                | bigint
+                | Iterable<ReactNode>
+                | ReactPortal
+                | boolean
+                | null
+                | undefined
+                | Promise<AwaitedReactNode>;
+            interface ExoticComponent<P = {}> {
+                (props: P): ReactNode;
+                readonly $$typeof: symbol;
+            }
+            interface NamedExoticComponent<P = {}> extends ExoticComponent<P> {
+                displayName?: string | undefined;
+            }
+            interface ForwardRefExoticComponent<P> extends NamedExoticComponent<P> {
+                defaultProps?: Partial<P> | undefined;
+            }
+            interface ComponentClass<P = {}> {
+                new (props: P): { props: P; render(): ReactNode };
+                displayName?: string | undefined;
+            }
+            interface FunctionComponent<P = {}> {
+                (props: P): ReactNode;
+                displayName?: string | undefined;
+            }
+            type FC<P = {}> = FunctionComponent<P>;
+            type ComponentType<P = {}> = ComponentClass<P> | FunctionComponent<P>;
+            type ComponentPropsWithRef<T> = T extends ExoticComponent<infer P>
+                ? P
+                : T extends FunctionComponent<infer P>
+                    ? P
+                    : {};
+            interface MemoExoticComponent<T extends ComponentType<any>>
+                extends NamedExoticComponent<ComponentPropsWithRef<T>> {
+                readonly type: T;
+            }
+            interface Attributes {
+                key?: string | number | null | undefined;
+            }
+            interface RefAttributes<T> extends Attributes {
+                ref?: Ref<T> | undefined;
+            }
+            interface ClassAttributes<T> extends Attributes {
+                ref?: Ref<T> | undefined;
+            }
+            type Ref<T> = ((instance: T | null) => void) | { current: T | null } | null;
+            interface HTMLAttributes<T> {
+                id?: string | undefined;
+                className?: string | undefined;
+                children?: ReactNode | undefined;
+            }
+            interface SVGAttributes<T> {
+                className?: string | undefined;
+                viewBox?: string | undefined;
+                fill?: string | undefined;
+                stroke?: string | undefined;
+                strokeWidth?: number | string | undefined;
+            }
+            type SVGProps<T> = SVGAttributes<T> & ClassAttributes<T>;
+        }
+    "#;
+
+    #[test]
+    fn tsc_resolver_react19_exotic_components_preserve_props_and_generic_args() {
+        let root = make_temp_test_dir("tsc-react19-exotic");
+        let write_parts = |parts: &[&str], body: &str| {
+            let mut full = root.clone();
+            for p in parts {
+                full.push(p);
+            }
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&full, body).expect("write");
+        };
+
+        // Realistic React 19 `@types/react` declarations: `ReactNode` is a union containing
+        // `Iterable<ReactNode>` and `Promise<AwaitedReactNode>`, and `ExoticComponent` returns
+        // `ReactNode`.
+        write_parts(
+            &["node_modules", "@types", "react", "package.json"],
+            r#"{"name": "@types/react", "types": "index.d.ts"}"#,
+        );
+        write_parts(
+            &["node_modules", "@types", "react", "index.d.ts"],
+            REACT19_TYPES_DTS,
+        );
+
+        write_parts(
+            &["index.d.ts"],
+            r#"
+                import * as React from "react";
+
+                // 1. Lucide-style ForwardRefExoticComponent<LucideProps & RefAttributes<SVGSVGElement>>
+                export interface LucideProps extends Omit<React.SVGProps<SVGSVGElement>, "ref"> {
+                    size?: string | number;
+                    strokeWidth?: string | number;
+                    absoluteStrokeWidth?: boolean;
+                }
+                export type LucideIcon = React.ForwardRefExoticComponent<
+                    Omit<LucideProps, "ref"> & React.RefAttributes<SVGSVGElement>
+                >;
+                export declare const Check: LucideIcon;
+
+                // 2. Radix Dialog-style ForwardRefExoticComponent<DialogContentProps & RefAttributes<HTMLDivElement>>
+                export interface DialogContentProps extends React.HTMLAttributes<HTMLDivElement> {
+                    asChild?: boolean;
+                    forceMount?: true;
+                    onEscapeKeyDown?: (event: string) => void;
+                }
+                export declare const Content: React.ForwardRefExoticComponent<
+                    DialogContentProps & React.RefAttributes<HTMLDivElement>
+                >;
+
+                // 3. sonner-style ForwardRefExoticComponent<ToasterProps> & arrow returning ReactNode
+                export type ToastPosition = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+                export interface ToasterProps {
+                    position?: ToastPosition;
+                    richColors?: boolean;
+                    duration?: number;
+                }
+                export declare const Toaster: React.ForwardRefExoticComponent<ToasterProps>;
+                export declare const ToasterArrow: (props: ToasterProps) => React.ReactNode;
+                export declare const ToasterNullable: (props: ToasterProps) => React.ReactNode | null;
+                export declare const AsyncToaster: (props: ToasterProps) => Promise<React.ReactNode>;
+
+                // 4. MemoExoticComponent wrapping both ForwardRefExoticComponent and FC
+                export interface CardProps {
+                    title: string;
+                    elevated?: boolean;
+                }
+                export declare const MemoCheck: React.MemoExoticComponent<LucideIcon>;
+                export declare const MemoCard: React.MemoExoticComponent<React.FC<CardProps>>;
+
+                // 5. Type aliases & prop fields exercising `typeToCleanString` generic-argument preservation
+                export type WrappedNamed = React.NamedExoticComponent<CardProps>;
+                export type WrappedExotic = React.ExoticComponent<CardProps>;
+                export type WrappedMemo = React.MemoExoticComponent<React.FC<CardProps>>;
+                export interface WrapperProps {
+                    component: React.ComponentType<CardProps>;
+                    icon: React.ForwardRefExoticComponent<CardProps>;
+                }
+            "#,
+        );
+
+        let entry = root.join("index.d.ts");
+        let flattened = ts_resolve::resolve_with_tsc(&entry, true)
+            .expect("repo node_modules/typescript must resolve React 19 fixture");
+
+        // `typeToCleanString` must preserve generic arguments on exotic/component wrappers.
+        for preserved in [
+            "React.ForwardRefExoticComponent<",
+            "React.NamedExoticComponent<CardProps>",
+            "React.ExoticComponent<CardProps>",
+            "React.ComponentType<CardProps>",
+            "React.ForwardRefExoticComponent<CardProps>",
+            "React.MemoExoticComponent<React.FC<CardProps>>",
+        ] {
+            assert!(
+                flattened.contains(preserved),
+                "expected preserved generic args `{preserved}` in tsc output:\n{flattened}"
+            );
+        }
+
+        let out = generate_from_file(
+            &entry,
+            &BindgenOptions {
+                module: Some("react19-ui".to_owned()),
+                emit_header: true,
+                use_mires_react: true,
+                ts_resolve: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("React 19 bindgen with ts_resolve=true succeeds");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_valid_generated_rust(&out.code);
+        assert!(
+            out.warnings.is_empty(),
+            "expected zero warnings for typed React 19 components, got: {:?}",
+            out.warnings
+        );
+
+        // 1. Lucide Check: #[props(svg)] + size + stroke_width + absolute_stroke_width
+        assert!(
+            out.code.contains("#[props(svg)]\n    pub fn Check("),
+            "expected #[props(svg)] on Check:\n{}",
+            out.code
+        );
+        let check_params = out
+            .code
+            .split("pub fn Check(")
+            .nth(1)
+            .expect("Check")
+            .split(");")
+            .next()
+            .expect("Check params");
+        assert!(
+            check_params.contains("size: Option<mires_react::NumOrStr>,"),
+            "{check_params}"
+        );
+        assert!(
+            check_params.contains("stroke_width: Option<mires_react::NumOrStr>,"),
+            "{check_params}"
+        );
+        assert!(
+            check_params.contains("absolute_stroke_width: Option<bool>,"),
+            "{check_params}"
+        );
+
+        // 2. Radix Dialog Content: #[props(html)] + as_child + force_mount + on_escape_key_down
+        assert!(
+            out.code.contains("#[props(html)]\n    pub fn Content("),
+            "expected #[props(html)] on Content:\n{}",
+            out.code
+        );
+        let content_params = out
+            .code
+            .split("pub fn Content(")
+            .nth(1)
+            .expect("Content")
+            .split(");")
+            .next()
+            .expect("Content params");
+        assert!(
+            content_params.contains("as_child: Option<bool>,"),
+            "{content_params}"
+        );
+        assert!(
+            content_params.contains("force_mount: Option<bool>,"),
+            "{content_params}"
+        );
+        assert!(
+            content_params.contains("on_escape_key_down: Option<mires_react::Callback<String>>,"),
+            "{content_params}"
+        );
+
+        // 3. sonner Toaster variants all keep ToasterProps
+        for comp_name in ["Toaster", "ToasterArrow", "ToasterNullable", "AsyncToaster"] {
+            let marker = format!("pub fn {comp_name}(");
+            let params = out
+                .code
+                .split(&marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing `{marker}` in:\n{}", out.code))
+                .split(");")
+                .next()
+                .expect("toaster params");
+            assert!(
+                params.contains("position: Option<ToastPosition>,"),
+                "{comp_name}: {params}"
+            );
+            assert!(
+                params.contains("rich_colors: Option<bool>,"),
+                "{comp_name}: {params}"
+            );
+            assert!(
+                params.contains("duration: Option<f64>,"),
+                "{comp_name}: {params}"
+            );
+        }
+
+        // 4. MemoExoticComponent variants keep props & mixins
+        assert!(
+            out.code.contains("#[props(svg)]\n    pub fn MemoCheck("),
+            "expected #[props(svg)] on MemoCheck:\n{}",
+            out.code
+        );
+        let memo_check = out
+            .code
+            .split("pub fn MemoCheck(")
+            .nth(1)
+            .expect("MemoCheck")
+            .split(");")
+            .next()
+            .expect("MemoCheck params");
+        assert!(
+            memo_check.contains("size: Option<mires_react::NumOrStr>,"),
+            "{memo_check}"
+        );
+        assert!(
+            memo_check.contains("stroke_width: Option<mires_react::NumOrStr>,"),
+            "{memo_check}"
+        );
+
+        let memo_card = out
+            .code
+            .split("pub fn MemoCard(")
+            .nth(1)
+            .expect("MemoCard")
+            .split(");")
+            .next()
+            .expect("MemoCard params");
+        assert!(memo_card.contains("title: String,"), "{memo_card}");
+        assert!(memo_card.contains("elevated: Option<bool>,"), "{memo_card}");
+    }
+
+    #[test]
+    fn warns_when_react_exotic_or_fc_component_lacks_props_type_args() {
+        let dts = r#"
+            import * as React from "react";
+            export declare const Check: React.ForwardRefExoticComponent;
+            export declare const Memo: React.MemoExoticComponent;
+            export declare const Exotic: React.ExoticComponent;
+            export declare const BareFc: React.FC;
+            export declare const BareFnComp: React.FunctionComponent;
+            export declare const BareCompType: React.ComponentType;
+            export declare const ExplicitEmpty: React.FC<{}>;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("broken-kit".to_owned()),
+                use_mires_react: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("bindgen emits warnings for bare wrappers");
+
+        assert_valid_generated_rust(&out.code);
+        for (comp, wrapper) in [
+            ("Check", "ForwardRefExoticComponent"),
+            ("Memo", "MemoExoticComponent"),
+            ("Exotic", "ExoticComponent"),
+            ("BareFc", "FC"),
+            ("BareFnComp", "FunctionComponent"),
+            ("BareCompType", "ComponentType"),
+        ] {
+            assert!(
+                out.warnings
+                    .iter()
+                    .any(|w| w.contains(comp) && w.contains(wrapper)),
+                "expected warning for bare `{comp}: React.{wrapper}`, got: {:?}",
+                out.warnings
+            );
+        }
+        assert!(
+            !out.warnings.iter().any(|w| w.contains("ExplicitEmpty")),
+            "explicit `React.FC<{{}}>` must not warn: {:?}",
+            out.warnings
+        );
+    }
 }

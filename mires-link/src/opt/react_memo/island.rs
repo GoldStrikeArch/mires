@@ -295,9 +295,21 @@ pub(super) fn run_with_report(
         };
     };
 
-    let reg_helpers = discover_reg_helpers(table, funcs, live, &runtime);
-    let reg_sites =
-        discover_registered_components(table, funcs, live, items, &runtime, &reg_helpers);
+    let reg_helpers = discover_reg_helpers(
+        table,
+        funcs,
+        live,
+        runtime.register_component_raw.as_ref(),
+        &runtime.runtime_fns,
+    );
+    let reg_sites = discover_registered_components(
+        table,
+        funcs,
+        live,
+        items,
+        &runtime.runtime_fns,
+        &reg_helpers,
+    );
     let root_sites = discover_root_call_sites(table, funcs, live, items, &runtime);
 
     if root_sites.is_empty() {
@@ -1067,16 +1079,34 @@ fn collect_runtime_fns(
 /// `register_component_react<P>`, `register_component_with_ssr<P>`,
 /// `register_component_react_with_ssr<P>`) that forward parameter 0 to it and tracks whether each
 /// wrapper permits Direct-DOM child lowering (`_dom_eligible: bool`, failing closed to `false`).
+pub(super) fn discover_standalone_registered_components(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> Vec<(JsName, Option<String>)> {
+    let Some(raw_reg) = discover_register_component_raw(table, funcs, live) else {
+        return Vec::new();
+    };
+    let skip_fns = BTreeSet::from([raw_reg.0.clone()]);
+    let reg_helpers = discover_reg_helpers(table, funcs, live, Some(&raw_reg), &skip_fns);
+    discover_registered_components(table, funcs, live, items, &skip_fns, &reg_helpers)
+        .into_iter()
+        .map(|s| (s.comp_body, s.display_name))
+        .collect()
+}
+
 fn discover_reg_helpers(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
-    runtime: &IslandRuntime,
+    register_component_raw: Option<&(JsName, bool)>,
+    skip_fns: &BTreeSet<JsName>,
 ) -> BTreeMap<JsName, RegHelperEligibility> {
-    let Some((ref raw_reg, has_dom_eligible_param)) = runtime.register_component_raw else {
+    let Some((raw_reg, has_dom_eligible_param)) = register_component_raw else {
         return BTreeMap::new();
     };
-    let raw_elig = if has_dom_eligible_param {
+    let raw_elig = if *has_dom_eligible_param {
         RegHelperEligibility::FromArg3
     } else {
         RegHelperEligibility::Fixed(true)
@@ -1085,7 +1115,7 @@ fn discover_reg_helpers(
     for _ in 0..4 {
         let mut changed = false;
         for name in live {
-            if helpers.contains_key(name) || runtime.runtime_fns.contains(name) {
+            if helpers.contains_key(name) || skip_fns.contains(name) {
                 continue;
             }
             let (Some(Ok(func)), Some(interns)) = (
@@ -1166,7 +1196,7 @@ fn discover_registered_components(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
-    runtime: &IslandRuntime,
+    skip_fns: &BTreeSet<JsName>,
     reg_helpers: &BTreeMap<JsName, RegHelperEligibility>,
 ) -> Vec<RegisteredComponentSite> {
     if reg_helpers.is_empty() {
@@ -1174,7 +1204,7 @@ fn discover_registered_components(
     }
     let mut sites = Vec::new();
     for name in live {
-        if runtime.runtime_fns.contains(name) || reg_helpers.contains_key(name) {
+        if skip_fns.contains(name) || reg_helpers.contains_key(name) {
             continue;
         }
         let (Some(Ok(func)), Some(interns)) = (
@@ -4451,10 +4481,15 @@ fn dom_child_fallback_reason(
     ReactRendererReason::NotReachedByDomIsland
 }
 
-fn component_display_name(table: &BTreeMap<JsName, LinkItem>, fn_name: &JsName) -> String {
+pub(super) fn component_display_name(
+    table: &BTreeMap<JsName, LinkItem>,
+    fn_name: &JsName,
+) -> String {
     if let Some(item) = table.get(fn_name) {
         if let Some(fixed) = item.linkage.fixed_name_str() {
-            return fixed.to_owned();
+            return mires_marker_abi::export::parse_default_export(fixed)
+                .unwrap_or(fixed)
+                .to_owned();
         }
         if !item.debug_path.is_empty() {
             return item.debug_path.clone();
@@ -4747,7 +4782,7 @@ enum ValConsumer {
     SyncHookInitArg0,
 }
 
-fn compute_post_inline_live(
+pub(super) fn compute_post_inline_live(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,

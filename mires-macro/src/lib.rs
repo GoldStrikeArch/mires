@@ -19,6 +19,7 @@ use syn::{
     PathArguments, ReturnType, Signature, Token, Type, Visibility,
 };
 
+mod async_test;
 mod attr_common;
 mod codec;
 mod export;
@@ -28,6 +29,23 @@ mod opaque;
 mod type_bindings;
 
 use type_bindings::{expand_bindings, Bindings};
+
+/// Marks an `async fn` as an asynchronous test driven by `mires-test` / `cargo mires test`.
+///
+/// Expands to a standard `#[test]` function that drives the future via `mires::run_async_test`
+/// (or `mires::run_async_test_result` for `Result<(), E>` return types), preserving attributes
+/// such as `#[should_panic]` and `#[ignore]`.
+///
+/// Supported attribute forms:
+/// - `#[mires::async_test]`
+/// - `#[mires::async_test(crate = my_mires)]`
+#[proc_macro_attribute]
+pub fn async_test(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match async_test::expand_async_test(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
 
 /// Declares JavaScript bindings without an unsafe foreign block.
 ///

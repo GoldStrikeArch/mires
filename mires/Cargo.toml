@@ -1,6 +1,6 @@
 [package]
 name = "mires"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "User-facing facade crate for compiling Rust directly to JavaScript ES modules with mires"
 license = "MIT OR Apache-2.0"
@@ -9,7 +9,7 @@ keywords = ["javascript", "compiler", "mires", "esm", "web"]
 categories = ["web-programming", "compilers", "no-std"]
 
 [dependencies]
-mires-macro = { version = "0.1.0", path = "../mires-macro" }
+mires-macro = { version = "0.2.0", path = "../mires-macro" }
 
 [lints]
 workspace = true

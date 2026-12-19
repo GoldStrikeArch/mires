@@ -1705,32 +1705,62 @@ pub(crate) fn find_unsupported_nested_collection(
     }
 }
 
+enum UnsupportedBoundaryReason {
+    TraitObject,
+    FnPtr,
+    Value(&'static str),
+}
+
 fn unsupported_boundary_type_reason(
     cx: &BoundaryCx<'_>,
     desc: &TypeDescriptor,
-) -> Option<&'static str> {
+) -> Option<UnsupportedBoundaryReason> {
     use mires_object::jir::types::{NominalAbi, RepresentationCandidate};
 
     match &desc.kind {
-        TypeKind::RawPointer { .. } => return Some("raw pointer (`*const T` / `*mut T`)"),
+        TypeKind::Dynamic { .. } => return Some(UnsupportedBoundaryReason::TraitObject),
+        TypeKind::FnPtr { .. } => return Some(UnsupportedBoundaryReason::FnPtr),
+        TypeKind::RawPointer { .. } => {
+            return Some(UnsupportedBoundaryReason::Value(
+                "raw pointer (`*const T` / `*mut T`)",
+            ));
+        }
         TypeKind::Adt {
             kind: AdtKind::Union { .. },
             ..
-        } if !desc.js.crosses_transparent_union => return Some("Rust `union`"),
+        } if !desc.js.crosses_transparent_union => {
+            return Some(UnsupportedBoundaryReason::Value("Rust `union`"));
+        }
         _ => {}
     }
 
     match desc.candidate() {
-        RepresentationCandidate::Rc => return Some("`Rc<T>`"),
-        RepresentationCandidate::Arc => return Some("`Arc<T>`"),
-        RepresentationCandidate::RefCell => return Some("`RefCell<T>`"),
-        RepresentationCandidate::RefCellRef => return Some("`Ref<T>`"),
-        RepresentationCandidate::RefCellRefMut => return Some("`RefMut<T>`"),
-        RepresentationCandidate::Mutex => return Some("`Mutex<T>`"),
-        RepresentationCandidate::MutexGuard => return Some("`MutexGuard<T>`"),
-        RepresentationCandidate::RwLock => return Some("`RwLock<T>`"),
-        RepresentationCandidate::RwLockReadGuard => return Some("`RwLockReadGuard<T>`"),
-        RepresentationCandidate::RwLockWriteGuard => return Some("`RwLockWriteGuard<T>`"),
+        RepresentationCandidate::Rc => return Some(UnsupportedBoundaryReason::Value("`Rc<T>`")),
+        RepresentationCandidate::Arc => return Some(UnsupportedBoundaryReason::Value("`Arc<T>`")),
+        RepresentationCandidate::RefCell => {
+            return Some(UnsupportedBoundaryReason::Value("`RefCell<T>`"));
+        }
+        RepresentationCandidate::RefCellRef => {
+            return Some(UnsupportedBoundaryReason::Value("`Ref<T>`"));
+        }
+        RepresentationCandidate::RefCellRefMut => {
+            return Some(UnsupportedBoundaryReason::Value("`RefMut<T>`"));
+        }
+        RepresentationCandidate::Mutex => {
+            return Some(UnsupportedBoundaryReason::Value("`Mutex<T>`"));
+        }
+        RepresentationCandidate::MutexGuard => {
+            return Some(UnsupportedBoundaryReason::Value("`MutexGuard<T>`"));
+        }
+        RepresentationCandidate::RwLock => {
+            return Some(UnsupportedBoundaryReason::Value("`RwLock<T>`"));
+        }
+        RepresentationCandidate::RwLockReadGuard => {
+            return Some(UnsupportedBoundaryReason::Value("`RwLockReadGuard<T>`"));
+        }
+        RepresentationCandidate::RwLockWriteGuard => {
+            return Some(UnsupportedBoundaryReason::Value("`RwLockWriteGuard<T>`"));
+        }
         _ => {}
     }
 
@@ -1746,13 +1776,13 @@ fn unsupported_boundary_type_reason(
                     "UnsafeCell" | "Cell" | "SyncUnsafeCell" | "NonNull" | "Unique"
                 )
             {
-                return Some(match short_name {
+                return Some(UnsupportedBoundaryReason::Value(match short_name {
                     "UnsafeCell" => "`UnsafeCell<T>`",
                     "Cell" => "`Cell<T>`",
                     "SyncUnsafeCell" => "`SyncUnsafeCell<T>`",
                     "NonNull" => "`NonNull<T>`",
                     _ => "`Unique<T>`",
-                });
+                }));
             }
             if let Some(full_name) = desc.name.and_then(|id| cx.interns.str(id)) {
                 if (full_name.starts_with("core::")
@@ -1777,7 +1807,9 @@ fn unsupported_boundary_type_reason(
                             | "LazyLock"
                     )
                 {
-                    return Some("std/core interior-mutability or shared-ownership type");
+                    return Some(UnsupportedBoundaryReason::Value(
+                        "std/core interior-mutability or shared-ownership type",
+                    ));
                 }
             }
             // Reject internal pointer-plus-PhantomData wrappers (e.g. `NonNull`/`Unique`-shaped
@@ -1798,7 +1830,9 @@ fn unsupported_boundary_type_reason(
                 }
             }
             if has_raw_ptr && !has_other_non_zst {
-                return Some("internal raw-pointer wrapper");
+                return Some(UnsupportedBoundaryReason::Value(
+                    "internal raw-pointer wrapper",
+                ));
             }
         }
     }
@@ -1806,11 +1840,25 @@ fn unsupported_boundary_type_reason(
     None
 }
 
-fn format_unsupported_boundary_error(reason: &str) -> String {
-    format!(
-        "cannot marshal {reason} by value across a `#[js_export]` boundary; \
-         wrap it in a `#[js_export]` class or `mires::HostBox<T>` instead"
-    )
+fn format_unsupported_boundary_error(reason: UnsupportedBoundaryReason) -> String {
+    match reason {
+        UnsupportedBoundaryReason::TraitObject => {
+            "cannot marshal trait object (`dyn Trait`) by value across a `#[js_export]` boundary; \
+             wrap it in a `#[js_export]` class or `mires::HostBox<T>` instead \
+             (or use `mires::JsCallback<Args, Ret>` / `mires::JsFn<Args, Ret>` for callbacks)"
+                .to_owned()
+        }
+        UnsupportedBoundaryReason::FnPtr => {
+            "cannot marshal function pointer (`fn(...)`) by value across a `#[js_export]` boundary; \
+             use `mires::JsCallback<Args, Ret>` or `mires::JsFn<Args, Ret>` for callbacks \
+             (or wrap it in `mires::HostBox<T>`)"
+                .to_owned()
+        }
+        UnsupportedBoundaryReason::Value(label) => format!(
+            "cannot marshal {label} by value across a `#[js_export]` boundary; \
+             wrap it in a `#[js_export]` class or `mires::HostBox<T>` instead"
+        ),
+    }
 }
 
 fn check_nested_collection_ty(
@@ -1896,6 +1944,11 @@ fn check_nested_collection_ty(
         (BoundaryKind::Box, _) => {
             if let Some(info) = box_info(cx.table, ty) {
                 return check_nested_collection_ty(cx, info.inner_ty, dir, visited);
+            }
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&inner_ty) = args.first() {
+                    return check_nested_collection_ty(cx, inner_ty, dir, visited);
+                }
             }
             return None;
         }

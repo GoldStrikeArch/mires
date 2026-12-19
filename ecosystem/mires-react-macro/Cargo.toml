@@ -1,6 +1,6 @@
 [package]
 name = "mires-react-macro"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Procedural macros (`rsx!` and `#[component]`) for building React 19 applications in Rust with mires"
 license = "MIT OR Apache-2.0"

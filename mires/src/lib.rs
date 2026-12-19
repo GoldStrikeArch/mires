@@ -137,11 +137,80 @@ pub use map_entries::{JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetE
 pub use marshal::*;
 #[doc(hidden)]
 pub use mires_macro::__js_checked;
-pub use mires_macro::{js_bindings, js_export, js_interface, js_opaque, FromJs, ToJs};
+pub use mires_macro::{async_test, js_bindings, js_export, js_interface, js_opaque, FromJs, ToJs};
 pub use module_ops::*;
 pub use promise::*;
 pub use random::fill_random_bytes;
 pub use typed_array::*;
+
+#[cfg(mires)]
+js_bindings! {
+    #[js(global, set = "globalThis.__mires_test_pending_promise")]
+    fn set_pending_test_promise(promise: JsValue);
+}
+
+/// Drives an async test future to completion under `cargo mires test` (and polls immediately-ready
+/// futures on native `cargo test`).
+///
+/// On the `mires` JS target, converts `future` into a native JavaScript [`Promise`] via
+/// [`Promise::from_future`] and stores it on `globalThis.__mires_test_pending_promise` so
+/// `mires-test` awaits settlement before reporting the test outcome and advancing to the next test.
+///
+/// Prefer the [`async_test`] attribute macro (`#[mires::async_test] async fn ...`) for ergonomic
+/// async unit tests.
+///
+/// # Panics
+///
+/// On native non-`mires` targets, panics if `future` yields `Poll::Pending` (native host tests do
+/// not have a JS event loop).
+pub fn run_async_test<F>(future: F)
+where
+    F: core::future::Future<Output = ()> + 'static,
+{
+    #[cfg(mires)]
+    {
+        let promise = Promise::from_future(async move {
+            future.await;
+            Ok(JsValue::undefined())
+        });
+        set_pending_test_promise(promise.as_value());
+    }
+    #[cfg(not(mires))]
+    {
+        let mut future = core::pin::pin!(future);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(()) => {}
+            core::task::Poll::Pending => {
+                panic!(
+                    "mires::run_async_test future yielded Poll::Pending on native host target \
+                     (run under `cargo mires test` to drive JS Promise futures)"
+                );
+            }
+        }
+    }
+}
+
+/// Like [`run_async_test`], for async tests returning `Result<(), E>`.
+///
+/// Any `Err(err)` fails the test by panicking with a formatted debug message on both the `mires`
+/// JS target and native `cargo test`.
+///
+/// # Panics
+///
+/// Panics if the future resolves to `Err(err)`, or on native non-`mires` targets if `future`
+/// yields `Poll::Pending`.
+pub fn run_async_test_result<E, F>(future: F)
+where
+    E: core::fmt::Debug,
+    F: core::future::Future<Output = Result<(), E>> + 'static,
+{
+    run_async_test(async move {
+        if let Err(err) = future.await {
+            panic!("async test returned Err: {err:?}");
+        }
+    });
+}
 
 /// Embeds a JavaScript expression with explicit `#{expr}` Rust interpolation holes.
 ///
@@ -864,5 +933,34 @@ mod tests {
             });
         }
         let _keep: fn() = check_callbacks;
+    }
+
+    #[crate::async_test]
+    async fn async_test_macro_runs_unit_future_natively() {
+        let val = async { 40_i32 + 2 }.await;
+        assert_eq!(val, 42);
+    }
+
+    #[crate::async_test]
+    async fn async_test_macro_supports_result_return_and_early_return() -> Result<(), &'static str>
+    {
+        let ok = async { Ok::<i32, &'static str>(7) }.await?;
+        assert_eq!(ok, 7);
+        if ok == 7 {
+            return Ok(());
+        }
+        Err("unreachable")
+    }
+
+    #[crate::async_test]
+    #[should_panic(expected = "async test returned Err: \"bad result\"")]
+    async fn async_test_macro_forwards_should_panic_on_err() -> Result<(), &'static str> {
+        Err("bad result")
+    }
+
+    #[test]
+    #[should_panic(expected = "mires::run_async_test future yielded Poll::Pending")]
+    fn run_async_test_panics_cleanly_when_pending_on_host() {
+        run_async_test(core::future::pending::<()>());
     }
 }

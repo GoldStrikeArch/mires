@@ -1170,9 +1170,14 @@ struct ExportPropPlan<'a> {
     decode_expr: TokenStream,
 }
 
-fn build_export_prop_plan(p: &ComponentParam) -> ExportPropPlan<'_> {
+fn build_export_prop_plan<'a>(
+    p: &'a ComponentParam,
+    display_name: &str,
+    rename_props: RenameProps,
+) -> ExportPropPlan<'a> {
     let id = &p.ident;
     let raw_prop_name = strip_raw_ident(id);
+    let js_key = rename_export_prop_key(id, rename_props);
     let raw_ident = format_ident!("__mires_raw_{raw_prop_name}", span = Span::mixed_site());
     let p_docs = &p.doc_attrs;
     let default_expr_tokens = p.default.as_ref().map(|d| match d {
@@ -1214,8 +1219,13 @@ fn build_export_prop_plan(p: &ComponentParam) -> ExportPropPlan<'_> {
                     (quote! { #ty }, None)
                 }
             };
-        let raw_decode =
-            quote! { ::mires_react::__private::export_decode_prop::<#field_ty>(#raw_ident) };
+        let raw_decode = quote! {
+            ::mires_react::__private::export_decode_prop_named::<#field_ty>(
+                #raw_ident,
+                #display_name,
+                #js_key,
+            )
+        };
         let (base_fwd, base_decode) = match map_fn {
             Some(cb) => (
                 quote! { __mires_props.#id.map(#cb) },
@@ -1264,8 +1274,13 @@ fn build_export_prop_plan(p: &ComponentParam) -> ExportPropPlan<'_> {
                 (quote! { ::core::option::Option<#ty> }, None)
             }
         };
-        let raw_decode =
-            quote! { ::mires_react::__private::export_decode_prop::<#field_ty>(#raw_ident) };
+        let raw_decode = quote! {
+            ::mires_react::__private::export_decode_prop_named::<#field_ty>(
+                #raw_ident,
+                #display_name,
+                #js_key,
+            )
+        };
         let (base_fwd, base_decode) = match map_fn {
             Some(cb) => (
                 quote! { __mires_props.#id.map(#cb) },
@@ -1300,8 +1315,13 @@ fn build_export_prop_plan(p: &ComponentParam) -> ExportPropPlan<'_> {
             (quote! { #ty }, None)
         }
     };
-    let raw_decode =
-        quote! { ::mires_react::__private::export_decode_prop::<#field_ty>(#raw_ident) };
+    let raw_decode = quote! {
+        ::mires_react::__private::export_decode_prop_named::<#field_ty>(
+            #raw_ident,
+            #display_name,
+            #js_key,
+        )
+    };
     let (fwd_expr, decode_expr) = match wrap_fn {
         Some(cb) => (
             quote! { #cb(__mires_props.#id) },
@@ -1354,7 +1374,10 @@ fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
         },
     };
 
-    let plans: Vec<ExportPropPlan<'_>> = params.iter().map(build_export_prop_plan).collect();
+    let plans: Vec<ExportPropPlan<'_>> = params
+        .iter()
+        .map(|p| build_export_prop_plan(p, display_name, rename_props))
+        .collect();
     let mut struct_fields = Vec::with_capacity(plans.len());
     let mut forwarded_args = Vec::with_capacity(plans.len());
     let mut from_fields = Vec::with_capacity(plans.len());
@@ -1467,6 +1490,7 @@ fn emit_export_mires_wrapper(
     plans: &[ExportPropPlan<'_>],
 ) -> TokenStream {
     let fn_ident = ctx.fn_ident;
+    let display_name = ctx.display_name;
     let cfg_attrs = ctx.cfg_attrs;
     let doc_attrs = ctx.doc_attrs;
     let sig_stmt = ctx.sig_marker.map(|marker| {
@@ -1501,7 +1525,10 @@ fn emit_export_mires_wrapper(
                 let (__mires_has_props, __mires_raw_props) = match props {
                     ::core::option::Option::Some(__mires_p) => {
                         let __mires_v = __mires_p.as_value();
-                        ::mires_react::__private::assert_props_object(__mires_v);
+                        ::mires_react::__private::assert_props_object_named(
+                            __mires_v,
+                            #display_name,
+                        );
                         (true, __mires_v)
                     }
                     ::core::option::Option::None => {
@@ -1527,7 +1554,10 @@ fn emit_export_mires_wrapper(
             quote! { props: ::mires_react::__private::RawExportProps<#props_struct_ident> },
             quote! {
                 let __mires_raw_props = props.as_value();
-                ::mires_react::__private::assert_props_object(__mires_raw_props);
+                ::mires_react::__private::assert_props_object_named(
+                    __mires_raw_props,
+                    #display_name,
+                );
             },
             extracts,
         )
@@ -4491,5 +4521,55 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("T : Clone + 'static"), "{out}");
+    }
+
+    #[test]
+    fn exported_component_prop_validation_includes_component_and_js_prop_context() {
+        let out = expand_ok(
+            r#"export = "GreetingCard""#,
+            r#"pub fn Card(user_name: String, #[prop(default = 1_u32)] retry_count: u32, subtitle: Option<String>) -> Element {
+                let _ = (retry_count, subtitle);
+                rsx! { <h1>{user_name}</h1> }
+            }"#,
+        );
+        assert!(
+            out.contains(r#"assert_props_object_named (__mires_raw_props , "GreetingCard" ,)"#),
+            "must pass component display name to assert_props_object_named:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"export_decode_prop_named :: < String > (__mires_raw_user_name , "GreetingCard" , "userName" ,)"#
+            ),
+            "must pass component and camelCase JS prop name to export_decode_prop_named:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"export_decode_prop_named :: < :: core :: option :: Option < u32 > > (__mires_raw_retry_count , "GreetingCard" , "retryCount" ,)"#
+            ),
+            "default prop decode must carry component and camelCase JS prop name:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"export_decode_prop_named :: < Option < String > > (__mires_raw_subtitle , "GreetingCard" , "subtitle" ,)"#
+            ),
+            "optional prop decode must carry component and JS prop name:\n{out}"
+        );
+
+        let snake = expand_ok(
+            r#"export, rename_props = "none""#,
+            r#"pub fn ProfileCard(user_name: Option<String>) -> Element {
+                rsx! { <span>{user_name.unwrap_or_default()}</span> }
+            }"#,
+        );
+        assert!(
+            snake.contains(r#"assert_props_object_named (__mires_v , "ProfileCard" ,)"#),
+            "all-optional export must pass component name to assert_props_object_named:\n{snake}"
+        );
+        assert!(
+            snake.contains(
+                r#"export_decode_prop_named :: < Option < String > > (__mires_raw_user_name , "ProfileCard" , "user_name" ,)"#
+            ),
+            "rename_props = none must preserve snake_case prop name in error context:\n{snake}"
+        );
     }
 }

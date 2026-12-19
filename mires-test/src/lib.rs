@@ -480,23 +480,30 @@ fn resume_async_test(raw: *mut u8, resolved: i32) {
     flush_all();
     if let Some(active) = state.active_async.take() {
         let err_msg = host_take_async_err();
-        let outcome = match (active.should_panic, resolved != 0) {
-            (ShouldPanic::No, true) => Outcome::Passed,
-            (ShouldPanic::No, false) => Outcome::Failed(format!("async test failed:\n{err_msg}")),
-            (ShouldPanic::Yes, true) => {
-                Outcome::Failed(String::from("note: test did not panic as expected"))
-            }
-            (ShouldPanic::Yes, false) => Outcome::Passed,
-            (ShouldPanic::YesWithMessage(expected), true) => Outcome::Failed(format!(
-                "note: test did not panic as expected (expected substring: {expected:?})"
-            )),
-            (ShouldPanic::YesWithMessage(expected), false) => {
-                if err_msg.contains(expected) {
-                    Outcome::Passed
-                } else {
-                    Outcome::Failed(format!(
-                        "panic did not contain expected string\n      panic message: {err_msg:?},\n expected substring: {expected:?}"
-                    ))
+        let outcome = if resolved == 0 && err_msg.starts_with("rust abort: ") {
+            let abort_msg = err_msg.strip_prefix("rust abort: ").unwrap_or(err_msg);
+            Outcome::Failed(format!("runtime error: {abort_msg}"))
+        } else {
+            match (active.should_panic, resolved != 0) {
+                (ShouldPanic::No, true) => Outcome::Passed,
+                (ShouldPanic::No, false) => {
+                    Outcome::Failed(format!("async test failed:\n{err_msg}"))
+                }
+                (ShouldPanic::Yes, true) => {
+                    Outcome::Failed(String::from("note: test did not panic as expected"))
+                }
+                (ShouldPanic::Yes, false) => Outcome::Passed,
+                (ShouldPanic::YesWithMessage(expected), true) => Outcome::Failed(format!(
+                    "note: test did not panic as expected (expected substring: {expected:?})"
+                )),
+                (ShouldPanic::YesWithMessage(expected), false) => {
+                    if err_msg.contains(expected) {
+                        Outcome::Passed
+                    } else {
+                        Outcome::Failed(format!(
+                            "panic did not contain expected string\n      panic message: {err_msg:?},\n expected substring: {expected:?}"
+                        ))
+                    }
                 }
             }
         };

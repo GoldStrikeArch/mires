@@ -27,7 +27,7 @@ use mires_marker_abi::descriptor::{BindingRoot, JsOp, MemberRoot};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{
-    BinaryOp, CallSemantic, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId,
+    BinaryOp, CallSemantic, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId, UnaryOp,
 };
 use mires_object::jir::types::{AdtKind, IntWidth, TypeKind, TypeTable};
 
@@ -221,7 +221,7 @@ enum KeyedSubScopeKind {
     /// `text.split(' ')...collect() -> Vec<Element>`).
     SeseRegion {
         entry_bb: RBlockId,
-        entry_start_oi: usize,
+        entry_keep_ops: BTreeSet<usize>,
         exit_bb: RBlockId,
         region_blocks: BTreeSet<RBlockId>,
         out_is_exit_param: bool,
@@ -608,6 +608,11 @@ pub(super) fn memoize_keyed_lists_with_counts(
                 .unwrap_or(false);
             if !inner_ok {
                 plan.nested = None;
+                if reachable_site_callees.contains(&fname) {
+                    plan.sub_scopes = discover_callee_sub_scopes(
+                        &fname, table, funcs, live, items, heap, facts, None,
+                    );
+                }
             }
         }
         if plan.nested.is_none() && plan.sub_scopes.is_empty() {
@@ -2247,6 +2252,7 @@ fn op_calls_reaches_keyed(
 struct FuncMutInfo {
     cell_stores: IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>>,
     cell_uses: IndexVec<CellId, Vec<(RBlockId, usize)>>,
+    cell_drop_locs: IndexVec<CellId, Vec<(RBlockId, usize, bool)>>,
     cell_mutated_in_place: IndexVec<CellId, bool>,
     val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     cell_has_real_drop: IndexVec<CellId, bool>,
@@ -2315,6 +2321,8 @@ fn build_func_mut_info(
     let mut cell_stores: IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>> =
         IndexVec::from_elem(Vec::new(), n_cells);
     let mut cell_uses: IndexVec<CellId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_cells);
+    let mut cell_drop_locs: IndexVec<CellId, Vec<(RBlockId, usize, bool)>> =
         IndexVec::from_elem(Vec::new(), n_cells);
     let mut cell_mutated_in_place: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
     let mut val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
@@ -2387,17 +2395,20 @@ fn build_func_mut_info(
                     root: Root::Cell(cell),
                     path,
                     glue,
-                } if !is_effectively_noop_drop(
-                    func,
-                    interns,
-                    funcs,
-                    Some(heap),
-                    Root::Cell(*cell),
-                    path,
-                    glue,
-                ) =>
-                {
-                    cell_has_real_drop[*cell] = true;
+                } => {
+                    let is_real = !is_effectively_noop_drop(
+                        func,
+                        interns,
+                        funcs,
+                        Some(heap),
+                        Root::Cell(*cell),
+                        path,
+                        glue,
+                    );
+                    cell_drop_locs[*cell].push((b_idx, o_idx, is_real));
+                    if is_real {
+                        cell_has_real_drop[*cell] = true;
+                    }
                 }
                 OpKind::Call { args, .. } => {
                     let mutates_first_arg = matches!(
@@ -2441,6 +2452,7 @@ fn build_func_mut_info(
     FuncMutInfo {
         cell_stores,
         cell_uses,
+        cell_drop_locs,
         cell_mutated_in_place,
         val_mut_locs,
         cell_has_real_drop,
@@ -2601,14 +2613,15 @@ fn check_region_pure_and_collect_inputs(
     mut_info: &FuncMutInfo,
     doms: &Dominators,
     region_blocks: &BTreeSet<RBlockId>,
+    cold_owned: &BTreeSet<RBlockId>,
     entry_bb: RBlockId,
-    entry_start_oi: usize,
+    entry_keep_ops: &BTreeSet<usize>,
     extra_mutable_val: Option<ValueId>,
     include_entry_params_as_external: bool,
 ) -> Option<(Vec<ValueId>, Vec<CellId>)> {
     let types = &interns.types;
     let is_loc_in_r = |b: RBlockId, o: usize| -> bool {
-        region_blocks.contains(&b) && (b != entry_bb || o >= entry_start_oi)
+        region_blocks.contains(&b) && (b != entry_bb || !entry_keep_ops.contains(&o))
     };
     let is_val_in_r = |v: ValueId| -> bool {
         if let Some((db, do_)) = du.defs[v] {
@@ -2620,10 +2633,17 @@ fn check_region_pure_and_collect_inputs(
         }
     };
     let is_cell_private_to_r = |c: CellId| -> bool {
-        !mut_info.cell_has_real_drop[c]
-            && mut_info.cell_uses[c]
-                .iter()
-                .all(|&(ub, uo)| !doms.is_reachable(ub) || is_loc_in_r(ub, uo))
+        mut_info.cell_uses[c].iter().all(|&(ub, uo)| {
+            !doms.is_reachable(ub) || is_loc_in_r(ub, uo) || cold_owned.contains(&ub)
+        }) && mut_info.cell_drop_locs[c].iter().all(|&(ub, uo, is_real)| {
+            !is_real || !doms.is_reachable(ub) || is_loc_in_r(ub, uo) || cold_owned.contains(&ub)
+        })
+    };
+    let is_cell_alloc_private_to_r = |c: CellId| -> bool {
+        is_cell_private_to_r(c)
+            && mut_info.cell_drop_locs[c].iter().all(|&(ub, uo, _)| {
+                !doms.is_reachable(ub) || is_loc_in_r(ub, uo) || cold_owned.contains(&ub)
+            })
     };
 
     let mut ext_vals: BTreeSet<ValueId> = BTreeSet::new();
@@ -2635,9 +2655,11 @@ fn check_region_pure_and_collect_inputs(
 
     for &b in region_blocks {
         let blk = &func.blocks[b];
-        let start_oi = if b == entry_bb { entry_start_oi } else { 0 };
         let max_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
-        for oi in start_oi..max_oi {
+        for oi in 0..max_oi {
+            if b == entry_bb && entry_keep_ops.contains(&oi) {
+                continue;
+            }
             let op = blk.op(oi)?;
             match &op.kind {
                 OpKind::Const(_)
@@ -2650,7 +2672,29 @@ fn check_region_pure_and_collect_inputs(
                 | OpKind::Field { .. }
                 | OpKind::Discriminant(_)
                 | OpKind::Deref(_)
-                | OpKind::SliceView { .. } => {}
+                | OpKind::SliceView { .. }
+                | OpKind::Assert { .. }
+                | OpKind::VtableEq { .. } => {}
+                OpKind::Intrinsic { name, args, .. } => {
+                    let iname = interns.str(*name)?;
+                    if iname.starts_with("atomic_")
+                        || iname.starts_with("volatile_")
+                        || matches!(iname, "abort" | "breakpoint")
+                    {
+                        return None;
+                    }
+                    if matches!(iname, "copy" | "copy_nonoverlapping") {
+                        let dst = *args.get(1)?;
+                        if !is_val_in_r(dst) && !mut_allowed_vals.contains(&dst) {
+                            return None;
+                        }
+                    } else if matches!(iname, "write_bytes" | "write_via_move") {
+                        let dst = *args.first()?;
+                        if !is_val_in_r(dst) && !mut_allowed_vals.contains(&dst) {
+                            return None;
+                        }
+                    }
+                }
                 OpKind::Cast { to, v: src, .. } => {
                     if is_mut_ref_or_mut_ptr(types, *to)
                         && !is_val_in_r(*src)
@@ -2659,7 +2703,12 @@ fn check_region_pure_and_collect_inputs(
                         return None;
                     }
                 }
-                OpKind::CellAlloc(c) | OpKind::CellStore { cell: c, .. } => {
+                OpKind::CellAlloc(c) => {
+                    if !is_cell_alloc_private_to_r(*c) {
+                        return None;
+                    }
+                }
+                OpKind::CellStore { cell: c, .. } => {
                     if !is_cell_private_to_r(*c) {
                         return None;
                     }
@@ -2672,7 +2721,7 @@ fn check_region_pure_and_collect_inputs(
                         }
                         let (sbi, soi, _) = mut_info.cell_stores[*c][0];
                         if !doms.dominates(sbi, entry_bb)
-                            || (sbi == entry_bb && soi >= entry_start_oi)
+                            || (sbi == entry_bb && !entry_keep_ops.contains(&soi))
                         {
                             return None;
                         }
@@ -2704,7 +2753,7 @@ fn check_region_pure_and_collect_inputs(
                             }
                             let (sbi, soi, _) = mut_info.cell_stores[*c][0];
                             if !doms.dominates(sbi, entry_bb)
-                                || (sbi == entry_bb && soi >= entry_start_oi)
+                                || (sbi == entry_bb && !entry_keep_ops.contains(&soi))
                             {
                                 return None;
                             }
@@ -2767,10 +2816,10 @@ fn check_region_pure_and_collect_inputs(
                             | HostIntrinsic::Callback2
                             | HostIntrinsic::Callback3
                             | HostIntrinsic::Callback4 => {}
-                            HostIntrinsic::PropSet if args.len() == 3 => {
+                            HostIntrinsic::PropSet | HostIntrinsic::SlotSet if args.len() == 3 => {
                                 let root =
                                     peel_copy_move_wrappers(func, interns, &du.defs, args[0]);
-                                if !is_val_in_r(root) {
+                                if !is_val_in_r(root) && !mut_allowed_vals.contains(&root) {
                                     return None;
                                 }
                             }
@@ -2786,7 +2835,8 @@ fn check_region_pure_and_collect_inputs(
                             }
                             _ => return None,
                         }
-                    } else if is_jsx_element_creation_call(op, interns)
+                    } else if matches!(callee, RCallee::Nop)
+                        || is_jsx_element_creation_call(op, interns)
                         || matches!(
                             semantic,
                             CallSemantic::GlobalAllocator | CallSemantic::Standard(_)
@@ -2805,6 +2855,10 @@ fn check_region_pure_and_collect_inputs(
                         }
                     } else {
                         let desc = super::common::decode_extern_desc(op, interns)?;
+                        let is_read_only_extern = matches!(
+                            desc.op,
+                            JsOp::Get { .. } | JsOp::Index { .. } | JsOp::Has { .. }
+                        );
                         let is_internal_arr_push = matches!(
                             desc.op,
                             JsOp::Method {
@@ -2815,7 +2869,7 @@ fn check_region_pure_and_collect_inputs(
                             && args
                                 .first()
                                 .is_some_and(|&a| is_val_in_r(a) || mut_allowed_vals.contains(&a));
-                        if !is_internal_arr_push {
+                        if !is_read_only_extern && !is_internal_arr_push {
                             return None;
                         }
                     }
@@ -2901,6 +2955,7 @@ fn used_entry_params_of_deps(
     mut_info: &FuncMutInfo,
     doms: &Dominators,
     deps: &[KeyedDep],
+    prior_scopes: &[KeyedSubScope],
 ) -> BTreeSet<ValueId> {
     let entry_non_zst: BTreeSet<ValueId> = func.blocks[RBlockId(0)]
         .params
@@ -2912,27 +2967,52 @@ fn used_entry_params_of_deps(
     let mut work: Vec<ValueId> = Vec::new();
     let mut seen: BTreeSet<ValueId> = BTreeSet::new();
 
-    for dep in deps {
-        match *dep {
-            KeyedDep::Val(v, _)
-            | KeyedDep::RefDeref(v, _)
-            | KeyedDep::ClosureUpvar { base: v, .. } => work.push(v),
-            KeyedDep::CellLoad(c, _) => {
-                for &(_, _, sv) in &mut_info.cell_stores[c] {
-                    work.push(sv);
-                }
-            }
-            KeyedDep::DiamondArmTag(_) | KeyedDep::GuardedCond(_) => {}
+    let push_dep = |dep: &KeyedDep, work: &mut Vec<ValueId>| match *dep {
+        KeyedDep::Val(v, _) | KeyedDep::RefDeref(v, _) | KeyedDep::ClosureUpvar { base: v, .. } => {
+            work.push(v)
         }
+        KeyedDep::CellLoad(c, _) => {
+            for &(_, _, sv) in &mut_info.cell_stores[c] {
+                work.push(sv);
+            }
+        }
+        KeyedDep::DiamondArmTag(_) | KeyedDep::GuardedCond(_) => {}
+    };
+
+    for dep in deps {
+        push_dep(dep, &mut work);
     }
 
     while let Some(v) = work.pop() {
-        if !seen.insert(v) || seen.len() > 256 {
+        if !seen.insert(v) || seen.len() > 512 {
             continue;
         }
         if entry_non_zst.contains(&v) {
             used.insert(v);
             continue;
+        }
+        // Prior pure sub-scopes summarize all external inputs to their `out_val`.
+        if let Some(sc) = prior_scopes.iter().find(|sc| sc.out_val == v) {
+            for d in &sc.deps {
+                push_dep(d, &mut work);
+            }
+            continue;
+        }
+        // Trace in-place mutations on containers (e.g. `vec.push(elem)` / `&mut vec` calls) so
+        // values flowing into a mutated aggregate/Vec contribute their entry-param provenance.
+        for &(mb, mo) in &mut_info.val_mut_locs[v] {
+            if let Some(mop) = func.blocks[mb].op(mo) {
+                mop.kind.for_each_use(|u| work.push(u));
+                if matches!(mop.kind, OpKind::BorrowView { .. } | OpKind::RawView { .. }) {
+                    if let Some(ref_val) = mop.result {
+                        for &(ub, uo) in &du.uses[ref_val] {
+                            if let Some(uop) = func.blocks[ub].op(uo) {
+                                uop.kind.for_each_use(|u| work.push(u));
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some((db, do_)) = du.defs[v] {
             if let Some(op) = func.blocks[db].op(do_) {
@@ -2948,6 +3028,23 @@ fn used_entry_params_of_deps(
                     } => {
                         for &(_, _, sv) in &mut_info.cell_stores[*c] {
                             work.push(sv);
+                        }
+                        for &(ub, uo) in &mut_info.cell_uses[*c] {
+                            if let Some(uop) = func.blocks[ub].op(uo) {
+                                if matches!(
+                                    uop.kind,
+                                    OpKind::BorrowView { mutable: true, .. }
+                                        | OpKind::RawView { mutable: true, .. }
+                                ) {
+                                    if let Some(ref_val) = uop.result {
+                                        for &(rub, ruo) in &du.uses[ref_val] {
+                                            if let Some(ruop) = func.blocks[rub].op(ruo) {
+                                                ruop.kind.for_each_use(|u| work.push(u));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -2982,6 +3079,48 @@ fn used_entry_params_of_deps(
         }
     }
     used
+}
+
+fn collect_ret_roots(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    mut_info: &FuncMutInfo,
+    doms: &Dominators,
+) -> BTreeSet<ValueId> {
+    func.blocks
+        .iter_enumerated()
+        .filter_map(|(bi, b)| {
+            if !doms.is_reachable(bi) {
+                return None;
+            }
+            match b.term {
+                RTerm::Return(Some(v)) => {
+                    let mut root = peel_copy_move_wrappers(func, interns, &du.defs, v);
+                    if let Some((db, do_)) = du.defs[root] {
+                        if let Some(Op {
+                            kind: OpKind::CellLoad(c),
+                            ..
+                        }) = func.blocks[db].op(do_)
+                        {
+                            if !mut_info.cell_mutated_in_place[*c]
+                                && mut_info.cell_stores[*c].len() == 1
+                            {
+                                root = peel_copy_move_wrappers(
+                                    func,
+                                    interns,
+                                    &du.defs,
+                                    mut_info.cell_stores[*c][0].2,
+                                );
+                            }
+                        }
+                    }
+                    Some(root)
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Discovers non-overlapping prop-subset derived sub-scopes inside an outer keyed site callee
@@ -3031,19 +3170,7 @@ fn discover_callee_sub_scopes(
             (doms.is_reachable(bi) && matches!(b.term, RTerm::Return(_))).then_some(bi)
         })
         .collect();
-    let ret_roots: BTreeSet<ValueId> = func
-        .blocks
-        .iter_enumerated()
-        .filter_map(|(bi, b)| {
-            if !doms.is_reachable(bi) {
-                return None;
-            }
-            match b.term {
-                RTerm::Return(Some(v)) => Some(peel_copy_move_wrappers(func, interns, &du.defs, v)),
-                _ => None,
-            }
-        })
-        .collect();
+    let ret_roots = collect_ret_roots(func, interns, &du, &mut_info, doms);
 
     let mut scopes: Vec<KeyedSubScope> = Vec::new();
     let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
@@ -3148,6 +3275,7 @@ fn discover_callee_sub_scopes(
                 doms,
                 &in_loop,
                 &claimed_ops,
+                &scopes,
                 bi,
                 oi,
                 is_invoke,
@@ -3183,7 +3311,7 @@ fn discover_callee_sub_scopes(
             continue;
         }
         let mut cur_exit = ipdom[entry_bb];
-        for _ in 0..16 {
+        for _ in 0..64 {
             let Some(exit_bb) = cur_exit else {
                 break;
             };
@@ -3217,6 +3345,7 @@ fn discover_callee_sub_scopes(
                 &can_reach_ret,
                 &claimed_ops,
                 &claimed_blocks,
+                &scopes,
                 nested_plan,
                 entry_bb,
                 exit_bb,
@@ -3224,7 +3353,7 @@ fn discover_callee_sub_scopes(
             ) {
                 if let KeyedSubScopeKind::SeseRegion {
                     ref region_blocks,
-                    entry_start_oi,
+                    ref entry_keep_ops,
                     ..
                 } = scope.kind
                 {
@@ -3233,9 +3362,11 @@ fn discover_callee_sub_scopes(
                             claimed_blocks.insert(rb);
                         }
                         let blk = &func.blocks[rb];
-                        let s_oi = if rb == entry_bb { entry_start_oi } else { 0 };
                         let m_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
-                        for oi in s_oi..m_oi {
+                        for oi in 0..m_oi {
+                            if rb == entry_bb && entry_keep_ops.contains(&oi) {
+                                continue;
+                            }
                             claimed_ops.insert((rb, oi));
                         }
                     }
@@ -3265,6 +3396,7 @@ fn plan_callee_form1_scope(
     doms: &Dominators,
     in_loop: &[bool],
     claimed: &BTreeSet<(RBlockId, usize)>,
+    prior_scopes: &[KeyedSubScope],
     bi: RBlockId,
     anchor_oi: usize,
     anchor_is_invoke: bool,
@@ -3612,7 +3744,8 @@ fn plan_callee_form1_scope(
     }
 
     let deps: Vec<KeyedDep> = dep_set.into_iter().collect();
-    let used_params = used_entry_params_of_deps(func, interns, du, mut_info, doms, &deps);
+    let used_params =
+        used_entry_params_of_deps(func, interns, du, mut_info, doms, &deps, prior_scopes);
     if used_params.len() >= total_non_zst_params {
         return None;
     }
@@ -3634,6 +3767,215 @@ fn plan_callee_form1_scope(
         deps,
         base_slot: 0,
     })
+}
+
+fn op_used_cell_in_keyed(kind: &OpKind) -> Option<CellId> {
+    match kind {
+        OpKind::CellLoad(c)
+        | OpKind::CellStore { cell: c, .. }
+        | OpKind::BorrowView {
+            root: Root::Cell(c),
+            ..
+        }
+        | OpKind::RawView {
+            root: Root::Cell(c),
+            ..
+        }
+        | OpKind::Drop {
+            root: Root::Cell(c),
+            ..
+        } => Some(*c),
+        _ => None,
+    }
+}
+
+fn is_freely_hoistable_in_entry(op: &Op, func: &Func, interns: &Interns) -> bool {
+    let mut uses_ref_or_ptr = false;
+    op.kind.for_each_use(|u| {
+        if super::common::is_any_ref_or_ptr(&interns.types, func.values[u].ty) {
+            uses_ref_or_ptr = true;
+        }
+    });
+    if uses_ref_or_ptr {
+        return false;
+    }
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::Copy(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::VtableEq { .. } => true,
+        OpKind::Unary { op, .. } => matches!(op, UnaryOp::Not),
+        OpKind::Binary { op, .. } => {
+            !matches!(op, BinaryOp::Div | BinaryOp::Rem | BinaryOp::Offset)
+        }
+        OpKind::Cast { to, .. } => !is_mut_ref_or_mut_ptr(&interns.types, *to),
+        OpKind::Call { .. } => matches!(
+            call_host_intrinsic(op, interns),
+            Some(
+                HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::Init
+                    | HostIntrinsic::Once
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// Partitions `entry_bb.plain_ops` into ops that MUST stay before the Form 2 cache check
+/// (`entry_keep_ops`) vs ops that move into `region_entry_bb` (skipped on cache hit).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes dependency- and order-preserving entry_bb partition for Form 2 SESE memoization"
+)]
+fn partition_form2_entry_ops(
+    func: &Func,
+    interns: &Interns,
+    du: &DefsAndUses,
+    mut_info: &FuncMutInfo,
+    doms: &Dominators,
+    region_blocks: &BTreeSet<RBlockId>,
+    cold_owned: &BTreeSet<RBlockId>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    entry_bb: RBlockId,
+    excluded_out: Option<ValueId>,
+    has_external_use: &impl Fn(ValueId) -> bool,
+) -> BTreeSet<usize> {
+    let ops = &func.blocks[entry_bb].plain_ops;
+    let n = ops.len();
+    let in_r_or_cold_block = |b: RBlockId| region_blocks.contains(&b) || cold_owned.contains(&b);
+
+    let cell_used_or_any_dropped_outside = |c: CellId| -> bool {
+        mut_info.cell_uses[c]
+            .iter()
+            .any(|&(ub, _)| doms.is_reachable(ub) && !in_r_or_cold_block(ub))
+            || mut_info.cell_drop_locs[c]
+                .iter()
+                .any(|&(ub, _, _)| doms.is_reachable(ub) && !in_r_or_cold_block(ub))
+    };
+    let cell_used_or_real_dropped_outside = |c: CellId| -> bool {
+        mut_info.cell_uses[c]
+            .iter()
+            .any(|&(ub, _)| doms.is_reachable(ub) && !in_r_or_cold_block(ub))
+            || mut_info.cell_drop_locs[c].iter().any(|&(ub, _, is_real)| {
+                is_real && doms.is_reachable(ub) && !in_r_or_cold_block(ub)
+            })
+    };
+
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    for (oi, op) in ops.iter().enumerate() {
+        if claimed_ops.contains(&(entry_bb, oi)) {
+            keep.insert(oi);
+            continue;
+        }
+        if op
+            .result
+            .is_some_and(|r| Some(r) != excluded_out && has_external_use(r))
+        {
+            keep.insert(oi);
+            continue;
+        }
+        match &op.kind {
+            OpKind::CellAlloc(c) if cell_used_or_any_dropped_outside(*c) => {
+                keep.insert(oi);
+            }
+            OpKind::CellStore { cell: c, .. }
+            | OpKind::BorrowView {
+                root: Root::Cell(c),
+                mutable: true,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                mutable: true,
+                ..
+            }
+            | OpKind::Drop {
+                root: Root::Cell(c),
+                ..
+            } if cell_used_or_real_dropped_outside(*c) => {
+                keep.insert(oi);
+            }
+            OpKind::SetField { base: v, .. }
+            | OpKind::SetDiscriminant { base: v, .. }
+            | OpKind::BorrowView {
+                root: Root::Value(v),
+                mutable: true,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                mutable: true,
+                ..
+            } if Some(*v) != excluded_out
+                && (du.defs[*v].is_none_or(|(db, _)| db != entry_bb) || has_external_use(*v)) =>
+            {
+                keep.insert(oi);
+            }
+            _ => {}
+        }
+    }
+
+    // Close backward over SSA defs, cell alloc/writes, value mutations, and non-hoistable barriers.
+    loop {
+        let prev_len = keep.len();
+        let snapshot: Vec<usize> = keep.iter().copied().collect();
+        for oi in snapshot {
+            let op = &ops[oi];
+            op.kind.for_each_use(|u| {
+                if let Some((db, do_)) = du.defs[u] {
+                    if db == entry_bb && do_ < n {
+                        keep.insert(do_);
+                    }
+                }
+                for &(mb, mo) in &mut_info.val_mut_locs[u] {
+                    if mb == entry_bb && mo < oi {
+                        keep.insert(mo);
+                    }
+                }
+            });
+            if let Some(c) = op_used_cell_in_keyed(&op.kind) {
+                for (prev_oi, prev_op) in ops.iter().enumerate().take(oi) {
+                    let touches_c = matches!(
+                        &prev_op.kind,
+                        OpKind::CellAlloc(pc)
+                            | OpKind::CellStore { cell: pc, .. }
+                            | OpKind::BorrowView {
+                                root: Root::Cell(pc),
+                                mutable: true,
+                                ..
+                            }
+                            | OpKind::RawView {
+                                root: Root::Cell(pc),
+                                mutable: true,
+                                ..
+                            }
+                            | OpKind::Drop {
+                                root: Root::Cell(pc),
+                                ..
+                            } if *pc == c
+                    );
+                    if touches_c {
+                        keep.insert(prev_oi);
+                    }
+                }
+            }
+            if !is_freely_hoistable_in_entry(op, func, interns) {
+                for prev_oi in 0..oi {
+                    keep.insert(prev_oi);
+                }
+            }
+        }
+        if keep.len() == prev_len {
+            break;
+        }
+    }
+
+    keep
 }
 
 #[expect(
@@ -3658,6 +4000,7 @@ fn plan_callee_form2_sese_scope(
     can_reach_ret: &[bool],
     claimed_ops: &BTreeSet<(RBlockId, usize)>,
     claimed_blocks: &BTreeSet<RBlockId>,
+    prior_scopes: &[KeyedSubScope],
     nested_plan: Option<&NestedListPlan>,
     entry_bb: RBlockId,
     exit_bb: RBlockId,
@@ -3665,31 +4008,42 @@ fn plan_callee_form2_sese_scope(
 ) -> Option<KeyedSubScope> {
     let types = &interns.types;
 
-    // Collect `region_blocks` via normal-flow BFS from `entry_bb`, stopping at `exit_bb`.
+    // Collect `region_blocks` via normal-flow BFS from `entry_bb`, stopping at `exit_bb` and
+    // skipping diverging cold (`!can_reach_ret`) branches (panic/OOM/bounds checks).
     let mut region_blocks: BTreeSet<RBlockId> = BTreeSet::from([entry_bb]);
     let mut work: Vec<RBlockId> = vec![entry_bb];
     while let Some(b) = work.pop() {
-        if region_blocks.len() > 64 {
+        if region_blocks.len() > 256 {
             return None;
         }
         match &func.blocks[b].term {
             RTerm::Goto(t) => {
+                if !can_reach_ret[t.block.0 as usize] {
+                    return None;
+                }
                 if t.block != exit_bb && region_blocks.insert(t.block) {
                     work.push(t.block);
                 }
             }
             RTerm::Switch { cases, default, .. } => {
                 for c in cases {
-                    if c.target.block != exit_bb && region_blocks.insert(c.target.block) {
+                    if can_reach_ret[c.target.block.0 as usize]
+                        && c.target.block != exit_bb
+                        && region_blocks.insert(c.target.block)
+                    {
                         work.push(c.target.block);
                     }
                 }
-                if default.block != exit_bb && region_blocks.insert(default.block) {
+                if can_reach_ret[default.block.0 as usize]
+                    && default.block != exit_bb
+                    && region_blocks.insert(default.block)
+                {
                     work.push(default.block);
                 }
             }
             RTerm::Invoke { normal, unwind, .. } => {
-                if can_reach_ret[unwind.block.0 as usize] {
+                if can_reach_ret[unwind.block.0 as usize] || !can_reach_ret[normal.block.0 as usize]
+                {
                     return None;
                 }
                 if normal.block != exit_bb && region_blocks.insert(normal.block) {
@@ -3728,6 +4082,49 @@ fn plan_callee_form2_sese_scope(
     for &pred in &doms.preds[exit_bb] {
         if doms.is_reachable(pred) && !region_blocks.contains(&pred) {
             return None;
+        }
+    }
+
+    // Collect diverging cold/unwind blocks strictly private to `region_blocks` (no reachable
+    // predecessor outside `region_blocks ∪ cold_owned`). Uses inside `cold_owned` only run if `R`
+    // executes and diverges, so they never escape on cache hits or normal completions.
+    let mut cold_owned: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut cold_work: Vec<RBlockId> = Vec::new();
+    for &b in &region_blocks {
+        func.blocks[b].term.for_each_target(|t| {
+            let tb = t.block;
+            if doms.is_reachable(tb)
+                && !can_reach_ret[tb.0 as usize]
+                && tb != exit_bb
+                && !region_blocks.contains(&tb)
+                && cold_owned.insert(tb)
+            {
+                cold_work.push(tb);
+            }
+        });
+    }
+    while let Some(cb) = cold_work.pop() {
+        func.blocks[cb].term.for_each_target(|t| {
+            let tb = t.block;
+            if doms.is_reachable(tb)
+                && !can_reach_ret[tb.0 as usize]
+                && tb != exit_bb
+                && !region_blocks.contains(&tb)
+                && cold_owned.insert(tb)
+            {
+                cold_work.push(tb);
+            }
+        });
+    }
+    loop {
+        let prev = cold_owned.clone();
+        cold_owned.retain(|&cb| {
+            doms.preds[cb].iter().all(|&pred| {
+                !doms.is_reachable(pred) || region_blocks.contains(&pred) || prev.contains(&pred)
+            })
+        });
+        if cold_owned.len() == prev.len() {
+            break;
         }
     }
 
@@ -3776,10 +4173,11 @@ fn plan_callee_form2_sese_scope(
                 if is_effectively_noop_drop(func, interns, funcs, Some(heap), *root, path, glue)
         )
     };
+    let in_r_or_cold = |b: RBlockId| region_blocks.contains(&b) || cold_owned.contains(&b);
     let has_external_use = |v: ValueId| -> bool {
         let term_outside = du.term_uses[v]
             && func.blocks.iter_enumerated().any(|(tb, tblk)| {
-                doms.is_reachable(tb) && !region_blocks.contains(&tb) && {
+                doms.is_reachable(tb) && !in_r_or_cold(tb) && {
                     let mut used = false;
                     tblk.term.for_each_use(|u| {
                         if u == v {
@@ -3793,14 +4191,14 @@ fn plan_callee_form2_sese_scope(
             return true;
         }
         du.uses[v].iter().any(|&(ub, uo)| {
-            doms.is_reachable(ub) && !region_blocks.contains(&ub) && !is_noop_drop_loc(ub, uo)
+            doms.is_reachable(ub) && !in_r_or_cold(ub) && !is_noop_drop_loc(ub, uo)
         })
     };
 
-    // Determine single live-out `out_val` and `entry_start_oi` in `entry_bb`.
-    let (out_val, out_is_exit_param, entry_start_oi) = if func.blocks[exit_bb].params.len() == 1 {
+    // Determine single live-out `out_val` and `entry_keep_ops` in `entry_bb`.
+    let (out_val, out_is_exit_param, entry_keep_ops) = if func.blocks[exit_bb].params.len() == 1 {
         let ov = func.blocks[exit_bb].params[0];
-        // No value defined inside `region_blocks \ {entry_bb}` may escape outside `region_blocks`.
+        // No value defined inside `region_blocks \ {entry_bb}` may escape outside `R ∪ cold_owned`.
         for &b in &region_blocks {
             if b == entry_bb {
                 continue;
@@ -3818,16 +4216,6 @@ fn plan_callee_form2_sese_scope(
                 }
             }
         }
-        let mut max_outside = 0usize;
-        for (oi, op) in func.blocks[entry_bb].plain_ops.iter().enumerate() {
-            if claimed_ops.contains(&(entry_bb, oi)) {
-                max_outside = oi + 1;
-                continue;
-            }
-            if op.result.is_some_and(has_external_use) {
-                max_outside = oi + 1;
-            }
-        }
         if func.blocks[entry_bb]
             .invoke_op()
             .and_then(|o| o.result)
@@ -3835,7 +4223,20 @@ fn plan_callee_form2_sese_scope(
         {
             return None;
         }
-        (ov, true, max_outside)
+        let keep = partition_form2_entry_ops(
+            func,
+            interns,
+            du,
+            mut_info,
+            doms,
+            &region_blocks,
+            &cold_owned,
+            claimed_ops,
+            entry_bb,
+            None,
+            &has_external_use,
+        );
+        (ov, true, keep)
     } else {
         // `exit_bb` has 0 params: find the unique value defined in `R` with live uses outside `R`.
         let mut strict_outs: BTreeSet<ValueId> = BTreeSet::new();
@@ -3857,7 +4258,7 @@ fn plan_callee_form2_sese_scope(
             }
         }
         // Any value allocated in `entry_bb` that is mutated inside `region_blocks` and used
-        // outside `region_blocks` (e.g. `let mut spans = Vec::new(); for ... { spans.push(...); }`)
+        // outside `R ∪ cold_owned` (e.g. `let mut spans = Vec::new(); for ... { spans.push(...); }`)
         // MUST belong inside `R` and counts as a live-out!
         for (oi, op) in func.blocks[entry_bb].plain_ops.iter().enumerate() {
             let Some(res) = op.result else {
@@ -3888,29 +4289,35 @@ fn plan_callee_form2_sese_scope(
         if !doms.dominates(ov_def_bb, exit_bb) {
             return None;
         }
-        let mut max_outside = 0usize;
-        for (oi, op) in func.blocks[entry_bb].plain_ops.iter().enumerate() {
-            if op.result == Some(ov) {
-                continue;
-            }
-            if claimed_ops.contains(&(entry_bb, oi)) || op.result.is_some_and(has_external_use) {
-                max_outside = oi + 1;
-            }
-        }
+        let keep = partition_form2_entry_ops(
+            func,
+            interns,
+            du,
+            mut_info,
+            doms,
+            &region_blocks,
+            &cold_owned,
+            claimed_ops,
+            entry_bb,
+            Some(ov),
+            &has_external_use,
+        );
         if let Some((db, do_)) = du.defs[ov] {
-            if db == entry_bb && do_ < max_outside {
+            if db == entry_bb && keep.contains(&do_) {
                 return None;
             }
         }
-        (ov, false, max_outside)
+        (ov, false, keep)
     };
 
-    // Ensure no op in `region_blocks` at `>= entry_start_oi` overlaps `claimed_ops`.
+    // Ensure no op inside `R` (excluding `entry_keep_ops` in `entry_bb`) overlaps `claimed_ops`.
     for &b in &region_blocks {
         let blk = &func.blocks[b];
-        let s_oi = if b == entry_bb { entry_start_oi } else { 0 };
         let m_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
-        for oi in s_oi..m_oi {
+        for oi in 0..m_oi {
+            if b == entry_bb && entry_keep_ops.contains(&oi) {
+                continue;
+            }
             if claimed_ops.contains(&(b, oi)) {
                 return None;
             }
@@ -3929,13 +4336,18 @@ fn plan_callee_form2_sese_scope(
         mut_info,
         doms,
         &region_blocks,
+        &cold_owned,
         entry_bb,
-        entry_start_oi,
+        &entry_keep_ops,
         None,
         true,
     )?;
 
-    // Resolve external inputs into comparable `KeyedDep`s dominating `(entry_bb, entry_start_oi)`.
+    // Resolve external inputs into comparable `KeyedDep`s dominating the `entry_bb` cache check.
+    let anchor_oi = entry_keep_ops
+        .iter()
+        .next_back()
+        .map_or(0, |&last| last + 1);
     let mut dep_set: BTreeSet<KeyedDep> = BTreeSet::new();
     let mut work: Vec<ValueId> = ext_vals;
     let mut seen: BTreeSet<ValueId> = BTreeSet::new();
@@ -3962,7 +4374,7 @@ fn plan_callee_form2_sese_scope(
             du,
             doms,
             entry_bb,
-            entry_start_oi,
+            anchor_oi,
             &mut_info.cell_stores,
             &mut_info.cell_mutated_in_place,
             &mut_info.val_mut_locs,
@@ -3985,7 +4397,9 @@ fn plan_callee_form2_sese_scope(
         };
         if let Some(v) = v_opt {
             if let Some((db, do_)) = du.defs[v] {
-                if !doms.dominates(db, entry_bb) || (db == entry_bb && do_ >= entry_start_oi) {
+                if !doms.dominates(db, entry_bb)
+                    || (db == entry_bb && !entry_keep_ops.contains(&do_))
+                {
                     return None;
                 }
                 let peeled = peel_copy_move_wrappers(func, interns, &du.defs, v);
@@ -4009,15 +4423,55 @@ fn plan_callee_form2_sese_scope(
 
     let out_ty = func.values[out_val].ty;
     let use_raw_js = if is_cacheable_result_ty(types, out_ty) {
+        if is_host_handle_like(types, out_ty) {
+            if mut_info.val_mut_locs[out_val]
+                .iter()
+                .any(|&(mb, _)| doms.is_reachable(mb) && !in_r_or_cold(mb))
+            {
+                return None;
+            }
+            let peeled_out = peel_copy_move_wrappers(func, interns, &du.defs, out_val);
+            if let Some((pb, po)) = du.defs[peeled_out] {
+                if func.blocks[pb].op(po).is_some_and(|op| {
+                    matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(HostIntrinsic::VecArr | HostIntrinsic::ArrLit)
+                    )
+                }) {
+                    let mut du_cache = BTreeMap::new();
+                    if !super::read_only::is_read_only_vec_arr_js(
+                        table,
+                        funcs,
+                        live,
+                        items,
+                        &mut du_cache,
+                        Some(heap),
+                        fn_name,
+                        out_val,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        }
         !is_direct_strict_eq_slot_ty(types, out_ty)
     } else if is_raw_js_slot_storable(types, heap, out_ty) {
         let mut ignored_ops: BTreeSet<(JsName, RBlockId, usize)> = BTreeSet::new();
         for &b in &region_blocks {
             let blk = &func.blocks[b];
-            let s_oi = if b == entry_bb { entry_start_oi } else { 0 };
             let m_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
-            for oi in s_oi..m_oi {
+            for oi in 0..m_oi {
+                if b == entry_bb && entry_keep_ops.contains(&oi) {
+                    continue;
+                }
                 ignored_ops.insert((fn_name.clone(), b, oi));
+            }
+        }
+        for &cb in &cold_owned {
+            let blk = &func.blocks[cb];
+            let m_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
+            for oi in 0..m_oi {
+                ignored_ops.insert((fn_name.clone(), cb, oi));
             }
         }
         if !are_read_only_gc_values(
@@ -4038,7 +4492,8 @@ fn plan_callee_form2_sese_scope(
     };
 
     let deps: Vec<KeyedDep> = dep_set.into_iter().collect();
-    let used_params = used_entry_params_of_deps(func, interns, du, mut_info, doms, &deps);
+    let used_params =
+        used_entry_params_of_deps(func, interns, du, mut_info, doms, &deps, prior_scopes);
     if used_params.len() >= total_non_zst_params {
         return None;
     }
@@ -4046,7 +4501,7 @@ fn plan_callee_form2_sese_scope(
     Some(KeyedSubScope {
         kind: KeyedSubScopeKind::SeseRegion {
             entry_bb,
-            entry_start_oi,
+            entry_keep_ops,
             exit_bb,
             region_blocks,
             out_is_exit_param,
@@ -6539,6 +6994,8 @@ fn try_plan_sunk_guarded_region(
 
             // Verify `body_blocks` is strictly region-pure (allowing mutations of `v`) and collect
             // its external inputs (all of which MUST dominate `guard_entry`!).
+            let empty_cold = BTreeSet::new();
+            let empty_keep = BTreeSet::new();
             let Some((ext_vals, ext_cells)) = check_region_pure_and_collect_inputs(
                 func,
                 interns,
@@ -6550,8 +7007,9 @@ fn try_plan_sunk_guarded_region(
                 mut_info,
                 doms,
                 &body_blocks,
+                &empty_cold,
                 body_entry,
-                0,
+                &empty_keep,
                 Some(v),
                 false,
             ) else {
@@ -7677,7 +8135,8 @@ fn materialize_keyed_dep(
         }
     };
 
-    // Project `NativeString` to its immutable JS string field `.s` (field 0)!
+    // Project `NativeString` to its immutable JS string field `.s` so slot storage never retains
+    // the mutable `{ s, cap }` wrapper and comparisons compile to a single JS `===`.
     if eq_class_of(interns, heap, raw_ty) == EqClass::NativeString {
         let s_ty = match types.get(types.peeled(raw_ty)).map(|d| &d.kind) {
             Some(TypeKind::Adt {
@@ -7706,6 +8165,9 @@ fn materialize_keyed_dep(
                 return Some((s_val, s_ty));
             }
         }
+        let raw_js = emit_raw_to_js(func, bb, ids, raw_v, origin);
+        let s_val = emit_prop_get_str(func, bb, ids, raw_js, ids.s_s, origin);
+        return Some((s_val, ids.base.js_val_ty));
     }
 
     Some((raw_v, raw_ty))
@@ -8325,9 +8787,9 @@ fn apply_keyed_callee_cache(
         )?;
     }
 
-    // 3. Apply Form 2 (`SeseRegion`) sub-scopes in DESCENDING `(rpo_rank[entry_bb], entry_start_oi)`
-    //    order, tracking `block_remap` (`exit_bb -> post_exit_bb`) and `val_subst` for any Form 1
-    //    scopes that follow.
+    // 3. Apply Form 2 (`SeseRegion`) sub-scopes in DESCENDING `rpo_rank[entry_bb]` order,
+    //    tracking `block_remap` (`exit_bb -> post_exit_bb`), `op_remap` (kept `entry_bb` ops),
+    //    and `val_subst` for any Form 1 scopes that follow.
     let mut form2_indices: Vec<usize> = plan
         .sub_scopes
         .iter()
@@ -8335,15 +8797,14 @@ fn apply_keyed_callee_cache(
         .filter_map(|(i, s)| matches!(s.kind, KeyedSubScopeKind::SeseRegion { .. }).then_some(i))
         .collect();
     form2_indices.sort_by_key(|&i| match &plan.sub_scopes[i].kind {
-        KeyedSubScopeKind::SeseRegion {
-            entry_bb,
-            entry_start_oi,
-            ..
-        } => std::cmp::Reverse((orig_rpo_rank[*entry_bb], *entry_start_oi)),
+        KeyedSubScopeKind::SeseRegion { entry_bb, .. } => {
+            std::cmp::Reverse(orig_rpo_rank[*entry_bb])
+        }
         KeyedSubScopeKind::StraightLine { .. } => unreachable!(),
     });
 
     let mut block_remap: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+    let mut op_remap: BTreeMap<(RBlockId, usize), usize> = BTreeMap::new();
     let mut val_subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let resolve_block = |mut b: RBlockId, remap: &BTreeMap<RBlockId, RBlockId>| -> RBlockId {
         while let Some(&nxt) = remap.get(&b) {
@@ -8356,7 +8817,7 @@ fn apply_keyed_callee_cache(
         let scope = &plan.sub_scopes[idx];
         let KeyedSubScopeKind::SeseRegion {
             entry_bb,
-            entry_start_oi,
+            ref entry_keep_ops,
             exit_bb,
             ref region_blocks,
             out_is_exit_param,
@@ -8364,10 +8825,10 @@ fn apply_keyed_callee_cache(
         else {
             continue;
         };
-        let adj_start = if entry_bb == RBlockId(0) {
-            entry_start_oi + entry_prefix_len
+        let prefix_len = if entry_bb == RBlockId(0) {
+            entry_prefix_len
         } else {
-            entry_start_oi
+            0
         };
         let eff_exit = resolve_block(exit_bb, &block_remap);
         let (post_exit_bb, new_out_opt) = apply_callee_form2_sese(
@@ -8377,13 +8838,15 @@ fn apply_keyed_callee_cache(
             ids,
             scope,
             entry_bb,
-            adj_start,
+            prefix_len,
+            entry_keep_ops,
             eff_exit,
             region_blocks,
             out_is_exit_param,
             slot_box,
             has_no_box,
             &val_subst,
+            &mut op_remap,
             origin,
         )?;
         block_remap.insert(eff_exit, post_exit_bb);
@@ -8411,6 +8874,7 @@ fn apply_keyed_callee_cache(
             has_no_box,
             entry_prefix_len,
             &block_remap,
+            &op_remap,
             &val_subst,
         )?;
     }
@@ -8800,24 +9264,40 @@ fn apply_callee_form2_sese(
     ids: &SynthIds,
     scope: &KeyedSubScope,
     entry_bb: RBlockId,
-    entry_start_oi: usize,
+    prefix_len: usize,
+    entry_keep_ops: &BTreeSet<usize>,
     exit_bb: RBlockId,
     _region_blocks: &BTreeSet<RBlockId>,
     out_is_exit_param: bool,
     slot_box: ValueId,
     has_no_box: ValueId,
     val_subst: &BTreeMap<ValueId, ValueId>,
+    op_remap: &mut BTreeMap<(RBlockId, usize), usize>,
     origin: OriginId,
 ) -> Option<(RBlockId, Option<(ValueId, ValueId)>)> {
     let types = &interns.types;
 
-    // Split `entry_bb` at `entry_start_oi`: move `entry_start_oi..` and `entry_bb.term` into
-    // `region_entry_bb`.
-    let mut entry_ops = std::mem::take(&mut candidate.blocks[entry_bb].plain_ops);
-    let region_entry_ops = entry_ops.split_off(entry_start_oi);
+    // Partition `entry_bb.plain_ops`: keep entry prefix + `entry_keep_ops` before the cache check,
+    // move remaining ops + `entry_bb.term` into `region_entry_bb`.
+    let orig_entry_ops = std::mem::take(&mut candidate.blocks[entry_bb].plain_ops);
+    let mut kept_entry_ops = Vec::with_capacity(prefix_len + entry_keep_ops.len());
+    let mut region_entry_ops = Vec::with_capacity(orig_entry_ops.len());
+    for (i, op) in orig_entry_ops.into_iter().enumerate() {
+        if i < prefix_len {
+            kept_entry_ops.push(op);
+        } else {
+            let orig_oi = i - prefix_len;
+            if entry_keep_ops.contains(&orig_oi) {
+                op_remap.insert((entry_bb, orig_oi), kept_entry_ops.len());
+                kept_entry_ops.push(op);
+            } else {
+                region_entry_ops.push(op);
+            }
+        }
+    }
     let entry_orig_term =
         std::mem::replace(&mut candidate.blocks[entry_bb].term, RTerm::Unreachable);
-    candidate.blocks[entry_bb].plain_ops = entry_ops;
+    candidate.blocks[entry_bb].plain_ops = kept_entry_ops;
 
     let region_entry_bb = push_empty_block(candidate);
     candidate.blocks[region_entry_bb].plain_ops = region_entry_ops;
@@ -9049,6 +9529,7 @@ fn apply_callee_form1_batch(
     has_no_box: ValueId,
     entry_prefix_len: usize,
     block_remap: &BTreeMap<RBlockId, RBlockId>,
+    op_remap: &BTreeMap<(RBlockId, usize), usize>,
     val_subst: &BTreeMap<ValueId, ValueId>,
 ) -> Option<()> {
     let types = &interns.types;
@@ -9057,7 +9538,9 @@ fn apply_callee_form1_batch(
         while let Some(&nxt) = block_remap.get(&cur) {
             cur = nxt;
         }
-        let adj_o = if b == RBlockId(0) && cur == RBlockId(0) {
+        let adj_o = if let Some(&mapped) = op_remap.get(&(b, o)) {
+            mapped
+        } else if b == RBlockId(0) && cur == RBlockId(0) {
             o + entry_prefix_len
         } else {
             o

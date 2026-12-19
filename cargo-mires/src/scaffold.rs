@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::cli::{ScaffoldCliOptions, ScaffoldMode, ScaffoldTemplate};
 use crate::error::{io_err, MiresError, Result};
 
-const DEFAULT_MIRES_CRATE_VERSION: &str = "0.1";
-const DEFAULT_UNPLUGIN_MIRES_VERSION: &str = "^0.1.0";
+const DEFAULT_MIRES_CRATE_VERSION: &str = "0.2";
+const DEFAULT_UNPLUGIN_MIRES_VERSION: &str = "^0.2.0";
 
 const RUST_KEYWORDS: &[&str] = &[
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
@@ -1253,9 +1253,9 @@ mod tests {
   "private": true,
   "type": "module",
   "scripts": {{
-    "dev": "next dev --webpack",
+    "dev": "next dev",
     "dev:turbo": "next dev --turbopack",
-    "build": "next build --webpack",
+    "build": "next build",
     "build:turbo": "next build --turbopack",
     "start": "next start",
     "typecheck": "cargo mires types && tsc --noEmit"
@@ -1764,6 +1764,13 @@ mod tests {
             if template == ScaffoldTemplate::Nextjs {
                 let next_cfg = fs::read_to_string(dest.join("next.config.mjs")).unwrap();
                 assert!(next_cfg.contains("getMiresTurbopackConfig"));
+                let next_pkg: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(dest.join("package.json")).unwrap())
+                        .expect("Next.js package.json must be valid JSON");
+                assert_eq!(next_pkg["scripts"]["dev"], "next dev");
+                assert_eq!(next_pkg["scripts"]["build"], "next build");
+                assert_eq!(next_pkg["scripts"]["dev:turbo"], "next dev --turbopack");
+                assert_eq!(next_pkg["scripts"]["build:turbo"], "next build --turbopack");
                 let next_readme = fs::read_to_string(dest.join("README.md")).unwrap();
                 assert!(next_readme.contains("Turbopack"));
                 assert!(next_readme.contains("Webpack"));
@@ -1861,7 +1868,7 @@ mod tests {
         assert!(dest.join("Cargo.toml").is_file());
         let cargo_toml = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
         assert!(cargo_toml.contains("name = \"custom-name\""));
-        assert!(cargo_toml.contains("mires = \"0.1\""));
+        assert!(cargo_toml.contains("mires = \"0.2\""));
 
         let forced = scaffold_project(&ScaffoldCliOptions {
             mode: ScaffoldMode::Init,

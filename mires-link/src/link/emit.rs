@@ -713,7 +713,7 @@ fn format_wasm_bindgen_error(symbols: &BTreeSet<String>) -> String {
          crate features (e.g. `default-features = false`, such as \
          `chrono = {{ version = \"0.4\", default-features = false, features = [\"clock\", \"std\"] }}` \
          or `getrandom = {{ version = \"0.2\", features = [\"custom\"] }}` without `\"js\"`) or \
-         use `mires::web` / `mires::js_bindings!` instead.",
+         use `mires-web` (`mires_web`) / `mires::js_bindings!` instead.",
         list.join(", ")
     )
 }
@@ -3263,7 +3263,8 @@ assert.strictEqual(helper(), 42);
         assert!(msg.contains("features = [\"clock\", \"std\"]"), "{msg}");
         assert!(msg.contains("getrandom"), "{msg}");
         assert!(msg.contains("features = [\"custom\"]"), "{msg}");
-        assert!(msg.contains("mires::web"), "{msg}");
+        assert!(msg.contains("mires-web"), "{msg}");
+        assert!(msg.contains("mires_web"), "{msg}");
         assert!(msg.contains("mires::js_bindings!"), "{msg}");
     }
 

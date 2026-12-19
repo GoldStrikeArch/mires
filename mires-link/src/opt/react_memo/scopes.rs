@@ -331,6 +331,7 @@ pub(super) fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
         let mut folded_switch = false;
         let defs0 = super::common::build_defs_and_uses(func).defs;
         let mut single_cell_store: BTreeMap<CellId, Option<ValueId>> = BTreeMap::new();
+        let mut cell_alloc_seen: BTreeSet<CellId> = BTreeSet::new();
         let mut mutated_vals: BTreeSet<ValueId> = BTreeSet::new();
         let doms_pre = crate::jir::repr::Dominators::of(func);
         for (bi, blk) in func.blocks.iter_enumerated() {
@@ -339,6 +340,11 @@ pub(super) fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
             }
             for op in blk.all_ops() {
                 match &op.kind {
+                    OpKind::CellAlloc(cell) => {
+                        if !cell_alloc_seen.insert(*cell) {
+                            single_cell_store.insert(*cell, None);
+                        }
+                    }
                     OpKind::CellStore { cell, v } => {
                         single_cell_store
                             .entry(*cell)
@@ -348,9 +354,10 @@ pub(super) fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
                     OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
                         mutated_vals.insert(*base);
                     }
+                    // Any borrow (including shared `&`, which may reach `UnsafeCell`/`Cell`) or
+                    // non-noop drop can mutate cell/value storage; fail closed.
                     OpKind::BorrowView {
                         root: Root::Cell(cell),
-                        mutable: true,
                         ..
                     }
                     | OpKind::RawView {
@@ -359,9 +366,15 @@ pub(super) fn cleanup_c0_cfg_and_params(func: &mut Func) -> bool {
                     } => {
                         single_cell_store.insert(*cell, None);
                     }
+                    OpKind::Drop {
+                        root: Root::Cell(cell),
+                        glue,
+                        ..
+                    } if !matches!(glue, crate::jir::semantic::DropGlue::None) => {
+                        single_cell_store.insert(*cell, None);
+                    }
                     OpKind::BorrowView {
                         root: Root::Value(v),
-                        mutable: true,
                         ..
                     }
                     | OpKind::RawView {

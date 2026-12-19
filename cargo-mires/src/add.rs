@@ -1159,7 +1159,9 @@ fn plan_vite_config_update(
                     entries.push(plugin_call.as_str());
                     notes.push("registered `miresVitePlugin`");
                 }
-                if let Some(patched) = patch_plugins_array_config(&raw, &imports, &entries) {
+                if let Some(patched) =
+                    patch_plugins_array_config(&raw, PluginsConfigKind::Vite, &imports, &entries)
+                {
                     planned_writes.push(PlannedWrite {
                         path: cfg_path.clone(),
                         content: patched,
@@ -1301,6 +1303,7 @@ fn plan_esbuild_config_update(
             }
             if let Some(patched) = patch_plugins_array_config(
                 &raw,
+                PluginsConfigKind::Esbuild,
                 &["import { miresEsbuildPlugin } from \"unplugin-mires/esbuild\";"],
                 &[plugin_call.as_str()],
             ) {
@@ -1347,11 +1350,11 @@ fn find_esm_import_insert_offset(raw: &str) -> usize {
     let mut pos = 0usize;
 
     // UTF-8 BOM
-    if raw.starts_with('\u{feff}') {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
         pos = 3;
     }
     // Shebang
-    if raw[pos..].starts_with("#!") {
+    if bytes[pos..].starts_with(b"#!") {
         pos = advance_past_line(bytes, pos);
     }
 
@@ -1384,7 +1387,8 @@ fn find_esm_import_insert_offset(raw: &str) -> usize {
             return before;
         }
         // Directive prologue (`"use strict";` / `'use strict';`).
-        if raw[pos..].starts_with("\"use strict\"") || raw[pos..].starts_with("'use strict'") {
+        if bytes[pos..].starts_with(b"\"use strict\"") || bytes[pos..].starts_with(b"'use strict'")
+        {
             pos = advance_past_line(bytes, pos);
             continue;
         }
@@ -1416,8 +1420,22 @@ fn insert_esm_imports(raw: &str, imports: &[&str]) -> (String, usize) {
     (out, block.len())
 }
 
-fn patch_plugins_array_config(raw: &str, imports: &[&str], entries: &[&str]) -> Option<String> {
-    let bracket_pos = find_vite_plugins_array_open(raw)?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PluginsConfigKind {
+    Vite,
+    Esbuild,
+}
+
+fn patch_plugins_array_config(
+    raw: &str,
+    kind: PluginsConfigKind,
+    imports: &[&str],
+    entries: &[&str],
+) -> Option<String> {
+    let bracket_pos = match kind {
+        PluginsConfigKind::Vite => find_vite_plugins_array_open(raw)?,
+        PluginsConfigKind::Esbuild => find_esbuild_plugins_array_open(raw)?,
+    };
     let (with_imports, shift) = insert_esm_imports(raw, imports);
     let insert_pos = bracket_pos + shift + 1;
 
@@ -1437,14 +1455,14 @@ fn patch_plugins_array_config(raw: &str, imports: &[&str], entries: &[&str]) -> 
 fn patch_vite_config(raw: &str, plugin_call: &str) -> Option<String> {
     patch_plugins_array_config(
         raw,
+        PluginsConfigKind::Vite,
         &["import { miresVitePlugin } from \"unplugin-mires/vite\";"],
         &[plugin_call],
     )
 }
 
 fn patch_nextjs_config(raw: &str, crate_dir_json: &str, extra_opts: &str) -> Option<String> {
-    let export_pos = find_export_default_offset(raw)?;
-    let expr_start = export_pos + "export default".len();
+    let (export_pos, expr_start) = find_export_default_span(raw)?;
     let tail = raw[expr_start..].trim();
     let expr = tail.strip_suffix(';').unwrap_or(tail).trim();
     if expr.is_empty() {
@@ -1468,11 +1486,13 @@ fn patch_nextjs_config(raw: &str, crate_dir_json: &str, extra_opts: &str) -> Opt
     Some(with_import)
 }
 
-/// Find the byte offset of top-level `export default` outside comments and strings.
-fn find_export_default_offset(raw: &str) -> Option<usize> {
+/// Find `(export_start, default_end)` byte offsets of top-level `export default` outside comments
+/// and strings.
+fn find_export_default_span(raw: &str) -> Option<(usize, usize)> {
     let b = raw.as_bytes();
     let len = b.len();
-    let mut i = 0;
+    let mut i = skip_bom(b);
+    let mut depth = 0usize;
     while i < len {
         match b[i] {
             b'/' if i + 1 < len && b[i + 1] == b'/' => {
@@ -1488,19 +1508,21 @@ fn find_export_default_offset(raw: &str) -> Option<usize> {
             b'`' => {
                 i = skip_template(b, i + 1)?;
             }
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
             c if is_js_ident_start(c) => {
                 let start = i;
-                i += 1;
-                while i < len && is_js_ident_continue(b[i]) {
-                    i += 1;
-                }
-                if &raw[start..i] == "export" {
+                i = advance_js_ident(b, i);
+                if depth == 0 && &b[start..i] == b"export" {
                     let after_ws = skip_ws_and_comments(b, i)?;
-                    if raw[after_ws..].starts_with("default") {
-                        let after_def = after_ws + "default".len();
-                        if b.get(after_def).is_none_or(|c| !is_js_ident_continue(*c)) {
-                            return Some(start);
-                        }
+                    if starts_with_keyword(b, after_ws, b"default") {
+                        return Some((start, after_ws + b"default".len()));
                     }
                 }
             }
@@ -1516,8 +1538,9 @@ fn find_export_default_offset(raw: &str) -> Option<usize> {
 /// outside comments and string/template literals.
 fn js_contains_code_token(raw: &str, needle: &str) -> bool {
     let b = raw.as_bytes();
+    let needle_bytes = needle.as_bytes();
     let len = b.len();
-    let mut i = 0;
+    let mut i = skip_bom(b);
     while i < len {
         match b[i] {
             b'/' if i + 1 < len && b[i + 1] == b'/' => {
@@ -1543,7 +1566,7 @@ fn js_contains_code_token(raw: &str, needle: &str) -> bool {
                 i = end;
             }
             _ => {
-                if raw[i..].starts_with(needle) {
+                if b[i..].starts_with(needle_bytes) {
                     let prev_ok = i == 0 || !is_js_ident_continue(b[i - 1]);
                     if prev_ok {
                         return true;
@@ -1556,16 +1579,28 @@ fn js_contains_code_token(raw: &str, needle: &str) -> bool {
     false
 }
 
-/// Locates the `[` byte index of a literal `plugins: [...]` property in a Vite/esbuild JS/TS config.
+/// Locates the `[` byte index of the top-level `plugins: [...]` property inside the exported Vite
+/// config object literal (`export default { ... }`, `defineConfig({ ... })`, arrow/function
+/// wrappers, or an unambiguous top-level binding `export default config`).
 ///
-/// Skips comments and string/template literals and requires `:` immediately after `plugins`
-/// followed by `[` so shorthand `{ plugins }` or computed `plugins: getPlugins()` configs are
-/// refused rather than mutating an unrelated array (such as `optimizeDeps.include`).
+/// Only matches `plugins` at depth 1 of the exported config object so nested `plugins` arrays
+/// (such as `build.rollupOptions.plugins`) and unrelated bindings are never mutated.
 fn find_vite_plugins_array_open(raw: &str) -> Option<usize> {
     let b = raw.as_bytes();
+    let (_, expr_start) = find_export_default_span(raw)?;
+    let obj_brace = resolve_config_object_brace(b, expr_start, true, 3)?;
+    find_plugins_array_in_object_literal(b, obj_brace)
+}
+
+/// Locates the `[` byte index of the top-level `plugins: [...]` property inside an esbuild
+/// `build({ ... })` / `buildSync({ ... })` / `context({ ... })` options object literal (falling
+/// back to an `export default { ... }` config object for `esbuild.config.*`).
+fn find_esbuild_plugins_array_open(raw: &str) -> Option<usize> {
+    let b = raw.as_bytes();
     let len = b.len();
-    let mut i = 0;
-    let mut prev_sig: u8 = b'{';
+    let mut i = skip_bom(b);
+    let mut prev_word_was_function = false;
+    let mut matches = Vec::new();
 
     while i < len {
         match b[i] {
@@ -1577,29 +1612,463 @@ fn find_vite_plugins_array_open(raw: &str) -> Option<usize> {
             }
             b'\'' | b'"' => {
                 let q = b[i];
-                let start = i;
                 i = skip_quoted(b, i + 1, q)?;
-                // Allow quoted property name `"plugins": [...]` / `'plugins': [...]`.
-                if &raw[start + 1..i - 1] == "plugins" && matches!(prev_sig, b'{' | b',' | b';') {
-                    if let Some(open) = match_colon_then_open_bracket(b, i) {
-                        return Some(open);
+                prev_word_was_function = false;
+            }
+            b'`' => {
+                i = skip_template(b, i + 1)?;
+                prev_word_was_function = false;
+            }
+            c if is_js_ident_start(c) => {
+                let start = i;
+                i = advance_js_ident(b, i);
+                let ident = &b[start..i];
+                if !prev_word_was_function && matches!(ident, b"build" | b"buildSync" | b"context")
+                {
+                    let after = skip_ws_and_comments(b, i)?;
+                    if b.get(after).copied() == Some(b'(') {
+                        let arg_start = skip_ws_and_comments(b, after + 1)?;
+                        if let Some(obj_brace) = resolve_config_object_brace(b, arg_start, false, 3)
+                        {
+                            if let Some(open) = find_plugins_array_in_object_literal(b, obj_brace) {
+                                matches.push(open);
+                            }
+                        }
                     }
                 }
+                prev_word_was_function = ident == b"function";
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            _ => {
+                prev_word_was_function = false;
+                i += 1;
+            }
+        }
+    }
+
+    match matches.as_slice() {
+        [single] => Some(*single),
+        [] => find_vite_plugins_array_open(raw),
+        _ => None,
+    }
+}
+
+/// Resolves an expression starting at `expr_start` to the `{` byte index of its config object
+/// literal, unwrapping parentheses, TypeScript angle-bracket casts, optional `defineConfig(...)`
+/// and function/arrow wrappers (when `allow_vite_wrappers` is `true`), and unambiguous top-level
+/// variable bindings.
+fn resolve_config_object_brace(
+    b: &[u8],
+    expr_start: usize,
+    allow_vite_wrappers: bool,
+    mut ident_fuel: usize,
+) -> Option<usize> {
+    let mut i = expr_start;
+    for _ in 0..16 {
+        i = skip_ws_and_comments(b, i)?;
+        let cur = *b.get(i)?;
+        if cur == b'{' {
+            return Some(i);
+        }
+        if cur == b'<' {
+            i = skip_ts_angle_type(b, i)?;
+            continue;
+        }
+        if cur == b'(' {
+            let close = find_matching_delim(b, i, b'(', b')')?;
+            let after = skip_ws_and_comments(b, close + 1)?;
+            if allow_vite_wrappers {
+                if let Some(arrow_end) = match_arrow_after_params(b, after) {
+                    let body = skip_ws_and_comments(b, arrow_end)?;
+                    if b.get(body).copied() == Some(b'{') {
+                        let ret_expr = find_unique_return_expr_in_block(b, body)?;
+                        i = ret_expr;
+                        continue;
+                    }
+                    i = body;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if is_js_ident_start(cur) {
+            let ident_end = advance_js_ident(b, i);
+            let ident = &b[i..ident_end];
+            if allow_vite_wrappers && ident == b"async" {
+                i = ident_end;
+                continue;
+            }
+            if allow_vite_wrappers && ident == b"function" {
+                let body_brace = find_function_body_brace(b, ident_end)?;
+                i = find_unique_return_expr_in_block(b, body_brace)?;
+                continue;
+            }
+            let after = skip_ws_and_comments(b, ident_end)?;
+            if allow_vite_wrappers && b[after..].starts_with(b"=>") {
+                let body = skip_ws_and_comments(b, after + 2)?;
+                if b.get(body).copied() == Some(b'{') {
+                    i = find_unique_return_expr_in_block(b, body)?;
+                    continue;
+                }
+                i = body;
+                continue;
+            }
+            // Optional member chain (e.g. `vite.defineConfig(...)`).
+            let mut last_ident = ident;
+            let mut chain_end = after;
+            let mut has_member_chain = false;
+            while b.get(chain_end).copied() == Some(b'.') {
+                has_member_chain = true;
+                let next = skip_ws_and_comments(b, chain_end + 1)?;
+                if !b.get(next).copied().is_some_and(is_js_ident_start) {
+                    return None;
+                }
+                let next_end = advance_js_ident(b, next);
+                last_ident = &b[next..next_end];
+                chain_end = skip_ws_and_comments(b, next_end)?;
+            }
+            if allow_vite_wrappers
+                && last_ident == b"defineConfig"
+                && b.get(chain_end).copied() == Some(b'(')
+            {
+                i = chain_end + 1;
+                continue;
+            }
+            if !has_member_chain && is_expr_terminator(b, after) {
+                ident_fuel = ident_fuel.checked_sub(1)?;
+                i = find_unique_top_level_binding_rhs(b, ident)?;
+                continue;
+            }
+            return None;
+        }
+        return None;
+    }
+    None
+}
+
+/// Matches `=>` or `: <ReturnType> =>` immediately after a function/arrow parameter list `)`,
+/// returning the byte index right after `=>`.
+fn match_arrow_after_params(b: &[u8], start: usize) -> Option<usize> {
+    if b[start..].starts_with(b"=>") {
+        return Some(start + 2);
+    }
+    if b.get(start).copied() != Some(b':') {
+        return None;
+    }
+    let len = b.len();
+    let mut i = start + 1;
+    let mut delim_depth = 0usize;
+    let mut angle_depth = 0usize;
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => i = skip_line_comment(b, i),
+            b'/' if i + 1 < len && b[i + 1] == b'*' => i = skip_block_comment(b, i)?,
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
+            }
+            b'`' => i = skip_template(b, i + 1)?,
+            b'=' if i + 1 < len && b[i + 1] == b'>' => {
+                if delim_depth == 0 && angle_depth == 0 {
+                    return Some(i + 2);
+                }
+                i += 2;
+            }
+            b'(' | b'[' | b'{' => {
+                delim_depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if delim_depth == 0 {
+                    return None;
+                }
+                delim_depth -= 1;
+                i += 1;
+            }
+            b'<' => {
+                angle_depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if delim_depth == 0 && angle_depth == 0 => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Advances from immediately after `function` to the opening `{` of its body block.
+fn find_function_body_brace(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = skip_ws_and_comments(b, start)?;
+    if b.get(i).copied() == Some(b'*') {
+        i = skip_ws_and_comments(b, i + 1)?;
+    }
+    if b.get(i).copied().is_some_and(is_js_ident_start) {
+        i = advance_js_ident(b, i);
+        i = skip_ws_and_comments(b, i)?;
+    }
+    if b.get(i).copied() == Some(b'<') {
+        i = skip_ts_angle_type(b, i)?;
+        i = skip_ws_and_comments(b, i)?;
+    }
+    if b.get(i).copied() != Some(b'(') {
+        return None;
+    }
+    let close = find_matching_delim(b, i, b'(', b')')?;
+    let mut cur = skip_ws_and_comments(b, close + 1)?;
+    if b.get(cur).copied() == Some(b'{') {
+        return Some(cur);
+    }
+    if b.get(cur).copied() != Some(b':') {
+        return None;
+    }
+    // Skip TS return type annotation until the function body `{` at depth 0.
+    cur += 1;
+    let mut paren_bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut prev_sig: u8 = b':';
+    while cur < b.len() {
+        match b[cur] {
+            b'/' if cur + 1 < b.len() && b[cur + 1] == b'/' => cur = skip_line_comment(b, cur),
+            b'/' if cur + 1 < b.len() && b[cur + 1] == b'*' => cur = skip_block_comment(b, cur)?,
+            b'\'' | b'"' => {
+                let q = b[cur];
+                cur = skip_quoted(b, cur + 1, q)?;
+                prev_sig = q;
+            }
+            b'`' => {
+                cur = skip_template(b, cur + 1)?;
+                prev_sig = b'`';
+            }
+            b'=' if cur + 1 < b.len() && b[cur + 1] == b'>' => {
+                prev_sig = b'>';
+                cur += 2;
+            }
+            b'(' | b'[' => {
+                paren_bracket_depth += 1;
+                prev_sig = b[cur];
+                cur += 1;
+            }
+            b')' | b']' => {
+                paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
+                prev_sig = b[cur];
+                cur += 1;
+            }
+            b'<' => {
+                angle_depth += 1;
+                prev_sig = b'<';
+                cur += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                prev_sig = b'>';
+                cur += 1;
+            }
+            b'{' if paren_bracket_depth == 0 && angle_depth == 0 => {
+                // Distinguish a type literal `{ a: number }` (immediately after `:`, `|`, `&`, `=>`)
+                // from the function body `{` (after a type name, `>`, `)`, `]`, or `}`).
+                if matches!(prev_sig, b':' | b'|' | b'&') {
+                    cur = find_matching_delim(b, cur, b'{', b'}')? + 1;
+                    prev_sig = b'}';
+                } else {
+                    return Some(cur);
+                }
+            }
+            b'{' => {
+                cur = find_matching_delim(b, cur, b'{', b'}')? + 1;
+                prev_sig = b'}';
+            }
+            b';' if paren_bracket_depth == 0 && angle_depth == 0 => return None,
+            c if c.is_ascii_whitespace() => cur += 1,
+            c => {
+                prev_sig = c;
+                cur += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Finds the expression start of a unique `return <expr>` statement inside a function body `{ ... }`.
+///
+/// Fails closed (`None`) if the block has zero or multiple returns, or contains a `return` inside
+/// a control-flow branch (`if`/`else`/`switch`/`try`/`catch`).
+fn find_unique_return_expr_in_block(b: &[u8], block_open: usize) -> Option<usize> {
+    let block_close = find_matching_delim(b, block_open, b'{', b'}')?;
+    let mut i = block_open + 1;
+    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut returns = Vec::new();
+    let mut prev_byte: u8 = b'{';
+    let mut pending_control_block = false;
+    let mut control_stack: Vec<usize> = Vec::new();
+
+    while i < block_close {
+        match b[i] {
+            b'/' if i + 1 < block_close && b[i + 1] == b'/' => {
+                i = skip_line_comment(b, i);
+            }
+            b'/' if i + 1 < block_close && b[i + 1] == b'*' => {
+                i = skip_block_comment(b, i)?;
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
+                prev_byte = q;
+            }
+            b'`' => {
+                i = skip_template(b, i + 1)?;
+                prev_byte = b'`';
+            }
+            b'(' => {
+                depth += 1;
+                paren_depth += 1;
+                prev_byte = b'(';
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                paren_depth = paren_depth.saturating_sub(1);
+                prev_byte = b')';
+                i += 1;
+            }
+            b'[' => {
+                depth += 1;
+                prev_byte = b'[';
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                prev_byte = b']';
+                i += 1;
+            }
+            b'{' => {
+                depth += 1;
+                if pending_control_block && paren_depth == 0 {
+                    control_stack.push(depth);
+                    pending_control_block = false;
+                }
+                prev_byte = b'{';
+                i += 1;
+            }
+            b'}' => {
+                if control_stack.last().copied() == Some(depth) {
+                    control_stack.pop();
+                }
+                depth = depth.saturating_sub(1);
+                prev_byte = b'}';
+                i += 1;
+            }
+            c if is_js_ident_start(c) => {
+                let start = i;
+                i = advance_js_ident(b, i);
+                let ident = &b[start..i];
+                if prev_byte != b'.' {
+                    if ident == b"return" {
+                        if depth == 0 {
+                            returns.push(skip_ws_and_comments(b, i)?);
+                        } else if control_stack.last().copied() == Some(depth) {
+                            return None;
+                        }
+                    } else if (depth == 0 || control_stack.last().copied() == Some(depth))
+                        && matches!(
+                            ident,
+                            b"if" | b"else" | b"switch" | b"try" | b"catch" | b"for" | b"while"
+                        )
+                    {
+                        pending_control_block = true;
+                    }
+                }
+                prev_byte = b'a';
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            c => {
+                if c == b';' {
+                    pending_control_block = false;
+                }
+                prev_byte = c;
+                i += 1;
+            }
+        }
+    }
+
+    match returns.as_slice() {
+        [single] => Some(*single),
+        _ => None,
+    }
+}
+
+/// Locates the RHS start of a unique, never-reassigned top-level `const|let|var <target> = <rhs>`
+/// declaration. Returns `None` if missing, declared more than once, or reassigned.
+fn find_unique_top_level_binding_rhs(b: &[u8], target: &[u8]) -> Option<usize> {
+    let len = b.len();
+    let mut i = skip_bom(b);
+    let mut depth = 0usize;
+    let mut decl_rhs: Vec<usize> = Vec::new();
+    let mut decl_ident_positions: Vec<usize> = Vec::new();
+    let mut prev_sig: u8 = b';';
+
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                i = skip_line_comment(b, i);
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i = skip_block_comment(b, i)?;
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
                 prev_sig = q;
             }
             b'`' => {
                 i = skip_template(b, i + 1)?;
                 prev_sig = b'`';
             }
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                prev_sig = b[i];
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                prev_sig = b[i];
+                i += 1;
+            }
             c if is_js_ident_start(c) => {
                 let start = i;
-                i += 1;
-                while i < len && is_js_ident_continue(b[i]) {
-                    i += 1;
-                }
-                if &raw[start..i] == "plugins" && matches!(prev_sig, b'{' | b',' | b';') {
-                    if let Some(open) = match_colon_then_open_bracket(b, i) {
-                        return Some(open);
+                i = advance_js_ident(b, i);
+                let ident = &b[start..i];
+                if depth == 0 && prev_sig != b'.' && matches!(ident, b"const" | b"let" | b"var") {
+                    let name_start = skip_ws_and_comments(b, i)?;
+                    if b.get(name_start).copied().is_some_and(is_js_ident_start) {
+                        let name_end = advance_js_ident(b, name_start);
+                        if &b[name_start..name_end] == target {
+                            decl_ident_positions.push(name_start);
+                            let eq_pos = find_binding_equals(b, name_end)?;
+                            decl_rhs.push(eq_pos + 1);
+                            i = eq_pos + 1;
+                            prev_sig = b'=';
+                            continue;
+                        }
+                    }
+                } else if ident == target
+                    && prev_sig != b'.'
+                    && !decl_ident_positions.contains(&start)
+                {
+                    let after = skip_ws_and_comments(b, i)?;
+                    if b.get(after).copied() == Some(b'=')
+                        && !matches!(b.get(after + 1).copied(), Some(b'=' | b'>'))
+                    {
+                        return None;
                     }
                 }
                 prev_sig = b'a';
@@ -1613,7 +2082,244 @@ fn find_vite_plugins_array_open(raw: &str) -> Option<usize> {
             }
         }
     }
+
+    match decl_rhs.as_slice() {
+        [single] => Some(*single),
+        _ => None,
+    }
+}
+
+/// Scans past an optional TypeScript type annotation (`: UserConfig`) after a variable name to the
+/// initializer `=` sign.
+fn find_binding_equals(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = skip_ws_and_comments(b, start)?;
+    if b.get(i).copied() == Some(b'=') && !matches!(b.get(i + 1).copied(), Some(b'=' | b'>')) {
+        return Some(i);
+    }
+    if b.get(i).copied() != Some(b':') {
+        return None;
+    }
+    i += 1;
+    let mut delim_depth = 0usize;
+    let mut angle_depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => i = skip_line_comment(b, i),
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => i = skip_block_comment(b, i)?,
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
+            }
+            b'`' => i = skip_template(b, i + 1)?,
+            b'=' if i + 1 < b.len() && matches!(b[i + 1], b'=' | b'>') => i += 2,
+            b'=' if delim_depth == 0 && angle_depth == 0 => return Some(i),
+            b'(' | b'[' | b'{' => {
+                delim_depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                delim_depth = delim_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'<' => {
+                angle_depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if delim_depth == 0 && angle_depth == 0 => return None,
+            _ => i += 1,
+        }
+    }
     None
+}
+
+/// Scans an object literal starting at `brace_open` (`{`) and locates `[` of a literal
+/// `plugins: [...]` / `"plugins": [...]` / `'plugins': [...]` property at depth 1 (immediate
+/// properties of that object literal only).
+fn find_plugins_array_in_object_literal(b: &[u8], brace_open: usize) -> Option<usize> {
+    if b.get(brace_open).copied() != Some(b'{') {
+        return None;
+    }
+    let len = b.len();
+    let mut i = brace_open + 1;
+    let mut depth = 0usize;
+    let mut expect_prop_key = true;
+
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                i = skip_line_comment(b, i);
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i = skip_block_comment(b, i)?;
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                let start = i;
+                i = skip_quoted(b, i + 1, q)?;
+                if depth == 0 && expect_prop_key {
+                    if &b[start + 1..i - 1] == b"plugins" {
+                        if let Some(open) = match_colon_then_open_bracket(b, i) {
+                            return Some(open);
+                        }
+                    }
+                    expect_prop_key = false;
+                }
+            }
+            b'`' => {
+                i = skip_template(b, i + 1)?;
+                if depth == 0 {
+                    expect_prop_key = false;
+                }
+            }
+            b'{' | b'(' | b'[' => {
+                if depth == 0 {
+                    expect_prop_key = false;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                expect_prop_key = true;
+                i += 1;
+            }
+            c if is_js_ident_start(c) => {
+                let start = i;
+                i = advance_js_ident(b, i);
+                if depth == 0 && expect_prop_key {
+                    if &b[start..i] == b"plugins" {
+                        if let Some(open) = match_colon_then_open_bracket(b, i) {
+                            return Some(open);
+                        }
+                    }
+                    expect_prop_key = false;
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            _ => {
+                if depth == 0 {
+                    expect_prop_key = false;
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_delim(b: &[u8], open_pos: usize, open: u8, close: u8) -> Option<usize> {
+    if b.get(open_pos).copied() != Some(open) {
+        return None;
+    }
+    let len = b.len();
+    let mut i = open_pos + 1;
+    let mut depth = 1usize;
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => i = skip_line_comment(b, i),
+            b'/' if i + 1 < len && b[i + 1] == b'*' => i = skip_block_comment(b, i)?,
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
+            }
+            b'`' => i = skip_template(b, i + 1)?,
+            c if c == open => {
+                depth += 1;
+                i += 1;
+            }
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_ts_angle_type(b: &[u8], open_pos: usize) -> Option<usize> {
+    if b.get(open_pos).copied() != Some(b'<') {
+        return None;
+    }
+    let len = b.len();
+    let mut i = open_pos + 1;
+    let mut depth = 1usize;
+    while i < len {
+        match b[i] {
+            b'/' if i + 1 < len && b[i + 1] == b'/' => i = skip_line_comment(b, i),
+            b'/' if i + 1 < len && b[i + 1] == b'*' => i = skip_block_comment(b, i)?,
+            b'\'' | b'"' => {
+                let q = b[i];
+                i = skip_quoted(b, i + 1, q)?;
+            }
+            b'`' => i = skip_template(b, i + 1)?,
+            b'=' if i + 1 < len && b[i + 1] == b'>' => i += 2,
+            b'<' => {
+                depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_expr_terminator(b: &[u8], i: usize) -> bool {
+    match b.get(i).copied() {
+        None | Some(b';' | b')' | b',' | b'}') => true,
+        Some(_) => starts_with_keyword(b, i, b"satisfies") || starts_with_keyword(b, i, b"as"),
+    }
+}
+
+fn starts_with_keyword(b: &[u8], i: usize, kw: &[u8]) -> bool {
+    b[i..].starts_with(kw)
+        && b.get(i + kw.len())
+            .is_none_or(|c| !is_js_ident_continue(*c))
+}
+
+fn skip_bom(b: &[u8]) -> usize {
+    if b.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    }
+}
+
+fn advance_js_ident(b: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < b.len() && is_js_ident_continue(b[i]) {
+        i += 1;
+    }
+    i
 }
 
 fn match_colon_then_open_bracket(b: &[u8], mut i: usize) -> Option<usize> {
@@ -1627,6 +2333,9 @@ fn match_colon_then_open_bracket(b: &[u8], mut i: usize) -> Option<usize> {
 
 fn skip_ws_and_comments(b: &[u8], mut i: usize) -> Option<usize> {
     let len = b.len();
+    if i == 0 && b.starts_with(b"\xef\xbb\xbf") {
+        i = 3;
+    }
     while i < len {
         if b[i].is_ascii_whitespace() {
             i += 1;
@@ -1675,25 +2384,64 @@ fn skip_quoted(b: &[u8], mut i: usize, quote: u8) -> Option<usize> {
 }
 
 fn skip_template(b: &[u8], mut i: usize) -> Option<usize> {
+    enum TemplateFrame {
+        Text,
+        Interp(usize),
+    }
+
+    let mut stack = vec![TemplateFrame::Text];
     while i < b.len() {
-        if b[i] == b'\\' {
-            i += 2;
-            continue;
+        match stack.last_mut()? {
+            TemplateFrame::Text => match b[i] {
+                b'\\' => i += 2,
+                b'`' => {
+                    stack.pop();
+                    i += 1;
+                    if stack.is_empty() {
+                        return Some(i);
+                    }
+                }
+                b'$' if i + 1 < b.len() && b[i + 1] == b'{' => {
+                    stack.push(TemplateFrame::Interp(1));
+                    i += 2;
+                }
+                _ => i += 1,
+            },
+            TemplateFrame::Interp(braces) => match b[i] {
+                b'/' if i + 1 < b.len() && b[i + 1] == b'/' => i = skip_line_comment(b, i),
+                b'/' if i + 1 < b.len() && b[i + 1] == b'*' => i = skip_block_comment(b, i)?,
+                b'\'' | b'"' => {
+                    let q = b[i];
+                    i = skip_quoted(b, i + 1, q)?;
+                }
+                b'`' => {
+                    stack.push(TemplateFrame::Text);
+                    i += 1;
+                }
+                b'{' => {
+                    *braces += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    *braces -= 1;
+                    i += 1;
+                    if *braces == 0 {
+                        stack.pop();
+                    }
+                }
+                _ => i += 1,
+            },
         }
-        if b[i] == b'`' {
-            return Some(i + 1);
-        }
-        i += 1;
     }
     None
 }
 
 const fn is_js_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c == b'$'
+    c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80
 }
 
 const fn is_js_ident_continue(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
 
 fn crate_has_mires_exports(root: &Path) -> bool {
@@ -1796,9 +2544,9 @@ mod tests {
         let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(cargo.contains("serde = \"1\""));
         assert!(cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"));
-        assert!(cargo.contains("mires = \"0.1\""));
-        assert!(cargo.contains("mires-react = \"0.1\""));
-        assert!(cargo.contains("mires-web = \"0.1\""));
+        assert!(cargo.contains("mires = \"0.2\""));
+        assert!(cargo.contains("mires-react = \"0.2\""));
+        assert!(cargo.contains("mires-web = \"0.2\""));
         assert!(cargo.contains("[lints.rust]"));
         assert!(cargo.contains("check-cfg = ['cfg(mires)']"));
         assert!(cargo.contains("[package.metadata.mires]"));
@@ -1807,7 +2555,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
         assert_eq!(pkg["dependencies"]["react"], "^19.0.0");
         assert_eq!(pkg["dependencies"]["react-dom"], "^19.0.0");
-        assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.1.0");
+        assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.0");
         assert_eq!(pkg["devDependencies"]["@vitejs/plugin-react"], "^4.3.0");
 
         let vite_cfg = fs::read_to_string(root.join("vite.config.ts")).unwrap();
@@ -2079,7 +2827,159 @@ workspace = true
             serde_json::from_str(&fs::read_to_string(esb_root.join("package.json")).unwrap())
                 .unwrap();
         assert_eq!(pkg["devDependencies"]["esbuild"], "^0.25.0");
-        assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.1.0");
+        assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.0");
         let _ = fs::remove_dir_all(&esb_root);
+    }
+
+    #[test]
+    fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
+        // 1. Nested `build.rollupOptions.plugins` before top-level `plugins` must leave nested untouched.
+        let nested_first =
+            "export default { build: { rollupOptions: { plugins: [] } }, plugins: [react()] };\n";
+        let patched = patch_vite_config(nested_first, "miresVitePlugin({ crateDir: \".\" })")
+            .expect("top-level plugins should match");
+        assert!(
+            patched.contains("build: { rollupOptions: { plugins: [] } }"),
+            "nested rollupOptions.plugins must stay untouched:\n{patched}"
+        );
+        assert!(
+            patched.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]"),
+            "top-level plugins must receive miresVitePlugin:\n{patched}"
+        );
+
+        // 2. Config with ONLY `build.rollupOptions.plugins` must fail atomically leaving all files untouched.
+        let root = temp_dir("nested-only");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let orig_cargo =
+            "[package]\nname = \"nested-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let orig_pkg =
+            "{\n  \"name\": \"nested-only\",\n  \"private\": true,\n  \"devDependencies\": {\n    \"vite\": \"^6.0.0\"\n  }\n}\n";
+        let orig_vite = "export default { build: { rollupOptions: { plugins: [] } } };\n";
+        fs::write(root.join("Cargo.toml"), orig_cargo).unwrap();
+        fs::write(root.join("package.json"), orig_pkg).unwrap();
+        fs::write(root.join("vite.config.ts"), orig_vite).unwrap();
+
+        let err = add_to_project(&AddCliOptions {
+            path: root.clone(),
+            react: true,
+            vite: true,
+            ..AddCliOptions::default()
+        })
+        .expect_err("nested-only plugins must fail closed");
+        assert!(
+            err.to_string().contains("no files were modified"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            orig_cargo
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("package.json")).unwrap(),
+            orig_pkg
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("vite.config.ts")).unwrap(),
+            orig_vite
+        );
+        assert!(!root.join(".gitignore").exists());
+        let _ = fs::remove_dir_all(&root);
+
+        // 3. Preceding unrelated object `{ plugins: [] }` must not be mutated.
+        let preceding =
+            "const other = { plugins: [] }; export default defineConfig({ plugins: [react()] });\n";
+        let patched_preceding =
+            patch_vite_config(preceding, "miresVitePlugin({ crateDir: \".\" })")
+                .expect("exported defineConfig plugins should match");
+        assert!(
+            patched_preceding.contains("const other = { plugins: [] };"),
+            "unrelated `other.plugins` must remain untouched:\n{patched_preceding}"
+        );
+        assert!(
+            patched_preceding.contains(
+                "defineConfig({ plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()] })"
+            ),
+            "exported defineConfig plugins should be patched:\n{patched_preceding}"
+        );
+
+        // 4. Arrow callback `defineConfig(({ mode }) => ({ build: ..., plugins: [react()] }))` + block return.
+        let arrow_expr = "export default defineConfig(({ mode }) => ({ build: { rollupOptions: { plugins: [] } }, plugins: [react()] }));\n";
+        let patched_arrow = patch_vite_config(arrow_expr, "miresVitePlugin({ crateDir: \".\" })")
+            .expect("arrow expression Vite config should match");
+        assert!(
+            patched_arrow.contains("build: { rollupOptions: { plugins: [] } }"),
+            "nested rollupOptions.plugins in arrow config must stay untouched:\n{patched_arrow}"
+        );
+        assert!(
+            patched_arrow.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]"),
+            "top-level plugins in arrow config should be patched:\n{patched_arrow}"
+        );
+
+        let arrow_block = "export default defineConfig(({ mode }) => {\n  const helper = { plugins: [] };\n  return { build: { rollupOptions: { plugins: [] } }, plugins: [react()] };\n});\n";
+        let patched_block = patch_vite_config(arrow_block, "miresVitePlugin({ crateDir: \".\" })")
+            .expect("arrow block return Vite config should match");
+        assert!(patched_block.contains("const helper = { plugins: [] };"));
+        assert!(patched_block.contains("rollupOptions: { plugins: [] }"));
+        assert!(
+            patched_block.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]")
+        );
+
+        // 5. Unambiguous `const config = ...; export default config;` resolves; reassigned fails closed.
+        let via_ident = "const other = { plugins: [] };\nconst config: UserConfig = { plugins: [react()] };\nexport default config;\n";
+        let patched_ident = patch_vite_config(via_ident, "miresVitePlugin({ crateDir: \".\" })")
+            .expect("unambiguous exported binding should match");
+        assert!(patched_ident.contains("const other = { plugins: [] };"));
+        assert!(
+            patched_ident.contains("plugins: [\n    miresVitePlugin({ crateDir: \".\" }),react()]")
+        );
+
+        let reassigned = "let config = { plugins: [react()] };\nconfig = { plugins: [] };\nexport default config;\n";
+        assert!(
+            patch_vite_config(reassigned, "miresVitePlugin({ crateDir: \".\" })").is_none(),
+            "reassigned binding must fail closed"
+        );
+
+        // 6. Non-ASCII UTF-8 identifiers and comments must never panic anywhere in add_to_project.
+        let utf8_root = temp_dir("utf8-vite");
+        fs::create_dir_all(utf8_root.join("src")).unwrap();
+        fs::write(
+            utf8_root.join("Cargo.toml"),
+            "[package]\nname = \"utf8-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            utf8_root.join("package.json"),
+            "{\"name\": \"utf8-demo\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            utf8_root.join("vite.config.ts"),
+            "// café header\nconst café = 1; export default defineConfig({ plugins: [react()] });\n",
+        )
+        .unwrap();
+        add_to_project(&AddCliOptions {
+            path: utf8_root.clone(),
+            react: true,
+            vite: true,
+            ..AddCliOptions::default()
+        })
+        .expect("UTF-8 Vite config must succeed without panicking");
+        let patched_utf8 = fs::read_to_string(utf8_root.join("vite.config.ts")).unwrap();
+        assert!(patched_utf8.contains("const café = 1;"), "{patched_utf8}");
+        assert!(patched_utf8.contains("miresVitePlugin("), "{patched_utf8}");
+        let _ = fs::remove_dir_all(&utf8_root);
+
+        // 7. esbuild config scanner also tracks depth inside build({ ... }) / context({ ... }).
+        let esb_raw = "import * as esbuild from \"esbuild\";\nconst helper = { plugins: [] };\nawait esbuild.build({ define: { nested: { plugins: [] } }, plugins: [] });\n";
+        let esb_patched = patch_plugins_array_config(
+            esb_raw,
+            PluginsConfigKind::Esbuild,
+            &["import { miresEsbuildPlugin } from \"unplugin-mires/esbuild\";"],
+            &["miresEsbuildPlugin({ crateDir: \".\" })"],
+        )
+        .expect("esbuild top-level plugins should match");
+        assert!(esb_patched.contains("const helper = { plugins: [] };"));
+        assert!(esb_patched.contains("nested: { plugins: [] }"));
+        assert!(esb_patched.contains("plugins: [\n    miresEsbuildPlugin({ crateDir: \".\" }),]"));
     }
 }

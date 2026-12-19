@@ -1142,8 +1142,14 @@ test("getMiresTurbopackConfig and turbopack-loader.cjs avoid startup double-buil
     assert.equal(ruleLoader.options.runtime, "external");
     assert.equal(ruleLoader.options.boundaryChecks, true);
     assert.equal(ruleLoader.options.lib, true);
+    // Because tmp.dir is outside packages/unplugin-mires (matching `--mires-path`), a local proxy
+    // loader must be written inside `<projectRoot>/.next/mires/` and referenced relatively.
+    assert.equal(ruleLoader.loader, "./.next/mires/turbopack-loader.cjs");
 
-    const turboLoader = require(ruleLoader.loader);
+    const turboLoaderPath = path.isAbsolute(ruleLoader.loader)
+      ? ruleLoader.loader
+      : path.resolve(tmp.dir, ruleLoader.loader);
+    const turboLoader = require(turboLoaderPath);
     const runTurboLoader = (sentinelRelPath) => {
       const sentinelAbs = path.resolve(tmp.dir, sentinelRelPath);
       const sentinelSource = fs.readFileSync(sentinelAbs, "utf8");
@@ -1203,6 +1209,69 @@ test("getMiresTurbopackConfig and turbopack-loader.cjs avoid startup double-buil
     const legacyOpts = legacyCfg.rules["*.mires-entry"].loaders[0].options;
     assert.equal(legacyOpts.package, "legacy-pkg");
     assert.equal(legacyOpts.emitDts, false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("getMiresTurbopackConfig proxies loader inside projectRoot when unplugin-mires is external and keeps direct path when inside projectRoot", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: false });
+    const mockBin = path.join(tmp.dir, "fake-cargo-mires.mjs");
+    fs.writeFileSync(
+      mockBin,
+      `console.log(${JSON.stringify(JSON.stringify(fx.report))});\n`,
+      "utf8"
+    );
+
+    // 1. External unplugin-mires (outside projectRoot, e.g. `--mires-path`): writes CJS proxy
+    //    inside `<projectRoot>/.next/mires/turbopack-loader.cjs` and returns a project-relative path.
+    const externalCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const externalRule = externalCfg.rules["*.mires-entry"].loaders[0];
+    assert.equal(externalRule.loader, "./.next/mires/turbopack-loader.cjs");
+    const proxyPath = path.join(tmp.dir, ".next", "mires", "turbopack-loader.cjs");
+    assert.ok(fs.existsSync(proxyPath), "expected local Turbopack proxy loader to be written");
+    const proxySrc = fs.readFileSync(proxyPath, "utf8");
+    const realLoaderPath = path.join(__dirname, "turbopack-loader.cjs");
+    assert.equal(proxySrc, `module.exports = require(${JSON.stringify(realLoaderPath)});\n`);
+    const loadedProxy = require(proxyPath);
+    assert.equal(typeof loadedProxy, "function");
+
+    // 2. Installed inside `<projectRoot>/node_modules/unplugin-mires`: keeps the direct loader path
+    //    without writing a proxy file.
+    const insideRoot = path.join(tmp.dir, "inside-app");
+    const insideFx = writeFixtureArtifacts(insideRoot, { withReactImport: false });
+    const insideMockBin = path.join(insideRoot, "fake-cargo-mires.mjs");
+    fs.writeFileSync(
+      insideMockBin,
+      `console.log(${JSON.stringify(JSON.stringify(insideFx.report))});\n`,
+      "utf8"
+    );
+    const pkgDir = path.join(insideRoot, "node_modules", "unplugin-mires");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    for (const file of ["core.mjs", "webpack.mjs", "next.mjs", "turbopack-loader.cjs"]) {
+      fs.copyFileSync(path.join(__dirname, file), path.join(pkgDir, file));
+    }
+    const localNextMod = await import(pathToFileURL(path.join(pkgDir, "next.mjs")).href);
+    const insideCfg = localNextMod.getMiresTurbopackConfig({
+      crateDir: insideRoot,
+      projectRoot: insideRoot,
+      cargoMiresBin: [process.execPath, insideMockBin],
+    });
+    const insideRule = insideCfg.rules["*.mires-entry"].loaders[0];
+    assert.equal(
+      fs.realpathSync(insideRule.loader),
+      fs.realpathSync(path.join(pkgDir, "turbopack-loader.cjs"))
+    );
+    assert.ok(
+      !fs.existsSync(path.join(insideRoot, ".next", "mires", "turbopack-loader.cjs")),
+      "must not write a proxy loader when turbopack-loader.cjs is already inside projectRoot"
+    );
   } finally {
     tmp.cleanup();
   }

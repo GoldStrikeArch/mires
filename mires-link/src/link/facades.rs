@@ -13,7 +13,7 @@ use crate::jsast;
 use crate::lower::bstr::{self, Crossing};
 use crate::lower::js::constant::{resolve_location_field_keys, LocationKeysOutcome};
 use crate::lower::js::export_boundary::{
-    needs_js_export_wrapper_with_checks, BoundaryCx, MarshalRecorder,
+    format_boundary_export_name, needs_js_export_wrapper_with_checks, BoundaryCx, MarshalRecorder,
 };
 use crate::lower::js::value;
 use crate::lower::StrWireRepr;
@@ -220,6 +220,44 @@ fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrWireRepr) -> (Str
     (loc_param, loc_expr)
 }
 
+fn export_source_location(item: &LinkItem) -> Option<String> {
+    let origins = item.jir.origins()?;
+    let interns = item.jir.interns()?;
+    let fact_id = origins
+        .root
+        .or_else(|| origins.origins.iter().find_map(|origin| origin.source))?;
+    let fact = interns.source_fact(fact_id)?;
+    let file = interns.str(fact.file)?;
+    if file.is_empty() {
+        return None;
+    }
+    Some(format!("{file}:{}:{}", fact.line, fact.col + 1))
+}
+
+fn build_unsupported_export_zombie(
+    item: &LinkItem,
+    name: &JsName,
+    reason: String,
+) -> mires_object::item::Zombie {
+    let raw_export = item
+        .linkage
+        .fixed_name_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| name.as_str());
+    let export_display = format_boundary_export_name(raw_export);
+    if let Some(source_loc) = export_source_location(item) {
+        mires_object::item::Zombie {
+            loc: source_loc,
+            message: format!("cannot export `{export_display}`: {reason}"),
+        }
+    } else {
+        mires_object::item::Zombie {
+            loc: format!("cannot export `{export_display}`"),
+            message: reason,
+        }
+    }
+}
+
 /// Wraps exported `#[js_export]` (`BodySemantic::JsExport`) functions in thin external JavaScript
 /// boundary facades (`name -> name$rs`) whenever their signature needs JS↔Rust marshaling (or
 /// `js-str=bytes` string conversion).
@@ -287,11 +325,8 @@ pub(super) fn js_export_facades(
 
     for (name, reason) in unsupported_zombies {
         if let Some(item) = table.get_mut(&name) {
-            let loc = item.debug_path.clone();
-            item.zombies.push(mires_object::item::Zombie {
-                loc,
-                message: reason,
-            });
+            item.zombies
+                .push(build_unsupported_export_zombie(item, &name, reason));
         }
     }
 
@@ -626,4 +661,114 @@ fn install_export_facades(
         reachable.push(inner);
     }
     moved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::LinkJir;
+    use mires_object::jir::origin::{OriginTable, SourceFact};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, FnBody, ItemId, Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::TypeId;
+    use mires_object::jir::{DefinitionId, Interns};
+    use std::sync::Arc;
+
+    fn make_export_item(
+        export_name: &str,
+        debug_path: &str,
+        with_origin: bool,
+    ) -> (JsName, LinkItem) {
+        let mut interns = Interns::default();
+        let path_sid = interns.intern_str(debug_path);
+        let mut origins = OriginTable::empty(path_sid);
+        if with_origin {
+            let file = interns.intern_str("src/lib.rs");
+            let fact = interns.intern_source_fact(SourceFact {
+                file,
+                line: 14,
+                col: 4,
+            });
+            origins.root = Some(fact);
+        }
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        };
+        let js_name = JsName::new(export_name.to_owned());
+        let body = Body::Function(FnBody {
+            item: item_id,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::JsExport,
+            signature: Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: TypeId(0),
+            },
+        });
+        let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id));
+        let jir = LinkJir::Decoded {
+            summary: Box::new(summary),
+            object: None,
+            linked_interns: Some(Arc::new(interns)),
+            body: Box::new(body),
+            origins: with_origin.then(|| Box::new(origins)),
+        };
+        let item = LinkItem {
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(js_name.clone()),
+            debug_path: debug_path.to_owned(),
+            crate_name: "demo".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir,
+        };
+        (js_name, item)
+    }
+
+    #[test]
+    fn unsupported_export_zombie_uses_export_name_and_source_location_not_mangled_wrapper() {
+        let (name, item) = make_export_item("bad_fn", "_::_::__mires_export", true);
+        let z = build_unsupported_export_zombie(&item, &name, "cannot marshal `Rc<T>`".to_owned());
+        assert_eq!(z.loc, "src/lib.rs:14:5");
+        assert_eq!(z.message, "cannot export `bad_fn`: cannot marshal `Rc<T>`");
+
+        let (no_orig_name, no_orig_item) =
+            make_export_item("bad_fn", "_::_::__mires_export", false);
+        let z2 = build_unsupported_export_zombie(
+            &no_orig_item,
+            &no_orig_name,
+            "cannot marshal `Rc<T>`".to_owned(),
+        );
+        assert_eq!(z2.loc, "cannot export `bad_fn`");
+        assert_eq!(z2.message, "cannot marshal `Rc<T>`");
+        assert!(!z2.loc.contains("__mires_export"));
+
+        let (cls_name, cls_item) =
+            make_export_item("__mires_cls$Counter$new", "_::_::__mires_export", true);
+        let z3 = build_unsupported_export_zombie(
+            &cls_item,
+            &cls_name,
+            "cannot marshal `dyn Trait`".to_owned(),
+        );
+        assert_eq!(z3.loc, "src/lib.rs:14:5");
+        assert_eq!(
+            z3.message,
+            "cannot export `new Counter`: cannot marshal `dyn Trait`"
+        );
+    }
 }

@@ -45,6 +45,7 @@ mod helpers;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use mires_jsast::jsast::{self, Expr, Stmt};
@@ -177,6 +178,30 @@ pub(super) fn build_export_wrapper_in_pool(
     )
 }
 
+pub(crate) fn format_boundary_export_name(export_name: &str) -> Cow<'_, str> {
+    if let Some((raw_class, op)) = mires_jsast::dts::parse_class_export(export_name) {
+        let class_name = mires_jsast::dts::parse_default_export(raw_class).unwrap_or(raw_class);
+        let formatted = match op {
+            mires_jsast::dts::ClassExportOp::Ctor => format!("new {class_name}"),
+            mires_jsast::dts::ClassExportOp::Drop => format!("{class_name}.free"),
+            mires_jsast::dts::ClassExportOp::Method(m)
+            | mires_jsast::dts::ClassExportOp::ConsumingMethod(m)
+            | mires_jsast::dts::ClassExportOp::StaticCtor(m)
+            | mires_jsast::dts::ClassExportOp::StaticOptCtor(m)
+            | mires_jsast::dts::ClassExportOp::AsyncStaticCtor(m)
+            | mires_jsast::dts::ClassExportOp::AsyncStaticOptCtor(m)
+            | mires_jsast::dts::ClassExportOp::StaticMethod(m)
+            | mires_jsast::dts::ClassExportOp::Getter(m)
+            | mires_jsast::dts::ClassExportOp::Setter(m) => format!("{class_name}.{m}"),
+        };
+        return Cow::Owned(formatted);
+    }
+    if let Some(default_name) = mires_jsast::dts::parse_default_export(export_name) {
+        return Cow::Borrowed(default_name);
+    }
+    Cow::Borrowed(export_name)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "synthesizes one wrapper function with per-export boundary_checks override"
@@ -198,6 +223,7 @@ pub(super) fn build_export_wrapper_in_pool_with_checks(
     let mut params: Vec<String> = (0..sig.arguments.len()).map(|i| format!("a{i}")).collect();
     let mut prelude_stmts: Vec<Stmt> = Vec::new();
     let mut call_args: Vec<Expr> = Vec::with_capacity(sig.arguments.len() + 1);
+    let display_export = format_boundary_export_name(export_name);
     for (idx, (param, &arg_ty)) in params.iter().zip(&sig.arguments).enumerate() {
         let arg_expr = jsast::id(param.clone());
         if emitter.needs_js_to_rust_value(arg_ty) {
@@ -208,7 +234,7 @@ pub(super) fn build_export_wrapper_in_pool_with_checks(
                     .filter(|name| !name.is_empty() && !name.starts_with("__mires_arg_"))
                     .map_or_else(|| format!("arg{idx}"), String::clone);
                 let bound_name = format!("$b{idx}");
-                let prefix = format!("{export_name}({param_label}): ");
+                let prefix = format!("{display_export}({param_label}): ");
                 prelude_stmts.push(jsast::let_uninit(bound_name.clone()));
                 prelude_stmts.push(Stmt::TryCatch {
                     body: vec![jsast::expr_stmt(jsast::assign(

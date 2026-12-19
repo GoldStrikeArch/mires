@@ -1,6 +1,6 @@
 {
   "name": "vite-plugin-mires",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency Vite plugin for compiling Rust crates to native JavaScript ESM with Mires",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -25,7 +25,7 @@
     "README.md"
   ],
   "dependencies": {
-    "unplugin-mires": "^0.1.0"
+    "unplugin-mires": "^0.2.0"
   },
   "peerDependencies": {
     "vite": ">=5.0.0"

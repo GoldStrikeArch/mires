@@ -43,10 +43,13 @@ use mires_jsast::artifact::{
 use mires_marker_abi::host::HostIntrinsic;
 
 use crate::analysis::heap::HeapPlan;
-use crate::item::{JsName, LinkItem};
+use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{OpKind, PreAbi, VerifiedFunc};
-use crate::jir::semantic::ConstTree;
+use crate::jir::interns::Interns;
+use crate::jir::repr::{
+    Dominators, Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, ValueId, VerifiedFunc,
+};
+use crate::jir::semantic::{CallSemantic, ConstTree};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
@@ -167,6 +170,14 @@ pub(super) struct ReactMemoPassStats {
     pub(super) scalar_states_unboxed: u32,
 }
 
+impl ReactMemoPassStats {
+    fn has_fn_activity(&self, fn_name: &JsName) -> bool {
+        self.memo_scopes_by_fn.contains_key(fn_name)
+            || self.keyed_lists_by_fn.contains_key(fn_name)
+            || self.callbacks_by_fn.contains_key(fn_name)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReactMemoOutcome {
     pub(crate) touched: BTreeSet<JsName>,
@@ -194,6 +205,7 @@ pub(crate) fn run(
         BTreeSet::new()
     };
     let mut island_report: Option<ReactArtifactReport> = None;
+    let mut vdom_report: Option<ReactArtifactReport> = None;
     if presence.has_memo_cache_alloc
         || presence.has_react_hook
         || presence.has_island_dispatch_marker
@@ -231,6 +243,9 @@ pub(crate) fn run(
             touched.extend(island_out.touched);
             island_report = island_out.report;
         }
+        if island_report.is_none() {
+            vdom_report = Some(build_vdom_report(table, funcs, live, items, &facts, &stats));
+        }
     }
     if presence.has_any_host_box {
         let (unbox_touched, unbox_count) = unbox_scalar::run_with_count(table, funcs, live, items);
@@ -243,76 +258,375 @@ pub(crate) fn run(
             rep.scalar_states_unboxed = stats.scalar_states_unboxed;
             Some(rep)
         }
-        None if presence.has_memo_cache_alloc
-            || presence.has_react_hook
-            || presence.has_island_dispatch_marker =>
-        {
-            let total_callbacks: u32 = stats.callbacks_by_fn.values().copied().sum();
-            let comp_fns: BTreeSet<&JsName> = stats
-                .memo_scopes_by_fn
-                .keys()
-                .chain(stats.keyed_lists_by_fn.keys())
-                .chain(stats.callbacks_by_fn.keys())
-                .collect();
-            let mut components: Vec<ReactComponentReport> = comp_fns
-                .into_iter()
-                .map(|fn_name| {
-                    let (name, role) = if let Some(item) = table.get(fn_name) {
-                        if let Some(fixed) = item.linkage.fixed_name_str() {
-                            (fixed.to_owned(), ReactComponentRole::ExportedRoot)
-                        } else if !item.debug_path.is_empty() {
-                            (item.debug_path.clone(), ReactComponentRole::InternalChild)
-                        } else {
-                            (
-                                fn_name.as_str().to_owned(),
-                                ReactComponentRole::InternalChild,
-                            )
-                        }
-                    } else {
-                        (
-                            fn_name.as_str().to_owned(),
-                            ReactComponentRole::InternalChild,
-                        )
-                    };
-                    ReactComponentReport {
-                        name,
-                        role,
-                        renderer: ReactRenderer::ReactVdom,
-                        reason: None,
-                        memo_scopes: stats.memo_scopes_by_fn.get(fn_name).copied().unwrap_or(0),
-                        keyed_lists: stats.keyed_lists_by_fn.get(fn_name).copied().unwrap_or(0),
-                        templates: 0,
-                        callbacks_stabilized: stats
-                            .callbacks_by_fn
-                            .get(fn_name)
-                            .copied()
-                            .unwrap_or(0),
-                        direct_hooks: false,
-                    }
-                })
-                .collect();
-            components.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.name.cmp(&b.name)));
-            let any_activity = stats.custom_hooks_memoized > 0
-                || total_callbacks > 0
-                || stats.zero_copy_slots > 0
-                || stats.scalar_states_unboxed > 0
-                || !components.is_empty();
-            any_activity.then_some(ReactArtifactReport {
-                schema: REACT_REPORT_SCHEMA,
-                browser_dom_only: false,
-                templates_synthesized: 0,
-                custom_hooks_memoized: stats.custom_hooks_memoized,
-                callbacks_stabilized: total_callbacks,
-                zero_copy_slots: stats.zero_copy_slots,
-                scalar_states_unboxed: stats.scalar_states_unboxed,
-                plugins: Default::default(),
-                components,
-            })
-        }
-        None => None,
+        None => vdom_report.and_then(|mut rep| {
+            rep.scalar_states_unboxed = stats.scalar_states_unboxed;
+            let any_activity = rep.custom_hooks_memoized > 0
+                || rep.callbacks_stabilized > 0
+                || rep.zero_copy_slots > 0
+                || rep.scalar_states_unboxed > 0
+                || !rep.components.is_empty();
+            any_activity.then_some(rep)
+        }),
     };
 
     ReactMemoOutcome { touched, report }
+}
+
+fn sole_returning_direct_callee(func: &Func, interns: &Interns) -> Option<JsName> {
+    let doms = Dominators::of(func);
+    let du = common::build_defs_and_uses(func);
+    let mut param_loc: BTreeMap<ValueId, (RBlockId, usize)> = BTreeMap::new();
+    let mut incoming: BTreeMap<(RBlockId, usize), Vec<ValueId>> = BTreeMap::new();
+    let mut work: Vec<ValueId> = Vec::new();
+
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for (pos, &p) in blk.params.iter().enumerate() {
+            param_loc.insert(p, (bi, pos));
+        }
+        blk.term.for_each_target(|t| {
+            for (pos, &a) in t.args.iter().enumerate() {
+                incoming.entry((t.block, pos)).or_default().push(a);
+            }
+        });
+        match blk.term {
+            RTerm::Return(Some(rv)) => work.push(rv),
+            RTerm::Return(None) => return None,
+            _ => {}
+        }
+    }
+    if work.is_empty() {
+        return None;
+    }
+
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    let mut found_callee: Option<&str> = None;
+
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return None;
+        }
+        if let Some((bi, oi)) = du.defs[v] {
+            let op = func.blocks[bi].op(oi)?;
+            match &op.kind {
+                OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => work.push(*s),
+                OpKind::Aggregate { fields, .. } => {
+                    let (fi, _) = common::single_non_zst_field(&interns.types, func.values[v].ty)?;
+                    work.push(*fields.get(fi as usize)?);
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if common::single_non_zst_field(&interns.types, func.values[*base].ty)
+                    .map(|(f, _)| f)
+                    == Some(*field) =>
+                {
+                    work.push(*base);
+                }
+                OpKind::CellLoad(cell) => {
+                    let mut stores = Vec::new();
+                    for (sbi, sblk) in func.blocks.iter_enumerated() {
+                        if !doms.is_reachable(sbi) {
+                            continue;
+                        }
+                        for sop in sblk.all_ops() {
+                            if let OpKind::CellStore { cell: c, v: sv } = &sop.kind {
+                                if c == cell {
+                                    stores.push(*sv);
+                                }
+                            }
+                        }
+                    }
+                    if stores.is_empty() || stores.len() > 4 {
+                        return None;
+                    }
+                    work.extend(stores);
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if args.len() == 1
+                        && matches!(
+                            call_host_intrinsic(op, interns),
+                            Some(HostIntrinsic::Erase | HostIntrinsic::Read)
+                        )
+                    {
+                        work.push(args[0]);
+                    } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
+                        (semantic, callee)
+                    {
+                        let cname = interns.str(*link_name)?;
+                        match found_callee {
+                            None => found_callee = Some(cname),
+                            Some(prev) if prev == cname => {}
+                            Some(_) => return None,
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        } else if let Some(&(pbi, pos)) = param_loc.get(&v) {
+            if pbi == RBlockId(0) {
+                return None;
+            }
+            let in_args = incoming.get(&(pbi, pos))?;
+            if in_args.is_empty() {
+                return None;
+            }
+            for &a in in_args {
+                if a != v {
+                    work.push(a);
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+
+    found_callee.map(|s| JsName::new(s.to_owned()))
+}
+
+fn fn_has_memo_cache(
+    fn_name: &JsName,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+) -> bool {
+    let (Some(Ok(func)), Some(interns)) = (
+        funcs.get(fn_name),
+        table.get(fn_name).and_then(|it| it.jir.interns()),
+    ) else {
+        return false;
+    };
+    common::func_has_memo_cache(func, interns)
+}
+
+fn collect_forwarded_body_chain(
+    start: &JsName,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    active_live: &BTreeSet<JsName>,
+    facts: &analysis::ProgramReactFacts,
+    stats: &ReactMemoPassStats,
+    stop_set: &BTreeSet<JsName>,
+) -> Vec<JsName> {
+    let mut chain = vec![start.clone()];
+    if facts.c0_anchors.contains_key(start)
+        || fn_has_memo_cache(start, table, funcs)
+        || stats.has_fn_activity(start)
+    {
+        return chain;
+    }
+    let mut cur = start.clone();
+    for _ in 0..4 {
+        let (Some(Ok(func)), Some(interns)) = (
+            funcs.get(&cur),
+            table.get(&cur).and_then(|it| it.jir.interns()),
+        ) else {
+            break;
+        };
+        let Some(next) = sole_returning_direct_callee(func, interns) else {
+            break;
+        };
+        if !active_live.contains(&next)
+            || stop_set.contains(&next)
+            || chain.contains(&next)
+            || table.get(&next).is_some_and(|it| it.linkage.is_exported())
+        {
+            break;
+        }
+        chain.push(next.clone());
+        if facts.c0_anchors.contains_key(&next)
+            || fn_has_memo_cache(&next, table, funcs)
+            || stats.has_fn_activity(&next)
+        {
+            break;
+        }
+        cur = next;
+    }
+    chain
+}
+
+fn sum_component_stats(chain: &[JsName], stats: &ReactMemoPassStats) -> (u32, u32, u32) {
+    let mut memo_scopes = 0u32;
+    let mut keyed_lists = 0u32;
+    let mut callbacks_stabilized = 0u32;
+    for f in chain {
+        memo_scopes =
+            memo_scopes.saturating_add(stats.memo_scopes_by_fn.get(f).copied().unwrap_or(0));
+        keyed_lists =
+            keyed_lists.saturating_add(stats.keyed_lists_by_fn.get(f).copied().unwrap_or(0));
+        callbacks_stabilized =
+            callbacks_stabilized.saturating_add(stats.callbacks_by_fn.get(f).copied().unwrap_or(0));
+    }
+    (memo_scopes, keyed_lists, callbacks_stabilized)
+}
+
+fn build_vdom_report(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    facts: &analysis::ProgramReactFacts,
+    stats: &ReactMemoPassStats,
+) -> ReactArtifactReport {
+    let active_live = island::compute_post_inline_live(table, funcs, live, items, facts);
+    let reg_sites =
+        island::discover_standalone_registered_components(table, funcs, &active_live, items);
+    let reg_bodies: BTreeSet<JsName> = reg_sites.iter().map(|(body, _)| body.clone()).collect();
+
+    let mut components: Vec<ReactComponentReport> = Vec::new();
+    let mut claimed_fns: BTreeSet<JsName> = BTreeSet::new();
+
+    // 1. Exported React components (`#[component(export)]` / `#[component(export_default)]`).
+    for fn_name in &active_live {
+        let Some(item) = table.get(fn_name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn || !item.linkage.is_exported() {
+            continue;
+        }
+        let (Some(Ok(func)), Some(interns)) = (funcs.get(fn_name), item.jir.interns()) else {
+            continue;
+        };
+        if !common::is_host_handle_like(&interns.types, func.sig.result) {
+            continue;
+        }
+        let dts_ret = item.dts.as_ref().map(|d| d.ret.as_str());
+        if let Some(ret) = dts_ret {
+            if ret != "React.ReactElement" && ret != "React.ReactNode" {
+                continue;
+            }
+        }
+        let chain = collect_forwarded_body_chain(
+            fn_name,
+            table,
+            funcs,
+            &active_live,
+            facts,
+            stats,
+            &reg_bodies,
+        );
+        let is_react_component = dts_ret == Some("React.ReactElement")
+            || chain.iter().any(|f| {
+                facts.c0_anchors.contains_key(f)
+                    || fn_has_memo_cache(f, table, funcs)
+                    || stats.has_fn_activity(f)
+                    || facts.produces_jsx.contains(f)
+            });
+        if !is_react_component {
+            continue;
+        }
+        let (memo_scopes, keyed_lists, callbacks_stabilized) = sum_component_stats(&chain, stats);
+        claimed_fns.extend(chain);
+        components.push(ReactComponentReport {
+            name: island::component_display_name(table, fn_name),
+            role: ReactComponentRole::ExportedRoot,
+            renderer: ReactRenderer::ReactVdom,
+            reason: None,
+            memo_scopes,
+            keyed_lists,
+            templates: 0,
+            callbacks_stabilized,
+            direct_hooks: false,
+        });
+    }
+
+    // 2. Registered internal child components (e.g. stateful `#[component]` children).
+    let empty_stop = BTreeSet::new();
+    let mut seen_children: BTreeSet<JsName> = BTreeSet::new();
+    for (comp_body, display_name) in reg_sites {
+        if !active_live.contains(&comp_body) || !seen_children.insert(comp_body.clone()) {
+            continue;
+        }
+        let chain = collect_forwarded_body_chain(
+            &comp_body,
+            table,
+            funcs,
+            &active_live,
+            facts,
+            stats,
+            &empty_stop,
+        );
+        // Skip registration wrappers that purely forward to an already-claimed exported root body.
+        if !stats.has_fn_activity(&comp_body)
+            && !facts.c0_anchors.contains_key(&comp_body)
+            && !fn_has_memo_cache(&comp_body, table, funcs)
+            && chain.iter().skip(1).any(|f| claimed_fns.contains(f))
+        {
+            claimed_fns.insert(comp_body);
+            continue;
+        }
+        let own_chain: Vec<JsName> = chain
+            .into_iter()
+            .filter(|f| !claimed_fns.contains(f))
+            .collect();
+        let (memo_scopes, keyed_lists, callbacks_stabilized) =
+            sum_component_stats(&own_chain, stats);
+        claimed_fns.extend(own_chain);
+        components.push(ReactComponentReport {
+            name: display_name.unwrap_or_else(|| island::component_display_name(table, &comp_body)),
+            role: ReactComponentRole::InternalChild,
+            renderer: ReactRenderer::ReactVdom,
+            reason: None,
+            memo_scopes,
+            keyed_lists,
+            templates: 0,
+            callbacks_stabilized,
+            direct_hooks: false,
+        });
+    }
+
+    // 3. Remaining live internal components with React pass activity (e.g. direct/unregistered).
+    let remaining_fns: BTreeSet<&JsName> = stats
+        .memo_scopes_by_fn
+        .keys()
+        .chain(stats.keyed_lists_by_fn.keys())
+        .chain(stats.callbacks_by_fn.keys())
+        .filter(|fn_name| active_live.contains(*fn_name) && !claimed_fns.contains(*fn_name))
+        .collect();
+    for fn_name in remaining_fns {
+        components.push(ReactComponentReport {
+            name: island::component_display_name(table, fn_name),
+            role: ReactComponentRole::InternalChild,
+            renderer: ReactRenderer::ReactVdom,
+            reason: None,
+            memo_scopes: stats.memo_scopes_by_fn.get(fn_name).copied().unwrap_or(0),
+            keyed_lists: stats.keyed_lists_by_fn.get(fn_name).copied().unwrap_or(0),
+            templates: 0,
+            callbacks_stabilized: stats.callbacks_by_fn.get(fn_name).copied().unwrap_or(0),
+            direct_hooks: false,
+        });
+    }
+
+    components.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.name.cmp(&b.name)));
+    let total_callbacks: u32 = stats
+        .callbacks_by_fn
+        .iter()
+        .filter(|(k, _)| active_live.contains(*k))
+        .map(|(_, &v)| v)
+        .sum();
+    ReactArtifactReport {
+        schema: REACT_REPORT_SCHEMA,
+        browser_dom_only: false,
+        templates_synthesized: 0,
+        custom_hooks_memoized: stats.custom_hooks_memoized,
+        callbacks_stabilized: total_callbacks,
+        zero_copy_slots: stats.zero_copy_slots,
+        scalar_states_unboxed: stats.scalar_states_unboxed,
+        plugins: Default::default(),
+        components,
+    }
 }
 
 /// Runs zero-copy memo `HostBox` clone elision before post-repr `o_group` so shrunk memo helpers
