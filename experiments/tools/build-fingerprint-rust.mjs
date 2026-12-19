@@ -3,6 +3,7 @@ import { resolve, basename } from 'node:path'
 import { rollup } from 'rollup'
 import { minify } from 'terser'
 import { parse } from 'acorn'
+import { rustWrappers } from './rust-wrappers.mjs'
 import { buildMires } from '../library-matrix/languages/rust/compile.mjs'
 import { args } from '../fingerprintjs-rust/tools/common.mjs'
 
@@ -18,7 +19,7 @@ export async function buildFingerprint(artifactRoot) {
   }
   const oracleRoot = resolve(artifactRoot, '../fingerprintjs')
   const entry = resolve(artifactRoot, 'src/entry.rs')
-  const manifest = parseExportManifest(await readFile(entry, 'utf8'))
+  const facadeSource = makeFacade(await readFile(entry, 'utf8'))
   const banner = makeBanner(await readFile(resolve(artifactRoot, 'LICENSE'), 'utf8'))
   const dist = resolve(options.output || resolve(artifactRoot, 'dist'))
   for (const variant of scheduler === 'all' ? ['boundary', 'fiber'] : [scheduler]) {
@@ -38,7 +39,7 @@ export async function buildFingerprint(artifactRoot) {
       }
     }
     const facade = resolve(raw, 'facade.js')
-    await writeFile(facade, makeFacade(manifest))
+    await writeFile(facade, facadeSource)
     const bundle = await rollup({ input: facade, onwarn(warning) { throw Error(warning.message) } })
     const formats = [
       ['es', 'fp.esm.js'],
@@ -94,36 +95,11 @@ export async function buildFingerprint(artifactRoot) {
   }
 }
 
-function toCamelCase(name) {
-  return name.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase())
-}
-
-function makeFacade(exportManifest) {
-  const roots = [...exportManifest.map(([, root]) => root), 'fp_sources']
-  const imports = roots.map((root) => {
-    const exported = toCamelCase(root)
-    return exported === root ? root : `${exported} as ${root}`
-  })
-  const wrappers = exportManifest.map(([name, root, arity, defaultAt, localName = name]) => {
-    const arguments_ = ['a', 'b', 'c', 'd'].slice(0, arity)
-    const parameters = arguments_.map((argument, index) =>
-      index === defaultAt ? `${argument} = undefined` : argument,
-    )
-    return `function ${localName}(${parameters.join(', ')}) { return ${root}(${arguments_.join(', ')}) }`
-  }).join('\n')
-  const aliases = exportManifest
-    .filter(([name, , , , localName = name]) => name !== localName)
-    .map(([name, , , , localName]) => `const ${name} = ${localName}`)
-    .join('\n')
-  const exports = [
-    ...exportManifest.map(([name]) => name),
-    'sources',
-  ].sort()
+function makeFacade(source) {
+  const { code, names } = rustWrappers(source, ['fp_sources'])
+  const exports = [...names, 'sources'].sort()
   return [
-    `import { ${imports.join(', ')} } from './program.js'`,
-    '',
-    wrappers,
-    aliases,
+    code,
     'const sources = fp_sources()',
     'const defaultExport = { load, hashComponents, componentsToDebugString }',
     '',
@@ -131,20 +107,6 @@ function makeFacade(exportManifest) {
     'export default defaultExport',
     '',
   ].join('\n')
-}
-
-function parseExportManifest(source) {
-  const start = source.indexOf('const PACKAGE_EXPORTS:')
-  const end = source.indexOf('];', start)
-  if (start < 0 || end < 0) throw new Error('entry.rs has no PACKAGE_EXPORTS manifest')
-  const entries = []
-  const tuple = /\(\s*"([^"]+)",\s*"([^"]+)",\s*(\d+),\s*(-?\d+),\s*"([^"]+)"\s*,?\s*\)/g
-  for (const match of source.slice(start, end).matchAll(tuple)) {
-    const [, name, root, arity, defaultAt, localName] = match
-    entries.push([name, root, Number(arity), Number(defaultAt), localName])
-  }
-  if (entries.length === 0) throw new Error('entry.rs PACKAGE_EXPORTS manifest is empty')
-  return entries
 }
 
 function makeBanner(licenseText) {
