@@ -6,7 +6,7 @@ use std::fmt::{self, Write as _};
 
 use mires_object::ident::write_js_string;
 use mires_object::item::ItemKind;
-use mires_object::opts::{EcmaTarget, Opts};
+use mires_object::opts::{EcmaTarget, Opts, Profile};
 
 use super::ast::{
     ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Mapping,
@@ -38,6 +38,10 @@ pub enum Style {
 pub struct PrintOptions {
     pub style: Style,
     pub target: EcmaTarget,
+    /// Whether to emit `/*#__NOINLINE__*/` annotations on single-use/arrow calls in compact output.
+    /// Enabled under `ReleaseSpeed` (preventing Terser `reduce_funcs` IIFE regressions) and
+    /// disabled under `ReleaseSize` so size builds omit the 17-byte hint comments.
+    pub emit_noinline: bool,
 }
 
 impl Default for PrintOptions {
@@ -45,6 +49,7 @@ impl Default for PrintOptions {
         Self {
             style: Style::Readable,
             target: EcmaTarget::Latest,
+            emit_noinline: false,
         }
     }
 }
@@ -52,13 +57,15 @@ impl Default for PrintOptions {
 impl PrintOptions {
     /// Derives printer options from backend/linker [`Opts`].
     pub fn from_opts(opts: &Opts) -> Self {
+        let compact = opts.minify.is_enabled();
         Self {
-            style: if opts.minify.is_enabled() {
+            style: if compact {
                 Style::Compact
             } else {
                 Style::Readable
             },
             target: opts.ecma_target,
+            emit_noinline: compact && opts.profile == Some(Profile::ReleaseSpeed),
         }
     }
 }
@@ -83,7 +90,14 @@ pub fn program_to_string_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> String {
-    program_to_string_with_options(items, PrintOptions { style, target })
+    program_to_string_with_options(
+        items,
+        PrintOptions {
+            style,
+            target,
+            emit_noinline: style == Style::Compact,
+        },
+    )
 }
 
 /// Renders a program using explicit [`PrintOptions`].
@@ -100,6 +114,7 @@ pub fn decl_compact_len(decl: &Stmt, target: EcmaTarget) -> usize {
     let mut printer = Printer::new_counting(PrintOptions {
         style: Style::Compact,
         target,
+        emit_noinline: true,
     });
     print_program(&mut printer, std::slice::from_ref(decl));
     printer.out.len()
@@ -140,6 +155,7 @@ pub fn program_to_string_mapped_styled(
         PrintOptions {
             style,
             target: EcmaTarget::Latest,
+            emit_noinline: style == Style::Compact,
         },
     )
 }
@@ -153,7 +169,16 @@ pub fn program_to_string_mapped_for(
     style: Style,
     target: EcmaTarget,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, PrintOptions { style, target })
+    render_mapped(
+        items,
+        names,
+        at,
+        PrintOptions {
+            style,
+            target,
+            emit_noinline: style == Style::Compact,
+        },
+    )
 }
 
 /// Renders one top-level declaration and its source-map entries using `opts`.
@@ -200,7 +225,7 @@ fn render_mapped<S: Borrow<Stmt>>(
 }
 
 fn print_program<S: Borrow<Stmt>, W: PrintSink>(printer: &mut Printer<W>, items: &[S]) {
-    let prev_noinline = if printer.compact() {
+    let prev_noinline = if printer.compact() && printer.emit_noinline {
         let (module_decls, noinline_callees) =
             collect_module_noinline_callees(items, printer.target);
         Some((
@@ -263,7 +288,11 @@ pub fn stmt_to_string_styled(stmt: &Stmt, style: Style) -> String {
 
 /// Renders a statement in the requested style and JavaScript syntax target.
 pub fn stmt_to_string_styled_for_target(stmt: &Stmt, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(PrintOptions { style, target });
+    let mut printer = Printer::new(PrintOptions {
+        style,
+        target,
+        emit_noinline: false,
+    });
     printer.stmt(stmt);
     printer.out
 }
@@ -280,7 +309,11 @@ pub fn expr_to_string_styled(expr: &Expr, style: Style) -> String {
 
 /// Renders an expression in the requested style and JavaScript syntax target.
 pub fn expr_to_string_styled_for_target(expr: &Expr, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(PrintOptions { style, target });
+    let mut printer = Printer::new(PrintOptions {
+        style,
+        target,
+        emit_noinline: false,
+    });
     printer.expr(expr, 0);
     printer.out
 }
@@ -698,6 +731,7 @@ struct Printer<W: PrintSink = String> {
     maps: Option<MapState>,
     style: Style,
     target: EcmaTarget,
+    emit_noinline: bool,
     noinline_mode: bool,
     module_decls: BTreeSet<String>,
     noinline_callees: BTreeSet<String>,
@@ -714,6 +748,7 @@ impl Printer<String> {
             maps: None,
             style: options.style,
             target: options.target,
+            emit_noinline: options.emit_noinline,
             noinline_mode: false,
             module_decls: BTreeSet::new(),
             noinline_callees: BTreeSet::new(),
@@ -732,6 +767,7 @@ impl Printer<CountingSink> {
             maps: None,
             style: options.style,
             target: options.target,
+            emit_noinline: options.emit_noinline,
             noinline_mode: false,
             module_decls: BTreeSet::new(),
             noinline_callees: BTreeSet::new(),
@@ -2209,6 +2245,7 @@ fn raw_stmt_compact_len(stmt: &Stmt, target: EcmaTarget) -> usize {
     let mut printer = Printer::new_counting(PrintOptions {
         style: Style::Compact,
         target,
+        emit_noinline: false,
     });
     printer.stmt(stmt);
     printer.out.len()
@@ -2635,7 +2672,11 @@ mod print_tests {
         let assert_exact_all_modes = |stmts: &[Stmt]| {
             for style in [Style::Readable, Style::Compact] {
                 for target in [EcmaTarget::Es2018, EcmaTarget::Es2020, EcmaTarget::Latest] {
-                    let opts = PrintOptions { style, target };
+                    let opts = PrintOptions {
+                        style,
+                        target,
+                        emit_noinline: style == Style::Compact,
+                    };
                     let printed = program_to_string_with_options(stmts, opts);
                     let mut counter = Printer::new_counting(opts);
                     print_program(&mut counter, stmts);
@@ -3101,5 +3142,18 @@ mod print_tests {
             &BTreeMap::from([("$ext_cmp".to_owned(), "$9".to_owned())]),
         );
         assert!(renamed.contains("/*#__NOINLINE__*/$9("), "{renamed}");
+        // `emit_noinline: false` (ReleaseSize) omits `/*#__NOINLINE__*/` even in compact output.
+        let size_compact = program_to_string_with_options(
+            &module,
+            PrintOptions {
+                style: Style::Compact,
+                target: EcmaTarget::Es2018,
+                emit_noinline: false,
+            },
+        );
+        assert!(
+            !size_compact.contains("/*#__NOINLINE__*/"),
+            "{size_compact}"
+        );
     }
 }

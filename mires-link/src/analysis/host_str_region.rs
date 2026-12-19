@@ -1026,6 +1026,30 @@ fn is_str_chars_op(op: StandardOperation) -> bool {
     )
 }
 
+fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: TypeId) -> bool {
+    if matches!(kind, CastKind::Subtype) {
+        return false;
+    }
+    // `PointerCoercion` (`Unsize`, `ReifyFnPointer`, `ClosureFnPointer`, `MutToConstPointer`,
+    // `ArrayToPointer`) only observes `StrWireRepr` when the source type itself carries
+    // `str`/`String` (or `dyn`/`fn`). Coercing a string-free concrete type to `dyn Trait` or
+    // reifying a `FnDef`/non-capturing `Closure` to `fn(...)` emits `{ $p, $m }` or a function
+    // reference independent of `StrWireRepr`; string-carrying vtable methods, fn pointers,
+    // virtual/indirect calls, and dynamic drops are tracked separately by `vtable_str_fns` and
+    // `scan_func`.
+    if matches!(kind, CastKind::PointerCoercion) && !ty_carries_js_str(types, from) {
+        return false;
+    }
+    let touches = ty_carries_js_str(types, from) || ty_carries_js_str(types, to);
+    if !touches {
+        return false;
+    }
+    let same_str_kind = (value::is_const_str_ptr(types, from)
+        && value::is_const_str_ptr(types, to))
+        || (is_owned_string(types, from) && is_owned_string(types, to));
+    !same_str_kind
+}
+
 /// Fast local check for whether `func` unconditionally requires `StrWireRepr::Bytes`, used by
 /// post-repr inlining so `Bytes`-only parsers do not keep `HostUtf16`-only `str::chars`/`replace`
 /// callees outlined when their fallback bodies will run directly.
@@ -1060,14 +1084,8 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                     }
                 }
                 OpKind::Cast { kind, from, to, .. } => {
-                    let touches = ty_carries_js_str(types, *from) || ty_carries_js_str(types, *to);
-                    if touches {
-                        let same_str_kind = (value::is_const_str_ptr(types, *from)
-                            && value::is_const_str_ptr(types, *to))
-                            || (is_owned_string(types, *from) && is_owned_string(types, *to));
-                        if !matches!(kind, CastKind::Subtype) && !same_str_kind {
-                            return true;
-                        }
+                    if cast_requires_bytes(types, *kind, *from, *to) {
+                        return true;
                     }
                 }
                 OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
@@ -1271,14 +1289,8 @@ fn scan_func(
                 OpKind::Cast {
                     kind, v, from, to, ..
                 } => {
-                    let touches = ty_carries_js_str(types, *from) || ty_carries_js_str(types, *to);
-                    if touches {
-                        let same_str_kind = (value::is_const_str_ptr(types, *from)
-                            && value::is_const_str_ptr(types, *to))
-                            || (is_owned_string(types, *from) && is_owned_string(types, *to));
-                        if !matches!(kind, CastKind::Subtype) && !same_str_kind {
-                            scan.requires_bytes = true;
-                        }
+                    if cast_requires_bytes(types, *kind, *from, *to) {
+                        scan.requires_bytes = true;
                     }
                     if matches!(kind, CastKind::PointerCoercion) {
                         let peeled_src = types.peeled(func.values[*v].ty);
@@ -2784,6 +2796,176 @@ mod tests {
         assert!(
             matches!(region_uncond, HostStrRegion::Disabled),
             "unconditional in-loop Bytes call must still taint caller, got {region_uncond:?}"
+        );
+    }
+
+    #[test]
+    fn pointer_coercion_from_string_free_closure_or_fndef_does_not_require_bytes() {
+        let (mut interns, _t_unit, t_u32, _t_bool, _t_str, _t_ref_str, t_string) = mk_str_interns();
+        let mk_desc = |id: TypeId, kind: TypeKind, size: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+
+        let def_clos_u32 = DefinitionId {
+            crate_id: 9,
+            local_hash: 1,
+        };
+        let def_clos_str = DefinitionId {
+            crate_id: 9,
+            local_hash: 2,
+        };
+        let def_fndef = DefinitionId {
+            crate_id: 9,
+            local_hash: 3,
+        };
+        let t_clos_u32 = TypeId(40);
+        let t_clos_str = TypeId(41);
+        let t_dyn_fn = TypeId(42);
+        let t_box_clos_u32 = TypeId(43);
+        let t_box_clos_str = TypeId(44);
+        let t_box_dyn_fn = TypeId(45);
+        let t_fndef = TypeId(46);
+        let t_fnptr = TypeId(47);
+
+        let sig_id = mires_object::jir::interns::SigId(0);
+        interns.types.insert(mk_desc(
+            t_clos_u32,
+            TypeKind::Closure {
+                def: def_clos_u32,
+                upvars: vec![t_u32],
+                fn_pointer_shim: None,
+            },
+            4,
+        ));
+        interns.types.insert(mk_desc(
+            t_clos_str,
+            TypeKind::Closure {
+                def: def_clos_str,
+                upvars: vec![t_string],
+                fn_pointer_shim: None,
+            },
+            12,
+        ));
+        interns.types.insert(mk_desc(
+            t_dyn_fn,
+            TypeKind::Dynamic {
+                principal: None,
+                auto: Vec::new(),
+            },
+            0,
+        ));
+        interns.types.insert(mk_desc(
+            t_box_clos_u32,
+            TypeKind::RawPointer {
+                pointee: t_clos_u32,
+                mutable: true,
+            },
+            4,
+        ));
+        interns.types.insert(mk_desc(
+            t_box_clos_str,
+            TypeKind::RawPointer {
+                pointee: t_clos_str,
+                mutable: true,
+            },
+            4,
+        ));
+        interns.types.insert(mk_desc(
+            t_box_dyn_fn,
+            TypeKind::RawPointer {
+                pointee: t_dyn_fn,
+                mutable: true,
+            },
+            8,
+        ));
+        interns.types.insert(mk_desc(
+            t_fndef,
+            TypeKind::FnDef {
+                def: def_fndef,
+                sig: sig_id,
+                instance: None,
+            },
+            0,
+        ));
+        interns
+            .types
+            .insert(mk_desc(t_fnptr, TypeKind::FnPtr { sig: sig_id }, 4));
+
+        let mk_cast_fn = |kind: CastKind, from: TypeId, to: TypeId| {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                arguments: vec![from],
+                result: to,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..Default::default()
+                },
+            };
+            let mut b = FuncBuilder::new(item, sig);
+            let p = b.param(from, OriginId(0));
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind,
+                    v: p,
+                    from,
+                    to,
+                },
+                to,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            b.finish()
+        };
+
+        // 1. Unsizing a string-free closure `Box<Closure([u32])> -> Box<dyn Fn>` must NOT require Bytes.
+        let f_u32_dyn = mk_cast_fn(CastKind::PointerCoercion, t_box_clos_u32, t_box_dyn_fn);
+        assert!(
+            !func_locally_requires_bytes(&f_u32_dyn, &interns),
+            "string-free closure unsizing to dyn Fn must not require Bytes"
+        );
+
+        // 2. Reifying a string-free `FnDef -> fn(...)` must NOT require Bytes.
+        let f_fndef = mk_cast_fn(CastKind::PointerCoercion, t_fndef, t_fnptr);
+        assert!(
+            !func_locally_requires_bytes(&f_fndef, &interns),
+            "FnDef -> FnPtr coercion must not require Bytes"
+        );
+
+        // 3. Unsizing a String-capturing closure MUST still require Bytes.
+        let f_str_dyn = mk_cast_fn(CastKind::PointerCoercion, t_box_clos_str, t_box_dyn_fn);
+        assert!(
+            func_locally_requires_bytes(&f_str_dyn, &interns),
+            "String-capturing closure unsizing to dyn Fn must still require Bytes"
+        );
+
+        // 4. Transmuting into `dyn Fn` MUST still require Bytes.
+        let f_transmute = mk_cast_fn(CastKind::Transmute, t_box_clos_u32, t_box_dyn_fn);
+        assert!(
+            func_locally_requires_bytes(&f_transmute, &interns),
+            "Transmute to dyn Fn must remain fail-closed (requires Bytes)"
         );
     }
 }

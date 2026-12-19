@@ -1850,6 +1850,7 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Compact,
             target: EcmaTarget::Es2020,
+            emit_noinline: true,
         }
     );
     assert_eq!(
@@ -1857,6 +1858,7 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Compact,
             target: EcmaTarget::Es2020,
+            emit_noinline: false,
         }
     );
     assert_eq!(
@@ -1864,6 +1866,7 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Compact,
             target: EcmaTarget::Es2018,
+            emit_noinline: false,
         }
     );
     assert_eq!(
@@ -1871,6 +1874,7 @@ fn print_options_from_opts_matches_profile_defaults() {
         PrintOptions {
             style: Style::Readable,
             target: EcmaTarget::Latest,
+            emit_noinline: false,
         }
     );
 }
