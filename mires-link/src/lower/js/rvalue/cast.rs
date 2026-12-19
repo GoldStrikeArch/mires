@@ -252,6 +252,7 @@ impl<'a> JsCx<'a> {
                     .unwrap_or_else(jsast::null);
             if from_peeled == elem_from
                 && self.opts.is_optimized()
+                && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
                 && !table.crosses_transparent_union(from_pointee)
             {
                 if let Some(folded) = self.fold_single_field_pod_view(

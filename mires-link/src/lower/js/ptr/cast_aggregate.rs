@@ -107,7 +107,10 @@ impl<'a> JsCx<'a> {
         }
         if !(to_size == 1 && !table.is_indirect(to)) {
             if let Some((count, dag)) = self.classify_pod_elem_dag(from, to, true) {
-                if count == 1 && allow_temp {
+                if count == 1
+                    && allow_temp
+                    && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+                {
                     if let Some(folded) =
                         self.fold_single_field_pod_elem_view(from, to, value, &dag)
                     {
@@ -551,7 +554,10 @@ impl<'a> JsCx<'a> {
                 if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
                     self.classify_pod_byte_dag(from)
                 {
-                    if size == 1 && allow_temp {
+                    if size == 1
+                        && allow_temp
+                        && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+                    {
                         let interns = self.interns;
                         let signed = *signed;
                         if let Some(folded) = fold_single_field_pod_view_with(
@@ -3380,7 +3386,7 @@ mod tests {
                 CastKind::PtrToPtr,
                 T_PTR_ALIGN1_U8,
                 T_PTR_U8,
-                call_field_slot,
+                call_field_slot.clone(),
             )
             .expect("call-escaping field cast");
         let call_field_js = jsast::expr_to_string(&call_field_expr);
@@ -3389,6 +3395,40 @@ mod tests {
                 && call_field_js.contains("$pr:")
                 && call_field_js.contains("__rt.pod_view("),
             "call-escaping field cast must emit `$o: \"_0\"` + `$pr` with lazy pod_view fallback:\n{call_field_js}"
+        );
+        // Under ReleaseSize, the speed-only inline fast-path ternary is omitted to stay compact.
+        let size_opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSize);
+        let plan_call_size = crate::lower::fuse::plan(
+            &func_call_escape,
+            None,
+            &interns.types,
+            &interns,
+            &size_opts,
+        );
+        let mut cx_call_size = super::super::JsCx::with_plans(
+            &func_call_escape,
+            &plan_call_size,
+            &interns.types,
+            &interns,
+            &size_opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                ..ProgramPlans::default()
+            },
+        );
+        let size_field_expr = cx_call_size
+            .cast(
+                CastKind::PtrToPtr,
+                T_PTR_ALIGN1_U8,
+                T_PTR_U8,
+                call_field_slot,
+            )
+            .expect("ReleaseSize field cast");
+        let size_field_js = jsast::expr_to_string(&size_field_expr);
+        assert!(
+            size_field_js.starts_with("__rt.pod_view(") && !size_field_js.contains("$pr:"),
+            "ReleaseSize must emit compact __rt.pod_view without inline fast-path ternary:\n{size_field_js}"
         );
         let call_ident_expr = cx_call
             .cast(
