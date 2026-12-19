@@ -1,13 +1,15 @@
 //! Copy/clone elision, `PtrMetadata` CSE, single-store cell forwarding, and `ref -> raw -> ref`
 //! round-trip elimination.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use mires_object::index_vec::IndexVec;
 
 use crate::jir::repr::{
     Carrier, CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
-use crate::jir::semantic::{CastKind, DropGlue, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, TypeKind};
+use crate::jir::semantic::{CastKind, ConstTree, DropGlue, TypeId, UnaryOp};
+use crate::jir::types::{AdtKind, FloatWidth, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::Cfg;
@@ -459,6 +461,456 @@ pub(super) fn forward_single_store_cells(
     for (lb, li, v) in rewrites {
         if let Some(op) = func.blocks[lb].plain_ops.get_mut(li) {
             op.kind = OpKind::Copy(v);
+        }
+    }
+    true
+}
+
+fn scalar_ty_bytes(table: &TypeTable, ty: TypeId) -> Option<u8> {
+    if let Some((_, bits)) = table.int_info(ty) {
+        return u8::try_from(bits / 8).ok();
+    }
+    match peeled_desc(table, ty).map(|d| &d.kind) {
+        Some(TypeKind::Bool) => Some(1),
+        Some(TypeKind::Char) => Some(4),
+        Some(TypeKind::Float(w)) => Some(match w {
+            FloatWidth::F16 => 2,
+            FloatWidth::F32 => 4,
+            FloatWidth::F64 => 8,
+            FloatWidth::F128 => 16,
+        }),
+        _ => None,
+    }
+}
+
+fn project_const_struct_scalar(
+    table: &TypeTable,
+    mut tree: &ConstTree,
+    mut ty: TypeId,
+    fields: &[u32],
+    expected_ty: TypeId,
+    expected_bytes: u8,
+) -> Option<(u128, u8)> {
+    for &field in fields {
+        let fdesc = table.field(ty, None, field)?;
+        if let Some(inner) = table.transparent_field(ty) {
+            if field == inner.field && inner.ty == fdesc.ty {
+                ty = inner.ty;
+                continue;
+            }
+            return None;
+        }
+        let ConstTree::Aggregate(elems) = tree else {
+            return None;
+        };
+        if !matches!(
+            peeled_desc(table, ty).map(|d| &d.kind),
+            Some(
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                } | TypeKind::Tuple(_)
+            )
+        ) {
+            return None;
+        }
+        tree = elems.get(field as usize)?;
+        ty = fdesc.ty;
+    }
+    let ConstTree::Scalar { bits, bytes } = *tree else {
+        return None;
+    };
+    if bytes == expected_bytes && table.peeled(ty) == table.peeled(expected_ty) {
+        Some((bits, bytes))
+    } else {
+        None
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper walks same-block aggregate/const chains to a stored scalar field"
+)]
+fn resolve_same_block_stored_scalar(
+    func: &Func,
+    table: &TypeTable,
+    plain_ops: &[Op],
+    local_defs: &BTreeMap<ValueId, usize>,
+    tainted_local: &BTreeSet<ValueId>,
+    scalar_consts: &IndexVec<ValueId, Option<(u128, u8)>>,
+    root_val: ValueId,
+    fields: &[u32],
+    expected_ty: TypeId,
+) -> Option<(u128, u8)> {
+    let expected_bytes = scalar_ty_bytes(table, expected_ty)?;
+    let mut cur_val = root_val;
+    let mut field_pos = 0usize;
+    for _ in 0..32 {
+        if field_pos == fields.len() {
+            if let Some((bits, bytes)) = scalar_consts.get(cur_val).copied().flatten() {
+                if bytes == expected_bytes
+                    && table.peeled(func.values[cur_val].ty) == table.peeled(expected_ty)
+                {
+                    return Some((bits, bytes));
+                }
+            }
+        }
+        if (field_pos > 0 || cur_val != root_val) && tainted_local.contains(&cur_val) {
+            return None;
+        }
+        let &def_idx = local_defs.get(&cur_val)?;
+        match &plain_ops[def_idx].kind {
+            OpKind::Copy(src) | OpKind::Move(src) => {
+                cur_val = *src;
+            }
+            OpKind::Aggregate {
+                variant: 0,
+                fields: agg_fields,
+                active_field: None,
+                ..
+            } if field_pos < fields.len() => {
+                let cur_ty = func.values[cur_val].ty;
+                if !matches!(
+                    peeled_desc(table, cur_ty).map(|d| &d.kind),
+                    Some(
+                        TypeKind::Adt {
+                            kind: AdtKind::Struct { .. },
+                            ..
+                        } | TypeKind::Tuple(_)
+                    )
+                ) {
+                    return None;
+                }
+                let f = fields[field_pos] as usize;
+                cur_val = *agg_fields.get(f)?;
+                field_pos += 1;
+            }
+            OpKind::Const(tree) => {
+                return project_const_struct_scalar(
+                    table,
+                    tree,
+                    func.values[cur_val].ty,
+                    &fields[field_pos..],
+                    expected_ty,
+                    expected_bytes,
+                );
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn taint_local_transitive(
+    root: ValueId,
+    plain_ops: &[Op],
+    local_defs: &BTreeMap<ValueId, usize>,
+    tainted: &mut BTreeSet<ValueId>,
+) {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        if !tainted.insert(v) {
+            continue;
+        }
+        let Some(&idx) = local_defs.get(&v) else {
+            continue;
+        };
+        match &plain_ops[idx].kind {
+            OpKind::Copy(src) | OpKind::Move(src) => stack.push(*src),
+            OpKind::Aggregate { fields, .. } => stack.extend(fields.iter().copied()),
+            _ => {}
+        }
+    }
+}
+
+fn forward_block_cell_field_loads(
+    func: &Func,
+    table: &TypeTable,
+    block_id: RBlockId,
+    scalar_consts: &mut IndexVec<ValueId, Option<(u128, u8)>>,
+    rewrites: &mut Vec<(RBlockId, usize, u128, u8)>,
+) {
+    let plain_ops = &func.blocks[block_id].plain_ops;
+    let mut local_defs: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut tainted_local: BTreeSet<ValueId> = BTreeSet::new();
+    let mut stored_in_cell: BTreeSet<ValueId> = BTreeSet::new();
+    let mut cell_store_val: BTreeMap<CellId, ValueId> = BTreeMap::new();
+    let mut ref_proj: BTreeMap<ValueId, (CellId, Vec<u32>)> = BTreeMap::new();
+    let mut val_proj: BTreeMap<ValueId, (CellId, Vec<u32>)> = BTreeMap::new();
+
+    for (op_idx, op) in plain_ops.iter().enumerate() {
+        if let Some(res) = op.result {
+            local_defs.insert(res, op_idx);
+        }
+        match &op.kind {
+            OpKind::CellStore { cell, v } => {
+                ref_proj.retain(|_, (c, _)| *c != *cell);
+                val_proj.retain(|_, (c, _)| *c != *cell);
+                if !stored_in_cell.insert(*v) {
+                    taint_local_transitive(*v, plain_ops, &local_defs, &mut tainted_local);
+                }
+                if !tainted_local.contains(v) {
+                    cell_store_val.insert(*cell, *v);
+                } else {
+                    cell_store_val.remove(cell);
+                }
+            }
+            OpKind::CellLoad(cell) => {
+                if let Some(res) = op.result {
+                    if let Some(&root_val) = cell_store_val.get(cell) {
+                        let rdef = func.values[res];
+                        if rdef.carrier == Carrier::Baseline {
+                            if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                func,
+                                table,
+                                plain_ops,
+                                &local_defs,
+                                &tainted_local,
+                                scalar_consts,
+                                root_val,
+                                &[],
+                                rdef.ty,
+                            ) {
+                                rewrites.push((block_id, op_idx, bits, bytes));
+                                scalar_consts[res] = Some((bits, bytes));
+                            } else {
+                                val_proj.insert(res, (*cell, Vec::new()));
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path,
+                mutable: false,
+            } => {
+                if let Some(res) = op.result {
+                    if cell_store_val.contains_key(cell)
+                        && path.iter().all(|p| matches!(p, Proj::Field { .. }))
+                    {
+                        let fields: Vec<u32> = path
+                            .iter()
+                            .filter_map(|p| match *p {
+                                Proj::Field { field, .. } => Some(field),
+                                _ => None,
+                            })
+                            .collect();
+                        ref_proj.insert(res, (*cell, fields));
+                    }
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } => {
+                if let Some(res) = op.result {
+                    if matches!(path.first(), Some(Proj::Deref))
+                        && path[1..].iter().all(|p| matches!(p, Proj::Field { .. }))
+                    {
+                        if let Some((cell, base_fields)) = ref_proj.get(src) {
+                            let mut fields = base_fields.clone();
+                            for p in &path[1..] {
+                                if let Proj::Field { field, .. } = *p {
+                                    fields.push(field);
+                                }
+                            }
+                            ref_proj.insert(res, (*cell, fields));
+                        }
+                    }
+                }
+            }
+            OpKind::Deref(src) => {
+                if let Some(res) = op.result {
+                    if let Some((cell, fields)) = ref_proj.get(src).cloned() {
+                        if let Some(&root_val) = cell_store_val.get(&cell) {
+                            let rdef = func.values[res];
+                            if rdef.carrier == Carrier::Baseline {
+                                if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                    func,
+                                    table,
+                                    plain_ops,
+                                    &local_defs,
+                                    &tainted_local,
+                                    scalar_consts,
+                                    root_val,
+                                    &fields,
+                                    rdef.ty,
+                                ) {
+                                    rewrites.push((block_id, op_idx, bits, bytes));
+                                    scalar_consts[res] = Some((bits, bytes));
+                                } else {
+                                    val_proj.insert(res, (cell, fields));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => {
+                if let Some(res) = op.result {
+                    if let Some(entry) = ref_proj.get(src).cloned() {
+                        ref_proj.insert(res, entry);
+                    }
+                    if let Some(entry) = val_proj.get(src).cloned() {
+                        val_proj.insert(res, entry);
+                    }
+                    if let Some(c) = scalar_consts[*src] {
+                        scalar_consts[res] = Some(c);
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                if let Some(res) = op.result {
+                    if let Some((cell, mut fields)) = val_proj.get(base).cloned() {
+                        fields.push(*field);
+                        if let Some(&root_val) = cell_store_val.get(&cell) {
+                            let rdef = func.values[res];
+                            if rdef.carrier == Carrier::Baseline {
+                                if let Some((bits, bytes)) = resolve_same_block_stored_scalar(
+                                    func,
+                                    table,
+                                    plain_ops,
+                                    &local_defs,
+                                    &tainted_local,
+                                    scalar_consts,
+                                    root_val,
+                                    &fields,
+                                    rdef.ty,
+                                ) {
+                                    rewrites.push((block_id, op_idx, bits, bytes));
+                                    scalar_consts[res] = Some((bits, bytes));
+                                } else {
+                                    val_proj.insert(res, (cell, fields));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                mutable: true,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(cell),
+                ..
+            } => {
+                if let Some(old_v) = cell_store_val.remove(cell) {
+                    taint_local_transitive(old_v, plain_ops, &local_defs, &mut tainted_local);
+                }
+                ref_proj.retain(|_, (c, _)| *c != *cell);
+                val_proj.retain(|_, (c, _)| *c != *cell);
+            }
+            OpKind::Drop {
+                root: Root::Cell(cell),
+                glue,
+                ..
+            } => {
+                if !matches!(glue, DropGlue::None) {
+                    if let Some(old_v) = cell_store_val.remove(cell) {
+                        taint_local_transitive(old_v, plain_ops, &local_defs, &mut tainted_local);
+                    }
+                    ref_proj.retain(|_, (c, _)| *c != *cell);
+                    val_proj.retain(|_, (c, _)| *c != *cell);
+                }
+            }
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::VtableEq { .. }
+            | OpKind::Assert { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. } => {}
+            OpKind::Cast { kind, v, .. } => {
+                if matches!(
+                    kind,
+                    CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion
+                ) {
+                    taint_local_transitive(*v, plain_ops, &local_defs, &mut tainted_local);
+                }
+            }
+            other => {
+                for old_v in cell_store_val.values().copied() {
+                    taint_local_transitive(old_v, plain_ops, &local_defs, &mut tainted_local);
+                }
+                cell_store_val.clear();
+                ref_proj.clear();
+                val_proj.clear();
+                other.for_each_use(|u| {
+                    taint_local_transitive(u, plain_ops, &local_defs, &mut tainted_local);
+                });
+            }
+        }
+    }
+}
+
+/// Forwards same-block pre-mutation scalar reads of a cell (`CellLoad`/`Deref` + `Field*`)
+/// directly to the constant scalar stored by a preceding `CellStore` in the same block.
+///
+/// Unlike [`forward_single_store_cells`], this handles indirect struct cells that are mutated
+/// later in the function (for example a local `fmt::Formatter` whose `options.flags` is tested
+/// before `&mut fmt` is passed to a formatter callee).
+pub(super) fn forward_same_block_cell_field_loads(func: &mut Func, table: &TypeTable) -> bool {
+    if func.cells.is_empty() || func.blocks.is_empty() {
+        return false;
+    }
+    let mut candidate_blocks: Vec<RBlockId> = Vec::new();
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        let mut has_store = false;
+        let mut has_read = false;
+        for op in &block.plain_ops {
+            match op.kind {
+                OpKind::CellStore { .. } => has_store = true,
+                OpKind::CellLoad(_) | OpKind::Deref(_) => has_read = true,
+                _ => {}
+            }
+            if has_store && has_read {
+                candidate_blocks.push(block_id);
+                break;
+            }
+        }
+    }
+    if candidate_blocks.is_empty() {
+        return false;
+    }
+
+    let mut scalar_consts: IndexVec<ValueId, Option<(u128, u8)>> =
+        IndexVec::from_elem(None, func.values.len());
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let (Some(res), OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+                (op.result, &op.kind)
+            {
+                if func.values[res].carrier == Carrier::Baseline {
+                    scalar_consts[res] = Some((*bits, *bytes));
+                }
+            }
+        }
+    }
+
+    let mut rewrites: Vec<(RBlockId, usize, u128, u8)> = Vec::new();
+    for block_id in candidate_blocks {
+        forward_block_cell_field_loads(func, table, block_id, &mut scalar_consts, &mut rewrites);
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (block_id, op_idx, bits, bytes) in rewrites {
+        if let Some(op) = func.blocks[block_id].plain_ops.get_mut(op_idx) {
+            op.kind = OpKind::Const(ConstTree::Scalar { bits, bytes });
         }
     }
     true

@@ -27,7 +27,7 @@ use crate::plan::soa_vec::{
     SoaScalar,
 };
 
-use super::ast_util::is_zero_num;
+use super::ast_util::{is_pos_zero, is_pure_atom, is_zero_num};
 use super::call::Lowered;
 use super::place::{self, JsPlace};
 use super::ptr::{
@@ -315,9 +315,27 @@ impl<'a> JsCx<'a> {
         let mut per_col: Vec<Vec<Expr>> = (0..layout.fields.len())
             .map(|_| Vec::with_capacity(n))
             .collect();
-        for elem in elems {
+        let later_impure: Vec<bool> = {
+            let mut flags = vec![false; n];
+            let mut any = false;
+            for i in (0..n).rev() {
+                flags[i] = any;
+                if !jsast::is_droppable(&elems[i]) {
+                    any = true;
+                }
+            }
+            flags
+        };
+        for (i, elem) in elems.into_iter().enumerate() {
             let mut leaves = Vec::with_capacity(layout.fields.len());
-            self.collect_agg_leaf_exprs(layout, &layout.root, elem, false, &mut stmts, &mut leaves);
+            self.collect_agg_leaf_exprs(
+                layout,
+                &layout.root,
+                elem,
+                later_impure[i],
+                &mut stmts,
+                &mut leaves,
+            );
             leaves.sort_by_key(|(col_idx, _)| *col_idx);
             if leaves.len() != layout.fields.len() {
                 return Err(decline(
@@ -343,7 +361,7 @@ impl<'a> JsCx<'a> {
             stmts.push(bind_b);
             for (f, vals) in layout.fields.iter().zip(per_col) {
                 for (i, rhs) in vals.into_iter().enumerate() {
-                    if is_zero_num(&rhs) {
+                    if is_pos_zero(&rhs) {
                         continue;
                     }
                     stmts.push(jsast::assign_stmt(
@@ -407,7 +425,7 @@ impl<'a> JsCx<'a> {
                 .collect();
             jsast::object(entries)
         } else {
-            let all_zero = leaves.iter().all(|(_, rhs)| is_zero_num(rhs));
+            let all_zero = leaves.iter().all(|(_, rhs)| is_pos_zero(rhs));
             let alloc = self.soa_alloc_cols_expr(layout, len, &mut stmts);
             if all_zero {
                 alloc
@@ -415,7 +433,7 @@ impl<'a> JsCx<'a> {
                 let (bind_b, b) = self.temp(alloc);
                 stmts.push(bind_b);
                 for (col_idx, rhs) in leaves {
-                    if is_zero_num(&rhs) {
+                    if is_pos_zero(&rhs) {
                         continue;
                     }
                     let f = &layout.fields[col_idx];
@@ -735,6 +753,12 @@ impl<'a> JsCx<'a> {
         stmts: &mut Vec<Stmt>,
         out: &mut Vec<(SoaColIdx, Expr)>,
     ) {
+        let (pre, value) = peel_seq(value);
+        for e in pre {
+            if !jsast::is_droppable(&e) {
+                stmts.push(jsast::expr_stmt(e));
+            }
+        }
         match agg.kind {
             SoaAggregateKind::Struct => {
                 if let Expr::Object(ref entries) = value {
@@ -775,7 +799,13 @@ impl<'a> JsCx<'a> {
                             let child = &agg.children[ci];
                             match &child.kind {
                                 &SoaChildKind::Leaf { col_idx } => {
-                                    let atom = self.bind_atom(v, stmts);
+                                    let atom = if later_impure[idx] && matches!(v, Expr::Ident(_)) {
+                                        let (bind, id) = self.temp(v);
+                                        stmts.push(bind);
+                                        id
+                                    } else {
+                                        self.bind_atom(v, stmts)
+                                    };
                                     let rhs = if layout.fields[col_idx].scalar.is_bool() {
                                         encode_bool(atom)
                                     } else {
@@ -823,7 +853,14 @@ impl<'a> JsCx<'a> {
                             if let Some(child) = agg.child(fi as u32) {
                                 match &child.kind {
                                     &SoaChildKind::Leaf { col_idx } => {
-                                        let atom = self.bind_atom(item, stmts);
+                                        let atom =
+                                            if later_impure[fi] && matches!(item, Expr::Ident(_)) {
+                                                let (bind, id) = self.temp(item);
+                                                stmts.push(bind);
+                                                id
+                                            } else {
+                                                self.bind_atom(item, stmts)
+                                            };
                                         let rhs = if layout.fields[col_idx].scalar.is_bool() {
                                             encode_bool(atom)
                                         } else {
@@ -1586,6 +1623,188 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn alloc_soa_vec_cols(&mut self, layout: &SoaLayout, len: u64, setup: &mut Vec<Stmt>) -> Expr {
+        let alloc_expr = if layout.fields.len() <= 4 && len <= layout.max_elems {
+            inline_alloc_cols_with_prelude(self, layout, len, setup)
+        } else {
+            jsast::call(
+                jsast::id(layout.alloc_name.as_str()),
+                vec![jsast::num(len as f64)],
+            )
+        };
+        let (bb, b) = self.temp(alloc_expr);
+        setup.push(bb);
+        b
+    }
+
+    fn emit_soa_write_fresh_elem(
+        &mut self,
+        layout: &SoaLayout,
+        b: &Expr,
+        idx: Expr,
+        elem: Expr,
+        setup: &mut Vec<Stmt>,
+    ) {
+        let mut leaves = Vec::with_capacity(layout.fields.len());
+        self.collect_agg_leaf_exprs(layout, &layout.root, elem, false, setup, &mut leaves);
+        leaves.sort_by_key(|(col_idx, _)| *col_idx);
+        for (col_idx, rhs) in leaves {
+            if is_pos_zero(&rhs) {
+                continue;
+            }
+            let col_name = layout.fields[col_idx].col_name.clone();
+            setup.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::member(b.clone(), col_name), idx.clone()),
+                rhs,
+            ));
+        }
+    }
+
+    fn try_lower_inline_soa_vec_from_array(
+        &mut self,
+        layout: &SoaLayout,
+        cur: ValueId,
+        len: u64,
+    ) -> Res<Option<Lowered>> {
+        if len > layout.max_elems
+            || !self.is_inline(cur)
+            || self.state.get_expr(cur).is_some()
+            || self.plan.reuse_err_sources.contains_key(&cur)
+        {
+            return Ok(None);
+        }
+        let Some(def) = self.def_of(cur) else {
+            return Ok(None);
+        };
+        match &def.kind {
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } if fields.len() as u64 == len
+                && self
+                    .table
+                    .get(*ty)
+                    .is_some_and(|d| d.js.transparent.is_none())
+                && self
+                    .soa_array_layout(*ty)
+                    .is_some_and(|(l, n)| l.elem_ty == layout.elem_ty && n == len) =>
+            {
+                let elems: Vec<Expr> = fields
+                    .iter()
+                    .map(|f| self.expr_of(*f))
+                    .collect::<Res<Vec<_>>>()?;
+                let mut setup = Vec::new();
+                let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
+                for (i, elem) in elems.into_iter().enumerate() {
+                    self.emit_soa_write_fresh_elem(
+                        layout,
+                        &b,
+                        jsast::num(i as f64),
+                        elem,
+                        &mut setup,
+                    );
+                }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
+                )))
+            }
+            OpKind::Repeat { v, count } if *count == len => {
+                let elem_expr = self.expr_of(*v)?;
+                let mut setup = Vec::new();
+                let mut leaves = Vec::with_capacity(layout.fields.len());
+                self.collect_agg_leaf_exprs(
+                    layout,
+                    &layout.root,
+                    elem_expr,
+                    false,
+                    &mut setup,
+                    &mut leaves,
+                );
+                leaves.sort_by_key(|(col_idx, _)| *col_idx);
+                let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
+                for (col_idx, rhs) in leaves {
+                    if is_pos_zero(&rhs) {
+                        continue;
+                    }
+                    let col = jsast::member(b.clone(), layout.fields[col_idx].col_name.clone());
+                    if len == 1 {
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(col, jsast::num(0)),
+                            rhs,
+                        ));
+                    } else if len <= 4 {
+                        let val = if is_pure_atom(&rhs) {
+                            rhs
+                        } else {
+                            let (bind, id) = self.temp(rhs);
+                            setup.push(bind);
+                            id
+                        };
+                        for i in 0..len {
+                            setup.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(col.clone(), jsast::num(i as f64)),
+                                val.clone(),
+                            ));
+                        }
+                    } else {
+                        setup.push(jsast::expr_stmt(jsast::method_call(col, "fill", vec![rhs])));
+                    }
+                }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
+                )))
+            }
+            OpKind::Const(ConstTree::Aggregate(elems)) if elems.len() as u64 == len => {
+                let mut per_col: Vec<Vec<Expr>> = (0..layout.fields.len())
+                    .map(|_| Vec::with_capacity(elems.len()))
+                    .collect();
+                for elem in elems {
+                    if !self.extract_const_soa_agg(layout, &layout.root, elem, &mut per_col)? {
+                        return Ok(None);
+                    }
+                }
+                let mut setup = Vec::new();
+                let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
+                let direct_writes =
+                    len <= 16 && len.saturating_mul(layout.fields.len() as u64) <= 64;
+                for (f, vals) in layout.fields.iter().zip(per_col) {
+                    if vals.iter().all(is_pos_zero) {
+                        continue;
+                    }
+                    if direct_writes {
+                        for (i, val) in vals.into_iter().enumerate() {
+                            if is_pos_zero(&val) {
+                                continue;
+                            }
+                            setup.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(
+                                    jsast::member(b.clone(), f.col_name.clone()),
+                                    jsast::num(i as f64),
+                                ),
+                                val,
+                            ));
+                        }
+                    } else {
+                        setup.push(jsast::expr_stmt(jsast::method_call(
+                            jsast::member(b.clone(), f.col_name.clone()),
+                            "set",
+                            vec![jsast::array(vals)],
+                        )));
+                    }
+                }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn lower_soa_vec_from_array(
         &mut self,
         layout: &SoaLayout,
@@ -1601,65 +1820,81 @@ impl<'a> JsCx<'a> {
             return Ok(None);
         };
         let len = *length;
-        let arr_expr = self.expr_of(*arr_v)?;
         if len == 0 {
+            let arr_expr = self.expr_of(*arr_v)?;
             let mut setup = Vec::new();
             if !jsast::is_droppable(&arr_expr) {
                 setup.push(jsast::expr_stmt(arr_expr));
             }
             return Ok(Some(Lowered::Value(setup, empty_vec_expr(layout))));
         }
+
+        // Peel inline `Move`/`Copy` hops so inline `[T; N]` literals, repeats, and constants write
+        // directly into freshly allocated TypedArray columns without constructing throwaway JS
+        // `Array`s or calling `TypedArray.prototype.set(Array)`.
+        let mut cur = *arr_v;
+        let mut seen = BTreeSet::new();
+        while self.is_inline(cur) && self.state.get_expr(cur).is_none() && seen.insert(cur) {
+            match self.def_of(cur).map(|d| &d.kind) {
+                Some(OpKind::Move(inner) | OpKind::Copy(inner)) => cur = *inner,
+                _ => break,
+            }
+        }
+
+        if let Some(lowered) = self.try_lower_inline_soa_vec_from_array(layout, cur, len)? {
+            return Ok(Some(lowered));
+        }
+
+        let arr_expr = self.expr_of(cur)?;
         let mut setup = Vec::new();
-        let alloc_expr = if layout.fields.len() <= 4 {
-            inline_alloc_cols_with_prelude(self, layout, len, &mut setup)
-        } else {
-            jsast::call(
-                jsast::id(layout.alloc_name.as_str()),
-                vec![jsast::num(len as f64)],
-            )
-        };
-        let (bb, b) = self.temp(alloc_expr);
-        setup.push(bb);
         match arr_expr {
             Expr::Array(items)
                 if items.len() == len as usize
                     && !items.iter().any(jsast::ArgOrElem::is_spread) =>
             {
+                let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
                 for (i, item) in items.into_iter().enumerate() {
-                    setup.extend(self.soa_write_elem(
+                    self.emit_soa_write_fresh_elem(
                         layout,
-                        b.clone(),
+                        &b,
                         jsast::num(i as f64),
                         item.into_expr(),
-                    )?);
+                        &mut setup,
+                    );
                 }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
+                )))
             }
             other
                 if self.soa_array_layout(arr_ty).is_some() && !matches!(other, Expr::Array(_)) =>
             {
-                // Non-empty `[T; N]` values for committed SoA element types already use the
-                // `SoaCols` object layout `{ f0: col0, f1: col1, ... }` (from `soa_const_array_expr`,
-                // `Aggregate`, or `Repeat`), so copy columns directly instead of AoS indexing.
+                // Non-empty opaque `[T; N]` values for committed SoA element types already use the
+                // `SoaCols` object layout `{ f0: col0, f1: col1, ... }` (plain JS arrays for
+                // `N <= 32`, TypedArrays for `N > 32`), so copy via scalar/loop writes for small
+                // `N` and `.set()` for large `N`, preserving argument evaluation order before alloc.
                 let arr_id = self.bind_temp_if_needed(other, &mut setup);
-                for f in &layout.fields {
-                    setup.push(jsast::expr_stmt(jsast::method_call(
-                        jsast::member(b.clone(), f.col_name.clone()),
-                        "set",
-                        vec![jsast::member(arr_id.clone(), f.col_name.clone())],
-                    )));
-                }
+                let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
+                setup.extend(self.soa_overwrite_cols_stmts(layout, len, b.clone(), arr_id));
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
+                )))
             }
             other => {
                 let is_mismatched_lit = matches!(other, Expr::Array(_));
                 let arr_id = self.bind_temp_if_needed(other, &mut setup);
+                let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
                 if !is_mismatched_lit && len <= 4 {
                     for i in 0..len {
-                        setup.extend(self.soa_write_elem(
+                        self.emit_soa_write_fresh_elem(
                             layout,
-                            b.clone(),
+                            &b,
                             jsast::num(i as f64),
                             jsast::index(arr_id.clone(), jsast::num(i as f64)),
-                        )?);
+                            &mut setup,
+                        );
                     }
                 } else {
                     let (bi, i_name) = self.temp_var(jsast::num(0));
@@ -1681,12 +1916,12 @@ impl<'a> JsCx<'a> {
                         body,
                     ));
                 }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
+                )))
             }
         }
-        Ok(Some(Lowered::Value(
-            setup,
-            jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
-        )))
     }
 
     fn lower_soa_vec_index_slice(
@@ -2353,7 +2588,7 @@ fn emit_soa_capacity_helpers(
                 "\nfunction {}(v) {{\n  \
                  const old = v.buf;\n  \
                  const cap = old.f0.length;\n  \
-                 let next = cap === 0 ? {} : cap * 2;\n  \
+                 let next = Math.max(cap * 2, {});\n  \
                  if (next > {}) {{\n    \
                    if (cap >= {}) __rt.js_abort(\"capacity overflow\");\n    \
                    next = {};\n  \
@@ -2765,6 +3000,92 @@ mod tests {
                     .contains("nb.f2.set(old.f2.subarray(0, target));"),
             "{}",
             shrink_item.js
+        );
+    }
+
+    #[test]
+    fn soa_grow_clamps_small_nonzero_cap_to_min_cap() {
+        let layout = SoaLayout {
+            elem_ty: TypeId(1),
+            root: flat_root(TypeId(1), &[("x", TypeId(2)), ("y", TypeId(3))]),
+            fields: SoaFields::from(vec![
+                SoaField {
+                    field_path: vec![0],
+                    col_name: "f0".to_owned(),
+                    ty: TypeId(2),
+                    scalar: SoaScalar::F64,
+                    non_zero_zeroed: None,
+                },
+                SoaField {
+                    field_path: vec![1],
+                    col_name: "f1".to_owned(),
+                    ty: TypeId(3),
+                    scalar: SoaScalar::F64,
+                    non_zero_zeroed: None,
+                },
+            ]),
+            elem_size: NonZeroU64::new(16).expect("non-zero"),
+            min_cap: 4,
+            max_elems: 2_147_483_647 / 16,
+            id: 0,
+            empty_name: JsName::new("$__mires_soa_e0".to_owned()),
+            alloc_name: JsName::new("$__mires_soa_alloc_0".to_owned()),
+            zeroed_name: JsName::new("$__mires_soa_zero_0".to_owned()),
+            grow_name: JsName::new("$__mires_soa_grow_0".to_owned()),
+            reserve_name: JsName::new("$__mires_soa_res_0".to_owned()),
+            try_reserve_name: JsName::new("$__mires_soa_try_0".to_owned()),
+            shrink_name: JsName::new("$__mires_soa_shr_0".to_owned()),
+            copy_name: JsName::new("$__mires_soa_copy_0".to_owned()),
+        };
+
+        let referenced = BTreeSet::from([layout.grow_name.clone()]);
+        let needed = SoaNeededHelpers::for_layout(&layout, &referenced);
+        let mut out = Vec::new();
+        emit_soa_alloc_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
+        emit_soa_capacity_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
+
+        let grow_js = &out
+            .iter()
+            .find(|i| i.name == layout.grow_name)
+            .expect("grow")
+            .js;
+        assert!(
+            grow_js.contains("let next = Math.max(cap * 2, 4);"),
+            "grow must clamp small caps to min_cap like reserve:\n{grow_js}"
+        );
+
+        let mut program = String::from("const __rt = { js_abort(m) { throw new Error(m); } };\n");
+        for item in &out {
+            program.push_str(&item.js);
+        }
+        program.push_str(
+            "\nfor (const [startCap, expectedNext] of [[0, 4], [1, 4], [2, 4], [3, 6], [4, 8]]) {\n\
+               const buf = $__mires_soa_alloc_0(startCap);\n\
+               for (let i = 0; i < startCap; i++) { buf.f0[i] = i + 1.5; buf.f1[i] = -(i + 2.5); }\n\
+               const v = { buf, len: startCap };\n\
+               const nb = $__mires_soa_grow_0(v);\n\
+               if (nb.f0.length !== expectedNext || nb.f1.length !== expectedNext) {\n\
+                 throw new Error(`startCap=${startCap}: got ${nb.f0.length}, expected ${expectedNext}`);\n\
+               }\n\
+               for (let i = 0; i < startCap; i++) {\n\
+                 if (nb.f0[i] !== i + 1.5 || nb.f1[i] !== -(i + 2.5)) {\n\
+                   throw new Error(`data corruption at startCap=${startCap}, i=${i}`);\n\
+                 }\n\
+               }\n\
+             }\n\
+             console.log('GROW_OK');\n",
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&program)
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("GROW_OK"),
+            "node execution failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            program
         );
     }
 }

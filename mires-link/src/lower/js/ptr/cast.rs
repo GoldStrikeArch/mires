@@ -22,7 +22,7 @@ use super::cast_aggregate::{
     has_distinct_indirect_field_shape, is_distinct_homogeneous_bytes_pair,
     is_distinct_homogeneous_elems_pair,
 };
-use super::offset::extract_window_slot;
+use super::offset::{extract_window_ptr_add, extract_window_slot};
 use super::read_write::is_typed_array_of;
 use super::use_index::{
     classify_raw_view_after_deref, collect_local_zst_adt_field_sinks, is_single_element_intrinsic,
@@ -4256,6 +4256,13 @@ struct PointerCast {
     to: TypeId,
     value: Expr,
     depth: u32,
+    materialization: CastMaterialization,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CastMaterialization {
+    AllowDeferred,
+    Materialized,
 }
 
 impl<'a> JsCx<'a> {
@@ -4269,7 +4276,33 @@ impl<'a> JsCx<'a> {
         if let Some(converted) = self.cast_str(from_pointee, to_pointee, value.clone()) {
             return converted;
         }
-        self.cast_pointer_at(from_pointee, to_pointee, value, 0)
+        self.cast_pointer_at(
+            from_pointee,
+            to_pointee,
+            value,
+            0,
+            CastMaterialization::AllowDeferred,
+        )
+    }
+
+    /// Like [`Self::cast_pointer`], but always materializes a real runtime pointer/view instead
+    /// of emitting a deferred or elided carrier audited only for direct `OpKind::Cast` ops.
+    pub(super) fn cast_pointer_materialized(
+        &mut self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        value: Expr,
+    ) -> Res<Expr> {
+        if let Some(converted) = self.cast_str(from_pointee, to_pointee, value.clone()) {
+            return converted;
+        }
+        self.cast_pointer_at(
+            from_pointee,
+            to_pointee,
+            value,
+            0,
+            CastMaterialization::Materialized,
+        )
     }
 
     fn cast_pointer_at(
@@ -4278,6 +4311,7 @@ impl<'a> JsCx<'a> {
         to_pointee: TypeId,
         value: Expr,
         depth: u32,
+        materialization: CastMaterialization,
     ) -> Res<Expr> {
         let table = self.table;
         if depth >= CAST_DEPTH {
@@ -4412,6 +4446,7 @@ impl<'a> JsCx<'a> {
             to,
             value,
             depth,
+            materialization,
         })
     }
 
@@ -4472,7 +4507,13 @@ impl<'a> JsCx<'a> {
         };
         let converted = match self.cast_scalar_reinterp_ptr(from_element, to_element, thin) {
             Ok(reinterp) => reinterp,
-            Err(thin) => self.cast_pointer_at(from_element, to_element, thin, depth + 1)?,
+            Err(thin) => self.cast_pointer_at(
+                from_element,
+                to_element,
+                thin,
+                depth + 1,
+                CastMaterialization::Materialized,
+            )?,
         };
         let len_expr = slice.len();
         let rebuilt = if table.is_zst(to_el) {
@@ -4517,6 +4558,7 @@ impl<'a> JsCx<'a> {
             to,
             value,
             depth,
+            materialization,
         } = cast;
         let table = self.table;
         let unsupported = |this: &mut Self| {
@@ -4537,7 +4579,13 @@ impl<'a> JsCx<'a> {
                 return self.cast_slice_to_slice(*from_element, *to_element, value, depth);
             }
             (Some(TypeKind::Slice(element)), _) => {
-                return self.cast_pointer_at(*element, to, value, depth + 1);
+                return self.cast_pointer_at(
+                    *element,
+                    to,
+                    value,
+                    depth + 1,
+                    CastMaterialization::Materialized,
+                );
             }
             (Some(TypeKind::Dynamic { .. }), _) => {
                 return Ok(shim_call(
@@ -4600,6 +4648,7 @@ impl<'a> JsCx<'a> {
                     to,
                     value: value.clone(),
                     depth,
+                    materialization,
                 },
                 element,
                 length,
@@ -4678,6 +4727,7 @@ impl<'a> JsCx<'a> {
                     p_id,
                     depth,
                     false,
+                    CastMaterialization::Materialized,
                 )
                 .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                 .unwrap_or_else(jsast::null);
@@ -4701,6 +4751,7 @@ impl<'a> JsCx<'a> {
             value.clone(),
             depth,
             true,
+            materialization,
         ) {
             // For `MaybeUninit<Agg> -> *mut T` with no offset-0 prefix or equal-size POD view
             // (where `cast_initialized_aggregate_ptr` only matched byte-scaling), still allow
@@ -4709,7 +4760,8 @@ impl<'a> JsCx<'a> {
                 && table.crosses_transparent_union(from_pointee)
                 && to_size == 1
                 && !table.is_indirect(to)
-                && !(self.opts.is_optimized()
+                && !(materialization == CastMaterialization::AllowDeferred
+                    && self.opts.is_optimized()
                     && self.all_scale_casts_flow_only_to_dealloc(from, to))
                 && !matches!(
                     self.classify_pod_byte_dag(from),
@@ -4734,6 +4786,7 @@ impl<'a> JsCx<'a> {
                         jsast::id("$p"),
                         depth,
                         false,
+                        CastMaterialization::Materialized,
                     )
                     .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                     .unwrap_or_else(jsast::null);
@@ -4784,9 +4837,13 @@ impl<'a> JsCx<'a> {
                     let unwindowed = WindowSlotExpr::from_expr(jsast::id("$p"))
                         .unwindow(length)
                         .into_expr();
-                    if let Ok(fallback) =
-                        self.cast_pointer_at(element, cast.to, unwindowed, cast.depth + 1)
-                    {
+                    if let Ok(fallback) = self.cast_pointer_at(
+                        element,
+                        cast.to,
+                        unwindowed,
+                        cast.depth + 1,
+                        CastMaterialization::Materialized,
+                    ) {
                         let fallback_fn = self
                             .hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback));
                         let pairs =
@@ -4811,7 +4868,13 @@ impl<'a> JsCx<'a> {
                 .lower_unwindow_cx(WindowSlotExpr::from_expr(cast.value.clone()), length)
                 .into_expr();
             return self
-                .cast_pointer_at(element, cast.to, unwindowed, cast.depth + 1)
+                .cast_pointer_at(
+                    element,
+                    cast.to,
+                    unwindowed,
+                    cast.depth + 1,
+                    CastMaterialization::Materialized,
+                )
                 .map(Some);
         }
         Ok(None)
@@ -4928,6 +4991,70 @@ impl<'a> JsCx<'a> {
                 vec![off.clone(), offset_plus(&off, length)],
             );
             let fb = fallback_args(ptr::window_slot(buf, off, length));
+            return sequenced_vec(seq, jsast::cond(cond, sub, fb));
+        }
+        if let Some(wpa) = extract_window_ptr_add(&raw) {
+            let seq = wpa.prefix;
+            let p = wpa.base;
+            let c = wpa.count;
+            let off_calc = jsast::binary(
+                BinOp::Add,
+                ptr::slot_off(p.clone()),
+                jsast::binary(BinOp::Mul, c, ptr::slot_window(p.clone())),
+            );
+            let (off_assign_stmt, off_id) = self.temp(off_calc);
+            let off_assign = match off_assign_stmt {
+                Stmt::ExprStmt(e) => e,
+                _ => unreachable!("invariant: JsCx::temp always returns Stmt::ExprStmt"),
+            };
+            let cond = and(
+                and(
+                    and(
+                        jsast::binary(BinOp::StrictNe, p.clone(), jsast::null()),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, p.clone()),
+                            jsast::string("object"),
+                        ),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        ptr::slot_window(p.clone()),
+                        jsast::undefined(),
+                    ),
+                ),
+                and(
+                    and(
+                        is_typed_array_of(&ptr::slot_buf(p.clone()), ctor),
+                        and(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::unary(UnOp::TypeOf, ptr::slot_off(p.clone())),
+                                jsast::string("number"),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::unary(UnOp::TypeOf, ptr::slot_window(p.clone())),
+                                jsast::string("number"),
+                            ),
+                        ),
+                    ),
+                    and(
+                        jsast::binary(BinOp::Ge, off_assign, jsast::num(0)),
+                        jsast::binary(
+                            BinOp::Le,
+                            offset_plus(&off_id, length),
+                            jsast::member(ptr::slot_buf(p.clone()), "length"),
+                        ),
+                    ),
+                ),
+            );
+            let sub = jsast::method_call(
+                ptr::slot_buf(p),
+                "subarray",
+                vec![off_id.clone(), offset_plus(&off_id, length)],
+            );
+            let fb = fallback_args(wpa.fallback_slot);
             return sequenced_vec(seq, jsast::cond(cond, sub, fb));
         }
         let (p_setup, p) = self.reread(raw, &[BUF, OFF, ptr::WINDOW]);

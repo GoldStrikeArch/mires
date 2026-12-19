@@ -1019,6 +1019,14 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
+        if self.opts.is_optimized()
+            && matches!(bin, BinaryOp::Eq | BinaryOp::Ne)
+            && value::is_pointer(self.table, ty)
+        {
+            if let Some(expr) = self.try_emit_fast_thin_ptr_eq(bin, l, r, ty)? {
+                return Ok(expr);
+            }
+        }
         let rhs_ty = self.ty_of(r)?;
         let is_num = self.table.int_repr(ty) == IntRepr::Number;
         let is_u32 = is_num && self.table.int_info(ty) == Some((false, 32));
@@ -1076,6 +1084,361 @@ impl<'a> JsCx<'a> {
             rhs,
             norm: self.u32_norm(result),
         })
+    }
+
+    /// Lowers provably proxy-free, World-1 thin raw-pointer equality without pulling
+    /// `__rt.ptr_eq` / `_ptr_eq_slow`:
+    /// 1. Two safe `&T -> *const T` coercions on the same plain indirect struct `T` (e.g.
+    ///    `ptr::eq(vtable_a, vtable_b)` on `&RawWakerVTable`) compare bare JS references via `===`.
+    /// 2. Comparing `core::task::wake::RawWaker::data` (`*const ()`) fields across two World-1,
+    ///    proxy-free, int-to-ptr-free components compares identity or plain `{ $b, $o, $bo, $s, $pr }`
+    ///    slots inline.
+    fn try_emit_fast_thin_ptr_eq(
+        &mut self,
+        bin: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        let is_fat_ptr = match value::pointee_of(self.table, ty) {
+            Some(pointee) => {
+                matches!(
+                    value::kind(self.table, pointee),
+                    Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })
+                ) || self.is_fat_str_ptr(ty)
+                    || self.table.unsized_tail(pointee).is_some()
+            }
+            None => false,
+        };
+        if is_fat_ptr {
+            return Ok(None);
+        }
+
+        let l_sum = self.ptr_summary_of_val(Some(l));
+        let r_sum = self.ptr_summary_of_val(Some(r));
+        if l_sum.world.is_world2_linear()
+            || r_sum.world.is_world2_linear()
+            || l_sum.world.needs_w2_guard()
+            || r_sum.world.needs_w2_guard()
+            || l_sum.byte_view.raw_byte_derefs()
+            || r_sum.byte_view.raw_byte_derefs()
+            || l_sum.has_int_to_ptr
+            || r_sum.has_int_to_ptr
+        {
+            return Ok(None);
+        }
+
+        // Case 1: `ptr::eq(&s1, &s2)` where both operands are `&T -> *const T` coercions on the
+        // same plain indirect struct `T` (`PointerForm::Thin`, never byte-viewed, never SoA/PodFlat).
+        if let (Some((l_ref, l_pt)), Some((r_ref, r_pt))) = (
+            self.plain_indirect_struct_ref_to_raw(l),
+            self.plain_indirect_struct_ref_to_raw(r),
+        ) {
+            if l_pt == r_pt {
+                let lhs = self.expr_of(l_ref)?;
+                let rhs = self.expr_of(r_ref)?;
+                let op = if bin == BinaryOp::Eq {
+                    BinOp::StrictEq
+                } else {
+                    BinOp::StrictNe
+                };
+                return Ok(Some(jsast::binary(op, lhs, rhs)));
+            }
+        }
+
+        // Case 2: `RawWaker::data` (`*const ()`) equality inside `Waker::will_wake` /
+        // `Waker::clone_from` / `RawWaker::eq`.
+        let is_zst_ptr = value::pointee_of(self.table, ty).is_some_and(|pt| self.table.is_zst(pt));
+        if is_zst_ptr && self.is_raw_waker_data_field(l) && self.is_raw_waker_data_field(r) {
+            let lhs = self.expr_of(l)?;
+            let rhs = self.expr_of(r)?;
+            let eq = super::super::ptr::RawPtrExpr::from_expr(lhs)
+                .eq_plain_slot_or_ident(super::super::ptr::RawPtrExpr::from_expr(rhs), self);
+            return Ok(Some(if bin == BinaryOp::Eq {
+                eq
+            } else {
+                jsast::not(eq)
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn plain_indirect_struct_ref_to_raw(&self, mut v: ValueId) -> Option<(ValueId, TypeId)> {
+        use mires_object::jir::semantic::CastKind;
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => v = *inner,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v: inner,
+                    from,
+                    to,
+                } => {
+                    // Only bypass the `Cast` when `v` is inline (not already materialized) or
+                    // `inner` is non-inline (already bound to a local ident), avoiding duplicating
+                    // any side-effectful inline producer.
+                    if !self.is_inline(v) && self.is_inline(*inner) {
+                        return None;
+                    }
+                    if self.table.pointer_form(*from)
+                        != Some(mires_object::jir::types::PointerForm::Thin)
+                    {
+                        return None;
+                    }
+                    let Some(TypeKind::Reference {
+                        pointee: from_pt, ..
+                    }) = value::kind(self.table, self.table.peeled(*from))
+                    else {
+                        return None;
+                    };
+                    let Some(TypeKind::RawPointer { pointee: to_pt, .. }) =
+                        value::kind(self.table, self.table.peeled(*to))
+                    else {
+                        return None;
+                    };
+                    let peeled_pt = self.table.peeled(*from_pt);
+                    if peeled_pt != self.table.peeled(*to_pt) {
+                        return None;
+                    }
+                    if !self.table.is_indirect(peeled_pt)
+                        || self.table.unsized_tail(peeled_pt).is_some()
+                        || self.soa_layout(peeled_pt).is_some()
+                        || self.pod_flat_layout(peeled_pt).is_some()
+                    {
+                        return None;
+                    }
+                    let matches_struct = matches!(
+                        value::kind(self.table, peeled_pt),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Struct { .. },
+                            ..
+                        })
+                    );
+                    return matches_struct.then_some((*inner, peeled_pt));
+                }
+                OpKind::RawView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                } if matches!(path.as_slice(), [crate::jir::repr::Proj::Deref]) => {
+                    if !self.is_inline(v) && self.is_inline(*inner) {
+                        return None;
+                    }
+                    let from_ty = self.ty_of(*inner).ok()?;
+                    let to_ty = self.ty_of(v).ok()?;
+                    if self.table.pointer_form(from_ty)
+                        != Some(mires_object::jir::types::PointerForm::Thin)
+                    {
+                        return None;
+                    }
+                    let Some(TypeKind::Reference {
+                        pointee: from_pt, ..
+                    }) = value::kind(self.table, self.table.peeled(from_ty))
+                    else {
+                        return None;
+                    };
+                    let Some(TypeKind::RawPointer { pointee: to_pt, .. }) =
+                        value::kind(self.table, self.table.peeled(to_ty))
+                    else {
+                        return None;
+                    };
+                    let peeled_pt = self.table.peeled(*from_pt);
+                    if peeled_pt != self.table.peeled(*to_pt)
+                        || !self.table.is_indirect(peeled_pt)
+                        || self.table.unsized_tail(peeled_pt).is_some()
+                        || self.soa_layout(peeled_pt).is_some()
+                        || self.pod_flat_layout(peeled_pt).is_some()
+                    {
+                        return None;
+                    }
+                    let matches_struct = matches!(
+                        value::kind(self.table, peeled_pt),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Struct { .. },
+                            ..
+                        })
+                    );
+                    return matches_struct.then_some((*inner, peeled_pt));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_authenticated_raw_waker_struct(&self, ty: TypeId) -> bool {
+        use mires_object::jir::types::FieldKey;
+
+        let peeled = self.table.peeled(ty);
+        let Some(desc) = self.table.get(peeled) else {
+            return false;
+        };
+        let TypeKind::Adt {
+            def,
+            kind:
+                AdtKind::Struct {
+                    name: struct_name,
+                    fields,
+                },
+            ..
+        } = &desc.kind
+        else {
+            return false;
+        };
+        if self.interns.str(*struct_name) != Some("RawWaker") || fields.len() != 2 {
+            return false;
+        }
+        let field_name = |key: FieldKey| match key {
+            FieldKey::Name(k) => self.interns.str(k),
+            FieldKey::Index(_) | FieldKey::Transparent => None,
+        };
+        if field_name(fields[0].key) != Some("data") || field_name(fields[1].key) != Some("vtable")
+        {
+            return false;
+        }
+        let data_is_zst_raw_ptr = matches!(
+            value::kind(self.table, self.table.peeled(fields[0].ty)),
+            Some(TypeKind::RawPointer { pointee, .. }) if self.table.is_zst(*pointee)
+        );
+        if !data_is_zst_raw_ptr {
+            return false;
+        }
+        let vtable_pointee = match value::kind(self.table, self.table.peeled(fields[1].ty)) {
+            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
+                *pointee
+            }
+            _ => return false,
+        };
+        let vtable_ok = match self.table.get(self.table.peeled(vtable_pointee)) {
+            Some(vdesc) => match &vdesc.kind {
+                TypeKind::Adt {
+                    def: vdef,
+                    kind:
+                        AdtKind::Struct {
+                            name: vname,
+                            fields: _,
+                        },
+                    ..
+                } => {
+                    vdef.crate_id == def.crate_id
+                        && self.interns.str(*vname) == Some("RawWakerVTable")
+                }
+                _ => false,
+            },
+            None => false,
+        };
+        if !vtable_ok {
+            return false;
+        }
+        // `TypeDescriptor::name` is only recorded when `core::any::type_name::<T>()` is called,
+        // so check it when present and rely on `core` crate authentication + exact struct shape
+        // otherwise.
+        if let Some(name) = desc.name.and_then(|s| self.interns.str(s)) {
+            if name != "core::task::wake::RawWaker" && !name.ends_with("::RawWaker") {
+                return false;
+            }
+        }
+        self.items.is_empty()
+            || self
+                .items
+                .iter()
+                .any(|(id, entry)| entry.is_core && id.definition.crate_id == def.crate_id)
+    }
+
+    fn is_raw_waker_data_field(&self, mut v: ValueId) -> bool {
+        use mires_jir_ssa::repr::Proj;
+        use mires_object::jir::semantic::CastKind;
+
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => v = *inner,
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                } => {
+                    return self
+                        .ty_of(*base)
+                        .ok()
+                        .is_some_and(|ty| self.is_authenticated_raw_waker_struct(ty));
+                }
+                OpKind::Deref(ptr) => {
+                    let mut p = *ptr;
+                    for _ in 0..8 {
+                        let Some(pdef) = self.def_of(p) else {
+                            return false;
+                        };
+                        match &pdef.kind {
+                            OpKind::Copy(inner)
+                            | OpKind::Move(inner)
+                            | OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v: inner,
+                                ..
+                            } => p = *inner,
+                            OpKind::BorrowView { root, path, .. } if !path.is_empty() => {
+                                let mut cur_ty = match *root {
+                                    Root::Cell(c) => match self.cell_ty(c) {
+                                        Ok(t) => t,
+                                        Err(_) => return false,
+                                    },
+                                    Root::Value(rv) => match self.ty_of(rv) {
+                                        Ok(t) => t,
+                                        Err(_) => return false,
+                                    },
+                                };
+                                for (idx, step) in path.iter().enumerate() {
+                                    let is_last = idx + 1 == path.len();
+                                    match *step {
+                                        Proj::Deref => {
+                                            let Some(pt) = value::pointee_of(self.table, cur_ty)
+                                            else {
+                                                return false;
+                                            };
+                                            cur_ty = pt;
+                                        }
+                                        Proj::Field { field, ty } => {
+                                            if is_last {
+                                                return field == 0
+                                                    && self
+                                                        .is_authenticated_raw_waker_struct(cur_ty);
+                                            }
+                                            cur_ty = ty;
+                                        }
+                                        Proj::Downcast { .. } => {}
+                                        Proj::Index(_)
+                                        | Proj::ConstantIndex { .. }
+                                        | Proj::Subslice { .. } => return false,
+                                    }
+                                }
+                                return false;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A `CellAlloc` that creates its cell's container
@@ -1388,40 +1751,51 @@ impl<'a> JsCx<'a> {
                     .iter()
                     .map(|arg| self.expr_of(*arg))
                     .collect::<Res<Vec<_>>>()?;
-                // The panic lang items are `#[track_caller]`: prefer the MIR-resolved
-                // `track_caller` fact (which handles MIR-inlined `#[track_caller]` frames as
-                // well as non-`#[track_caller]` helpers inlined into a `#[track_caller]` body),
-                // then `$loc` inside a `#[track_caller]` body, and finally the assert's origin.
-                match track_caller {
-                    CallerLocation::Site(fact_id) => {
-                        let Some(fact) = self.interns.source_fact(fact_id) else {
-                            return Err(decline(
-                                OpClass::Terminator,
-                                "an assert whose track_caller source fact is missing",
-                            ));
-                        };
-                        arguments.push(self.caller_location_value(fact)?);
-                    }
-                    CallerLocation::Forward => {
-                        if !self.func.sig.abi.caller_location {
-                            return Err(decline(
-                                OpClass::Terminator,
-                                "an assert forwarding caller location outside a `#[track_caller]` body",
-                            ));
-                        }
-                        arguments.push(jsast::id(CALLER_LOCATION_PARAM));
-                    }
-                    CallerLocation::None | CallerLocation::NotTracked => {
-                        if self.func.sig.abi.caller_location {
-                            arguments.push(jsast::id(CALLER_LOCATION_PARAM));
-                        } else {
-                            let Some(fact) = self.current_fact() else {
+                // Only pass a trailing caller `Location` when the resolved panic lang item
+                // actually takes one (under `--panic-fmt minimal`, `panic_bounds_check` and
+                // `panic_const_*` omit `#[track_caller]`, and dead `$loc` stripping clears
+                // `entry.caller_location` on unused panic callees).
+                let takes_location = self
+                    .items
+                    .values()
+                    .find(|entry| entry.name == name.as_str())
+                    .is_none_or(|entry| entry.caller_location);
+                if takes_location {
+                    // The panic lang items are `#[track_caller]`: prefer the MIR-resolved
+                    // `track_caller` fact (which handles MIR-inlined `#[track_caller]` frames as
+                    // well as non-`#[track_caller]` helpers inlined into a `#[track_caller]` body),
+                    // then `$loc` inside a `#[track_caller]` body, and finally the assert's origin.
+                    match track_caller {
+                        CallerLocation::Site(fact_id) => {
+                            let Some(fact) = self.interns.source_fact(fact_id) else {
                                 return Err(decline(
                                     OpClass::Terminator,
-                                    "an assert whose panic takes a caller location has no source fact",
+                                    "an assert whose track_caller source fact is missing",
                                 ));
                             };
                             arguments.push(self.caller_location_value(fact)?);
+                        }
+                        CallerLocation::Forward => {
+                            if !self.func.sig.abi.caller_location {
+                                return Err(decline(
+                                    OpClass::Terminator,
+                                    "an assert forwarding caller location outside a `#[track_caller]` body",
+                                ));
+                            }
+                            arguments.push(jsast::id(CALLER_LOCATION_PARAM));
+                        }
+                        CallerLocation::None | CallerLocation::NotTracked => {
+                            if self.func.sig.abi.caller_location {
+                                arguments.push(jsast::id(CALLER_LOCATION_PARAM));
+                            } else {
+                                let Some(fact) = self.current_fact() else {
+                                    return Err(decline(
+                                        OpClass::Terminator,
+                                        "an assert whose panic takes a caller location has no source fact",
+                                    ));
+                                };
+                                arguments.push(self.caller_location_value(fact)?);
+                            }
                         }
                     }
                 }
@@ -1547,5 +1921,639 @@ fn assert_message(msg: &RAssertMessage) -> &'static str {
         RAssertMessage::OverflowNeg(..) => "attempt to negate with overflow",
         RAssertMessage::Overflow { .. } => "attempt to compute with overflow",
         _ => "assertion failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RAssertMessage, RTerm};
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{
+        CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact,
+    };
+    use mires_object::jir::semantic::{
+        AbiSignature, BinaryOp, Body, BodySemantic, CastKind, DefinitionId, FnBody, ItemId,
+        Signature,
+    };
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+        PointerForm, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::analysis::heap::HeapPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{OptimizerConfig, Opts, Profile};
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: false,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn assert_failure_respects_callee_caller_location_for_minimal_vs_full() {
+        let mut interns = Interns::new();
+        let file_id = interns.intern_str("/Users/secret-host/project/src/lib.rs");
+        let fact_id = interns.intern_source_fact(SourceFact {
+            file: file_id,
+            line: 42,
+            col: 7,
+        });
+        let unit = TypeId(1);
+        let bool_ty = TypeId(2);
+        let usize_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let loc_ty = TypeId(6);
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(2, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(4, TypeKind::Str, 0, true));
+        let mut ref_str_desc = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        );
+        ref_str_desc.js.pointer_form = Some(PointerForm::Str);
+        interns.types.insert(ref_str_desc);
+        let loc_name = interns.intern_str("core::panic::location::Location");
+        let loc_short = interns.intern_str("Location");
+        let k_file = FieldKey::Name(interns.intern_str("filename"));
+        let k_line = FieldKey::Name(interns.intern_str("line"));
+        let k_col = FieldKey::Name(interns.intern_str("col"));
+        let mut loc_desc = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 50,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: loc_short,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: k_file,
+                            ty: ref_str_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_line,
+                            ty: usize_ty,
+                            offset: 8,
+                        },
+                        FieldDescriptor {
+                            key: k_col,
+                            ty: usize_ty,
+                            offset: 12,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        loc_desc.name = Some(loc_name);
+        interns.types.insert(loc_desc);
+        let _ = loc_ty;
+
+        let origin = OriginId(0);
+        let item_path = interns.intern_str("check_bounds");
+        let origins = OriginTable {
+            root: Some(fact_id),
+            item_path,
+            origins: IndexVec::from(vec![Origin {
+                kind: OriginKind::Statement,
+                source: Some(fact_id),
+                local_name: None,
+                inline_stack: Vec::new(),
+            }]),
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+        };
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![bool_ty, usize_ty, usize_ty],
+                result: unit,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cond = b.param(bool_ty, origin);
+        let idx = b.param(usize_ty, origin);
+        let len = b.param(usize_ty, origin);
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: idx,
+                },
+                track_caller: CallerLocation::Site(fact_id),
+            },
+            origin,
+        );
+        b.terminate(e, RTerm::Return(None));
+        let func = b.finish();
+
+        let panic_name = "core$panicking$panic_bounds_check$h118399fbe1a8de66";
+        let mut summary = ItemSummary::synthetic_available(JsName::from("check_bounds"), None);
+        summary.deps.push(JsName::new(panic_name.to_owned()));
+        let dummy_body = Body::Function(FnBody {
+            item: func.item,
+            signature: func.sig.clone(),
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+        });
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSize),
+            ..Opts::default()
+        };
+        let vtables = unsize::VtableIndex::new();
+        let heap = HeapPlan::default();
+        let js_name = JsName::new("check_bounds".to_owned());
+
+        let lower_with_callee_loc = |callee_takes_loc: bool| {
+            let mut items = host::ItemIndex::new();
+            items.insert(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                host::ItemEntry {
+                    name: panic_name.to_owned(),
+                    params: Some(if callee_takes_loc { 3 } else { 2 }),
+                    result: None,
+                    arguments: vec![usize_ty, usize_ty],
+                    caller_location: callee_takes_loc,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let input = LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: Some(&heap),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                track_panic_unwind: false,
+                nested_clone: NestedClone::default(),
+            };
+            let verified = func
+                .clone()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // `--panic-fmt minimal`: callee does NOT take location -> zero host path / Location object.
+        let minimal_js = lower_with_callee_loc(false);
+        assert!(
+            !minimal_js.contains("secret-host") && !minimal_js.contains("filename"),
+            "minimal assert lowering must omit Location and host paths:\n{minimal_js}"
+        );
+        assert!(
+            minimal_js.contains("panic_bounds_check"),
+            "minimal assert lowering must still call panic_bounds_check:\n{minimal_js}"
+        );
+
+        // `--panic-fmt full`: callee takes location -> preserves file/line/col.
+        let full_js = lower_with_callee_loc(true);
+        assert!(
+            full_js.contains("secret-host") && full_js.contains("42"),
+            "full assert lowering must preserve Location file and line:\n{full_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds RawWakerVTable/RawWaker JIR fixtures and checks positive + fallback lowering"
+    )]
+    fn fast_thin_ptr_eq_elides_ptr_eq_for_indirect_refs_and_raw_waker_data() {
+        let mut interns = Interns::new();
+        let bool_ty = TypeId(1);
+        let unit = TypeId(2);
+        let ptr_const_unit = TypeId(3);
+        let vtable_ty = TypeId(4);
+        let ref_vtable = TypeId(5);
+        let ptr_vtable = TypeId(6);
+        let raw_waker_ty = TypeId(7);
+        let usize_ty = TypeId(8);
+
+        interns.types.insert(mk_desc(1, TypeKind::Bool, 1, false));
+        interns
+            .types
+            .insert(mk_desc(2, TypeKind::Tuple(Vec::new()), 0, false));
+        let mut ptr_u = mk_desc(
+            3,
+            TypeKind::RawPointer {
+                pointee: unit,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ptr_u.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(ptr_u);
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+
+        let k_clone = FieldKey::Name(interns.intern_str("clone"));
+        let vt_short = interns.intern_str("RawWakerVTable");
+        let vt_desc = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: vt_short,
+                    fields: vec![FieldDescriptor {
+                        key: k_clone,
+                        ty: usize_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            true,
+        );
+        interns.types.insert(vt_desc);
+
+        let mut ref_vt = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: vtable_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ref_vt.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(ref_vt);
+
+        let mut ptr_vt = mk_desc(
+            6,
+            TypeKind::RawPointer {
+                pointee: vtable_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ptr_vt.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(ptr_vt);
+
+        let k_data = FieldKey::Name(interns.intern_str("data"));
+        let k_vtable = FieldKey::Name(interns.intern_str("vtable"));
+        let rw_short = interns.intern_str("RawWaker");
+        let rw_desc = mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: rw_short,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: k_data,
+                            ty: ptr_const_unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_vtable,
+                            ty: ref_vtable,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        );
+        interns.types.insert(rw_desc);
+
+        let origin = OriginId(0);
+        let item_path = interns.intern_str("cmp_vt");
+        let origins = OriginTable {
+            root: None,
+            item_path,
+            origins: IndexVec::from(vec![Origin {
+                kind: OriginKind::Statement,
+                source: None,
+                local_name: None,
+                inline_stack: Vec::new(),
+            }]),
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+        };
+        let vtables = unsize::VtableIndex::new();
+        let heap = HeapPlan::default();
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            host::ItemEntry {
+                name: "core$marker".to_owned(),
+                params: Some(0),
+                result: Some(unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSize),
+            ..Opts::default()
+        };
+
+        let lower_fn = |name: &str,
+                        func: &mires_jir_ssa::repr::Func,
+                        byte_views: ByteViewPlan,
+                        has_int_to_ptr: bool| {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let dummy_body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let input = LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views,
+                heap: Some(&heap),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                track_panic_unwind: false,
+                nested_clone: NestedClone::default(),
+            };
+            let verified = func
+                .clone()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let plans = crate::lower::LowerPassPlans {
+                has_int_to_ptr,
+                ..crate::lower::LowerPassPlans::default()
+            };
+            let lowered =
+                crate::lower::lower_func_with_pass_plans(&input, &verified, plans).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Comparing `&RawWakerVTable as *const _ == &RawWakerVTable as *const _` -> `===`.
+        let mut b_vt = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ref_vtable, ref_vtable],
+                result: bool_ty,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let a = b_vt.param(ref_vtable, origin);
+        let b = b_vt.param(ref_vtable, origin);
+        let pa = b_vt.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: a,
+                from: ref_vtable,
+                to: ptr_vtable,
+            },
+            ptr_vtable,
+            origin,
+        );
+        let pb = b_vt.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: b,
+                from: ref_vtable,
+                to: ptr_vtable,
+            },
+            ptr_vtable,
+            origin,
+        );
+        let eq = b_vt.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: pa,
+                r: pb,
+                ty: ptr_vtable,
+            },
+            bool_ty,
+            origin,
+        );
+        b_vt.terminate(e, RTerm::Return(Some(eq)));
+        let f_vt = b_vt.finish();
+
+        let vt_js = lower_fn("cmp_vt", &f_vt, ByteViewPlan::ProxyFreeElideScalar, false);
+        assert!(
+            !vt_js.contains("__rt.ptr_eq") && !vt_js.contains("__rt.box"),
+            "indirect struct ref->raw pointer eq must lower directly to `===` without ptr_eq/box:\n{vt_js}"
+        );
+        assert!(
+            vt_js.contains("==="),
+            "indirect struct ref->raw pointer eq must emit `===`:\n{vt_js}"
+        );
+
+        // 2. Comparing `RawWaker.data == RawWaker.data` -> inline slot/identity eq without ptr_eq.
+        let mut b_rw = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 21,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![raw_waker_ty, raw_waker_ty],
+                result: bool_ty,
+            },
+        );
+        let er = FuncBuilder::ENTRY;
+        let rw_a = b_rw.param(raw_waker_ty, origin);
+        let rw_b = b_rw.param(raw_waker_ty, origin);
+        let da = b_rw.op(
+            er,
+            OpKind::Field {
+                base: rw_a,
+                variant: None,
+                field: 0,
+            },
+            ptr_const_unit,
+            origin,
+        );
+        let db = b_rw.op(
+            er,
+            OpKind::Field {
+                base: rw_b,
+                variant: None,
+                field: 0,
+            },
+            ptr_const_unit,
+            origin,
+        );
+        let deq = b_rw.op(
+            er,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: da,
+                r: db,
+                ty: ptr_const_unit,
+            },
+            bool_ty,
+            origin,
+        );
+        b_rw.terminate(er, RTerm::Return(Some(deq)));
+        let f_rw = b_rw.finish();
+
+        let rw_js = lower_fn(
+            "cmp_rw_data",
+            &f_rw,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            !rw_js.contains("__rt.ptr_eq"),
+            "RawWaker::data equality must not pull __rt.ptr_eq under ProxyFree:\n{rw_js}"
+        );
+        assert!(
+            rw_js.contains(".$b") && rw_js.contains(".$o"),
+            "RawWaker::data equality must compare slot identity fields inline:\n{rw_js}"
+        );
+
+        // 3. Negative: `has_int_to_ptr = true` or `ByteViewPlan::RawByteDerefs` must fall back to `__rt.ptr_eq`.
+        let rw_fallback_js = lower_fn("cmp_rw_data_full", &f_rw, ByteViewPlan::RawByteDerefs, true);
+        assert!(
+            rw_fallback_js.contains("__rt.ptr_eq"),
+            "RawWaker::data equality must fall back to __rt.ptr_eq under Full/int_to_ptr:\n{rw_fallback_js}"
+        );
     }
 }

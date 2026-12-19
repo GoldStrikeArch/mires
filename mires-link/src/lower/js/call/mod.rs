@@ -296,9 +296,15 @@ impl JsCx<'_> {
 
         // Constant-char `core::char::methods::encode_utf8*` folding (panic-free when destination
         // buffer length is statically >= `ch.len_utf8()`, so `#[track_caller]` `$loc` is dead),
-        // native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}`, and inline
-        // `core::slice::<impl [T]>::{reverse,revswap}` when optimized.
+        // native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}`, inline
+        // `core::slice::<impl [T]>::{reverse,revswap}`, and unpadded `mires_pad_float` ->
+        // `native_f64_to_string`/`native_f32_to_string` when optimized.
         if self.opts.is_optimized() {
+            if self.heap().native_string_enabled {
+                if let Some(lowered) = self.try_lower_unpadded_float_pad_call(op, callee, args)? {
+                    return Ok(Some(lowered));
+                }
+            }
             if self.bstr_enabled() {
                 if let Some(lowered) = self.try_lower_encode_utf8_raw(op, callee, args)? {
                     return Ok(Some(lowered));
@@ -914,6 +920,11 @@ impl JsCx<'_> {
         }
 
         // Universal native `{ s, cap }` `String` hooks (`opts.is_optimized()` + `js-str=bytes`).
+        if self.heap().native_string_enabled && *operation == StandardOperation::F64SpecToString {
+            if let Some(lowered) = self.try_lower_f64_spec_to_string(op, args)? {
+                return Ok(Some(lowered));
+            }
+        }
         if self.heap().native_string_enabled
             && (operation.is_native_string()
                 || matches!(
@@ -1274,6 +1285,19 @@ impl JsCx<'_> {
         if let Some(expr) = super::intrinsics::try_lower_math_runtime_call(&name, &arguments) {
             return Ok(Lowered::value(expr));
         }
+        if name == "mires_fmt_float_parts" && args.len() == 7 && arguments.len() == 7 {
+            if let Some(is_f32) = self.const_scalar_u128(args[1]) {
+                if jsast::is_droppable(&arguments[1]) {
+                    arguments.remove(1);
+                    let helper = if is_f32 == 0 {
+                        ShimHelper::MiresFmtF64Parts
+                    } else {
+                        ShimHelper::MiresFmtF32Parts
+                    };
+                    return Ok(Lowered::value(shim_call(helper, arguments)));
+                }
+            }
+        }
         // An `extern "C"` item is the host's (`__rt.<symbol>`): under `js-str=bytes` every `str`
         // an argument reaches is decoded to the host text it encodes and every `str` the result
         // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
@@ -1555,6 +1579,15 @@ impl JsCx<'_> {
         args: usize,
         track_caller: CallerLocation,
     ) -> Res<Option<Expr>> {
+        if let RCallee::Direct { item, .. } = callee {
+            if self
+                .items
+                .get(item)
+                .is_some_and(|entry| !entry.caller_location)
+            {
+                return Ok(None);
+            }
+        }
         match track_caller {
             CallerLocation::NotTracked => return Ok(None),
             CallerLocation::Forward => {
@@ -1698,6 +1731,454 @@ impl JsCx<'_> {
                 "a callee whose link name is not in the interns",
             )
         })
+    }
+
+    /// Lowers `<f64 as alloc::string::SpecToString>::spec_to_string(&f64) -> String` directly
+    /// through `__rt.native_f64_to_string` when universal `NativeString` (`{ s, cap }`) is active,
+    /// avoiding `core::fmt::Formatter` and `mires_fmt_float_parts`.
+    fn try_lower_f64_spec_to_string(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        use mires_object::jir::types::{FloatWidth, TypeKind};
+        let [f64_ref] = args else {
+            return Ok(None);
+        };
+        let ref_ty = self.ty_of(*f64_ref)?;
+        let Some(pointee) = value::pointee_of(self.table, ref_ty) else {
+            return Ok(None);
+        };
+        if !matches!(
+            value::kind(self.table, self.table.peeled(pointee)),
+            Some(TypeKind::Float(FloatWidth::F64))
+        ) {
+            return Ok(None);
+        }
+        let ref_expr = self.expr_of(*f64_ref)?;
+        if op.result.is_none() {
+            let stmts = if jsast::is_droppable(&ref_expr) {
+                Vec::new()
+            } else {
+                vec![jsast::expr_stmt(ref_expr)]
+            };
+            return Ok(Some(Lowered::Done(stmts)));
+        }
+        let loaded = self.deref_read_val(pointee, ref_expr, Some(*f64_ref));
+        let (bind, res_id) = self.temp(shim_call(ShimHelper::NativeF64ToString, vec![loaded]));
+        let str_obj = jsast::object_of(vec![
+            ("s", jsast::member(res_id.clone(), "text")),
+            ("cap", jsast::member(res_id, "cap")),
+        ]);
+        Ok(Some(Lowered::Value(vec![bind], str_obj)))
+    }
+
+    /// Lowers MIR-inlined unpadded `<f64|f32 as Display>::fmt` (`core::fmt::float::mires_pad_float`
+    /// with `mode == 1`, `param == 0`, constant default `FormattingOptions`, and `&mut String`
+    /// `NativeString` buffer) directly to `__rt.native_f64_to_string` / `__rt.native_f32_to_string`,
+    /// letting post-opt DCE drop the local `Formatter`, `String as fmt::Write` vtable,
+    /// `mires_pad_float`, and `mires_fmt_float_parts`.
+    fn is_default_formatting_options(&self, mut opt_v: ValueId) -> bool {
+        use mires_object::jir::semantic::ConstTree;
+        use mires_object::jir::types::{AdtKind, FieldKey, TypeKind};
+        const DEFAULT_FMT_FLAGS: u128 = ((' ' as u32) | (3 << 29)) as u128;
+
+        for _ in 0..8 {
+            let Some(def) = self.def_of(opt_v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => opt_v = *inner,
+                OpKind::Const(ConstTree::Aggregate(cfields)) => {
+                    let Ok(opt_ty) = self.ty_of(opt_v) else {
+                        return false;
+                    };
+                    let Some(TypeKind::Adt {
+                        kind:
+                            AdtKind::Struct {
+                                fields: ofields, ..
+                            },
+                        ..
+                    }) = value::kind(self.table, self.table.peeled(opt_ty))
+                    else {
+                        return false;
+                    };
+                    if ofields.len() != cfields.len() {
+                        return false;
+                    }
+                    let mut flags_ok = false;
+                    for (of, cf) in ofields.iter().zip(cfields) {
+                        if self.table.is_zst(of.ty) {
+                            continue;
+                        }
+                        let ConstTree::Scalar { bits, .. } = cf else {
+                            return false;
+                        };
+                        match of.key {
+                            FieldKey::Name(k) if self.interns.str(k) == Some("flags") => {
+                                if *bits != DEFAULT_FMT_FLAGS {
+                                    return false;
+                                }
+                                flags_ok = true;
+                            }
+                            FieldKey::Name(k)
+                                if matches!(self.interns.str(k), Some("width" | "precision")) =>
+                            {
+                                if *bits != 0 {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    return flags_ok;
+                }
+                OpKind::Aggregate {
+                    ty: opt_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: afields,
+                } => {
+                    let Some(TypeKind::Adt {
+                        kind:
+                            AdtKind::Struct {
+                                fields: ofields, ..
+                            },
+                        ..
+                    }) = value::kind(self.table, self.table.peeled(*opt_ty))
+                    else {
+                        return false;
+                    };
+                    if ofields.len() != afields.len() {
+                        return false;
+                    }
+                    let mut flags_ok = false;
+                    for (of, &af) in ofields.iter().zip(afields) {
+                        if self.table.is_zst(of.ty) {
+                            continue;
+                        }
+                        let Some(bits) = self.const_scalar_u128(af) else {
+                            return false;
+                        };
+                        match of.key {
+                            FieldKey::Name(k) if self.interns.str(k) == Some("flags") => {
+                                if bits != DEFAULT_FMT_FLAGS {
+                                    return false;
+                                }
+                                flags_ok = true;
+                            }
+                            FieldKey::Name(k)
+                                if matches!(self.interns.str(k), Some("width" | "precision")) =>
+                            {
+                                if bits != 0 {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    return flags_ok;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn resolve_native_string_dyn_buf_cell(
+        &self,
+        mut buf_v: ValueId,
+    ) -> Option<crate::jir::repr::CellId> {
+        use mires_object::jir::types::{AllocatorIdentity, RepresentationCandidate, TypeKind};
+        for _ in 0..8 {
+            let def = self.def_of(buf_v)?;
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => buf_v = *inner,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: inner,
+                    from,
+                    to,
+                } => {
+                    let Some(TypeKind::Reference {
+                        pointee: from_pt,
+                        mutable: true,
+                    }) = value::kind(self.table, self.table.peeled(*from))
+                    else {
+                        return None;
+                    };
+                    let Some(TypeKind::Reference {
+                        pointee: to_pt,
+                        mutable: true,
+                    }) = value::kind(self.table, self.table.peeled(*to))
+                    else {
+                        return None;
+                    };
+                    if !matches!(
+                        value::kind(self.table, self.table.peeled(*to_pt)),
+                        Some(TypeKind::Dynamic { .. })
+                    ) {
+                        return None;
+                    }
+                    let str_desc = self.table.get(self.table.peeled(*from_pt))?;
+                    if str_desc.candidate() != RepresentationCandidate::String
+                        || str_desc.allocator() != AllocatorIdentity::Global
+                    {
+                        return None;
+                    }
+                    let mut sref = *inner;
+                    for _ in 0..8 {
+                        let sdef = self.def_of(sref)?;
+                        match &sdef.kind {
+                            OpKind::Copy(x)
+                            | OpKind::Move(x)
+                            | OpKind::Cast {
+                                kind: CastKind::Subtype,
+                                v: x,
+                                ..
+                            } => sref = *x,
+                            OpKind::BorrowView {
+                                root: Root::Cell(c),
+                                path,
+                                mutable: true,
+                            } if path.is_empty() => return Some(*c),
+                            _ => return None,
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn try_lower_unpadded_float_pad_call(
+        &mut self,
+        op: &Op,
+        callee: &RCallee,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        use mires_object::jir::types::{AdtKind, FieldKey, TypeKind};
+
+        let RCallee::Direct { item, .. } = callee else {
+            return Ok(None);
+        };
+        let Some(entry) = self.items.get(item) else {
+            return Ok(None);
+        };
+        if !entry.is_core || !crate::lower::js::emit::names_lang_fn(&entry.name, "mires_pad_float")
+        {
+            return Ok(None);
+        }
+        if self.abi_plan().is_some_and(|abi| {
+            abi.call_signature(*item)
+                .is_some_and(|sig| sig.result.is_some())
+        }) {
+            return Ok(None);
+        }
+        let [fmt_ref, val_v, is_f32_v, mode_v, param_v] = args else {
+            return Ok(None);
+        };
+        let is_f32 = match self.const_scalar_u128(*is_f32_v) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Ok(None),
+        };
+        // Only mode=1, param=0 is unpadded Display shortest decimal (mode=1, param=1 is Debug).
+        if self.const_scalar_u128(*mode_v) != Some(1) || self.const_scalar_u128(*param_v) != Some(0)
+        {
+            return Ok(None);
+        }
+        // Trace `fmt_ref` to a local `Formatter` cell with a single store and no other borrows.
+        let mut cur_fmt = *fmt_ref;
+        let mut fmt_cell = None;
+        for _ in 0..8 {
+            let Some(def) = self.def_of(cur_fmt) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => cur_fmt = *inner,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                } if path.is_empty() => {
+                    fmt_cell = Some((*cell, cur_fmt));
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Some((fmt_cell, borrow_val)) = fmt_cell else {
+            return Ok(None);
+        };
+        // Inspect all ops touching `fmt_cell`: require exactly one `CellStore`, no `CellLoad`
+        // (constant options checks must already have been folded), no `SetField`/`RawView`, and
+        // `borrow_val` as the sole `BorrowView` of `fmt_cell`.
+        let mut fmt_init = None;
+        let mut borrow_count = 0usize;
+        for block in &self.func.blocks {
+            for b_op in block.all_ops() {
+                match &b_op.kind {
+                    OpKind::CellAlloc(c) if *c == fmt_cell => {}
+                    OpKind::CellStore { cell, v } if *cell == fmt_cell => {
+                        if fmt_init.is_some() {
+                            return Ok(None);
+                        }
+                        fmt_init = Some(*v);
+                    }
+                    OpKind::CellLoad(c) if *c == fmt_cell => return Ok(None),
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == fmt_cell => {
+                        if b_op.result != Some(borrow_val) {
+                            return Ok(None);
+                        }
+                        borrow_count += 1;
+                    }
+                    OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == fmt_cell => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+        let Some(mut fmt_init_v) = fmt_init else {
+            return Ok(None);
+        };
+        if borrow_count != 1 {
+            return Ok(None);
+        }
+        // `fmt_init_v` must be an `Aggregate` constructing `Formatter { options, buf }`.
+        let (fmt_ty, fmt_fields) = loop {
+            let Some(def) = self.def_of(fmt_init_v) else {
+                return Ok(None);
+            };
+            match &def.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => fmt_init_v = *inner,
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                } => break (*ty, fields.as_slice()),
+                _ => return Ok(None),
+            }
+        };
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        }) = value::kind(self.table, self.table.peeled(fmt_ty))
+        else {
+            return Ok(None);
+        };
+        if sfields.len() != fmt_fields.len() {
+            return Ok(None);
+        }
+        let mut options_val = None;
+        let mut buf_val = None;
+        for (sf, &fv) in sfields.iter().zip(fmt_fields) {
+            if self.table.is_zst(sf.ty) {
+                continue;
+            }
+            match sf.key {
+                FieldKey::Name(k) if self.interns.str(k) == Some("options") => {
+                    options_val = Some(fv);
+                }
+                FieldKey::Name(k) if self.interns.str(k) == Some("buf") => {
+                    buf_val = Some(fv);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let (Some(opt_v), Some(buf_v)) = (options_val, buf_val) else {
+            return Ok(None);
+        };
+        if !self.is_default_formatting_options(opt_v) {
+            return Ok(None);
+        }
+        let Some(str_cell) = self.resolve_native_string_dyn_buf_cell(buf_v) else {
+            return Ok(None);
+        };
+        let ok_expr = if let Some(res) = op.result {
+            let res_ty = self.ty_of(res)?;
+            let peeled = self.table.peeled(res_ty);
+            let variants = self.table.variants(peeled);
+            let Some(ok_idx) = variants
+                .iter()
+                .position(|v| value::variant_name(self.interns, v) == "Ok")
+            else {
+                return Ok(None);
+            };
+            if variants[ok_idx]
+                .fields
+                .iter()
+                .any(|f| !self.table.is_zst(f.ty))
+            {
+                return Ok(None);
+            }
+            let Some(ok_val) =
+                value::enum_value(self.table, self.interns, res_ty, ok_idx as u32, Vec::new())
+            else {
+                return Ok(None);
+            };
+            Some(ok_val)
+        } else {
+            None
+        };
+
+        let val_expr = self.expr_of(*val_v)?;
+        let str_expr = self.cell_expr(str_cell)?;
+        let helper = if is_f32 {
+            ShimHelper::NativeF32ToString
+        } else {
+            ShimHelper::NativeF64ToString
+        };
+        let (bind_txt, txt_id) =
+            self.temp(jsast::member(shim_call(helper, vec![val_expr]), "text"));
+        let mut prelude = vec![
+            bind_txt,
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(str_expr.clone(), "s"),
+                jsast::binary(
+                    jsast::BinOp::Add,
+                    jsast::member(str_expr.clone(), "s"),
+                    txt_id,
+                ),
+            ),
+            jsast::if_(
+                jsast::binary(
+                    jsast::BinOp::Gt,
+                    jsast::member(jsast::member(str_expr.clone(), "s"), "length"),
+                    jsast::member(str_expr.clone(), "cap"),
+                ),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::member(str_expr.clone(), "cap"),
+                    jsast::member(jsast::member(str_expr, "s"), "length"),
+                )],
+            ),
+        ];
+        match ok_expr {
+            Some(expr) => Ok(Some(Lowered::Value(prelude, expr))),
+            None => Ok(Some(Lowered::Done(std::mem::take(&mut prelude)))),
+        }
     }
 
     /// A `Drop` op: the glue called with a reference to the place.
@@ -2516,6 +2997,800 @@ mod pic_suppression_tests {
         assert!(
             !void_js.contains("vt_a") && void_js.contains("vt_b") && void_js.contains("fn_b("),
             "flipped 0->fallback switch on void virtual call must exclude vt_a and keep vt_b: {void_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds Formatter/String/mires_pad_float/mires_fmt_float_parts JIR fixtures inline"
+    )]
+    fn f64_spec_to_string_and_unpadded_mires_pad_float_lower_via_native_f64_to_string() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::opts::{OptimizerConfig, Opts, Profile};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{
+            CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact,
+        };
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId,
+            FnBody, ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, AllocatorIdentity, EnumTagLayout, FieldDescriptor, FieldKey,
+            FloatWidth, IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm,
+            RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
+            WireEnumRepr,
+        };
+
+        const O: OriginId = OriginId(0);
+        let mut interns = Interns::new();
+        let file_id = interns.intern_str("/Users/secret-host/src/app.rs");
+        let fact_id = interns.intern_source_fact(SourceFact {
+            file: file_id,
+            line: 10,
+            col: 1,
+        });
+
+        let unit = TypeId(1);
+        let u8_ty = TypeId(2);
+        let u16_ty = TypeId(3);
+        let u32_ty = TypeId(4);
+        let f64_ty = TypeId(5);
+        let string_ty = TypeId(6);
+        let ref_mut_string = TypeId(7);
+        let dyn_write = TypeId(8);
+        let ref_mut_dyn = TypeId(9);
+        let fmt_opts_ty = TypeId(10);
+        let formatter_ty = TypeId(11);
+        let ref_mut_formatter = TypeId(12);
+        let fmt_res_ty = TypeId(13);
+        let ref_f64 = TypeId(14);
+
+        let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let mk_int = |id: TypeId, width: IntWidth, size: u64| {
+            let mut js = mk_js(id, false);
+            js.int = Some(IntFacts {
+                signed: false,
+                width,
+            });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width,
+                },
+                layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
+                js,
+            }
+        };
+        interns.types.insert(TypeDescriptor {
+            id: unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: mk_js(unit, false),
+        });
+        interns.types.insert(mk_int(u8_ty, IntWidth::W8, 1));
+        interns.types.insert(mk_int(u16_ty, IntWidth::W16, 2));
+        interns.types.insert(mk_int(u32_ty, IntWidth::W32, 4));
+        interns.types.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: mk_js(f64_ty, false),
+        });
+        let mut r_f64_js = mk_js(ref_f64, false);
+        r_f64_js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: ref_f64,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: f64_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: r_f64_js,
+        });
+        let str_name = interns.intern_str("alloc::string::String");
+        let str_short = interns.intern_str("String");
+        interns.types.insert(TypeDescriptor {
+            id: string_ty,
+            name: Some(str_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: str_short,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::String,
+                    allocator: AllocatorIdentity::Global,
+                    ..AdtMeta::default()
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js(string_ty, true),
+        });
+        let mut r_mut_str_js = mk_js(ref_mut_string, false);
+        r_mut_str_js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: ref_mut_string,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: string_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: r_mut_str_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: dyn_write,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(DefinitionId {
+                    crate_id: 0,
+                    local_hash: 77,
+                }),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js(dyn_write, true),
+        });
+        let mut r_mut_dyn_js = mk_js(ref_mut_dyn, false);
+        r_mut_dyn_js.pointer_form = Some(PointerForm::FatDyn);
+        interns.types.insert(TypeDescriptor {
+            id: ref_mut_dyn,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: dyn_write,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: r_mut_dyn_js,
+        });
+
+        let k_flags = FieldKey::Name(interns.intern_str("flags"));
+        let k_width = FieldKey::Name(interns.intern_str("width"));
+        let k_precision = FieldKey::Name(interns.intern_str("precision"));
+        let opts_name = interns.intern_str("core::fmt::FormattingOptions");
+        let opts_short = interns.intern_str("FormattingOptions");
+        interns.types.insert(TypeDescriptor {
+            id: fmt_opts_ty,
+            name: Some(opts_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 20,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: opts_short,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: k_flags,
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_width,
+                            ty: u16_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: k_precision,
+                            ty: u16_ty,
+                            offset: 6,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js(fmt_opts_ty, true),
+        });
+        let k_options = FieldKey::Name(interns.intern_str("options"));
+        let k_buf = FieldKey::Name(interns.intern_str("buf"));
+        let fmt_name = interns.intern_str("core::fmt::Formatter");
+        let fmt_short = interns.intern_str("Formatter");
+        interns.types.insert(TypeDescriptor {
+            id: formatter_ty,
+            name: Some(fmt_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: fmt_short,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: k_options,
+                            ty: fmt_opts_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_buf,
+                            ty: ref_mut_dyn,
+                            offset: 8,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+            js: mk_js(formatter_ty, true),
+        });
+        let mut r_mut_fmt_js = mk_js(ref_mut_formatter, false);
+        r_mut_fmt_js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(TypeDescriptor {
+            id: ref_mut_formatter,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: formatter_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: r_mut_fmt_js,
+        });
+        let ok_name = interns.intern_str("Ok");
+        let err_name = interns.intern_str("Err");
+        let k_0 = FieldKey::Name(interns.intern_str("_0"));
+        let mut res_js = mk_js(fmt_res_ty, true);
+        res_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(TypeDescriptor {
+            id: fmt_res_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: ok_name,
+                            fields: vec![FieldDescriptor {
+                                key: k_0,
+                                ty: unit,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: err_name,
+                            fields: vec![FieldDescriptor {
+                                key: k_0,
+                                ty: unit,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: res_js,
+        });
+
+        let pad_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 300,
+            },
+            instantiation: 0,
+        };
+        let pad_sym_name = "core$fmt$float$mires_pad_float$hba3b1a028411272a";
+        let pad_sym = interns.intern_str(pad_sym_name);
+        let spec_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 301,
+            },
+            instantiation: 0,
+        };
+        let spec_sym = interns.intern_str("alloc$string$f64_spec_to_string");
+        let no_loc_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 302,
+            },
+            instantiation: 0,
+        };
+        let no_loc_sym = interns.intern_str("core$panicking$panic_explicit$h0000000000000001");
+        let fmt_parts_sym = interns.intern_str("mires_fmt_float_parts");
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            pad_item,
+            ItemEntry {
+                name: pad_sym_name.to_owned(),
+                params: Some(5),
+                result: Some(fmt_res_ty),
+                arguments: vec![ref_mut_formatter, f64_ty, u8_ty, u8_ty, u16_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        items.insert(
+            no_loc_item,
+            ItemEntry {
+                name: "core$panicking$panic_explicit$h0000000000000001".to_owned(),
+                params: Some(0),
+                result: Some(unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: true,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+
+        let mut vtables = crate::lower::js::unsize::VtableIndex::new();
+        vtables.insert(
+            (
+                string_ty,
+                Some(DefinitionId {
+                    crate_id: 0,
+                    local_hash: 77,
+                }),
+            ),
+            "vtable$String$Write".to_owned(),
+        );
+        let heap = HeapPlan {
+            native_string_enabled: true,
+            ..HeapPlan::default()
+        };
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSize),
+            ..Opts::default()
+        };
+        let item_path = interns.intern_str("pad_float_test");
+        let origins = OriginTable {
+            root: Some(fact_id),
+            item_path,
+            origins: IndexVec::from(vec![Origin {
+                kind: OriginKind::Statement,
+                source: Some(fact_id),
+                local_name: None,
+                inline_stack: Vec::new(),
+            }]),
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+        };
+
+        let lower_js = |name: &str, func: &mires_jir_ssa::repr::Func| {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let dummy_body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: Some(&heap),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                track_panic_unwind: false,
+                nested_clone: crate::lower::NestedClone::default(),
+            };
+            let verified = func
+                .clone()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Direct `StandardOperation::F64SpecToString` -> `__rt.native_f64_to_string`.
+        let mut b_spec = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 400,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ref_f64],
+                result: string_ty,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b_spec.param(ref_f64, O);
+        let s = b_spec.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: spec_item,
+                    link_name: spec_sym,
+                },
+                semantic: CallSemantic::Standard(StandardOperation::F64SpecToString),
+                args: vec![x],
+                track_caller: CallerLocation::NotTracked,
+            },
+            string_ty,
+            O,
+        );
+        b_spec.terminate(e, RTerm::Return(Some(s)));
+        let js_spec = lower_js("f64_spec", &b_spec.finish());
+        assert!(
+            js_spec.contains("__rt.native_f64_to_string("),
+            "F64SpecToString must lower via __rt.native_f64_to_string:\n{js_spec}"
+        );
+
+        // 2. MIR-inlined default-Formatter `mires_pad_float(&mut fmt, x, 0, 1, 0)` vs non-default.
+        let build_pad = |flags: u128, width: u128, mode: u128, hash: u64| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![f64_ty],
+                    result: fmt_res_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let val = b.param(f64_ty, O);
+            let c_str = b.cell(string_ty, false, O);
+            b.effect(e, OpKind::CellAlloc(c_str), O);
+            let init_str = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: string_ty,
+                    variant: 0,
+                    fields: Vec::new(),
+                    active_field: None,
+                },
+                string_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_str,
+                    v: init_str,
+                },
+                O,
+            );
+            let r_str = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_str),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_string,
+                O,
+            );
+            let dyn_buf = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: r_str,
+                    from: ref_mut_string,
+                    to: ref_mut_dyn,
+                },
+                ref_mut_dyn,
+                O,
+            );
+            let c_flags = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: flags,
+                    bytes: 4,
+                }),
+                u32_ty,
+                O,
+            );
+            let c_width = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: width,
+                    bytes: 2,
+                }),
+                u16_ty,
+                O,
+            );
+            let c_prec = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                u16_ty,
+                O,
+            );
+            let fopts = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: fmt_opts_ty,
+                    variant: 0,
+                    fields: vec![c_flags, c_width, c_prec],
+                    active_field: None,
+                },
+                fmt_opts_ty,
+                O,
+            );
+            let fmt_val = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: formatter_ty,
+                    variant: 0,
+                    fields: vec![fopts, dyn_buf],
+                    active_field: None,
+                },
+                formatter_ty,
+                O,
+            );
+            let c_fmt = b.cell(formatter_ty, false, O);
+            b.effect(e, OpKind::CellAlloc(c_fmt), O);
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_fmt,
+                    v: fmt_val,
+                },
+                O,
+            );
+            let r_fmt = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_fmt),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_formatter,
+                O,
+            );
+            let is_f32 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                u8_ty,
+                O,
+            );
+            let mode_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: mode,
+                    bytes: 1,
+                }),
+                u8_ty,
+                O,
+            );
+            let param_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                u16_ty,
+                O,
+            );
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: pad_item,
+                        link_name: pad_sym,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![r_fmt, val, is_f32, mode_v, param_v],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                fmt_res_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let js_pad_default = lower_js("pad_default", &build_pad(0x6000_0020, 0, 1, 401));
+        assert!(
+            js_pad_default.contains("__rt.native_f64_to_string(")
+                && !js_pad_default.contains("mires_pad_float"),
+            "default Formatter mires_pad_float must lower via __rt.native_f64_to_string:\n{js_pad_default}"
+        );
+
+        let js_pad_width = lower_js("pad_width", &build_pad(0x6000_0020, 8, 1, 402));
+        assert!(
+            js_pad_width.contains("mires_pad_float"),
+            "non-zero width must keep calling mires_pad_float:\n{js_pad_width}"
+        );
+
+        let js_pad_mode = lower_js("pad_mode", &build_pad(0x6000_0020, 0, 0, 403));
+        assert!(
+            js_pad_mode.contains("mires_pad_float"),
+            "mode != 1 (explicit precision/exp) must keep calling mires_pad_float:\n{js_pad_mode}"
+        );
+
+        // 3. Direct call with `CallerLocation::Site` to callee with `entry.caller_location == false`
+        //    must omit the Location argument and host path.
+        let mut b_noloc = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 404,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: unit,
+            },
+        );
+        let en = FuncBuilder::ENTRY;
+        let _c = b_noloc.op(
+            en,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: no_loc_item,
+                    link_name: no_loc_sym,
+                },
+                semantic: CallSemantic::Ordinary,
+                args: Vec::new(),
+                track_caller: CallerLocation::Site(fact_id),
+            },
+            unit,
+            O,
+        );
+        b_noloc.terminate(en, RTerm::Return(None));
+        let js_noloc = lower_js("call_no_loc", &b_noloc.finish());
+        assert!(
+            !js_noloc.contains("secret-host") && !js_noloc.contains("filename"),
+            "call to callee with entry.caller_location == false must omit Location:\n{js_noloc}"
+        );
+
+        // 4. `mires_fmt_float_parts` with constant `is_f32` specializes to `mires_fmt_f64_parts` /
+        //    `mires_fmt_f32_parts`, while dynamic `is_f32` retains `mires_fmt_float_parts`.
+        let build_fmt_parts = |const_is_f32: Option<u128>, hash: u64| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![f64_ty, u8_ty],
+                    result: unit,
+                },
+            );
+            let ef = FuncBuilder::ENTRY;
+            let val = b.param(f64_ty, O);
+            let dyn_f32 = b.param(u8_ty, O);
+            let is_f32_v = match const_is_f32 {
+                Some(v) => b.op(
+                    ef,
+                    OpKind::Const(ConstTree::Scalar { bits: v, bytes: 1 }),
+                    u8_ty,
+                    O,
+                ),
+                None => dyn_f32,
+            };
+            let mode_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                u8_ty,
+                O,
+            );
+            let param_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                u16_ty,
+                O,
+            );
+            let sign_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                u8_ty,
+                O,
+            );
+            let out_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            let meta_v = b.op(
+                ef,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            b.effect(
+                ef,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: fmt_parts_sym,
+                        sysroot: true,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![val, is_f32_v, mode_v, param_v, sign_v, out_v, meta_v],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            b.terminate(ef, RTerm::Return(None));
+            b.finish()
+        };
+        let js_f64_parts = lower_js("fmt_f64_parts", &build_fmt_parts(Some(0), 405));
+        assert!(
+            js_f64_parts.contains("__rt.mires_fmt_f64_parts(")
+                && !js_f64_parts.contains("mires_fmt_float_parts"),
+            "const is_f32=0 must specialize to __rt.mires_fmt_f64_parts:\n{js_f64_parts}"
+        );
+        let js_f32_parts = lower_js("fmt_f32_parts", &build_fmt_parts(Some(1), 406));
+        assert!(
+            js_f32_parts.contains("__rt.mires_fmt_f32_parts(")
+                && !js_f32_parts.contains("mires_fmt_float_parts"),
+            "const is_f32=1 must specialize to __rt.mires_fmt_f32_parts:\n{js_f32_parts}"
+        );
+        let js_dyn_parts = lower_js("fmt_dyn_parts", &build_fmt_parts(None, 407));
+        assert!(
+            js_dyn_parts.contains("__rt.mires_fmt_float_parts("),
+            "dynamic is_f32 must retain __rt.mires_fmt_float_parts:\n{js_dyn_parts}"
         );
     }
 }

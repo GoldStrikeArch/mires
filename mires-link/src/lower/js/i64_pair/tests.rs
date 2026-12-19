@@ -797,7 +797,7 @@ throw new Error(`divmax mismatch on ${{a}}`);
 }
 
 #[test]
-fn bool_to_i32_always_emits_smi_ternary() {
+fn bool_to_i32_always_emits_branchless_i32_wrap() {
     let cond = jsast::binary(
         JsBinOp::Lt,
         jsast::u32_wrap(jsast::id("a")),
@@ -805,7 +805,19 @@ fn bool_to_i32_always_emits_smi_ternary() {
     );
     assert_eq!(
         jsast::expr_to_string(Int32Expr::from_bool(cond).as_expr()),
-        "a >>> 0 < b >>> 0 ? 1 : 0"
+        "a >>> 0 < b >>> 0 | 0"
+    );
+    assert_eq!(
+        jsast::expr_to_string(Int32Expr::from_bool(jsast::id("flag")).as_expr()),
+        "flag | 0"
+    );
+    assert_eq!(
+        jsast::expr_to_string(Int32Expr::from_bool(Expr::Bool(true)).as_expr()),
+        "1"
+    );
+    assert_eq!(
+        jsast::expr_to_string(Int32Expr::from_bool(Expr::Bool(false)).as_expr()),
+        "0"
     );
 }
 

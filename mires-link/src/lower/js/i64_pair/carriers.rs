@@ -58,12 +58,16 @@ impl Int32Expr {
         Self(jsast::id(name))
     }
 
-    /// Coerces a boolean JS condition to `0 | 1` (`cond ? 1 : 0`) without recording
-    /// `NumberOrOddball` feedback in V8.
+    /// Coerces a boolean JS condition to a signed `Int32` `0 | 1` via branchless `cond | 0`
+    /// (lowering to `cset` on ARM64 in V8 TurboFan instead of a branch diamond, while still
+    /// producing a Smi `0`/`1` for downstream integer arithmetic).
     #[inline]
     #[must_use]
     pub fn from_bool(cond: Expr) -> Self {
-        Self(jsast::cond(cond, jsast::num(1.0), jsast::num(0.0)))
+        match cond {
+            Expr::Bool(b) => Self::lit(if b { 1 } else { 0 }),
+            other => Self(jsast::i32_wrap(other)),
+        }
     }
 
     /// If this lane is a compile-time constant 32-bit integer, returns its signed `i32` bits.

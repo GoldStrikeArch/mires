@@ -15,6 +15,7 @@
 
 mod audit;
 mod discover;
+mod profitability;
 #[cfg(test)]
 #[expect(
     clippy::too_many_lines,
@@ -47,10 +48,21 @@ pub(super) const MIN_SOA_FIELDS: usize = 2;
 pub(super) const MAX_SOA_FIELDS: usize = 12;
 /// Maximum aggregate nesting depth flattened inline into SoA columns (root = 0, sub = 1, sub-sub = 2).
 pub(super) const MAX_SOA_DEPTH: usize = 3;
+/// Maximum compile-time `Vec<T>` length or constant capacity treated as a small constant-size
+/// allocation by the SoA profitability filter.
+pub(super) const SMALL_CONST_VEC_MAX: u64 = 8;
 
 pub(super) fn soa_debug() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("MIRES_SOA_DEBUG").is_some())
+}
+
+pub(super) fn soa_explain() -> bool {
+    static EXPLAIN: OnceLock<bool> = OnceLock::new();
+    *EXPLAIN.get_or_init(|| {
+        std::env::var_os("MIRES_SOA_DEBUG").is_some()
+            || std::env::var_os("MIRES_EXPLAIN_REPR").is_some()
+    })
 }
 
 /// TypedArray column storage kind for one scalar field of an SoA element type.

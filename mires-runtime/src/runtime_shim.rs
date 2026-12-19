@@ -1880,4 +1880,181 @@ if (dst[0]?.k !== "live") throw new Error("opaque copy mismatch");
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn fmt_float_parts_split_closures_isolate_f64_and_f32_shortest_dk() {
+        use crate::runtime_emit::{emit_standalone_shim, RuntimeBundleOptions, RuntimeFormat};
+
+        let f64_closure = helper_closure(&BTreeSet::from(["mires_fmt_f64_parts".to_owned()]));
+        for required in [
+            "mires_fmt_f64_parts",
+            "_fmt_float_core",
+            "_f64_shortest_dk",
+            "_f64_decomp",
+            "_num_dv",
+        ] {
+            assert!(
+                f64_closure.contains(required),
+                "`mires_fmt_f64_parts` closure missing `{required}`: {f64_closure:?}"
+            );
+        }
+        for forbidden in [
+            "_f32_shortest_dk",
+            "mires_fmt_f32_parts",
+            "mires_fmt_float_parts",
+        ] {
+            assert!(
+                !f64_closure.contains(forbidden),
+                "`mires_fmt_f64_parts` closure unexpectedly pulled `{forbidden}`: {f64_closure:?}"
+            );
+        }
+
+        let f32_closure = helper_closure(&BTreeSet::from(["mires_fmt_f32_parts".to_owned()]));
+        for required in [
+            "mires_fmt_f32_parts",
+            "_fmt_float_core",
+            "_f32_shortest_dk",
+            "_f64_decomp",
+            "_num_dv",
+        ] {
+            assert!(
+                f32_closure.contains(required),
+                "`mires_fmt_f32_parts` closure missing `{required}`: {f32_closure:?}"
+            );
+        }
+        for forbidden in [
+            "_f64_shortest_dk",
+            "mires_fmt_f64_parts",
+            "mires_fmt_float_parts",
+        ] {
+            assert!(
+                !f32_closure.contains(forbidden),
+                "`mires_fmt_f32_parts` closure unexpectedly pulled `{forbidden}`: {f32_closure:?}"
+            );
+        }
+
+        let legacy_closure = helper_closure(&BTreeSet::from(["mires_fmt_float_parts".to_owned()]));
+        for required in [
+            "mires_fmt_float_parts",
+            "_fmt_float_core",
+            "_f64_shortest_dk",
+            "_f32_shortest_dk",
+        ] {
+            assert!(
+                legacy_closure.contains(required),
+                "`mires_fmt_float_parts` closure missing `{required}`: {legacy_closure:?}"
+            );
+        }
+        for forbidden in ["mires_fmt_f64_parts", "mires_fmt_f32_parts"] {
+            assert!(
+                !legacy_closure.contains(forbidden),
+                "`mires_fmt_float_parts` closure unexpectedly pulled `{forbidden}`: {legacy_closure:?}"
+            );
+        }
+
+        for sibling in [
+            "fmt_float_fixed",
+            "native_f64_to_string",
+            "native_f32_to_string",
+            "fmt_int_dec",
+        ] {
+            let closure = helper_closure(&BTreeSet::from([sibling.to_owned()]));
+            assert!(
+                !closure.contains("_fmt_float_core"),
+                "`{sibling}` unexpectedly pulled `_fmt_float_core`: {closure:?}"
+            );
+        }
+
+        let opts = RuntimeBundleOptions {
+            minify: true,
+            ..Default::default()
+        };
+        let f64_esm = emit_standalone_shim(
+            None,
+            Some(&BTreeSet::from(["mires_fmt_f64_parts".to_owned()])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit minified f64_parts ESM");
+        assert!(!f64_esm.names.iter().any(|n| n == "_f32_shortest_dk"));
+        let f32_esm = emit_standalone_shim(
+            None,
+            Some(&BTreeSet::from(["mires_fmt_f32_parts".to_owned()])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit minified f32_parts ESM");
+        assert!(!f32_esm.names.iter().any(|n| n == "_f64_shortest_dk"));
+        let legacy_esm = emit_standalone_shim(
+            None,
+            Some(&BTreeSet::from(["mires_fmt_float_parts".to_owned()])),
+            RuntimeFormat::EsmModule,
+            opts,
+        )
+        .expect("emit minified legacy float_parts ESM");
+        assert!(
+            f64_esm.source.len() < legacy_esm.source.len(),
+            "minified f64-only shim ({} B) must be smaller than combined shim ({} B)",
+            f64_esm.source.len(),
+            legacy_esm.source.len()
+        );
+        assert!(
+            f32_esm.source.len() < legacy_esm.source.len(),
+            "minified f32-only shim ({} B) must be smaller than combined shim ({} B)",
+            f32_esm.source.len(),
+            legacy_esm.source.len()
+        );
+
+        let script = format!(
+            r#"const f64Mod = await import("data:text/javascript;base64," + Buffer.from({f64_src:?}).toString("base64"));
+const f32Mod = await import("data:text/javascript;base64," + Buffer.from({f32_src:?}).toString("base64"));
+function render(fn, args) {{
+  const obuf = new Uint8Array(800), mbuf = new Uint32Array(10);
+  fn(...args, {{ $b: obuf, $o: 0 }}, {{ $b: mbuf, $o: 0 }});
+  const sign = mbuf[0] === 1 ? "-" : mbuf[0] === 2 ? "+" : "";
+  let s = sign;
+  for (let i = 0; i < mbuf[1]; i++) {{
+    const k = mbuf[2 + i * 2], a = mbuf[3 + i * 2];
+    if (k === 0) {{
+      const st = a >> 16, ln = a & 0xffff;
+      for (let j = 0; j < ln; j++) s += String.fromCharCode(obuf[st + j]);
+    }} else s += "0".repeat(a);
+  }}
+  return s;
+}}
+const v = Math.fround(0.1);
+if (render(f64Mod.mires_fmt_f64_parts, [v, 1, 0, 0]) !== "0.10000000149011612") throw new Error("f64 shortest mismatch");
+if (render(f32Mod.mires_fmt_f32_parts, [v, 1, 0, 0]) !== "0.1") throw new Error("f32 shortest mismatch");
+if (render(f64Mod.mires_fmt_f64_parts, [3.141592653589793, 0, 4, 1]) !== "+3.1416") throw new Error("f64 fixed mismatch");
+if (render(f32Mod.mires_fmt_f32_parts, [-Math.fround(123.5), 4, 0, 0]) !== "-1.235e2") throw new Error("f32 exp mismatch");
+"#,
+            f64_src = f64_esm.source,
+            f32_src = f32_esm.source,
+        );
+        let mut child = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn node for split float parts ESM test");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("piped stdin")
+                .write_all(script.as_bytes())
+                .expect("write script to node stdin");
+        }
+        let out = child
+            .wait_with_output()
+            .expect("wait for node split float parts ESM test");
+        assert!(
+            out.status.success(),
+            "minified split float parts ESM failed in Node:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

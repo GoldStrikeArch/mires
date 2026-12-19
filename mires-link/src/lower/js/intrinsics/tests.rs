@@ -2230,8 +2230,8 @@ fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
         "BlkRegistered copy_nonoverlapping must unlock inline TypedArray path with _blk_get guard:\n{js}"
     );
     assert!(
-        js.contains("Array.isArray(") && js.contains("<= 128"),
-        "byte copy_nonoverlapping must include inline plain Array <= 128 branch:\n{js}"
+        js.contains("Array.isArray($t0) && Array.isArray($t2)") && !js.contains("<= 128"),
+        "byte copy_nonoverlapping must include unbounded inline plain Array branch:\n{js}"
     );
     assert!(
         !js.contains("__rt.sfp("),

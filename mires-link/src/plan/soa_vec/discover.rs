@@ -30,8 +30,9 @@ use crate::plan::names::NamePool;
 use crate::plan::pod_flat::PodFlatPlan;
 
 use super::audit::{audit_const_tree_with, ConstTreeAuditCx, SoaFuncAuditor};
+use super::profitability::filter_profitable_candidates;
 use super::{
-    soa_debug, CandidateSet, CandidateShape, SoaAggregate, SoaAggregateKind, SoaChild,
+    soa_debug, soa_explain, CandidateSet, CandidateShape, SoaAggregate, SoaAggregateKind, SoaChild,
     SoaChildKind, SoaColIdx, SoaField, SoaFieldKey, SoaFields, SoaLayout, SoaPlan, SoaScalar,
     MAX_SOA_DEPTH, MAX_SOA_FIELDS, MIN_SOA_FIELDS,
 };
@@ -610,6 +611,9 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
             state.disqualify(ty);
         }
     }
+
+    // 2g. Whole-program profitability filter: reject small-vector churn before committing layouts.
+    filter_profitable_candidates(&fn_items, &to_audit, &universes, opts, state);
 }
 
 fn audit_vtable_items(
@@ -727,7 +731,7 @@ pub(super) fn assign_soa_layouts(
     candidates: BTreeMap<TypeId, CandidateShape>,
     candidate_noop_drops: BTreeMap<JsName, TypeId>,
 ) -> SoaPlan {
-    if soa_debug() {
+    if soa_explain() {
         for (ty, shape) in &candidates {
             let fields_dbg: Vec<String> = shape
                 .fields

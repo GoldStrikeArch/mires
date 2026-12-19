@@ -980,7 +980,7 @@ fn an_inline_projected_overflow_pair_binds_one_temporary() {
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
-        "function f(a, b) {\n  let a$lo, a$hi, b$lo, b$hi, $t0, $t1, $t2;\n  a$lo = Number(BigInt.asIntN(32, a)) | 0;\n  a$hi = Number(BigInt.asIntN(32, a >> 32n)) | 0;\n  b$lo = Number(BigInt.asIntN(32, b)) | 0;\n  b$hi = Number(BigInt.asIntN(32, b >> 32n)) | 0;\n  $t0 = a$lo - b$lo | 0;\n  $t1 = a$lo >>> 0 < b$lo >>> 0 ? 1 : 0;\n  $t2 = a$hi - b$hi - $t1 | 0;\n  return ((a$hi ^ b$hi) & (a$hi ^ $t2)) < 0;\n}\n"
+        "function f(a, b) {\n  let a$lo, a$hi, b$lo, b$hi, $t0, $t1, $t2;\n  a$lo = Number(BigInt.asIntN(32, a)) | 0;\n  a$hi = Number(BigInt.asIntN(32, a >> 32n)) | 0;\n  b$lo = Number(BigInt.asIntN(32, b)) | 0;\n  b$hi = Number(BigInt.asIntN(32, b >> 32n)) | 0;\n  $t0 = a$lo - b$lo | 0;\n  $t1 = a$lo >>> 0 < b$lo >>> 0 | 0;\n  $t2 = a$hi - b$hi - $t1 | 0;\n  return ((a$hi ^ b$hi) & (a$hi ^ $t2)) < 0;\n}\n"
     );
     // 128-bit integers remain BigInt-based and preserve the single-temporary v1 pattern.
     const I128: TypeId = TypeId(63);
@@ -1641,7 +1641,7 @@ fn bigint_and_float_and_casts_spell_as_v1() {
     let js = lower(&interns, "g", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
-        "function g(a, n, f) {\n  let a$lo, a$hi, $t0, $t1, $t2, $t3, $t4, $t5, $t6;\n  a$lo = Number(BigInt.asIntN(32, a)) | 0;\n  a$hi = Number(BigInt.asIntN(32, a >> 32n)) | 0;\n  $t0 = n & 63;\n  $t1 = n | 0;\n  $t2 = ($t0 & 32) !== 0 ? 0 : a$lo << $t0;\n  $t3 = $t2 + $t1 | 0;\n  $t4 = $__mires_i64_f2i(Math.fround(f * f), true);\n  $t5 = $__mires_i64_hi;\n  $t6 = -($t3 - $t4 | 0) | 0;\n  return BigInt(~(((($t0 & 32) !== 0 ? a$lo << $t0 : a$hi << $t0 | a$lo >>> 1 >>> 31 - $t0) + ($t1 >> 31) + ($t3 >>> 0 < $t2 >>> 0 ? 1 : 0) | 0) - $t5 - ($t3 >>> 0 < $t4 >>> 0 ? 1 : 0) | 0) + ($t6 === 0 ? 1 : 0) | 0) << 32n | BigInt($t6 >>> 0);\n}\n"
+        "function g(a, n, f) {\n  let a$lo, a$hi, $t0, $t1, $t2, $t3, $t4, $t5, $t6;\n  a$lo = Number(BigInt.asIntN(32, a)) | 0;\n  a$hi = Number(BigInt.asIntN(32, a >> 32n)) | 0;\n  $t0 = n & 63;\n  $t1 = n | 0;\n  $t2 = ($t0 & 32) !== 0 ? 0 : a$lo << $t0;\n  $t3 = $t2 + $t1 | 0;\n  $t4 = $__mires_i64_f2i(Math.fround(f * f), true);\n  $t5 = $__mires_i64_hi;\n  $t6 = -($t3 - $t4 | 0) | 0;\n  return BigInt(~(((($t0 & 32) !== 0 ? a$lo << $t0 : a$hi << $t0 | a$lo >>> 1 >>> 31 - $t0) + ($t1 >> 31) + ($t3 >>> 0 < $t2 >>> 0 | 0) | 0) - $t5 - ($t3 >>> 0 < $t4 >>> 0 | 0) | 0) + ($t6 === 0 | 0) | 0) << 32n | BigInt($t6 >>> 0);\n}\n"
     );
     // 128-bit integers continue to lower to BigInt arithmetic like v1.
     let mut interns128 = world();

@@ -53,7 +53,8 @@ use mires_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, 
 use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::{
-    build_vtable_ref_map, collect_unsize_vtables_with, reachable_blocks, ByteViewPlan,
+    build_vtable_ref_map, collect_std_crate_ids, collect_unsize_vtables_with, reachable_blocks,
+    ByteViewPlan,
 };
 use crate::analysis::ptr_world::{
     analyze_ptr_world, verify_ptr_world_plan, witness_check_enabled, PtrSkipContext, PtrWorldPlan,
@@ -443,6 +444,7 @@ pub(crate) struct HeapPlanExt {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddrFreeRefParams {
     inner: addr_free::AddrFreeRefParams,
+    pub(crate) unsize_vtables: BTreeMap<(TypeId, Option<DefinitionId>), u8>,
     pub(crate) ext: Option<Arc<HeapPlanExt>>,
 }
 
@@ -470,18 +472,46 @@ impl AddrFreeRefParams {
                 no_addr_no_ret: BTreeMap::new(),
                 no_addr_may_ret: BTreeMap::new(),
             },
+            unsize_vtables: BTreeMap::new(),
             ext: None,
         }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner.is_empty() && self.unsize_vtables.is_empty()
     }
 
     #[inline]
     pub(crate) fn lookup(&self, callee: &str, arg_idx: usize) -> addr_free::StdOpArgAddrMode {
         self.inner.lookup(callee, arg_idx)
+    }
+
+    /// True iff every method in the concrete vtable for `(concrete | peeled, Some(principal))`
+    /// is proven `NoAddrNoRet` on `param 0` (`is_deep == false`) or `DEEP_PARAM0_SLOT`
+    /// (`is_deep == true`).
+    #[inline]
+    pub(crate) fn lookup_unsize(
+        &self,
+        concrete: TypeId,
+        peeled: TypeId,
+        principal: DefinitionId,
+        is_deep: bool,
+    ) -> bool {
+        let bit = if is_deep {
+            addr_free::UNSIZE_VTABLE_DEEP_BIT
+        } else {
+            addr_free::UNSIZE_VTABLE_DIRECT_BIT
+        };
+        if let Some(&mask) = self.unsize_vtables.get(&(concrete, Some(principal))) {
+            return (mask & bit) != 0;
+        }
+        if peeled != concrete {
+            if let Some(&mask) = self.unsize_vtables.get(&(peeled, Some(principal))) {
+                return (mask & bit) != 0;
+            }
+        }
+        false
     }
 }
 
@@ -489,6 +519,17 @@ impl From<addr_free::AddrFreeRefParams> for AddrFreeRefParams {
     fn from(raw: addr_free::AddrFreeRefParams) -> Self {
         Self {
             inner: raw,
+            unsize_vtables: BTreeMap::new(),
+            ext: None,
+        }
+    }
+}
+
+impl From<addr_free::SolvedAddrFreeRefParams> for AddrFreeRefParams {
+    fn from(solved: addr_free::SolvedAddrFreeRefParams) -> Self {
+        Self {
+            inner: solved.params,
+            unsize_vtables: solved.unsize_vtables,
             ext: None,
         }
     }
@@ -2268,8 +2309,25 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             embedded_arr_vec_cache: EmbeddedArrVecCache,
         }
         let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
+        let reachable_vtables: Vec<((TypeId, Option<DefinitionId>), &LinkItem)> = state
+            .vtables
+            .iter()
+            .filter_map(|(&key, &vname)| {
+                if state.bfs.visited_rc.contains(vname) || state.bfs.visited_non_rc.contains(vname)
+                {
+                    table.get(vname).map(|item| (key, item))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let std_crate_ids = collect_std_crate_ids(table);
         state.addr_free_ref_params =
-            AddrFreeRefParams::from(addr_free::compute_addr_free_ref_params(&jir_items));
+            AddrFreeRefParams::from(addr_free::compute_addr_free_ref_params_with_vtables(
+                &jir_items,
+                &reachable_vtables,
+                &std_crate_ids,
+            ));
         let skip_native_string = state.op_policy.native_string;
         let skip_native_vec = state.op_policy.native_vec;
         let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));

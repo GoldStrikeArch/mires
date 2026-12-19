@@ -1288,6 +1288,7 @@ fn lower_thin_lto_batch(
         Vec<bool>,
         BTreeSet<usize>,
         Option<Arc<BTreeSet<JsName>>>,
+        Option<PostDceOutcome>,
     );
 
     let (
@@ -1297,8 +1298,13 @@ fn lower_thin_lto_batch(
         phase_c_any_sentinel_err,
         readonly_callees,
     ): ThinLtoPhaseCOut = crate::profile::time("thin_lto.phase_c.lower", || {
-        let (mut lowered, mut ast_verified_flags, failed_abi_groups, mut readonly_callees):
-            ThinLtoLowerOut = {
+        let (
+            mut lowered,
+            mut ast_verified_flags,
+            failed_abi_groups,
+            mut readonly_callees,
+            post_dce_out,
+        ): ThinLtoLowerOut = {
             let bounds_facts = (whole_program_b1_active && opts.is_optimized()).then(|| {
                 crate::profile::time("thin_lto.phase_c.bounds", || {
                     crate::analysis::arena::analyze(
@@ -1319,7 +1325,10 @@ fn lower_thin_lto_batch(
             let readonly_callees =
                 build_thin_lto_readonly_callees(effects.as_ref(), repr, &miss_groups);
             let vtable_pics = (whole_program_b1_active
-                && matches!(opts.profile, Some(mires_object::opts::Profile::ReleaseSpeed)))
+                && matches!(
+                    opts.profile,
+                    Some(mires_object::opts::Profile::ReleaseSpeed)
+                ))
             .then(|| build_vtable_pic_index(table, live));
             let lcx = LowerAllCx {
                 table,
@@ -1327,6 +1336,7 @@ fn lower_thin_lto_batch(
                 ctx: &ctx,
                 plan: &empty_abi,
                 repr,
+                repr_body_overrides: None,
                 soa,
                 pod_flat: env.pod_flat,
                 flat_i64_array: env.flat_i64_array,
@@ -1361,6 +1371,49 @@ fn lower_thin_lto_batch(
                     )
                 })
             });
+            let post_dce_out = (whole_program_b1_active && opts.is_optimized()).then(|| {
+                crate::profile::time("thin_lto.phase_c.post_dce", || {
+                    let can_use_native_string = |name: &JsName| {
+                        let g = item_to_group.get(name).copied();
+                        let h = g
+                            .and_then(|gi| group_heaps[gi].as_ref())
+                            .unwrap_or(ctx.heap);
+                        h.native_string_enabled
+                            && !fat_region
+                                .str_repr_for(
+                                    name,
+                                    ctx.fat_str,
+                                    g.map(|gi| &miss_groups[gi].abi_plan),
+                                )
+                                .is_fat()
+                    };
+                    optimize_whole_program_post_dce(
+                        table,
+                        live,
+                        &mut funcs,
+                        ctx.items,
+                        repr,
+                        fat_region,
+                        ctx.fat_str,
+                        opts,
+                        &can_use_native_string,
+                    )
+                })
+            });
+            let effective_ctx = post_dce_out
+                .as_ref()
+                .and_then(|o| o.updated_items.as_ref())
+                .map(|items| Ctx { items, ..ctx });
+            let repr_overrides = post_dce_out
+                .as_ref()
+                .and_then(|o| o.updated_repr_bodies.as_ref());
+            let effective_lcx =
+                (effective_ctx.is_some() || repr_overrides.is_some()).then(|| LowerAllCx {
+                    ctx: effective_ctx.as_ref().unwrap_or(&ctx),
+                    repr_body_overrides: repr_overrides,
+                    ..lcx
+                });
+            let lcx_ref = effective_lcx.as_ref().unwrap_or(&lcx);
             let mut work: Vec<LowerWorkItem<'_>> = Vec::with_capacity(all_work_names.len());
             for name in &all_work_names {
                 let Some(item) = table.get(name) else {
@@ -1405,7 +1458,7 @@ fn lower_thin_lto_batch(
             });
             let results = crate::par::map_owned(work, |item_work| {
                 lower_one_item(
-                    &lcx,
+                    lcx_ref,
                     &opt_cx,
                     ascii.as_ref(),
                     readonly_callees.as_ref(),
@@ -1430,7 +1483,7 @@ fn lower_thin_lto_batch(
                 rows.push(entry);
                 flags.push(ast_verified);
             }
-            (rows, flags, failed_groups, readonly_callees)
+            (rows, flags, failed_groups, readonly_callees, post_dce_out)
         };
 
         // Fail-closed Phase C fallback: if any item in a partition declined or failed ref
@@ -1490,13 +1543,23 @@ fn lower_thin_lto_batch(
                 ast_verified_flags = keep_verified;
             }
             if !retry_map.is_empty() {
+                if let Some(post) = post_dce_out.as_ref() {
+                    apply_post_dce_to_retry_map(table, &mut retry_map, post);
+                }
+                let retry_ctx = post_dce_out
+                    .as_ref()
+                    .and_then(|o| o.updated_items.as_ref())
+                    .map(|items| Ctx { items, ..ctx });
                 let retry_names: Vec<JsName> = retry_map.keys().cloned().collect();
                 let lcx = LowerAllCx {
                     table,
                     names: &retry_names,
-                    ctx: &ctx,
+                    ctx: retry_ctx.as_ref().unwrap_or(&ctx),
                     plan: &empty_abi,
                     repr,
+                    repr_body_overrides: post_dce_out
+                        .as_ref()
+                        .and_then(|o| o.updated_repr_bodies.as_ref()),
                     soa,
                     pod_flat: env.pod_flat,
                     flat_i64_array: env.flat_i64_array,
@@ -2161,6 +2224,7 @@ fn lower_thin_lto_batch(
                             ctx: &ctx,
                             plan: &empty_abi,
                             repr,
+                            repr_body_overrides: None,
                             soa,
                             pod_flat: env.pod_flat,
                             flat_i64_array: env.flat_i64_array,
@@ -3186,6 +3250,7 @@ fn lower_partition_miss_batch(
             ctx: &ctx,
             plan: &empty_abi,
             repr: &empty_repr,
+            repr_body_overrides: None,
             soa: &empty_soa,
             pod_flat: &empty_pod_flat,
             flat_i64_array: &empty_flat_i64_array,
@@ -5124,6 +5189,7 @@ impl<'a> PhaseB2Ready<'a> {
                         ctx: &ctx,
                         plan: &self.stage_b2.plan,
                         repr: self.stage_b1.repr.outcome(),
+                        repr_body_overrides: None,
                         soa: &soa_plan,
                         pod_flat: self.core.indexes.pod_flat(),
                         flat_i64_array: self.core.indexes.flat_i64_array(),
@@ -6997,6 +7063,3204 @@ pub(crate) fn fold_unused_custom_panic_hook_in_funcs_for(
     folded_names
 }
 
+struct PostDceOutcome {
+    updated_items: Option<ItemIndex>,
+    updated_repr_bodies: Option<BTreeMap<JsName, crate::plan::native_types::NativeBody>>,
+    stripped_loc_items: BTreeSet<mires_object::jir::semantic::ItemId>,
+    stripped_panic_info_location: bool,
+}
+
+fn item_index_crate_is_core(items: &ItemIndex, crate_id: u64) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    let lo = mires_object::jir::semantic::ItemId {
+        definition: mires_object::jir::semantic::DefinitionId {
+            crate_id,
+            local_hash: 0,
+        },
+        instantiation: 0,
+    };
+    let hi = mires_object::jir::semantic::ItemId {
+        definition: mires_object::jir::semantic::DefinitionId {
+            crate_id,
+            local_hash: u64::MAX,
+        },
+        instantiation: u128::MAX,
+    };
+    items
+        .range(lo..=hi)
+        .next()
+        .is_some_and(|(_, entry)| entry.is_core)
+}
+
+fn is_core_panic_info_path(name: &str) -> bool {
+    matches!(
+        name,
+        "core::panic::panic_info::PanicInfo" | "core::panic::PanicInfo"
+    ) || name.starts_with("core::panic::panic_info::PanicInfo<")
+        || name.starts_with("core::panic::PanicInfo<")
+}
+
+fn is_core_two_way_searcher_path(name: &str) -> bool {
+    name == "core::str::pattern::TwoWaySearcher"
+        || name.starts_with("core::str::pattern::TwoWaySearcher<")
+}
+
+fn field_key_name(
+    interns: &crate::jir::Interns,
+    key: mires_object::jir::types::FieldKey,
+) -> Option<&str> {
+    match key {
+        mires_object::jir::types::FieldKey::Name(id) => interns.str(id),
+        _ => None,
+    }
+}
+
+fn find_panic_info_types(
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+) -> BTreeMap<mires_object::jir::TypeId, (u32, mires_object::jir::TypeId)> {
+    use mires_object::jir::types::{AdtKind, TypeKind};
+    let mut out = BTreeMap::new();
+    for desc in interns.types.iter() {
+        let TypeKind::Adt {
+            def,
+            kind:
+                AdtKind::Struct {
+                    name: struct_name,
+                    fields,
+                },
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        if !item_index_crate_is_core(items, def.crate_id) {
+            continue;
+        }
+        if interns.str(*struct_name) != Some("PanicInfo") {
+            continue;
+        }
+        if let Some(full_name) = desc.name.and_then(|id| interns.str(id)) {
+            if !is_core_panic_info_path(full_name) {
+                continue;
+            }
+        }
+        let mut has_message = false;
+        let mut has_can_unwind = false;
+        let mut has_force_no_bt = false;
+        let mut loc_field: Option<(u32, mires_object::jir::TypeId)> = None;
+        for (idx, field) in fields.iter().enumerate() {
+            match field_key_name(interns, field.key) {
+                Some("message") => has_message = true,
+                Some("can_unwind")
+                    if matches!(
+                        interns
+                            .types
+                            .get(interns.types.peeled(field.ty))
+                            .map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    ) =>
+                {
+                    has_can_unwind = true;
+                }
+                Some("force_no_backtrace")
+                    if matches!(
+                        interns
+                            .types
+                            .get(interns.types.peeled(field.ty))
+                            .map(|d| &d.kind),
+                        Some(TypeKind::Bool)
+                    ) =>
+                {
+                    has_force_no_bt = true;
+                }
+                Some("location") => {
+                    if let Ok(field_idx) = u32::try_from(idx) {
+                        if matches!(
+                            interns
+                                .types
+                                .get(interns.types.peeled(field.ty))
+                                .map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                        ) {
+                            loc_field = Some((field_idx, field.ty));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_message && has_can_unwind && has_force_no_bt {
+            if let Some(loc) = loc_field {
+                out.insert(desc.id, loc);
+            }
+        }
+    }
+    out
+}
+
+fn find_two_way_searcher_types(
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+) -> BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>> {
+    use mires_object::jir::types::{AdtKind, TypeKind};
+    let mut out = BTreeMap::new();
+    for desc in interns.types.iter() {
+        let TypeKind::Adt {
+            def,
+            kind:
+                AdtKind::Struct {
+                    name: struct_name,
+                    fields,
+                },
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        if !item_index_crate_is_core(items, def.crate_id) {
+            continue;
+        }
+        if interns.str(*struct_name) != Some("TwoWaySearcher") {
+            continue;
+        }
+        if let Some(full_name) = desc.name.and_then(|id| interns.str(id)) {
+            if !is_core_two_way_searcher_path(full_name) {
+                continue;
+            }
+        }
+        let mut algo_fields = BTreeSet::new();
+        let mut seen_required = 0u32;
+        let mut all_int = true;
+        for (idx, field) in fields.iter().enumerate() {
+            let Some(fname) = field_key_name(interns, field.key) else {
+                all_int = false;
+                break;
+            };
+            if interns.types.int_info(field.ty).is_none() {
+                all_int = false;
+                break;
+            }
+            match fname {
+                "crit_pos" | "crit_pos_back" | "period" | "byteset" => {
+                    if let Ok(field_idx) = u32::try_from(idx) {
+                        algo_fields.insert(field_idx);
+                    }
+                }
+                "position" | "end" | "memory" | "memory_back" => {
+                    seen_required += 1;
+                }
+                _ => {
+                    all_int = false;
+                    break;
+                }
+            }
+        }
+        if all_int && algo_fields.len() == 4 && seen_required == 4 && fields.len() == 8 {
+            out.insert(desc.id, algo_fields);
+        }
+    }
+    out
+}
+
+fn is_ptr_to_any(
+    types: &crate::jir::TypeTable,
+    ty: mires_object::jir::TypeId,
+    targets: &BTreeSet<mires_object::jir::TypeId>,
+) -> bool {
+    let peeled = types.peeled(ty);
+    match types.get(peeled).map(|d| &d.kind) {
+        Some(
+            mires_object::jir::types::TypeKind::Reference { pointee, .. }
+            | mires_object::jir::types::TypeKind::RawPointer { pointee, .. },
+        ) => targets.contains(&types.peeled(*pointee)),
+        _ => false,
+    }
+}
+
+fn type_matches_or_ptr(
+    types: &crate::jir::TypeTable,
+    ty: mires_object::jir::TypeId,
+    targets: &BTreeSet<mires_object::jir::TypeId>,
+) -> bool {
+    targets.contains(&types.peeled(ty)) || is_ptr_to_any(types, ty, targets)
+}
+
+fn proj_path_reads_target_field(
+    types: &crate::jir::TypeTable,
+    mut cur_ty: mires_object::jir::TypeId,
+    path: &[mires_jir_ssa::repr::Proj],
+    target_fields: &BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>>,
+) -> bool {
+    use mires_jir_ssa::repr::Proj;
+    for step in path {
+        match *step {
+            Proj::Deref => {
+                let Some(pt) = types.pointee(cur_ty) else {
+                    return true;
+                };
+                cur_ty = pt;
+            }
+            Proj::Field { field, ty } => {
+                let peeled = types.peeled(cur_ty);
+                if target_fields
+                    .get(&peeled)
+                    .is_some_and(|fs| fs.contains(&field))
+                {
+                    return true;
+                }
+                cur_ty = ty;
+            }
+            Proj::Downcast { .. } => {}
+            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
+                let elem = match types.get(types.peeled(cur_ty)).map(|d| &d.kind) {
+                    Some(
+                        mires_object::jir::types::TypeKind::Array { element, .. }
+                        | mires_object::jir::types::TypeKind::Slice(element),
+                    ) => *element,
+                    _ => return true,
+                };
+                cur_ty = elem;
+            }
+        }
+    }
+    false
+}
+
+fn is_all_live_fns_complete(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    repr: &ReprOutcome,
+) -> bool {
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn {
+            continue;
+        }
+        if repr.bodies.contains_key(name) || item.crate_name == "generated" {
+            continue;
+        }
+        if !funcs.get(name).is_some_and(Result::is_ok) || item.jir.interns().is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn zero_panic_info_location_in_func(
+    vf: &VerifiedFunc<AbiRewritten>,
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+) -> Option<VerifiedFunc<AbiRewritten>> {
+    use mires_jir_ssa::repr::{Carrier, Op, OpKind, PassResult, ValueDef};
+    use mires_object::jir::semantic::ConstTree;
+
+    let pi_tys = find_panic_info_types(interns, items);
+    if pi_tys.is_empty() {
+        return None;
+    }
+    let types = &interns.types;
+    let res = vf.clone().try_pass_with_interns(
+        interns,
+        crate::opt::observed_carriers,
+        |candidate| {
+            let mut modified = false;
+            for block in &mut candidate.blocks {
+                let mut idx = 0usize;
+                while idx < block.plain_ops.len() {
+                    let rewrite = match &block.plain_ops[idx].kind {
+                        OpKind::Aggregate {
+                            variant: 0,
+                            fields,
+                            active_field: None,
+                            ..
+                        } => block.plain_ops[idx].result.and_then(|res| {
+                            let peeled = types.peeled(candidate.values[res].ty);
+                            let &(loc_idx, loc_ty) = pi_tys.get(&peeled)?;
+                            let cur_v = *fields.get(loc_idx as usize)?;
+                            let already_zero = block.plain_ops[..idx].iter().any(|prev| {
+                                prev.result == Some(cur_v)
+                                    && matches!(prev.kind, OpKind::Const(ConstTree::Address(0)))
+                            });
+                            if already_zero {
+                                None
+                            } else {
+                                Some((loc_ty, Some(loc_idx as usize), block.plain_ops[idx].origin))
+                            }
+                        }),
+                        OpKind::SetField {
+                            base,
+                            variant: None,
+                            field,
+                            ..
+                        } => {
+                            let peeled = types.peeled(candidate.values[*base].ty);
+                            pi_tys.get(&peeled).and_then(|&(loc_idx, loc_ty)| {
+                                (*field == loc_idx).then_some((
+                                    loc_ty,
+                                    None,
+                                    block.plain_ops[idx].origin,
+                                ))
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some((loc_ty, agg_field_idx, origin)) = rewrite {
+                        let zero_v = candidate.values.push(ValueDef {
+                            ty: loc_ty,
+                            carrier: Carrier::Baseline,
+                            origin,
+                        });
+                        block.plain_ops.insert(
+                            idx,
+                            Op {
+                                result: Some(zero_v),
+                                origin,
+                                kind: OpKind::Const(ConstTree::Address(0)),
+                            },
+                        );
+                        idx += 1;
+                        match (&mut block.plain_ops[idx].kind, agg_field_idx) {
+                            (OpKind::Aggregate { fields, .. }, Some(fidx)) => {
+                                fields[fidx] = zero_v;
+                                modified = true;
+                            }
+                            (OpKind::SetField { v, .. }, None) => {
+                                *v = zero_v;
+                                modified = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            if !modified {
+                return PassResult::Unchanged(false);
+            }
+            let mut witnesses = Vec::new();
+            let _ = crate::opt::dce::run_with_interns(
+                candidate,
+                &interns.types,
+                interns,
+                &crate::opt::dce::Options::default(),
+                &mut witnesses,
+            );
+            PassResult::Changed(true)
+        },
+        |_| (),
+    );
+    match res {
+        Ok((updated, true)) => Some(updated),
+        _ => None,
+    }
+}
+
+fn non_fn_item_uses_types(
+    item: &LinkItem,
+    interns: &crate::jir::Interns,
+    targets: &BTreeSet<mires_object::jir::TypeId>,
+) -> bool {
+    use mires_object::jir::semantic::Body;
+    use mires_object::jir::types::TypeWalk;
+
+    if targets.is_empty() {
+        return false;
+    }
+    let types = &interns.types;
+    let ty_hits = |root_ty: mires_object::jir::TypeId| {
+        let mut hit = false;
+        types.visit_types(root_ty, TypeWalk::ThroughPointers, &mut |t| {
+            if targets.contains(&types.peeled(t)) {
+                hit = true;
+            }
+        });
+        hit
+    };
+    match item.jir.body() {
+        Some(Body::Static(s)) => ty_hits(s.ty),
+        Some(Body::Vtable(v)) => ty_hits(v.concrete),
+        Some(Body::Function(_)) => false,
+        None => item.kind != ItemKind::Import,
+    }
+}
+
+fn find_unique_rust_begin_unwind(
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+) -> Option<JsName> {
+    let mut found: Option<&JsName> = None;
+    for (k, v) in funcs {
+        if v.is_ok()
+            && (k.as_str() == "rust_begin_unwind" || k.as_str().ends_with("17rust_begin_unwind"))
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k);
+        }
+    }
+    found.cloned()
+}
+
+fn strip_dead_panic_info_location(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    opts: &Opts,
+) -> bool {
+    use mires_jir_ssa::repr::{OpKind, RTerm, Root};
+    use mires_object::jir::semantic::{CastKind, DropGlue};
+
+    let unique_rust_begin_unwind = find_unique_rust_begin_unwind(funcs);
+
+    // Fail closed if any live non-function item (`Static`/`Vtable`) actually references `PanicInfo`.
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind == ItemKind::Fn {
+            continue;
+        }
+        if let Some(interns) = item.jir.interns() {
+            let pi_tys = find_panic_info_types(interns, items);
+            if !pi_tys.is_empty() {
+                let pi_set: BTreeSet<mires_object::jir::TypeId> =
+                    pi_tys.keys().map(|&t| interns.types.peeled(t)).collect();
+                if non_fn_item_uses_types(item, interns, &pi_set) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let mut candidate_funcs: Vec<JsName> = Vec::new();
+
+    for (name, res) in funcs.iter() {
+        if !live.contains(name) {
+            continue;
+        }
+        let Ok(func) = res else {
+            continue;
+        };
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let pi_tys = find_panic_info_types(interns, items);
+        if pi_tys.is_empty() {
+            continue;
+        }
+        let types = &interns.types;
+        let pi_set: BTreeSet<mires_object::jir::TypeId> =
+            pi_tys.keys().map(|&t| types.peeled(t)).collect();
+        let pi_fields: BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>> = pi_tys
+            .iter()
+            .map(|(&t, &(f, _))| (types.peeled(t), BTreeSet::from([f])))
+            .collect();
+
+        // Root/exported functions taking or returning `PanicInfo` abort conservatively, except
+        // Rust's internal `#[lang = "panic_impl"]` (`rust_begin_unwind`), which is `Linkage::Rooted`
+        // for linker symbol resolution but not a JS export.
+        let is_internal_panic_impl = (name.as_str() == "rust_begin_unwind"
+            || name.as_str().ends_with("17rust_begin_unwind"))
+            && !item.linkage.is_exported()
+            && !opts.roots.iter().any(|r| r == name.as_str());
+        let is_external_root = !is_internal_panic_impl
+            && (item.linkage.is_root() || opts.roots.iter().any(|r| r == name.as_str()));
+        if is_external_root
+            && (func
+                .sig
+                .arguments
+                .iter()
+                .any(|&t| type_matches_or_ptr(types, t, &pi_set))
+                || type_matches_or_ptr(types, func.sig.result, &pi_set))
+        {
+            return false;
+        }
+
+        let mut writes_loc = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        let peeled = types.peeled(func.values[*base].ty);
+                        if pi_tys.get(&peeled).is_some_and(|&(f, _)| f == *field) {
+                            return false;
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root,
+                        path,
+                        mutable,
+                    } => {
+                        let root_ty = match *root {
+                            Root::Cell(c) => func.cells[c].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if proj_path_reads_target_field(types, root_ty, path, &pi_fields) {
+                            return false;
+                        }
+                        if *mutable
+                            && type_matches_or_ptr(types, root_ty, &pi_set)
+                            && path.is_empty()
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::RawView { root, .. } => {
+                        let root_ty = match *root {
+                            Root::Cell(c) => func.cells[c].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if type_matches_or_ptr(types, root_ty, &pi_set) {
+                            return false;
+                        }
+                    }
+                    OpKind::Cast {
+                        kind, v, from, to, ..
+                    } => {
+                        if !matches!(kind, CastKind::Subtype)
+                            && (type_matches_or_ptr(types, func.values[*v].ty, &pi_set)
+                                || type_matches_or_ptr(types, *from, &pi_set)
+                                || type_matches_or_ptr(types, *to, &pi_set))
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::Call { callee, args, .. } => {
+                        if args
+                            .iter()
+                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &pi_set))
+                        {
+                            let callee_known_internal = match callee {
+                                RCallee::Direct { link_name, .. } => interns
+                                    .str(*link_name)
+                                    .is_some_and(|s| funcs.get(s).is_some_and(Result::is_ok)),
+                                RCallee::Foreign { symbol, .. } => {
+                                    interns.str(*symbol).is_some_and(|s| {
+                                        funcs.get(s).is_some_and(Result::is_ok)
+                                            || ((s == "rust_begin_unwind"
+                                                || s.ends_with("17rust_begin_unwind"))
+                                                && unique_rust_begin_unwind.is_some())
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if !callee_known_internal {
+                                return false;
+                            }
+                        }
+                    }
+                    OpKind::Intrinsic { args, .. } | OpKind::Host { args, .. } => {
+                        if args
+                            .iter()
+                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &pi_set))
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::Aggregate {
+                        variant: 0,
+                        fields,
+                        active_field: None,
+                        ..
+                    } => {
+                        let is_pi_ctor = op
+                            .result
+                            .is_some_and(|r| pi_set.contains(&types.peeled(func.values[r].ty)));
+                        if is_pi_ctor {
+                            writes_loc = true;
+                        } else if fields
+                            .iter()
+                            .any(|&f| type_matches_or_ptr(types, func.values[f].ty, &pi_set))
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::Aggregate { fields, .. } => {
+                        if fields
+                            .iter()
+                            .any(|&f| type_matches_or_ptr(types, func.values[f].ty, &pi_set))
+                        {
+                            return false;
+                        }
+                    }
+                    OpKind::Repeat { v, .. } | OpKind::StoreThrough { v, .. } => {
+                        if type_matches_or_ptr(types, func.values[*v].ty, &pi_set) {
+                            return false;
+                        }
+                    }
+                    OpKind::SetField {
+                        base,
+                        variant: None,
+                        field,
+                        v,
+                    } => {
+                        if type_matches_or_ptr(types, func.values[*v].ty, &pi_set) {
+                            return false;
+                        }
+                        let peeled = types.peeled(func.values[*base].ty);
+                        if pi_tys.get(&peeled).is_some_and(|&(f, _)| f == *field) {
+                            writes_loc = true;
+                        }
+                    }
+                    OpKind::SetField { v, .. } => {
+                        if type_matches_or_ptr(types, func.values[*v].ty, &pi_set) {
+                            return false;
+                        }
+                    }
+                    OpKind::Drop { root, glue, .. } if !matches!(glue, DropGlue::None) => {
+                        let root_ty = match *root {
+                            Root::Cell(c) => func.cells[c].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if type_matches_or_ptr(types, root_ty, &pi_set) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let RTerm::Return(Some(v)) = block.term {
+                if type_matches_or_ptr(types, func.values[v].ty, &pi_set) {
+                    return false;
+                }
+            }
+        }
+        if writes_loc {
+            candidate_funcs.push(name.clone());
+        }
+    }
+
+    if candidate_funcs.is_empty() {
+        return false;
+    }
+
+    let mut any_modified = false;
+    for name in candidate_funcs {
+        let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        if let Some(Ok(vf)) = funcs.get_mut(&name) {
+            if let Some(updated) = zero_panic_info_location_in_func(vf, interns, items) {
+                *vf = updated;
+                any_modified = true;
+            }
+        }
+    }
+    any_modified
+}
+
+fn func_last_param_is_unused(func: &Func) -> bool {
+    let Some(&last_param) = func.params().last() else {
+        return false;
+    };
+    !func.blocks.iter().any(|block| {
+        let mut used = false;
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if v == last_param {
+                    used = true;
+                }
+            });
+            if used {
+                return true;
+            }
+        }
+        block.term.for_each_use(|v| {
+            if v == last_param {
+                used = true;
+            }
+        });
+        used
+    })
+}
+
+fn strip_unused_trailing_loc_param(func: &mut Func) -> bool {
+    use mires_jir_ssa::repr::ValueId;
+    if !func.sig.abi.caller_location || !func_last_param_is_unused(func) {
+        return false;
+    }
+    let Some(removed) = func.params_mut().pop() else {
+        return false;
+    };
+    func.sig.abi.parameters = func.sig.abi.parameters.saturating_sub(1);
+    func.sig.abi.caller_location = false;
+    let mut values = std::mem::take(&mut func.values).into_vec();
+    values.remove(removed.0 as usize);
+    func.values = values.into();
+    let remap_val = |v: ValueId| {
+        if v.0 > removed.0 {
+            ValueId(v.0 - 1)
+        } else {
+            v
+        }
+    };
+    for block in &mut func.blocks {
+        for p in &mut block.params {
+            *p = remap_val(*p);
+        }
+        for mut op in block.all_ops_mut() {
+            if let Some(res) = op.result_mut() {
+                *res = remap_val(*res);
+            }
+            op.visit_values_mut(|v| *v = remap_val(*v));
+        }
+        block.term.visit_values_mut(|v| *v = remap_val(*v));
+    }
+    true
+}
+
+fn collect_const_tree_fn_items(
+    tree: &mires_object::jir::semantic::ConstTree,
+    out: &mut BTreeSet<mires_object::jir::semantic::ItemId>,
+) {
+    use mires_object::jir::semantic::{ConstTree, GlobalReference};
+    let mut stack = vec![tree];
+    while let Some(node) = stack.pop() {
+        match node {
+            ConstTree::Global {
+                target: GlobalReference::Function(f),
+                ..
+            } => {
+                out.insert(f.item);
+            }
+            ConstTree::Aggregate(xs)
+            | ConstTree::Variant { fields: xs, .. }
+            | ConstTree::Slice(xs) => {
+                stack.extend(xs.iter());
+            }
+            ConstTree::Reference(inner) => stack.push(inner),
+            ConstTree::Dyn { data, .. } => stack.push(data),
+            _ => {}
+        }
+    }
+}
+
+fn resolve_assert_lang_item_id(
+    msg: &mires_jir_ssa::repr::RAssertMessage,
+    summary: &mires_object::jir::ItemSummary,
+    name_to_item: &BTreeMap<JsName, mires_object::jir::semantic::ItemId>,
+) -> Option<Option<mires_object::jir::semantic::ItemId>> {
+    use crate::lower::js::emit::{names_lang_fn, panic_function};
+    use mires_jir_ssa::repr::RAssertMessage;
+
+    let lang_fn = match msg {
+        RAssertMessage::BoundsCheck { .. } => "panic_bounds_check",
+        RAssertMessage::MisalignedPointer { .. } => "panic_misaligned_pointer_dereference",
+        RAssertMessage::InvalidEnum(_) => "panic_invalid_enum_construction",
+        other => panic_function(other),
+    };
+    let candidates: Vec<&JsName> = summary
+        .deps
+        .iter()
+        .filter(|dep| names_lang_fn(dep.as_str(), lang_fn))
+        .collect();
+    match candidates.as_slice() {
+        [name] => name_to_item.get(*name).copied().map(Some),
+        [] => Some(None),
+        _ => None,
+    }
+}
+
+fn rewrite_stripped_caller_loc_sites(
+    func: &mut Func,
+    stripped: &BTreeSet<mires_object::jir::semantic::ItemId>,
+) -> bool {
+    use mires_jir_ssa::repr::ThrowingOpMut;
+    use mires_object::jir::origin::CallerLocation;
+
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for mut op in block.all_ops_mut() {
+            if let Some(ThrowingOpMut::Call {
+                callee: RCallee::Direct { item, .. },
+                track_caller,
+                ..
+            }) = op.as_throwing_mut()
+            {
+                if stripped.contains(item) && !matches!(track_caller, CallerLocation::NotTracked) {
+                    *track_caller = CallerLocation::NotTracked;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn apply_stripped_caller_loc_items(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    item_to_names: &BTreeMap<mires_object::jir::semantic::ItemId, Vec<JsName>>,
+    stripped: &BTreeSet<mires_object::jir::semantic::ItemId>,
+) -> (
+    Option<ItemIndex>,
+    BTreeSet<mires_object::jir::semantic::ItemId>,
+) {
+    use mires_object::jir::semantic::ItemId;
+
+    let mut updated_items = items.clone();
+    let mut actually_stripped: BTreeSet<ItemId> = BTreeSet::new();
+    for &id in stripped {
+        let mut staged: Vec<(JsName, VerifiedFunc<AbiRewritten>)> = Vec::new();
+        let mut ok = true;
+        for name in &item_to_names[&id] {
+            let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+                ok = false;
+                break;
+            };
+            let Some(Ok(vf)) = funcs.get(name) else {
+                ok = false;
+                break;
+            };
+            let pass_res = vf.clone().try_pass_with_interns(
+                interns,
+                crate::opt::observed_carriers,
+                |candidate| {
+                    if strip_unused_trailing_loc_param(candidate) {
+                        mires_jir_ssa::repr::PassResult::Changed(())
+                    } else {
+                        mires_jir_ssa::repr::PassResult::Abort(())
+                    }
+                },
+                |_| (),
+            );
+            let Ok((verified, ())) = pass_res else {
+                ok = false;
+                break;
+            };
+            staged.push((name.clone(), verified));
+        }
+        if ok {
+            for (name, verified) in staged {
+                funcs.insert(name, Ok(verified));
+            }
+            if let Some(entry) = updated_items.get_mut(&id) {
+                entry.caller_location = false;
+                entry.caller_location_def = None;
+                if let Some(p) = &mut entry.params {
+                    *p = p.saturating_sub(1);
+                }
+            }
+            actually_stripped.insert(id);
+        }
+    }
+
+    if actually_stripped.is_empty() {
+        return (None, actually_stripped);
+    }
+
+    for (name, res) in funcs.iter_mut() {
+        let Ok(vf) = res else {
+            continue;
+        };
+        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        if let Ok((verified, true)) = vf.clone().try_pass_with_interns(
+            interns,
+            crate::opt::observed_carriers,
+            |candidate| {
+                if rewrite_stripped_caller_loc_sites(candidate, &actually_stripped) {
+                    mires_jir_ssa::repr::PassResult::Changed(true)
+                } else {
+                    mires_jir_ssa::repr::PassResult::Unchanged(false)
+                }
+            },
+            |_| (),
+        ) {
+            *vf = verified;
+        }
+    }
+
+    (Some(updated_items), actually_stripped)
+}
+
+/// Inspects a synthesized `$h2b` `NativeBody` adapter (`fat_region.rs`) and, if its trailing
+/// `"$loc"` parameter is forwarded solely as the last argument to `target_name`, returns the
+/// stripped `NativeBody` with `"$loc"` removed from both parameters and call arguments.
+fn strip_loc_from_h2b_adapter(
+    body: &crate::plan::native_types::NativeBody,
+    target_name: &str,
+) -> Option<crate::plan::native_types::NativeBody> {
+    use mires_jsast::jsast::{ArgOrElem, Expr, Stmt};
+
+    if body.parameters.last().map(String::as_str) != Some("$loc") {
+        return None;
+    }
+    let mut updated = body.clone();
+    updated.parameters.pop();
+    let mut stripped_count = 0usize;
+    let strip_call = |expr: &mut Expr, count: &mut usize| {
+        if let Expr::Call(callee, args) = expr {
+            if matches!(callee.as_ref(), Expr::Ident(id) if id == target_name)
+                && matches!(
+                    args.last(),
+                    Some(ArgOrElem::Value(Expr::Ident(id))) if id == "$loc"
+                )
+            {
+                args.pop();
+                *count += 1;
+            }
+        }
+    };
+    for stmt in &mut updated.statements {
+        match stmt {
+            Stmt::Return(Some(expr)) => {
+                strip_call(expr, &mut stripped_count);
+                if stripped_count == 0 {
+                    if let Expr::Call(_, outer_args) = expr {
+                        if let [ArgOrElem::Value(inner)] = outer_args.as_mut_slice() {
+                            strip_call(inner, &mut stripped_count);
+                        }
+                    }
+                }
+            }
+            Stmt::Const(_, init) => {
+                strip_call(init, &mut stripped_count);
+            }
+            _ => {}
+        }
+    }
+    if stripped_count != 1 {
+        return None;
+    }
+    // Fail closed if `"$loc"` still appears anywhere inside the stripped adapter body.
+    let rendered: String = updated
+        .statements
+        .iter()
+        .map(mires_jsast::jsast::stmt_to_string)
+        .collect();
+    if rendered.contains("$loc") {
+        return None;
+    }
+    Some(updated)
+}
+
+fn strip_dead_caller_location_params(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    repr: &ReprOutcome,
+    fat_region: &InstalledFatRegion,
+    opts: &Opts,
+) -> (
+    Option<ItemIndex>,
+    Option<BTreeMap<JsName, crate::plan::native_types::NativeBody>>,
+    BTreeSet<mires_object::jir::semantic::ItemId>,
+) {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::origin::CallerLocation;
+    use mires_object::jir::semantic::{CastKind, ItemId};
+    use mires_object::jir::types::TypeKind;
+
+    let mut name_to_item: BTreeMap<JsName, ItemId> = BTreeMap::new();
+    for (&id, entry) in items {
+        name_to_item.insert(JsName::new(entry.name.clone()), id);
+    }
+    let mut item_to_names: BTreeMap<ItemId, Vec<JsName>> = BTreeMap::new();
+    for (name, res) in funcs.iter() {
+        if !live.contains(name) {
+            continue;
+        }
+        if let Ok(vf) = res {
+            name_to_item.entry(name.clone()).or_insert(vf.item);
+            item_to_names.entry(vf.item).or_default().push(name.clone());
+        }
+    }
+
+    // Transparent `$h2b` boundary adapters only forward `$loc` directly to their target callee;
+    // do not let them pin the target into `needs_loc`, and strip `$loc` from the adapter body if
+    // the target is stripped.
+    let mut transparent_h2b_adapters: BTreeMap<
+        JsName,
+        (ItemId, crate::plan::native_types::NativeBody),
+    > = BTreeMap::new();
+    if let InstalledFatRegion::HostUtf16Partition(active) = fat_region {
+        for (&callee_id, adapter_name) in &active.host_call_retargets {
+            if let (Some(entry), Some(body)) =
+                (items.get(&callee_id), repr.bodies.get(adapter_name))
+            {
+                if let Some(stripped_body) = strip_loc_from_h2b_adapter(body, &entry.name) {
+                    transparent_h2b_adapters
+                        .insert(adapter_name.clone(), (callee_id, stripped_body));
+                }
+            }
+        }
+    }
+
+    let mut needs_loc: BTreeSet<ItemId> = BTreeSet::new();
+    let mut forward_edges: Vec<(ItemId, ItemId)> = Vec::new();
+
+    for (&id, entry) in items {
+        if !entry.caller_location {
+            continue;
+        }
+        let js_name = JsName::new(entry.name.clone());
+        let names = item_to_names.get(&id);
+        let all_live_ok = names.is_some_and(|ns| {
+            !ns.is_empty()
+                && ns.iter().all(|name| {
+                    funcs.get(name).is_some_and(|res| {
+                        res.as_ref().is_ok_and(|vf| {
+                            vf.sig.abi.caller_location && func_last_param_is_unused(vf)
+                        })
+                    })
+                })
+        });
+        if !all_live_ok
+            || table.get(&js_name).is_some_and(|it| it.linkage.is_root())
+            || opts.roots.iter().any(|r| r == entry.name.as_str())
+        {
+            needs_loc.insert(id);
+        }
+    }
+
+    // Any live non-`funcs` item (`Static`, `Vtable`, non-adapter `repr.bodies`, `generated`,
+    // declined) keeps `$loc` on every callee it actually references. For `repr.bodies` items,
+    // scan the synthesized `NativeBody`'s live identifiers rather than stale pre-replacement
+    // `item.refs` (e.g. `$h2b` adapters cloned from callers that do not themselves call every
+    // callee in the original function).
+    for name in live {
+        if funcs.get(name).is_some_and(Result::is_ok) || transparent_h2b_adapters.contains_key(name)
+        {
+            continue;
+        }
+        if let Some(body) = repr.bodies.get(name) {
+            for ident in crate::analysis::reach::native_body_idents(body) {
+                if let Some(&dep_id) = name_to_item.get(ident.as_str()) {
+                    needs_loc.insert(dep_id);
+                }
+            }
+            continue;
+        }
+        if let Some(item) = table.get(name) {
+            for dep in &item.refs {
+                if let Some(&dep_id) = name_to_item.get(dep) {
+                    needs_loc.insert(dep_id);
+                }
+            }
+        }
+    }
+
+    for (name, res) in funcs.iter() {
+        if !live.contains(name) {
+            continue;
+        }
+        let Ok(vf) = res else {
+            continue;
+        };
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let caller_id = vf.item;
+        let caller_tracks = vf.sig.abi.caller_location;
+        if caller_tracks && !func_last_param_is_unused(vf.as_func()) {
+            needs_loc.insert(caller_id);
+        }
+
+        for block in &vf.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Const(tree) => {
+                        collect_const_tree_fn_items(tree, &mut needs_loc);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion | CastKind::Transmute,
+                        from,
+                        ..
+                    } => {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(target),
+                            ..
+                        }) = interns
+                            .types
+                            .get(interns.types.peeled(*from))
+                            .map(|d| &d.kind)
+                        {
+                            needs_loc.insert(target.item);
+                        }
+                    }
+                    OpKind::Intrinsic {
+                        name: iname,
+                        fallback,
+                        track_caller,
+                        ..
+                    } => {
+                        if let Some(fb) = fallback {
+                            needs_loc.insert(fb.item);
+                        }
+                        if caller_tracks
+                            && interns.str(*iname) == Some("caller_location")
+                            && !matches!(track_caller, CallerLocation::Site(_))
+                        {
+                            needs_loc.insert(caller_id);
+                        }
+                    }
+                    OpKind::Call {
+                        callee,
+                        track_caller,
+                        ..
+                    } if caller_tracks => {
+                        let forwards =
+                            matches!(track_caller, CallerLocation::Forward | CallerLocation::None);
+                        if forwards {
+                            match callee {
+                                RCallee::Direct {
+                                    item: callee_id, ..
+                                } => match items.get(callee_id) {
+                                    Some(entry) if entry.caller_location => {
+                                        forward_edges.push((caller_id, *callee_id));
+                                    }
+                                    Some(_) => {}
+                                    None => {
+                                        needs_loc.insert(caller_id);
+                                    }
+                                },
+                                _ if matches!(track_caller, CallerLocation::Forward) => {
+                                    needs_loc.insert(caller_id);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    OpKind::Assert {
+                        msg, track_caller, ..
+                    } if caller_tracks && !matches!(track_caller, CallerLocation::Site(_)) => {
+                        match item
+                            .jir
+                            .summary()
+                            .and_then(|s| resolve_assert_lang_item_id(msg, s, &name_to_item))
+                        {
+                            Some(Some(callee_id)) => {
+                                if items.get(&callee_id).is_some_and(|e| e.caller_location) {
+                                    forward_edges.push((caller_id, callee_id));
+                                }
+                            }
+                            Some(None) => {}
+                            None => {
+                                needs_loc.insert(caller_id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for &(caller_id, callee_id) in &forward_edges {
+            if needs_loc.contains(&callee_id) && needs_loc.insert(caller_id) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut stripped: BTreeSet<ItemId> = BTreeSet::new();
+    for (&id, names) in &item_to_names {
+        if needs_loc.contains(&id) || !items.get(&id).is_some_and(|e| e.caller_location) {
+            continue;
+        }
+        let all_ok = !names.is_empty()
+            && names.iter().all(|name| {
+                funcs.get(name).is_some_and(|res| {
+                    res.as_ref()
+                        .is_ok_and(|vf| vf.sig.abi.caller_location && func_last_param_is_unused(vf))
+                })
+            });
+        if all_ok {
+            stripped.insert(id);
+        }
+    }
+
+    if stripped.is_empty() {
+        return (None, None, stripped);
+    }
+    let (updated_items, actually_stripped) =
+        apply_stripped_caller_loc_items(table, funcs, items, &item_to_names, &stripped);
+    let mut updated_repr_bodies: BTreeMap<JsName, crate::plan::native_types::NativeBody> =
+        BTreeMap::new();
+    for (adapter_name, (callee_id, stripped_body)) in transparent_h2b_adapters {
+        if actually_stripped.contains(&callee_id) {
+            updated_repr_bodies.insert(adapter_name, stripped_body);
+        }
+    }
+    let repr_overrides = (!updated_repr_bodies.is_empty()).then_some(updated_repr_bodies);
+    (updated_items, repr_overrides, actually_stripped)
+}
+
+fn rewrite_two_way_searcher_new_body(
+    vf: &mut VerifiedFunc<AbiRewritten>,
+    interns: &crate::jir::Interns,
+) {
+    use mires_jir_ssa::repr::{Carrier, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef};
+    use mires_object::jir::semantic::ConstTree;
+    use mires_object::jir::types::{AdtKind, TypeKind};
+
+    let orig = vf.as_func();
+    let types = &interns.types;
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    }) = types.get(types.peeled(orig.sig.result)).map(|d| &d.kind)
+    else {
+        return;
+    };
+    let Some(&orig_end_param) = orig.params().last() else {
+        return;
+    };
+    let end_param_def = orig.values[orig_end_param];
+    if end_param_def.carrier != Carrier::Baseline
+        || orig.params().len() < 2
+        || orig.sig.abi.parameters as usize != orig.params().len()
+    {
+        return;
+    }
+    let origin = orig
+        .blocks
+        .get(RBlockId(0))
+        .and_then(|b| b.plain_ops.first().map(|op| op.origin))
+        .unwrap_or(mires_object::jir::OriginId(0));
+
+    let mut values = mires_object::index_vec::IndexVec::new();
+    let mut new_params = Vec::with_capacity(orig.params().len());
+    let mut new_end_param = None;
+    for &p in orig.params() {
+        let pdef = orig.values[p];
+        let np = values.push(pdef);
+        if p == orig_end_param {
+            new_end_param = Some(np);
+        }
+        new_params.push(np);
+    }
+    let Some(end_param) = new_end_param else {
+        return;
+    };
+
+    let mut plain_ops = Vec::with_capacity(fields.len() + 1);
+    let mut field_vals = Vec::with_capacity(fields.len());
+    for field in fields {
+        let Some(fname) = field_key_name(interns, field.key) else {
+            return;
+        };
+        match fname {
+            "end" => {
+                if types.peeled(field.ty) != types.peeled(end_param_def.ty) {
+                    return;
+                }
+                let fv = values.push(ValueDef {
+                    ty: field.ty,
+                    carrier: Carrier::Baseline,
+                    origin,
+                });
+                plain_ops.push(Op {
+                    result: Some(fv),
+                    origin,
+                    kind: OpKind::Copy(end_param),
+                });
+                field_vals.push(fv);
+            }
+            "position" | "crit_pos" | "crit_pos_back" | "period" | "byteset" => {
+                let Some((_, bits)) = types.int_info(field.ty) else {
+                    return;
+                };
+                let Ok(bytes) = u8::try_from(bits / 8) else {
+                    return;
+                };
+                let fv = values.push(ValueDef {
+                    ty: field.ty,
+                    carrier: Carrier::Baseline,
+                    origin,
+                });
+                plain_ops.push(Op {
+                    result: Some(fv),
+                    origin,
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes }),
+                });
+                field_vals.push(fv);
+            }
+            "memory" | "memory_back" => {
+                let Some((_, bits)) = types.int_info(field.ty) else {
+                    return;
+                };
+                let Ok(bytes) = u8::try_from(bits / 8) else {
+                    return;
+                };
+                let max_bits = if bits >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << bits) - 1
+                };
+                let fv = values.push(ValueDef {
+                    ty: field.ty,
+                    carrier: Carrier::Baseline,
+                    origin,
+                });
+                plain_ops.push(Op {
+                    result: Some(fv),
+                    origin,
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: max_bits,
+                        bytes,
+                    }),
+                });
+                field_vals.push(fv);
+            }
+            _ => return,
+        }
+    }
+    let agg = values.push(ValueDef {
+        ty: orig.sig.result,
+        carrier: Carrier::Baseline,
+        origin,
+    });
+    plain_ops.push(Op {
+        result: Some(agg),
+        origin,
+        kind: OpKind::Aggregate {
+            ty: orig.sig.result,
+            variant: 0,
+            fields: field_vals,
+            active_field: None,
+        },
+    });
+    let mut blocks = mires_object::index_vec::IndexVec::new();
+    blocks.push(RBlock {
+        params: new_params,
+        plain_ops,
+        term: RTerm::Return(Some(agg)),
+    });
+    if let Ok((verified, ())) = vf.clone().try_pass_with_interns(
+        interns,
+        crate::opt::observed_carriers,
+        |candidate| {
+            candidate.values = values;
+            candidate.cells = mires_object::index_vec::IndexVec::new();
+            candidate.blocks = blocks;
+            mires_jir_ssa::repr::PassResult::Changed(())
+        },
+        |_| (),
+    ) {
+        *vf = verified;
+    }
+}
+
+fn collect_non_intercepted_fn_refs(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    repr: &ReprOutcome,
+) -> BTreeSet<mires_object::jir::semantic::ItemId> {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::semantic::{CastKind, ItemId};
+    use mires_object::jir::types::TypeKind;
+
+    let mut refs: BTreeSet<ItemId> = BTreeSet::new();
+    let mut name_to_item: BTreeMap<JsName, ItemId> = BTreeMap::new();
+    for (&id, entry) in items {
+        name_to_item.insert(JsName::new(entry.name.clone()), id);
+    }
+    for name in live {
+        if funcs.get(name).is_some_and(Result::is_ok) {
+            continue;
+        }
+        if let Some(body) = repr.bodies.get(name) {
+            for ident in crate::analysis::reach::native_body_idents(body) {
+                if let Some(&dep_id) = name_to_item.get(ident.as_str()) {
+                    refs.insert(dep_id);
+                }
+            }
+            continue;
+        }
+        if let Some(item) = table.get(name) {
+            for dep in &item.refs {
+                if let Some(&dep_id) = name_to_item.get(dep) {
+                    refs.insert(dep_id);
+                }
+            }
+        }
+    }
+    for (name, res) in funcs {
+        if !live.contains(name) {
+            continue;
+        }
+        let Ok(vf) = res else {
+            continue;
+        };
+        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        for block in &vf.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Const(tree) => collect_const_tree_fn_items(tree, &mut refs),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion | CastKind::Transmute,
+                        from,
+                        ..
+                    } => {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(target),
+                            ..
+                        }) = interns
+                            .types
+                            .get(interns.types.peeled(*from))
+                            .map(|d| &d.kind)
+                        {
+                            refs.insert(target.item);
+                        }
+                    }
+                    OpKind::Intrinsic {
+                        fallback: Some(fb), ..
+                    } => {
+                        refs.insert(fb.item);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn simplify_unread_two_way_searcher_new(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    repr: &ReprOutcome,
+    bstr_unconditional: bool,
+    opts: &Opts,
+) {
+    use mires_jir_ssa::repr::{OpKind, PassResult, Root};
+    use mires_object::jir::semantic::CastKind;
+
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind == ItemKind::Fn {
+            continue;
+        }
+        if let Some(interns) = item.jir.interns() {
+            let tw_tys = find_two_way_searcher_types(interns, items);
+            if !tw_tys.is_empty() {
+                let tw_set: BTreeSet<mires_object::jir::TypeId> =
+                    tw_tys.keys().map(|&t| interns.types.peeled(t)).collect();
+                if non_fn_item_uses_types(item, interns, &tw_set) {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Fast-str bodies (`StandardOperation::BstrFindStr` etc.) are intercepted directly at every
+    // call site when `bstr_unconditional` (`!fat_str && !fat_region.is_fat_partition()`), so
+    // their Rust fallback bodies are unreachable unless address-taken, rooted, or referenced by a
+    // non-`funcs` item.
+    let non_intercepted_refs = if bstr_unconditional {
+        collect_non_intercepted_fn_refs(table, live, funcs, items, repr)
+    } else {
+        BTreeSet::new()
+    };
+
+    // Ensure every live function mentioning `TwoWaySearcher` has already had dominating
+    // discriminant DCE run (in `release-size`, `StrSearcher::next_match` is not inlined and
+    // otherwise wouldn't run `opt::dce` until `lower_one_item`).
+    let tw_dce_names: Vec<JsName> = funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            if !live.contains(name) || !res.is_ok() {
+                return None;
+            }
+            let interns = table.get(name)?.jir.interns()?;
+            (!find_two_way_searcher_types(interns, items).is_empty()).then(|| name.clone())
+        })
+        .collect();
+    for name in tw_dce_names {
+        let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(vf)) = funcs.get_mut(&name) else {
+            continue;
+        };
+        if let Ok((verified, true)) = vf.clone().try_pass_with_interns(
+            interns,
+            crate::opt::observed_carriers,
+            |candidate| {
+                let mut witnesses = Vec::new();
+                let res = crate::opt::dce::run_with_interns(
+                    candidate,
+                    &interns.types,
+                    interns,
+                    &crate::opt::dce::Options::default(),
+                    &mut witnesses,
+                );
+                if res {
+                    PassResult::Changed(true)
+                } else {
+                    PassResult::Unchanged(false)
+                }
+            },
+            |_| (),
+        ) {
+            *vf = verified;
+        }
+    }
+
+    let mut ctor_candidates: Vec<JsName> = Vec::new();
+    for (name, res) in funcs.iter() {
+        if !live.contains(name) {
+            continue;
+        }
+        let Ok(func) = res else {
+            continue;
+        };
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if bstr_unconditional
+            && !item.linkage.is_root()
+            && !opts.roots.iter().any(|r| r == name.as_str())
+            && !non_intercepted_refs.contains(&func.item)
+            && items
+                .get(&func.item)
+                .and_then(|e| e.standard)
+                .is_some_and(mires_object::jir::semantic::StandardOperation::is_fast_str_op)
+        {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let tw_tys = find_two_way_searcher_types(interns, items);
+        if tw_tys.is_empty() {
+            continue;
+        }
+        let types = &interns.types;
+        let tw_set: BTreeSet<mires_object::jir::TypeId> =
+            tw_tys.keys().map(|&t| types.peeled(t)).collect();
+        let tw_fields: BTreeMap<mires_object::jir::TypeId, BTreeSet<u32>> = tw_tys
+            .iter()
+            .map(|(&t, fs)| (types.peeled(t), fs.clone()))
+            .collect();
+
+        if (item.linkage.is_root() || opts.roots.iter().any(|r| r == name.as_str()))
+            && (func
+                .sig
+                .arguments
+                .iter()
+                .any(|&t| type_matches_or_ptr(types, t, &tw_set))
+                || type_matches_or_ptr(types, func.sig.result, &tw_set))
+        {
+            return;
+        }
+
+        let is_ctor_candidate = (item.crate_name == "core"
+            || item_index_crate_is_core(items, func.item.definition.crate_id))
+            && item.debug_path.ends_with("::new")
+            && !func.sig.abi.caller_location
+            && func.sig.abi.spread.is_none()
+            && func.sig.arguments.len() >= 2
+            && tw_set.contains(&types.peeled(func.sig.result));
+
+        if is_ctor_candidate {
+            ctor_candidates.push(name.clone());
+            continue;
+        }
+
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        let peeled = types.peeled(func.values[*base].ty);
+                        if tw_fields.get(&peeled).is_some_and(|fs| fs.contains(field)) {
+                            return;
+                        }
+                    }
+                    OpKind::BorrowView { root, path, .. } => {
+                        let root_ty = match *root {
+                            Root::Cell(c) => func.cells[c].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if proj_path_reads_target_field(types, root_ty, path, &tw_fields) {
+                            return;
+                        }
+                    }
+                    OpKind::RawView { root, .. } => {
+                        let root_ty = match *root {
+                            Root::Cell(c) => func.cells[c].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if type_matches_or_ptr(types, root_ty, &tw_set) {
+                            return;
+                        }
+                    }
+                    OpKind::Cast {
+                        kind, v, from, to, ..
+                    } => {
+                        if !matches!(kind, CastKind::Subtype)
+                            && (type_matches_or_ptr(types, func.values[*v].ty, &tw_set)
+                                || type_matches_or_ptr(types, *from, &tw_set)
+                                || type_matches_or_ptr(types, *to, &tw_set))
+                        {
+                            return;
+                        }
+                    }
+                    OpKind::Call { callee, args, .. } => {
+                        if args
+                            .iter()
+                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &tw_set))
+                        {
+                            let known = matches!(
+                                callee,
+                                RCallee::Direct { link_name, .. }
+                                    if interns
+                                        .str(*link_name)
+                                        .is_some_and(|s| funcs.get(s).is_some_and(Result::is_ok))
+                            );
+                            if !known {
+                                return;
+                            }
+                        }
+                    }
+                    OpKind::Intrinsic { args, .. } | OpKind::Host { args, .. }
+                        if args
+                            .iter()
+                            .any(|&a| type_matches_or_ptr(types, func.values[a].ty, &tw_set)) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for name in ctor_candidates {
+        let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(vf)) = funcs.get_mut(&name) else {
+            continue;
+        };
+        rewrite_two_way_searcher_new_body(vf, interns);
+    }
+}
+
+fn func_const_scalar_u128(
+    func: &Func,
+    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    mut v: mires_jir_ssa::repr::ValueId,
+) -> Option<(u128, u8)> {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::semantic::ConstTree;
+    let _ = func;
+    for _ in 0..8 {
+        let op = def_map.get(&v)?;
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+            OpKind::Const(ConstTree::Scalar { bits, bytes }) => return Some((*bits, *bytes)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn build_func_def_map(
+    func: &Func,
+) -> BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op> {
+    let mut map = BTreeMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                map.insert(res, op);
+            }
+        }
+    }
+    map
+}
+
+fn is_formatter_struct_ty(interns: &crate::jir::Interns, ty: mires_object::jir::TypeId) -> bool {
+    use mires_object::jir::types::{AdtKind, TypeKind};
+    let peeled = interns.types.peeled(ty);
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Struct { name, fields },
+        ..
+    }) = interns.types.get(peeled).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if interns.str(*name) != Some("Formatter") {
+        return false;
+    }
+    let mut has_options = false;
+    let mut has_buf = false;
+    for f in fields {
+        if interns.types.is_zst(f.ty) {
+            continue;
+        }
+        match field_key_name(interns, f.key) {
+            Some("options") => has_options = true,
+            Some("buf") => has_buf = true,
+            _ => return false,
+        }
+    }
+    has_options && has_buf
+}
+
+fn is_verified_f64_display_fmt_body(
+    func: &Func,
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+) -> bool {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::types::{FloatWidth, TypeKind};
+
+    if func.sig.abi.caller_location
+        || func.sig.abi.spread.is_some()
+        || func.sig.arguments.len() != 2
+    {
+        return false;
+    }
+    let types = &interns.types;
+    let arg0_ok = matches!(
+        types.get(types.peeled(func.sig.arguments[0])).map(|d| &d.kind),
+        Some(TypeKind::Reference { pointee, mutable: false })
+            if matches!(
+                types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Float(FloatWidth::F64))
+            )
+    );
+    let arg1_ok = matches!(
+        types.get(types.peeled(func.sig.arguments[1])).map(|d| &d.kind),
+        Some(TypeKind::Reference { pointee, mutable: true })
+            if is_formatter_struct_ty(interns, *pointee)
+    );
+    if !arg0_ok || !arg1_ok {
+        return false;
+    }
+    let def_map = build_func_def_map(func);
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::Call {
+                callee: RCallee::Direct { item, .. },
+                args,
+                ..
+            } = &op.kind
+            {
+                if args.len() == 5
+                    && items.get(item).is_some_and(|e| {
+                        e.is_core
+                            && crate::lower::js::emit::names_lang_fn(&e.name, "mires_pad_float")
+                    })
+                    && func_const_scalar_u128(func, &def_map, args[2]).map(|(b, _)| b) == Some(0)
+                    && func_const_scalar_u128(func, &def_map, args[3]).map(|(b, _)| b) == Some(1)
+                    && func_const_scalar_u128(func, &def_map, args[4]).map(|(b, _)| b) == Some(0)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_default_fmt_options_val(
+    func: &Func,
+    interns: &crate::jir::Interns,
+    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    mut v: mires_jir_ssa::repr::ValueId,
+) -> bool {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::semantic::ConstTree;
+    use mires_object::jir::types::{AdtKind, TypeKind};
+    const DEFAULT_FMT_FLAGS: u128 = ((' ' as u32) | (3 << 29)) as u128;
+
+    let types = &interns.types;
+    for _ in 0..8 {
+        let Some(op) = def_map.get(&v) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+            OpKind::Const(ConstTree::Aggregate(cfields)) => {
+                let Some(TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: ofields, ..
+                        },
+                    ..
+                }) = types.get(types.peeled(func.values[v].ty)).map(|d| &d.kind)
+                else {
+                    return false;
+                };
+                if ofields.len() != cfields.len() {
+                    return false;
+                }
+                let mut flags_ok = false;
+                for (of, cf) in ofields.iter().zip(cfields) {
+                    if types.is_zst(of.ty) {
+                        continue;
+                    }
+                    let ConstTree::Scalar { bits, .. } = cf else {
+                        return false;
+                    };
+                    match field_key_name(interns, of.key) {
+                        Some("flags") if *bits == DEFAULT_FMT_FLAGS => flags_ok = true,
+                        Some("width" | "precision") if *bits == 0 => {}
+                        _ => return false,
+                    }
+                }
+                return flags_ok;
+            }
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields: afields,
+            } => {
+                let Some(TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: ofields, ..
+                        },
+                    ..
+                }) = types.get(types.peeled(*ty)).map(|d| &d.kind)
+                else {
+                    return false;
+                };
+                if ofields.len() != afields.len() {
+                    return false;
+                }
+                let mut flags_ok = false;
+                for (of, &af) in ofields.iter().zip(afields) {
+                    if types.is_zst(of.ty) {
+                        continue;
+                    }
+                    let Some((bits, _)) = func_const_scalar_u128(func, def_map, af) else {
+                        return false;
+                    };
+                    match field_key_name(interns, of.key) {
+                        Some("flags") if bits == DEFAULT_FMT_FLAGS => flags_ok = true,
+                        Some("width" | "precision") if bits == 0 => {}
+                        _ => return false,
+                    }
+                }
+                return flags_ok;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_empty_string_const_tree(
+    types: &crate::jir::TypeTable,
+    ty: mires_object::jir::TypeId,
+    tree: &mires_object::jir::semantic::ConstTree,
+) -> bool {
+    use mires_object::jir::semantic::ConstTree;
+    use mires_object::jir::types::{AdtKind, TypeKind};
+
+    let peeled = types.peeled(ty);
+    if types.is_zst(peeled) {
+        return true;
+    }
+    match tree {
+        ConstTree::Unit | ConstTree::Address(_) => true,
+        ConstTree::Scalar { bits, .. } => {
+            // `NonNull::dangling()` inside empty `RawVec` is a raw pointer with alignment bits.
+            matches!(
+                types.get(peeled).map(|d| &d.kind),
+                Some(TypeKind::RawPointer { .. })
+            ) || *bits == 0
+        }
+        ConstTree::Aggregate(cfields) => match types.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            }) if fields.len() == cfields.len() => fields
+                .iter()
+                .zip(cfields)
+                .all(|(f, cf)| is_empty_string_const_tree(types, f.ty, cf)),
+            Some(TypeKind::Tuple(elems)) if elems.len() == cfields.len() => elems
+                .iter()
+                .zip(cfields)
+                .all(|(&et, cf)| is_empty_string_const_tree(types, et, cf)),
+            _ => false,
+        },
+        ConstTree::Variant { variant, fields } => {
+            let variants = types.variants(peeled);
+            variants.get(*variant as usize).is_some_and(|v| {
+                v.fields.len() == fields.len()
+                    && v.fields
+                        .iter()
+                        .zip(fields)
+                        .all(|(f, cf)| is_empty_string_const_tree(types, f.ty, cf))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_empty_string_init_val(
+    func: &Func,
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    v: mires_jir_ssa::repr::ValueId,
+    depth: usize,
+) -> bool {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::semantic::{CallSemantic, ConstTree, StandardOperation};
+    use mires_object::jir::types::TypeKind;
+
+    if depth > 8 {
+        return false;
+    }
+    let types = &interns.types;
+    let val_ty = func.values[v].ty;
+    if types.is_zst(val_ty) {
+        return true;
+    }
+    let Some(op) = def_map.get(&v) else {
+        return false;
+    };
+    match &op.kind {
+        OpKind::Copy(inner) | OpKind::Move(inner) => {
+            is_empty_string_init_val(func, interns, items, def_map, *inner, depth + 1)
+        }
+        OpKind::Call {
+            callee, semantic, ..
+        } => {
+            if matches!(
+                semantic,
+                CallSemantic::Standard(
+                    StandardOperation::StringNew
+                        | StandardOperation::NativeStrNew
+                        | StandardOperation::VecNew
+                        | StandardOperation::NativeVecNew
+                )
+            ) {
+                return true;
+            }
+            matches!(
+                callee,
+                RCallee::Direct { item, .. }
+                    if items.get(item).and_then(|e| e.standard).is_some_and(|s| matches!(
+                        s,
+                        StandardOperation::StringNew
+                            | StandardOperation::NativeStrNew
+                            | StandardOperation::VecNew
+                            | StandardOperation::NativeVecNew
+                    ))
+            )
+        }
+        OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+            let ty = types.peeled(val_ty);
+            matches!(
+                types.get(ty).map(|d| &d.kind),
+                Some(TypeKind::RawPointer { .. })
+            ) || *bits == 0
+        }
+        OpKind::Const(tree) => is_empty_string_const_tree(types, val_ty, tree),
+        OpKind::Cast { to, .. }
+            if matches!(
+                types.get(types.peeled(*to)).map(|d| &d.kind),
+                Some(TypeKind::RawPointer { .. })
+            ) =>
+        {
+            true
+        }
+        OpKind::Aggregate {
+            variant: 0,
+            active_field: None,
+            fields,
+            ..
+        } => fields
+            .iter()
+            .all(|&f| is_empty_string_init_val(func, interns, items, def_map, f, depth + 1)),
+        _ => false,
+    }
+}
+
+enum StrDest {
+    Cell(mires_jir_ssa::repr::CellId),
+    Value {
+        str_val: mires_jir_ssa::repr::ValueId,
+        str_borrow_val: mires_jir_ssa::repr::ValueId,
+    },
+}
+
+struct UnpaddedF64DisplaySite {
+    bb: mires_jir_ssa::repr::RBlockId,
+    /// `Some(oi)` for a `plain_ops[oi]` call, `None` for `RTerm::Invoke`.
+    op_idx: Option<usize>,
+    val_ref: mires_jir_ssa::repr::ValueId,
+    str_dest: StrDest,
+    ok_variant: Option<(
+        mires_object::jir::TypeId,
+        u32,
+        Vec<mires_object::jir::TypeId>,
+    )>,
+}
+
+fn count_value_uses(func: &Func, target: mires_jir_ssa::repr::ValueId) -> usize {
+    let mut uses = 0usize;
+    for b in &func.blocks {
+        for op in b.all_ops() {
+            op.kind.for_each_use(|u| {
+                if u == target {
+                    uses += 1;
+                }
+            });
+        }
+        b.term.for_each_use(|u| {
+            if u == target {
+                uses += 1;
+            }
+        });
+    }
+    uses
+}
+
+fn resolve_single_use_formatter_init(
+    func: &Func,
+    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    fmt_ref: mires_jir_ssa::repr::ValueId,
+) -> Option<(mires_jir_ssa::repr::ValueId, mires_jir_ssa::repr::ValueId)> {
+    use mires_jir_ssa::repr::{OpKind, Root};
+    use mires_object::jir::semantic::CastKind;
+
+    let mut cur_fmt = fmt_ref;
+    for _ in 0..8 {
+        if count_value_uses(func, cur_fmt) != 1 {
+            return None;
+        }
+        let def = def_map.get(&cur_fmt)?;
+        match &def.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } => cur_fmt = *inner,
+            OpKind::BorrowView {
+                root: Root::Cell(fmt_cell),
+                path,
+                mutable: true,
+            } if path.is_empty() => {
+                let mut fmt_init = None;
+                let mut fmt_borrows = 0usize;
+                for b in &func.blocks {
+                    for bop in b.all_ops() {
+                        match &bop.kind {
+                            OpKind::CellAlloc(c) if *c == *fmt_cell => {}
+                            OpKind::CellStore { cell, v } if *cell == *fmt_cell => {
+                                if fmt_init.is_some() {
+                                    return None;
+                                }
+                                fmt_init = Some(*v);
+                            }
+                            OpKind::CellLoad(c) if *c == *fmt_cell => return None,
+                            OpKind::BorrowView {
+                                root: Root::Cell(c),
+                                ..
+                            } if *c == *fmt_cell => {
+                                if bop.result != Some(cur_fmt) {
+                                    return None;
+                                }
+                                fmt_borrows += 1;
+                            }
+                            OpKind::RawView {
+                                root: Root::Cell(c),
+                                ..
+                            }
+                            | OpKind::Drop {
+                                root: Root::Cell(c),
+                                ..
+                            } if *c == *fmt_cell => return None,
+                            _ => {}
+                        }
+                    }
+                }
+                return (fmt_borrows == 1).then_some((fmt_init?, cur_fmt));
+            }
+            OpKind::BorrowView {
+                root: Root::Value(fmt_val),
+                path,
+                mutable: true,
+            } if path.is_empty() => {
+                if count_value_uses(func, *fmt_val) != 1 {
+                    return None;
+                }
+                return Some((*fmt_val, cur_fmt));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves &mut dyn Write String target across Cell and Value forms with dominator soundness checks"
+)]
+fn resolve_dyn_write_string_target(
+    func: &Func,
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    doms: &mires_jir_ssa::repr::Dominators,
+    bb: mires_jir_ssa::repr::RBlockId,
+    op_idx: Option<usize>,
+    buf_v: mires_jir_ssa::repr::ValueId,
+    fmt_borrow_val: mires_jir_ssa::repr::ValueId,
+) -> Option<StrDest> {
+    use mires_jir_ssa::repr::{OpKind, Root};
+    use mires_object::jir::semantic::CastKind;
+    use mires_object::jir::types::{AllocatorIdentity, RepresentationCandidate, TypeKind};
+
+    let types = &interns.types;
+    let mut cur_buf = buf_v;
+    let mut sref_inner = None;
+    for _ in 0..8 {
+        if count_value_uses(func, cur_buf) != 1 {
+            return None;
+        }
+        let def = def_map.get(&cur_buf)?;
+        match &def.kind {
+            OpKind::Copy(inner)
+            | OpKind::Move(inner)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } => cur_buf = *inner,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: inner,
+                from,
+                to,
+            } => {
+                let Some(TypeKind::Reference {
+                    pointee: from_pt,
+                    mutable: true,
+                }) = types.get(types.peeled(*from)).map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                let Some(TypeKind::Reference {
+                    pointee: to_pt,
+                    mutable: true,
+                }) = types.get(types.peeled(*to)).map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                if !matches!(
+                    types.get(types.peeled(*to_pt)).map(|d| &d.kind),
+                    Some(TypeKind::Dynamic { .. })
+                ) {
+                    return None;
+                }
+                let sdesc = types.get(types.peeled(*from_pt))?;
+                if sdesc.candidate() != RepresentationCandidate::String
+                    || sdesc.allocator() != AllocatorIdentity::Global
+                {
+                    return None;
+                }
+                sref_inner = Some(*inner);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let mut sref = sref_inner?;
+    let mut dest_raw: Option<(Root, mires_jir_ssa::repr::ValueId)> = None;
+    for _ in 0..8 {
+        if count_value_uses(func, sref) != 1 {
+            return None;
+        }
+        let sdef = def_map.get(&sref)?;
+        match &sdef.kind {
+            OpKind::Copy(x)
+            | OpKind::Move(x)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: x,
+                ..
+            } => sref = *x,
+            OpKind::BorrowView {
+                root,
+                path,
+                mutable: true,
+            } if path.is_empty() => {
+                dest_raw = Some((*root, sref));
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let (root, str_borrow_val) = dest_raw?;
+    let block = &func.blocks[bb];
+    let limit = op_idx.unwrap_or(block.plain_ops.len());
+    match root {
+        Root::Cell(str_cell) => {
+            let mut init_store_idx = None;
+            for (idx, prev) in block.plain_ops[..limit].iter().enumerate() {
+                match &prev.kind {
+                    OpKind::CellStore { cell, v } if *cell == str_cell => {
+                        if is_empty_string_init_val(func, interns, items, def_map, *v, 0) {
+                            init_store_idx = Some(idx);
+                        } else {
+                            init_store_idx = None;
+                        }
+                    }
+                    OpKind::CellLoad(c) if *c == str_cell => init_store_idx = None,
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == str_cell => {
+                        if prev.result != Some(str_borrow_val) {
+                            init_store_idx = None;
+                        }
+                    }
+                    OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == str_cell => init_store_idx = None,
+                    OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+                        if init_store_idx.is_some() =>
+                    {
+                        let mut aliases_str = false;
+                        prev.kind.for_each_use(|u| {
+                            if u == str_borrow_val || u == fmt_borrow_val {
+                                aliases_str = true;
+                            }
+                        });
+                        if aliases_str {
+                            init_store_idx = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            init_store_idx?;
+            Some(StrDest::Cell(str_cell))
+        }
+        Root::Value(str_val) => {
+            if !is_empty_string_init_val(func, interns, items, def_map, str_val, 0) {
+                return None;
+            }
+            for (use_bb, use_block) in func.blocks.iter_enumerated() {
+                for (uoi, uop) in use_block.plain_ops.iter().enumerate() {
+                    if uop.result == Some(str_borrow_val) {
+                        continue;
+                    }
+                    let mut used = false;
+                    uop.kind.for_each_use(|u| {
+                        if u == str_val {
+                            used = true;
+                        }
+                    });
+                    if used {
+                        if use_bb == bb {
+                            if uoi <= limit {
+                                return None;
+                            }
+                        } else if !doms.dominates(bb, use_bb) {
+                            return None;
+                        }
+                    }
+                }
+                if let Some(inv_op) = use_block.invoke_op() {
+                    if inv_op.result != Some(str_borrow_val) {
+                        let mut used = false;
+                        inv_op.kind.for_each_use(|u| {
+                            if u == str_val {
+                                used = true;
+                            }
+                        });
+                        if used
+                            && ((use_bb == bb && op_idx.is_none()) || !doms.dominates(bb, use_bb))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                let mut term_used = false;
+                use_block.term.for_each_use(|u| {
+                    if u == str_val {
+                        term_used = true;
+                    }
+                });
+                if term_used && use_bb != bb && !doms.dominates(bb, use_bb) {
+                    return None;
+                }
+            }
+            Some(StrDest::Value {
+                str_val,
+                str_borrow_val,
+            })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches unpadded f64 Display::fmt call site with dominator and ItemIndex context"
+)]
+fn match_unpadded_f64_display_site(
+    func: &Func,
+    interns: &crate::jir::Interns,
+    items: &ItemIndex,
+    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    doms: &mires_jir_ssa::repr::Dominators,
+    bb: mires_jir_ssa::repr::RBlockId,
+    op_idx: Option<usize>,
+    op: &mires_jir_ssa::repr::Op,
+    args: &[mires_jir_ssa::repr::ValueId],
+) -> Option<UnpaddedF64DisplaySite> {
+    use mires_jir_ssa::repr::{Carrier, OpKind};
+    use mires_object::jir::types::{AdtKind, FloatWidth, TypeKind};
+
+    let [val_ref, fmt_ref] = args else {
+        return None;
+    };
+    let types = &interns.types;
+    if func.values[*val_ref].carrier != Carrier::Baseline {
+        return None;
+    }
+    let val_ok = matches!(
+        types.get(types.peeled(func.values[*val_ref].ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference { pointee, .. })
+            if matches!(
+                types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Float(FloatWidth::F64))
+            )
+    );
+    if !val_ok {
+        return None;
+    }
+    let ok_variant = if let Some(res) = op.result {
+        let rdef = func.values[res];
+        if rdef.carrier != Carrier::Baseline {
+            return None;
+        }
+        let peeled = types.peeled(rdef.ty);
+        let variants = types.variants(peeled);
+        let ok_idx = variants
+            .iter()
+            .position(|v| interns.str(v.name) == Some("Ok"))?;
+        if variants[ok_idx].fields.iter().any(|f| !types.is_zst(f.ty)) {
+            return None;
+        }
+        let zst_tys: Vec<_> = variants[ok_idx].fields.iter().map(|f| f.ty).collect();
+        Some((rdef.ty, u32::try_from(ok_idx).ok()?, zst_tys))
+    } else {
+        None
+    };
+
+    let (mut fmt_init_v, fmt_borrow_val) =
+        resolve_single_use_formatter_init(func, def_map, *fmt_ref)?;
+    let (fmt_ty, fmt_fields) = loop {
+        let def = def_map.get(&fmt_init_v)?;
+        match &def.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => fmt_init_v = *inner,
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } => break (*ty, fields.as_slice()),
+            _ => return None,
+        }
+    };
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Struct {
+            fields: sfields, ..
+        },
+        ..
+    }) = types.get(types.peeled(fmt_ty)).map(|d| &d.kind)
+    else {
+        return None;
+    };
+    if sfields.len() != fmt_fields.len() {
+        return None;
+    }
+    let mut opt_v = None;
+    let mut buf_v = None;
+    for (sf, &fv) in sfields.iter().zip(fmt_fields) {
+        if types.is_zst(sf.ty) {
+            continue;
+        }
+        match field_key_name(interns, sf.key) {
+            Some("options") => opt_v = Some(fv),
+            Some("buf") => buf_v = Some(fv),
+            _ => return None,
+        }
+    }
+    if !is_default_fmt_options_val(func, interns, def_map, opt_v?) {
+        return None;
+    }
+    let str_dest = resolve_dyn_write_string_target(
+        func,
+        interns,
+        items,
+        def_map,
+        doms,
+        bb,
+        op_idx,
+        buf_v?,
+        fmt_borrow_val,
+    )?;
+
+    Some(UnpaddedF64DisplaySite {
+        bb,
+        op_idx,
+        val_ref: *val_ref,
+        str_dest,
+        ok_variant,
+    })
+}
+
+fn lower_unpadded_f64_display_to_string(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    can_use_native_string: &dyn Fn(&JsName) -> bool,
+) {
+    use mires_jir_ssa::repr::{Carrier, Dominators, Op, OpKind, PassResult, RTerm, ValueDef};
+    use mires_object::jir::origin::CallerLocation;
+    use mires_object::jir::semantic::{CallSemantic, ConstTree, ItemId, StandardOperation};
+
+    let mut f64_display_items: BTreeSet<ItemId> = BTreeSet::new();
+    for (name, res) in funcs.iter() {
+        if !live.contains(name) {
+            continue;
+        }
+        let Ok(vf) = res else {
+            continue;
+        };
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if !(item.crate_name == "core"
+            || item_index_crate_is_core(items, vf.item.definition.crate_id))
+        {
+            continue;
+        }
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        if is_verified_f64_display_fmt_body(vf.as_func(), interns, items) {
+            f64_display_items.insert(vf.item);
+        }
+    }
+    if f64_display_items.is_empty() {
+        return;
+    }
+
+    let caller_names: Vec<JsName> = funcs
+        .keys()
+        .filter(|name| live.contains(*name))
+        .cloned()
+        .collect();
+    for name in caller_names {
+        if !can_use_native_string(&name) {
+            continue;
+        }
+        let Some(interns) = table.get(&name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(vf)) = funcs.get_mut(&name) else {
+            continue;
+        };
+        let sites: Vec<UnpaddedF64DisplaySite> = {
+            let f = vf.as_func();
+            let def_map = build_func_def_map(f);
+            let mut doms_cache: Option<Dominators> = None;
+            let mut found = Vec::new();
+            for (bb, block) in f.blocks.iter_enumerated() {
+                for (oi, op) in block.plain_ops.iter().enumerate() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        args,
+                        ..
+                    } = &op.kind
+                    {
+                        if f64_display_items.contains(item) {
+                            let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
+                            if let Some(site) = match_unpadded_f64_display_site(
+                                f,
+                                interns,
+                                items,
+                                &def_map,
+                                doms,
+                                bb,
+                                Some(oi),
+                                op,
+                                args,
+                            ) {
+                                found.push(site);
+                            }
+                        }
+                    }
+                }
+                if let Some(inv_op) = block.invoke_op() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        args,
+                        ..
+                    } = &inv_op.kind
+                    {
+                        if f64_display_items.contains(item) {
+                            let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
+                            if let Some(site) = match_unpadded_f64_display_site(
+                                f, interns, items, &def_map, doms, bb, None, inv_op, args,
+                            ) {
+                                found.push(site);
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if sites.is_empty() {
+            continue;
+        }
+        let mut sites_rev = sites;
+        sites_rev.sort_by(|a, b| b.bb.cmp(&a.bb).then_with(|| b.op_idx.cmp(&a.op_idx)));
+        if let Ok((verified, true)) = vf.clone().try_pass_with_interns(
+            interns,
+            crate::opt::observed_carriers,
+            |candidate| {
+                for site in sites_rev {
+                    let origin = match site.op_idx {
+                        Some(oi) => candidate.blocks[site.bb].plain_ops[oi].origin,
+                        None => candidate.blocks[site.bb]
+                            .invoke_op()
+                            .map_or(mires_object::jir::OriginId(0), |op| op.origin),
+                    };
+                    let str_ty = match site.str_dest {
+                        StrDest::Cell(c) => candidate.cells[c].ty,
+                        StrDest::Value { str_val, .. } => candidate.values[str_val].ty,
+                    };
+                    let new_str = candidate.values.push(ValueDef {
+                        ty: str_ty,
+                        carrier: Carrier::Baseline,
+                        origin,
+                    });
+                    let mut inserted = Vec::new();
+                    inserted.push(Op {
+                        result: Some(new_str),
+                        origin,
+                        kind: OpKind::Call {
+                            callee: RCallee::Nop,
+                            args: vec![site.val_ref],
+                            semantic: CallSemantic::Standard(StandardOperation::F64SpecToString),
+                            track_caller: CallerLocation::NotTracked,
+                        },
+                    });
+                    match site.str_dest {
+                        StrDest::Cell(str_cell) => {
+                            inserted.push(Op {
+                                result: None,
+                                origin,
+                                kind: OpKind::CellStore {
+                                    cell: str_cell,
+                                    v: new_str,
+                                },
+                            });
+                        }
+                        StrDest::Value {
+                            str_val,
+                            str_borrow_val,
+                        } => {
+                            for block in &mut candidate.blocks {
+                                for mut op in block.all_ops_mut() {
+                                    if op.result() == Some(str_borrow_val) {
+                                        continue;
+                                    }
+                                    op.visit_values_mut(|v| {
+                                        if *v == str_val {
+                                            *v = new_str;
+                                        }
+                                    });
+                                }
+                                block.term.visit_values_mut(|v| {
+                                    if *v == str_val {
+                                        *v = new_str;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    let mut ok_fields = Vec::new();
+                    if let Some((_, _, ref zst_tys)) = site.ok_variant {
+                        for &zty in zst_tys {
+                            let zv = candidate.values.push(ValueDef {
+                                ty: zty,
+                                carrier: Carrier::Baseline,
+                                origin,
+                            });
+                            inserted.push(Op {
+                                result: Some(zv),
+                                origin,
+                                kind: OpKind::Const(ConstTree::Unit),
+                            });
+                            ok_fields.push(zv);
+                        }
+                    }
+                    match site.op_idx {
+                        Some(oi) => {
+                            if let Some((res_ty, ok_idx, _)) = site.ok_variant {
+                                candidate.blocks[site.bb].plain_ops[oi].kind = OpKind::Aggregate {
+                                    ty: res_ty,
+                                    variant: ok_idx,
+                                    active_field: None,
+                                    fields: ok_fields,
+                                };
+                                candidate.blocks[site.bb].plain_ops.splice(oi..oi, inserted);
+                            } else {
+                                candidate.blocks[site.bb]
+                                    .plain_ops
+                                    .splice(oi..=oi, inserted);
+                            }
+                        }
+                        None => {
+                            let old_term = std::mem::replace(
+                                &mut candidate.blocks[site.bb].term,
+                                RTerm::Unreachable,
+                            );
+                            if let RTerm::Invoke { op, normal, .. } = old_term {
+                                candidate.blocks[site.bb].plain_ops.extend(inserted);
+                                if let (Some(res), Some((res_ty, ok_idx, _))) =
+                                    (op.result, site.ok_variant)
+                                {
+                                    candidate.blocks[site.bb].plain_ops.push(Op {
+                                        result: Some(res),
+                                        origin,
+                                        kind: OpKind::Aggregate {
+                                            ty: res_ty,
+                                            variant: ok_idx,
+                                            active_field: None,
+                                            fields: ok_fields,
+                                        },
+                                    });
+                                }
+                                candidate.blocks[site.bb].term = RTerm::Goto(normal);
+                            }
+                        }
+                    }
+                }
+                let mut witnesses = Vec::new();
+                let _ = crate::opt::dce::run_with_interns(
+                    candidate,
+                    &interns.types,
+                    interns,
+                    &crate::opt::dce::Options::default(),
+                    &mut witnesses,
+                );
+                PassResult::Changed(true)
+            },
+            |_| (),
+        ) {
+            *vf = verified;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UniformArgConst {
+    Unseen,
+    Same(u128, u8),
+    Varied,
+}
+
+fn apply_uniform_const_scalar_params_to_func(
+    vf: &mut VerifiedFunc<AbiRewritten>,
+    interns: &crate::jir::Interns,
+    slots: &[UniformArgConst],
+) {
+    use mires_jir_ssa::repr::{Carrier, Op, OpKind, PassResult, RBlockId, ValueDef, ValueId};
+    use mires_object::jir::semantic::ConstTree;
+    use mires_object::jir::types::TypeKind;
+
+    let types = &interns.types;
+    let mut to_replace: Vec<(ValueId, u128, u8)> = Vec::new();
+    for (idx, &slot) in slots.iter().enumerate() {
+        let UniformArgConst::Same(bits, bytes) = slot else {
+            continue;
+        };
+        let Some(&param_v) = vf.params().get(idx) else {
+            continue;
+        };
+        let pdef = vf.values[param_v];
+        if pdef.carrier != Carrier::Baseline {
+            continue;
+        }
+        let expected_bytes = match types.int_info(pdef.ty) {
+            Some((_, w)) => u8::try_from(w / 8).ok(),
+            None if matches!(
+                types.get(types.peeled(pdef.ty)).map(|d| &d.kind),
+                Some(TypeKind::Bool)
+            ) =>
+            {
+                Some(1)
+            }
+            None => None,
+        };
+        if expected_bytes != Some(bytes) {
+            continue;
+        }
+        let used = vf.blocks.iter().any(|b| {
+            let mut found = false;
+            for op in b.all_ops() {
+                op.kind.for_each_use(|u| {
+                    if u == param_v {
+                        found = true;
+                    }
+                });
+            }
+            b.term.for_each_use(|u| {
+                if u == param_v {
+                    found = true;
+                }
+            });
+            found
+        });
+        if used {
+            to_replace.push((param_v, bits, bytes));
+        }
+    }
+    if to_replace.is_empty() {
+        return;
+    }
+    if let Ok((verified, true)) = vf.clone().try_pass_with_interns(
+        interns,
+        crate::opt::observed_carriers,
+        |candidate| {
+            let mut subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+            let mut const_ops: Vec<Op> = Vec::with_capacity(to_replace.len());
+            for &(param_v, bits, bytes) in &to_replace {
+                let pdef = candidate.values[param_v];
+                let cv = candidate.values.push(ValueDef {
+                    ty: pdef.ty,
+                    carrier: Carrier::Baseline,
+                    origin: pdef.origin,
+                });
+                const_ops.push(Op {
+                    result: Some(cv),
+                    origin: pdef.origin,
+                    kind: OpKind::Const(ConstTree::Scalar { bits, bytes }),
+                });
+                subst.insert(param_v, cv);
+            }
+            for block in &mut candidate.blocks {
+                for mut op in block.all_ops_mut() {
+                    op.visit_values_mut(|v| {
+                        if let Some(&cv) = subst.get(v) {
+                            *v = cv;
+                        }
+                    });
+                }
+                block.term.visit_values_mut(|v| {
+                    if let Some(&cv) = subst.get(v) {
+                        *v = cv;
+                    }
+                });
+            }
+            candidate.blocks[RBlockId(0)]
+                .plain_ops
+                .splice(0..0, const_ops);
+            let mut witnesses = Vec::new();
+            let _ = crate::opt::dce::run_with_interns(
+                candidate,
+                &interns.types,
+                interns,
+                &crate::opt::dce::Options::default(),
+                &mut witnesses,
+            );
+            PassResult::Changed(true)
+        },
+        |_| (),
+    ) {
+        *vf = verified;
+    }
+}
+
+fn propagate_uniform_const_scalar_params(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    repr: &ReprOutcome,
+    opts: &Opts,
+) {
+    use mires_jir_ssa::repr::OpKind;
+    use mires_object::jir::semantic::{CastKind, ItemId};
+    use mires_object::jir::types::TypeKind;
+
+    let mut name_to_item: BTreeMap<JsName, ItemId> = BTreeMap::new();
+    for (&id, entry) in items {
+        name_to_item.insert(JsName::new(entry.name.clone()), id);
+    }
+    let mut item_to_names: BTreeMap<ItemId, Vec<JsName>> = BTreeMap::new();
+    for (name, res) in funcs.iter() {
+        if !live.contains(name) {
+            continue;
+        }
+        if let Ok(vf) = res {
+            name_to_item.entry(name.clone()).or_insert(vf.item);
+            item_to_names.entry(vf.item).or_default().push(name.clone());
+        }
+    }
+
+    let mut excluded: BTreeSet<ItemId> = BTreeSet::new();
+    for (&id, names) in &item_to_names {
+        if names.len() != 1 {
+            excluded.insert(id);
+            continue;
+        }
+        let name = &names[0];
+        let Some(item) = table.get(name) else {
+            excluded.insert(id);
+            continue;
+        };
+        if item.linkage.is_root()
+            || crate::analysis::type_escape::is_root_or_js_boundary_item(item, opts)
+        {
+            excluded.insert(id);
+            continue;
+        }
+        if let Some(Ok(vf)) = funcs.get(name) {
+            if vf.sig.abi.spread.is_some() {
+                excluded.insert(id);
+            }
+        }
+    }
+
+    // Any live non-`funcs` item (`Static`, `Vtable`, `repr.bodies`, `$h2b` adapters, declined)
+    // excludes every callee it references.
+    for name in live {
+        if funcs.get(name).is_some_and(Result::is_ok) {
+            continue;
+        }
+        if let Some(body) = repr.bodies.get(name) {
+            for ident in crate::analysis::reach::native_body_idents(body) {
+                if let Some(&dep_id) = name_to_item.get(ident.as_str()) {
+                    excluded.insert(dep_id);
+                }
+            }
+            continue;
+        }
+        if let Some(item) = table.get(name) {
+            for dep in &item.refs {
+                if let Some(&dep_id) = name_to_item.get(dep) {
+                    excluded.insert(dep_id);
+                }
+            }
+        }
+    }
+
+    // `param_const[callee_id][param_idx]` tracks whether every direct call passes the same scalar.
+    let mut param_const: BTreeMap<ItemId, Vec<UniformArgConst>> = BTreeMap::new();
+    for (&id, names) in &item_to_names {
+        if excluded.contains(&id) {
+            continue;
+        }
+        let name = &names[0];
+        let Some(Ok(vf)) = funcs.get(name) else {
+            continue;
+        };
+        let n_params = vf
+            .params()
+            .len()
+            .saturating_sub(usize::from(vf.sig.abi.caller_location));
+        if n_params > 0 {
+            param_const.insert(id, vec![UniformArgConst::Unseen; n_params]);
+        }
+    }
+    if param_const.is_empty() {
+        return;
+    }
+
+    for (caller_name, res) in funcs.iter() {
+        if !live.contains(caller_name) {
+            continue;
+        }
+        let Ok(vf) = res else {
+            continue;
+        };
+        let Some(interns) = table.get(caller_name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let def_map = build_func_def_map(vf.as_func());
+        for block in &vf.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Const(tree) => {
+                        collect_const_tree_fn_items(tree, &mut excluded);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion | CastKind::Transmute,
+                        from,
+                        ..
+                    } => {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(target),
+                            ..
+                        }) = interns
+                            .types
+                            .get(interns.types.peeled(*from))
+                            .map(|d| &d.kind)
+                        {
+                            excluded.insert(target.item);
+                        }
+                    }
+                    OpKind::Intrinsic {
+                        fallback: Some(fb), ..
+                    } => {
+                        excluded.insert(fb.item);
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { item, link_name },
+                        args,
+                        ..
+                    } => {
+                        if excluded.contains(item) {
+                            continue;
+                        }
+                        let Some(names) = item_to_names.get(item) else {
+                            continue;
+                        };
+                        if interns.str(*link_name) != Some(names[0].as_str()) {
+                            excluded.insert(*item);
+                            continue;
+                        }
+                        let Some(slots) = param_const.get_mut(item) else {
+                            continue;
+                        };
+                        if args.len() != slots.len() {
+                            excluded.insert(*item);
+                            continue;
+                        }
+                        for (slot, &arg) in slots.iter_mut().zip(args.iter()) {
+                            if matches!(slot, UniformArgConst::Varied) {
+                                continue;
+                            }
+                            match func_const_scalar_u128(vf.as_func(), &def_map, arg) {
+                                Some((bits, bytes)) => match *slot {
+                                    UniformArgConst::Unseen => {
+                                        *slot = UniformArgConst::Same(bits, bytes);
+                                    }
+                                    UniformArgConst::Same(b0, by0)
+                                        if b0 == bits && by0 == bytes => {}
+                                    _ => *slot = UniformArgConst::Varied,
+                                },
+                                None => *slot = UniformArgConst::Varied,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (id, slots) in param_const {
+        if excluded.contains(&id) {
+            continue;
+        }
+        let name = &item_to_names[&id][0];
+        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(vf)) = funcs.get_mut(name) else {
+            continue;
+        };
+        apply_uniform_const_scalar_params_to_func(vf, interns, &slots);
+    }
+}
+
+/// Whole-program post-DCE cleanup over the complete live `funcs` map:
+/// 1. Zeroes dead `core::panic::PanicInfo.location` stores when no live function reads/escapes it.
+/// 2. Strips dead trailing `$loc` (`caller_location`) parameters and call-site arguments across
+///    a fixed point over all live functions (including transparent `$h2b` adapters).
+/// 3. Simplifies `core::str::pattern::TwoWaySearcher::new` when its algorithmic fields
+///    (`crit_pos`, `crit_pos_back`, `period`, `byteset`) have zero live reads.
+/// 4. Lowers unpadded `<f64 as core::fmt::Display>::fmt` into a freshly-empty `String` cell
+///    directly to `StandardOperation::F64SpecToString`.
+/// 5. Propagates all-callers-equal scalar constant arguments into closed internal callees
+///    (e.g. `is_f32` into `mires_pad_float` -> `MiresFmtF64Parts`/`MiresFmtF32Parts`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-program post-DCE orchestrator threading table, live set, funcs, items, repr, fat_region, opts, and native-string predicate"
+)]
+fn optimize_whole_program_post_dce(
+    table: &BTreeMap<JsName, LinkItem>,
+    live: &BTreeSet<JsName>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    items: &ItemIndex,
+    repr: &ReprOutcome,
+    fat_region: &InstalledFatRegion,
+    fat_str: bool,
+    opts: &Opts,
+    can_use_native_string: &dyn Fn(&JsName) -> bool,
+) -> PostDceOutcome {
+    let complete = is_all_live_fns_complete(table, live, funcs, repr);
+    let mut post_live = if complete {
+        crate::plan::flat_i64_array::compute_post_o_ir_live_set(
+            table,
+            funcs,
+            &repr.bodies,
+            live,
+            opts,
+        )
+    } else {
+        live.clone()
+    };
+    if let InstalledFatRegion::HostUtf16Partition(active) = fat_region {
+        for (&callee_id, adapter_name) in &active.host_call_retargets {
+            if items
+                .get(&callee_id)
+                .is_some_and(|e| post_live.contains(e.name.as_str()))
+                && live.contains(adapter_name)
+            {
+                post_live.insert(adapter_name.clone());
+            }
+        }
+    }
+    let stripped_panic_info_location = if complete {
+        strip_dead_panic_info_location(table, &post_live, funcs, items, opts)
+    } else {
+        false
+    };
+    let (updated_items, updated_repr_bodies, stripped_loc_items) =
+        strip_dead_caller_location_params(table, &post_live, funcs, items, repr, fat_region, opts);
+    let effective_items = updated_items.as_ref().unwrap_or(items);
+    let bstr_unconditional = !fat_str && !fat_region.is_fat_partition();
+    if complete {
+        simplify_unread_two_way_searcher_new(
+            table,
+            &post_live,
+            funcs,
+            effective_items,
+            repr,
+            bstr_unconditional,
+            opts,
+        );
+    }
+    lower_unpadded_f64_display_to_string(
+        table,
+        &post_live,
+        funcs,
+        effective_items,
+        can_use_native_string,
+    );
+    if complete {
+        propagate_uniform_const_scalar_params(
+            table,
+            &post_live,
+            funcs,
+            effective_items,
+            repr,
+            opts,
+        );
+    }
+    PostDceOutcome {
+        updated_items,
+        updated_repr_bodies,
+        stripped_loc_items,
+        stripped_panic_info_location,
+    }
+}
+
+fn apply_post_dce_to_retry_map(
+    table: &BTreeMap<JsName, LinkItem>,
+    retry_map: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+    post: &PostDceOutcome,
+) {
+    if !post.stripped_panic_info_location && post.stripped_loc_items.is_empty() {
+        return;
+    }
+    let items_ref = post.updated_items.as_ref();
+    let empty_items = ItemIndex::new();
+    let items_for_pi = items_ref.unwrap_or(&empty_items);
+    for (name, res) in retry_map.iter_mut() {
+        let Ok(vf) = res else {
+            continue;
+        };
+        let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        if post.stripped_panic_info_location {
+            if let Some(updated) = zero_panic_info_location_in_func(vf, interns, items_for_pi) {
+                *vf = updated;
+            }
+        }
+        if !post.stripped_loc_items.is_empty() {
+            if let Ok((verified, true)) = vf.clone().try_pass_with_interns(
+                interns,
+                crate::opt::observed_carriers,
+                |candidate| {
+                    let mut changed = false;
+                    if post.stripped_loc_items.contains(&candidate.item) {
+                        changed |= strip_unused_trailing_loc_param(candidate);
+                    }
+                    changed |=
+                        rewrite_stripped_caller_loc_sites(candidate, &post.stripped_loc_items);
+                    if changed {
+                        mires_jir_ssa::repr::PassResult::Changed(true)
+                    } else {
+                        mires_jir_ssa::repr::PassResult::Unchanged(false)
+                    }
+                },
+                |_| (),
+            ) {
+                *vf = verified;
+            }
+        }
+    }
+}
+
 /// A `static` and a vtable are absent: they have no `Func`, and phase C lowers them from the
 /// body's own tree.
 pub(super) fn build_funcs(
@@ -7232,6 +10496,7 @@ struct LowerAllCx<'a> {
     ctx: &'a Ctx<'a>,
     plan: &'a AbiPlan,
     repr: &'a ReprOutcome,
+    repr_body_overrides: Option<&'a BTreeMap<JsName, crate::plan::native_types::NativeBody>>,
     soa: &'a SoaPlan,
     pod_flat: &'a PodFlatPlan,
     flat_i64_array: &'a FlatI64ArrayPlan,
@@ -7599,7 +10864,11 @@ fn lower_one_item(
     let mut stats = OptStats::default();
     let mut alloc = None;
     let mut ast_verified = false;
-    let mut result = match lcx.repr.bodies.get(name) {
+    let mut result = match lcx
+        .repr_body_overrides
+        .and_then(|m| m.get(name))
+        .or_else(|| lcx.repr.bodies.get(name))
+    {
         // A committed standard-operation item: the registry's native body replaces the `Func`
         // whole.
         Some(body) => Ok(native_body_item(
@@ -7884,6 +11153,41 @@ fn lower_all(
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
     let ascii = (lcx.ctx.opts.is_optimized() && (!lcx.ctx.fat_str || lcx.fat_region.is_enabled()))
         .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let post_dce_out = lcx.ctx.opts.is_optimized().then(|| {
+        crate::profile::time("lane.C.post_dce", || {
+            let can_use_native_string = |name: &JsName| {
+                lcx.ctx.heap.native_string_enabled
+                    && !lcx
+                        .fat_region
+                        .str_repr_for(name, lcx.ctx.fat_str, Some(lcx.plan))
+                        .is_fat()
+            };
+            optimize_whole_program_post_dce(
+                lcx.table,
+                lcx.live,
+                &mut funcs,
+                lcx.ctx.items,
+                lcx.repr,
+                lcx.fat_region,
+                lcx.ctx.fat_str,
+                lcx.ctx.opts,
+                &can_use_native_string,
+            )
+        })
+    });
+    let effective_ctx = post_dce_out
+        .as_ref()
+        .and_then(|o| o.updated_items.as_ref())
+        .map(|items| Ctx { items, ..*lcx.ctx });
+    let repr_overrides = post_dce_out
+        .as_ref()
+        .and_then(|o| o.updated_repr_bodies.as_ref());
+    let effective_lcx = (effective_ctx.is_some() || repr_overrides.is_some()).then(|| LowerAllCx {
+        ctx: effective_ctx.as_ref().unwrap_or(lcx.ctx),
+        repr_body_overrides: repr_overrides,
+        ..*lcx
+    });
+    let lcx = effective_lcx.as_ref().unwrap_or(lcx);
 
     let erased_cast_facts = crate::profile::time("lane.C.erased_cast_facts", || {
         compute_program_erased_cast_facts(lcx, &funcs)
@@ -8009,6 +11313,41 @@ fn lower_all_streaming(
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
     let ascii = (opts.is_optimized() && (!fat_str || lcx.fat_region.is_enabled()))
         .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let post_dce_out = opts.is_optimized().then(|| {
+        crate::profile::time("lane.C.post_dce", || {
+            let can_use_native_string = |name: &JsName| {
+                lcx.ctx.heap.native_string_enabled
+                    && !lcx
+                        .fat_region
+                        .str_repr_for(name, fat_str, Some(lcx.plan))
+                        .is_fat()
+            };
+            optimize_whole_program_post_dce(
+                lcx.table,
+                lcx.live,
+                &mut funcs,
+                lcx.ctx.items,
+                lcx.repr,
+                lcx.fat_region,
+                fat_str,
+                opts,
+                &can_use_native_string,
+            )
+        })
+    });
+    let effective_ctx = post_dce_out
+        .as_ref()
+        .and_then(|o| o.updated_items.as_ref())
+        .map(|items| Ctx { items, ..*lcx.ctx });
+    let repr_overrides = post_dce_out
+        .as_ref()
+        .and_then(|o| o.updated_repr_bodies.as_ref());
+    let effective_lcx = (effective_ctx.is_some() || repr_overrides.is_some()).then(|| LowerAllCx {
+        ctx: effective_ctx.as_ref().unwrap_or(lcx.ctx),
+        repr_body_overrides: repr_overrides,
+        ..*lcx
+    });
+    let lcx = effective_lcx.as_ref().unwrap_or(lcx);
 
     let erased_cast_facts = crate::profile::time("lane.C.erased_cast_facts", || {
         compute_program_erased_cast_facts(lcx, &funcs)
@@ -12759,6 +16098,7 @@ mod phase_state_tests {
                 ctx: &ctx,
                 plan: &plan,
                 repr: &repr,
+                repr_body_overrides: None,
                 soa: &soa,
                 pod_flat: &pod_flat,
                 flat_i64_array: &flat_i64_array,
@@ -12822,6 +16162,7 @@ mod phase_state_tests {
                 ctx: &ctx,
                 plan: &plan,
                 repr: &repr,
+                repr_body_overrides: None,
                 soa: &soa,
                 pod_flat: &pod_flat,
                 flat_i64_array: &flat_i64_array,
@@ -12965,5 +16306,1062 @@ mod phase_state_tests {
                 "full driver !source_map must leave ItemMap empty for {name}"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds PanicInfo/panic_fmt/rust_begin_unwind whole-program JIR fixture inline"
+    )]
+    fn post_dce_strips_dead_panic_info_location_and_loc_params_and_preserves_when_read() {
+        use crate::item::ItemKind;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::opts::Opts;
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RCallee, RTerm, Root};
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId, SourceFact};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, PointerForm,
+            TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        const O: OriginId = OriginId(0);
+        let run_case = |unwind_reads_location: bool| {
+            let mut interns = Interns::new();
+            let file_id = interns.intern_str("/Users/secret-host/src/main.rs");
+            let fact_id = interns.intern_source_fact(SourceFact {
+                file: file_id,
+                line: 7,
+                col: 3,
+            });
+            let unit = TypeId(1);
+            let bool_ty = TypeId(2);
+            let loc_ty = TypeId(3);
+            let ref_loc = TypeId(4);
+            let pi_ty = TypeId(5);
+            let ref_pi = TypeId(6);
+
+            let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            interns.types.insert(TypeDescriptor {
+                id: unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+                js: mk_js(unit, false),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: bool_ty,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+                js: mk_js(bool_ty, false),
+            });
+            let loc_short = interns.intern_str("Location");
+            interns.types.insert(TypeDescriptor {
+                id: loc_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 1,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: loc_short,
+                        fields: Vec::new(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(loc_ty, true),
+            });
+            let mut ref_loc_js = mk_js(ref_loc, false);
+            ref_loc_js.pointer_form = Some(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: ref_loc,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: loc_ty,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: ref_loc_js,
+            });
+            let pi_short = interns.intern_str("PanicInfo");
+            let k_msg = FieldKey::Name(interns.intern_str("message"));
+            let k_loc = FieldKey::Name(interns.intern_str("location"));
+            let k_unwind = FieldKey::Name(interns.intern_str("can_unwind"));
+            let k_no_bt = FieldKey::Name(interns.intern_str("force_no_backtrace"));
+            interns.types.insert(TypeDescriptor {
+                id: pi_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 2,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: pi_short,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: k_msg,
+                                ty: unit,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: k_loc,
+                                ty: ref_loc,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: k_unwind,
+                                ty: bool_ty,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: k_no_bt,
+                                ty: bool_ty,
+                                offset: 5,
+                            },
+                        ],
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(pi_ty, true),
+            });
+            let mut ref_pi_js = mk_js(ref_pi, false);
+            ref_pi_js.pointer_form = Some(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: ref_pi,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: pi_ty,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: ref_pi_js,
+            });
+
+            let unwind_sym = interns.intern_str("rust_begin_unwind");
+            let panic_fmt_sym = interns.intern_str("core$panicking$panic_fmt");
+            let caller_loc_sym = interns.intern_str("caller_location");
+
+            let unwind_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            };
+            let panic_fmt_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 11,
+                },
+                instantiation: 0,
+            };
+            let caller_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 12,
+                },
+                instantiation: 0,
+            };
+
+            // `rust_begin_unwind(info: &PanicInfo)`
+            let mut b_u = FuncBuilder::new(
+                unwind_item,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_pi],
+                    result: unit,
+                },
+            );
+            let eu = FuncBuilder::ENTRY;
+            let p_info = b_u.param(ref_pi, O);
+            let d_info = b_u.op(eu, OpKind::Deref(p_info), pi_ty, O);
+            if unwind_reads_location {
+                let _loc = b_u.op(
+                    eu,
+                    OpKind::Field {
+                        base: d_info,
+                        variant: None,
+                        field: 1,
+                    },
+                    ref_loc,
+                    O,
+                );
+            } else {
+                let _cw = b_u.op(
+                    eu,
+                    OpKind::Field {
+                        base: d_info,
+                        variant: None,
+                        field: 2,
+                    },
+                    bool_ty,
+                    O,
+                );
+            }
+            b_u.terminate(eu, RTerm::Return(None));
+            let f_u = b_u
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("f_u verifies")
+                .into_abi_rewritten_unchanged();
+
+            // `panic_fmt($loc)` -> packs `PanicInfo { location: caller_location(), can_unwind: true }`
+            let mut b_pf = FuncBuilder::new(
+                panic_fmt_item,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        caller_location: true,
+                        ..AbiSignature::default()
+                    },
+                    arguments: Vec::new(),
+                    result: unit,
+                },
+            );
+            let ep = FuncBuilder::ENTRY;
+            let _loc_param = b_pf.param(ref_loc, O);
+            let loc_v = b_pf.op(
+                ep,
+                OpKind::Intrinsic {
+                    name: caller_loc_sym,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: Vec::new(),
+                    track_caller: CallerLocation::Forward,
+                },
+                ref_loc,
+                O,
+            );
+            let msg = b_pf.op(
+                ep,
+                OpKind::Aggregate {
+                    ty: unit,
+                    variant: 0,
+                    fields: Vec::new(),
+                    active_field: None,
+                },
+                unit,
+                O,
+            );
+            let cw = b_pf.op(
+                ep,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                bool_ty,
+                O,
+            );
+            let no_bt = b_pf.op(
+                ep,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                bool_ty,
+                O,
+            );
+            let pi = b_pf.op(
+                ep,
+                OpKind::Aggregate {
+                    ty: pi_ty,
+                    variant: 0,
+                    fields: vec![msg, loc_v, cw, no_bt],
+                    active_field: None,
+                },
+                pi_ty,
+                O,
+            );
+            let cell = b_pf.cell(pi_ty, false, O);
+            b_pf.effect(ep, OpKind::CellAlloc(cell), O);
+            b_pf.effect(ep, OpKind::CellStore { cell, v: pi }, O);
+            let pi_ref = b_pf.op(
+                ep,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_pi,
+                O,
+            );
+            let _c = b_pf.op(
+                ep,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: unwind_item.definition,
+                        symbol: unwind_sym,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![pi_ref],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                unit,
+                O,
+            );
+            b_pf.terminate(ep, RTerm::Return(None));
+            let f_pf = b_pf
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("f_pf verifies")
+                .into_abi_rewritten_unchanged();
+
+            // `caller()` calls `panic_fmt()` with `CallerLocation::Site(fact_id)`
+            let mut b_c = FuncBuilder::new(
+                caller_item,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: unit,
+                },
+            );
+            let ec = FuncBuilder::ENTRY;
+            let _call_pf = b_c.op(
+                ec,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: panic_fmt_item,
+                        link_name: panic_fmt_sym,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: Vec::new(),
+                    track_caller: CallerLocation::Site(fact_id),
+                },
+                unit,
+                O,
+            );
+            b_c.terminate(ec, RTerm::Return(None));
+            let f_c = b_c
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("f_c verifies")
+                .into_abi_rewritten_unchanged();
+
+            let shared_interns = Arc::new(interns);
+            let mk_item = |name: &str, crate_name: &str| {
+                let mut it = super::make_generated_link_item(
+                    JsName::new(name.to_owned()),
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    name,
+                );
+                it.crate_name = crate_name.to_owned();
+                it.jir = crate::item::LinkJir::from_summary_with_interns(
+                    ItemSummary::synthetic_available(JsName::from(name), None),
+                    Arc::clone(&shared_interns),
+                );
+                it
+            };
+
+            let n_u = JsName::new("rust_begin_unwind".to_owned());
+            let n_pf = JsName::new("core$panicking$panic_fmt".to_owned());
+            let n_pf_h2b = JsName::new("core$panicking$panic_fmt$h2b".to_owned());
+            let n_c = JsName::new("caller".to_owned());
+            let mut table = BTreeMap::new();
+            table.insert(n_u.clone(), mk_item("rust_begin_unwind", "std"));
+            table.insert(n_pf.clone(), mk_item("core$panicking$panic_fmt", "core"));
+            table.insert(
+                n_pf_h2b.clone(),
+                mk_item("core$panicking$panic_fmt$h2b", "core"),
+            );
+            table.insert(n_c.clone(), mk_item("caller", "app"));
+            let live = BTreeSet::from([n_u.clone(), n_pf.clone(), n_pf_h2b.clone(), n_c.clone()]);
+            let mut funcs = BTreeMap::from([
+                (n_u, Ok(f_u)),
+                (n_pf.clone(), Ok(f_pf)),
+                (n_c.clone(), Ok(f_c)),
+            ]);
+            let mut items = ItemIndex::new();
+            items.insert(
+                panic_fmt_item,
+                ItemEntry {
+                    name: n_pf.as_str().to_owned(),
+                    params: Some(1),
+                    result: Some(unit),
+                    arguments: Vec::new(),
+                    caller_location: true,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let mut repr = ReprOutcome::default();
+            repr.bodies.insert(
+                n_pf_h2b.clone(),
+                crate::plan::native_types::NativeBody {
+                    parameters: vec!["$loc".to_owned()],
+                    statements: vec![mires_jsast::jsast::Stmt::Return(Some(
+                        mires_jsast::jsast::call(
+                            mires_jsast::jsast::Expr::Ident(n_pf.as_str().to_owned()),
+                            vec![mires_jsast::jsast::Expr::Ident("$loc".to_owned())],
+                        ),
+                    ))],
+                },
+            );
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerConfig::on(),
+                ..Opts::default()
+            };
+
+            let mut host_part =
+                crate::link::compile::fat_region::ActiveHostRegionInstalled::default();
+            host_part
+                .host_call_retargets
+                .insert(panic_fmt_item, n_pf_h2b.clone());
+            let fat_region = super::InstalledFatRegion::HostUtf16Partition(Box::new(host_part));
+            let out = super::optimize_whole_program_post_dce(
+                &table,
+                &live,
+                &mut funcs,
+                &items,
+                &repr,
+                &fat_region,
+                false,
+                &opts,
+                &|_| false,
+            );
+            (out, funcs, panic_fmt_item, n_pf, n_pf_h2b, n_c)
+        };
+
+        // 1. `rust_begin_unwind` does NOT read `.location` -> stripped completely (including `$h2b` adapter)!
+        let (out_min, funcs_min, pf_id, n_pf, n_pf_h2b, n_c) = run_case(false);
+        assert!(out_min.stripped_panic_info_location);
+        assert!(out_min.stripped_loc_items.contains(&pf_id));
+        let updated = out_min.updated_items.expect("updated ItemIndex");
+        assert!(!updated[&pf_id].caller_location);
+        assert_eq!(updated[&pf_id].params, Some(0));
+        let updated_bodies = out_min
+            .updated_repr_bodies
+            .expect("updated $h2b adapter bodies");
+        let stripped_adapter = &updated_bodies[&n_pf_h2b];
+        assert!(
+            stripped_adapter.parameters.is_empty(),
+            "transparent $h2b adapter must drop trailing $loc param"
+        );
+        let pf_fn = funcs_min[&n_pf].as_ref().expect("pf ok");
+        assert!(!pf_fn.sig.abi.caller_location);
+        assert!(pf_fn.params().is_empty());
+        let caller_fn = funcs_min[&n_c].as_ref().expect("caller ok");
+        assert!(caller_fn.blocks[mires_jir_ssa::repr::RBlockId(0)]
+            .plain_ops
+            .iter()
+            .any(|op| matches!(
+                op.kind,
+                OpKind::Call {
+                    track_caller: CallerLocation::NotTracked,
+                    ..
+                }
+            )));
+
+        // 2. `rust_begin_unwind` DOES read `.location` -> preserved untouched!
+        let (out_full, funcs_full, pf_id_full, n_pf_full, _, _) = run_case(true);
+        assert!(!out_full.stripped_panic_info_location);
+        assert!(!out_full.stripped_loc_items.contains(&pf_id_full));
+        assert!(out_full.updated_items.is_none());
+        assert!(out_full.updated_repr_bodies.is_none());
+        let pf_full = funcs_full[&n_pf_full].as_ref().expect("pf full ok");
+        assert!(pf_full.sig.abi.caller_location);
+        assert_eq!(pf_full.params().len(), 1);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds TwoWaySearcher::new and reader whole-program JIR fixture inline"
+    )]
+    fn post_dce_simplifies_two_way_searcher_new_only_when_algo_fields_unread() {
+        use crate::item::ItemKind;
+        use crate::lower::js::host::ItemIndex;
+        use crate::opts::Opts;
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RTerm};
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, ConstTree, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            PointerForm, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        const O: OriginId = OriginId(0);
+        let run_case = |reader_reads_crit_pos: bool| {
+            let mut interns = Interns::new();
+            let u8_ty = TypeId(1);
+            let slice_u8 = TypeId(2);
+            let ref_slice_u8 = TypeId(3);
+            let usize_ty = TypeId(4);
+            let u64_ty = TypeId(5);
+            let tw_ty = TypeId(6);
+
+            let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            let mk_int = |id: TypeId, width: IntWidth, size: u64| {
+                let mut js = mk_js(id, false);
+                js.int = Some(IntFacts {
+                    signed: false,
+                    width,
+                });
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Integer {
+                        signed: false,
+                        width,
+                    },
+                    layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
+                    js,
+                }
+            };
+            interns.types.insert(mk_int(u8_ty, IntWidth::W8, 1));
+            interns.types.insert(TypeDescriptor {
+                id: slice_u8,
+                name: None,
+                kind: TypeKind::Slice(u8_ty),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+                js: mk_js(slice_u8, true),
+            });
+            let mut r_slice_js = mk_js(ref_slice_u8, false);
+            r_slice_js.pointer_form = Some(PointerForm::FatSlice);
+            interns.types.insert(TypeDescriptor {
+                id: ref_slice_u8,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: slice_u8,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: r_slice_js,
+            });
+            interns.types.insert(mk_int(usize_ty, IntWidth::W32, 4));
+            interns.types.insert(mk_int(u64_ty, IntWidth::W64, 8));
+
+            let tw_short = interns.intern_str("TwoWaySearcher");
+            let field_specs: &[(&str, TypeId)] = &[
+                ("crit_pos", usize_ty),
+                ("crit_pos_back", usize_ty),
+                ("period", usize_ty),
+                ("byteset", u64_ty),
+                ("position", usize_ty),
+                ("end", usize_ty),
+                ("memory", usize_ty),
+                ("memory_back", usize_ty),
+            ];
+            let fields: Vec<FieldDescriptor> = field_specs
+                .iter()
+                .enumerate()
+                .map(|(i, &(fname, fty))| FieldDescriptor {
+                    key: FieldKey::Name(interns.intern_str(fname)),
+                    ty: fty,
+                    offset: (i * 8) as u64,
+                })
+                .collect();
+            interns.types.insert(TypeDescriptor {
+                id: tw_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 50,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name: tw_short,
+                        fields,
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(64, std::num::NonZeroU64::new(8).unwrap()),
+                js: mk_js(tw_ty, true),
+            });
+
+            let ctor_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 51,
+                },
+                instantiation: 0,
+            };
+            let reader_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 52,
+                },
+                instantiation: 0,
+            };
+
+            // Multi-block `TwoWaySearcher::new` with a dummy second block.
+            let mut b_ctor = FuncBuilder::new(
+                ctor_item,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_slice_u8, usize_ty],
+                    result: tw_ty,
+                },
+            );
+            let ec = FuncBuilder::ENTRY;
+            let _needle = b_ctor.param(ref_slice_u8, O);
+            let end_p = b_ctor.param(usize_ty, O);
+            let b_next = b_ctor.block();
+            b_ctor.terminate(
+                ec,
+                RTerm::Goto(mires_jir_ssa::repr::BlockTarget::bare(b_next)),
+            );
+            let c1 = b_ctor.op(
+                b_next,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                usize_ty,
+                O,
+            );
+            let c1_64 = b_ctor.op(
+                b_next,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 8 }),
+                u64_ty,
+                O,
+            );
+            let agg = b_ctor.op(
+                b_next,
+                OpKind::Aggregate {
+                    ty: tw_ty,
+                    variant: 0,
+                    fields: vec![c1, c1, c1, c1_64, c1, end_p, c1, c1],
+                    active_field: None,
+                },
+                tw_ty,
+                O,
+            );
+            b_ctor.terminate(b_next, RTerm::Return(Some(agg)));
+            let f_ctor = b_ctor
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("ctor verifies")
+                .into_abi_rewritten_unchanged();
+
+            // Reader either reads `position` (field 4) or `crit_pos` (field 0).
+            let mut b_rd = FuncBuilder::new(
+                reader_item,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![tw_ty],
+                    result: usize_ty,
+                },
+            );
+            let er = FuncBuilder::ENTRY;
+            let tw_p = b_rd.param(tw_ty, O);
+            let f_val = b_rd.op(
+                er,
+                OpKind::Field {
+                    base: tw_p,
+                    variant: None,
+                    field: if reader_reads_crit_pos { 0 } else { 4 },
+                },
+                usize_ty,
+                O,
+            );
+            b_rd.terminate(er, RTerm::Return(Some(f_val)));
+            let f_rd = b_rd
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("reader verifies")
+                .into_abi_rewritten_unchanged();
+
+            let shared_interns = Arc::new(interns);
+            let mk_item = |name: &str, debug_path: &str| {
+                let mut it = super::make_generated_link_item(
+                    JsName::new(name.to_owned()),
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    debug_path,
+                );
+                it.crate_name = "core".to_owned();
+                it.jir = crate::item::LinkJir::from_summary_with_interns(
+                    ItemSummary::synthetic_available(JsName::from(name), None),
+                    Arc::clone(&shared_interns),
+                );
+                it
+            };
+
+            let n_ctor = JsName::new("core$str$pattern$TwoWaySearcher$new".to_owned());
+            let n_rd = JsName::new("core$str$pattern$reader".to_owned());
+            let mut table = BTreeMap::new();
+            table.insert(
+                n_ctor.clone(),
+                mk_item(n_ctor.as_str(), "core::str::pattern::TwoWaySearcher::new"),
+            );
+            table.insert(
+                n_rd.clone(),
+                mk_item(n_rd.as_str(), "core::str::pattern::reader"),
+            );
+            let live = BTreeSet::from([n_ctor.clone(), n_rd.clone()]);
+            let mut funcs = BTreeMap::from([(n_ctor.clone(), Ok(f_ctor)), (n_rd, Ok(f_rd))]);
+            let mut items = ItemIndex::new();
+            items.insert(
+                ctor_item,
+                crate::lower::js::host::ItemEntry {
+                    name: n_ctor.as_str().to_owned(),
+                    params: Some(2),
+                    result: Some(tw_ty),
+                    arguments: vec![ref_slice_u8, usize_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let repr = ReprOutcome::default();
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerConfig::on(),
+                ..Opts::default()
+            };
+
+            let fat_region = super::InstalledFatRegion::Disabled;
+            let _ = super::optimize_whole_program_post_dce(
+                &table,
+                &live,
+                &mut funcs,
+                &items,
+                &repr,
+                &fat_region,
+                false,
+                &opts,
+                &|_| false,
+            );
+            funcs
+                .remove(&n_ctor)
+                .expect("ctor present")
+                .expect("ctor ok")
+        };
+
+        // Positive: `crit_pos`/`crit_pos_back`/`period`/`byteset` unread -> 1-block ctor.
+        let simplified = run_case(false);
+        assert_eq!(
+            simplified.blocks.len(),
+            1,
+            "TwoWaySearcher::new must simplify to 1 block when algo fields are unread"
+        );
+
+        // Negative: `crit_pos` read -> 2-block original body preserved!
+        let preserved = run_case(true);
+        assert_eq!(
+            preserved.blocks.len(),
+            2,
+            "TwoWaySearcher::new must NOT simplify when crit_pos is read"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds multi-caller whole-program JIR fixture for uniform constant arg propagation"
+    )]
+    fn post_dce_propagates_uniform_const_scalar_params_only_when_all_callers_agree() {
+        use crate::item::ItemKind;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::opts::Opts;
+        use mires_jir_ssa::repr::{
+            BlockTarget, FuncBuilder, OpKind, PreAbi, RCallee, RTerm, SwitchCase,
+        };
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature,
+        };
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        const O: OriginId = OriginId(0);
+        let run_case = |second_call_flag: u128| {
+            let mut interns = Interns::new();
+            let bool_ty = TypeId(1);
+            let u32_ty = TypeId(2);
+            let mk_js = |id: TypeId, int: Option<IntFacts>| JsFacts {
+                int,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            };
+            interns.types.insert(TypeDescriptor {
+                id: bool_ty,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+                js: mk_js(bool_ty, None),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: u32_ty,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: mk_js(
+                    u32_ty,
+                    Some(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                ),
+            });
+
+            let callee_sym = interns.intern_str("helper_pad");
+            let callee_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 81,
+                },
+                instantiation: 0,
+            };
+            let caller_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 82,
+                },
+                instantiation: 0,
+            };
+
+            // `helper_pad(is_f32: bool) -> u32`: returns 11 if false, 99 if true.
+            let mut b_cal = FuncBuilder::new(
+                callee_item,
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let flag = b_cal.param(bool_ty, O);
+            let b_false = b_cal.block();
+            let b_true = b_cal.block();
+            b_cal.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: flag,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(0, b_false)],
+                    default: BlockTarget::bare(b_true),
+                },
+            );
+            let c11 = b_cal.op(
+                b_false,
+                OpKind::Const(ConstTree::Scalar { bits: 11, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            b_cal.terminate(b_false, RTerm::Return(Some(c11)));
+            let c99 = b_cal.op(
+                b_true,
+                OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            b_cal.terminate(b_true, RTerm::Return(Some(c99)));
+            let f_cal = b_cal
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("callee verifies")
+                .into_abi_rewritten_unchanged();
+
+            // Caller invokes `helper_pad(false)` and `helper_pad(second_call_flag != 0)`.
+            let mut b_c = FuncBuilder::new(
+                caller_item,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: u32_ty,
+                },
+            );
+            let ec = FuncBuilder::ENTRY;
+            let arg0 = b_c.op(
+                ec,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                bool_ty,
+                O,
+            );
+            let _r0 = b_c.op(
+                ec,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_item,
+                        link_name: callee_sym,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![arg0],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                u32_ty,
+                O,
+            );
+            let arg1 = b_c.op(
+                ec,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: second_call_flag,
+                    bytes: 1,
+                }),
+                bool_ty,
+                O,
+            );
+            let r1 = b_c.op(
+                ec,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_item,
+                        link_name: callee_sym,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![arg1],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                u32_ty,
+                O,
+            );
+            b_c.terminate(ec, RTerm::Return(Some(r1)));
+            let f_c = b_c
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("caller verifies")
+                .into_abi_rewritten_unchanged();
+
+            let shared_interns = Arc::new(interns);
+            let mk_item = |name: &str, crate_name: &str| {
+                let mut it = super::make_generated_link_item(
+                    JsName::new(name.to_owned()),
+                    ItemKind::Fn,
+                    BTreeSet::new(),
+                    name,
+                );
+                it.crate_name = crate_name.to_owned();
+                it.jir = crate::item::LinkJir::from_summary_with_interns(
+                    ItemSummary::synthetic_available(JsName::from(name), None),
+                    Arc::clone(&shared_interns),
+                );
+                it
+            };
+            let n_cal = JsName::new("helper_pad".to_owned());
+            let n_c = JsName::new("caller".to_owned());
+            let mut table = BTreeMap::new();
+            table.insert(n_cal.clone(), mk_item("helper_pad", "core"));
+            table.insert(n_c.clone(), mk_item("caller", "app"));
+            let live = BTreeSet::from([n_cal.clone(), n_c.clone()]);
+            let mut funcs = BTreeMap::from([(n_cal.clone(), Ok(f_cal)), (n_c, Ok(f_c))]);
+            let mut items = ItemIndex::new();
+            items.insert(
+                callee_item,
+                ItemEntry {
+                    name: n_cal.as_str().to_owned(),
+                    params: Some(1),
+                    result: Some(u32_ty),
+                    arguments: vec![bool_ty],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: true,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let repr = ReprOutcome::default();
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerConfig::on(),
+                ..Opts::default()
+            };
+            let fat_region = super::InstalledFatRegion::Disabled;
+            let _ = super::optimize_whole_program_post_dce(
+                &table,
+                &live,
+                &mut funcs,
+                &items,
+                &repr,
+                &fat_region,
+                false,
+                &opts,
+                &|_| false,
+            );
+            funcs
+                .remove(&n_cal)
+                .expect("callee present")
+                .expect("callee ok")
+        };
+
+        // Positive: both callers pass `false` -> `flag` constant-propagated, `99` branch pruned.
+        let folded = run_case(0);
+        assert!(
+            !folded.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+                )
+            })),
+            "uniform false param must fold switch and prune the `99` branch"
+        );
+
+        // Negative: callers pass `false` and `true` -> both branches preserved.
+        let kept = run_case(1);
+        assert!(
+            kept.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+                )
+            })),
+            "mixed false/true callers must NOT fold the param"
+        );
     }
 }

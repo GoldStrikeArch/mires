@@ -846,7 +846,13 @@ fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) 
                         }
                     }
                 },
-                Some("offset" | "arith_offset" | "slice_get_unchecked" | "ptr_metadata") => {
+                Some(
+                    "offset"
+                    | "arith_offset"
+                    | "slice_get_unchecked"
+                    | "ptr_metadata"
+                    | "caller_location",
+                ) => {
                     has_dead_check = true;
                 }
                 _ => {}
@@ -883,7 +889,13 @@ fn sweep_pure_intrinsics(func: &mut Func, table: &TypeTable, interns: &Interns) 
             };
             if !matches!(
                 interns.str(*name),
-                Some("offset" | "arith_offset" | "slice_get_unchecked" | "ptr_metadata")
+                Some(
+                    "offset"
+                        | "arith_offset"
+                        | "slice_get_unchecked"
+                        | "ptr_metadata"
+                        | "caller_location"
+                )
             ) {
                 return true;
             }
@@ -1020,14 +1032,27 @@ fn run_pre_comparison_folds(
                 | OpPresence::TYPE_ID_CONST,
         );
     }
-    if cache.presence(func, table).has(OpPresence::DISCR) {
+    let p = cache.presence(func, table);
+    if p.has(OpPresence::DISCR) {
         let step = const_fold::fold_constant_discriminants(func, table, cache);
         round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
+        if p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
+            let dom_step = const_fold::fold_dominating_discriminants(func, table, interns, cfg);
+            round |= cache.record_ops(dom_step, OpPresence::SCALAR_CONST);
+        }
+    }
+    if cache.presence(func, table).has(OpPresence::SWITCH) && func.blocks.len() > 1 {
+        let sw_step = const_fold::fold_dominating_switch_values(func, table, cfg);
+        round |= cache.record_ops(sw_step, 0);
     }
     if !func.cells.is_empty() {
         let p = cache.presence(func, table);
         if p.has(OpPresence::CELL_LOAD) && p.has(OpPresence::CELL_STORE) {
             round |= cache.record_ops(copy_elide::forward_single_store_cells(func, table, cfg), 0);
+        }
+        if p.has(OpPresence::CELL_STORE) && p.has(OpPresence::CELL_LOAD | OpPresence::DEREF) {
+            let field_step = copy_elide::forward_same_block_cell_field_loads(func, table);
+            round |= cache.record_ops(field_step, OpPresence::SCALAR_CONST);
         }
     }
     let p = cache.presence(func, table);

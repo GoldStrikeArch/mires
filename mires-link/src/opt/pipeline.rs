@@ -36,9 +36,12 @@ use crate::jir::repr::{Func, PassResult, VerifiedFunc};
 use crate::jir::TypeTable;
 use crate::opts::Opts;
 
-use super::pass_config::{JirPass, PassConfig};
+use super::pass_config::{JirPass, PassConfig, PassGroup};
 use super::witness::{self, Witness, WitnessFaultTarget, WitnessedPass};
 use super::{dce, partial_escape::PeaStats, range};
+
+#[path = "loop_unroll.rs"]
+mod loop_unroll;
 
 /// What the passes did to one function. The driver sums these for the sidecar's `passes` block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -754,6 +757,35 @@ fn run<T: PipelineTarget>(
             pea_clean = false;
             promote_clean = false;
             stats.ast_dce_changed = true;
+        }
+    }
+    if matches!(cx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed))
+        && cx.mode.runs_gvn_and_range()
+        && passes.ssa_dce()
+        && passes.group_enabled(PassGroup::LoopOpt)
+    {
+        let (next, unrolled) = target.run_step(cx, JirPass::Licm, &mut any_changed, |func| {
+            let changed = crate::profile::time("opt.loop_unroll", || loop_unroll::run(func, table));
+            if changed {
+                PassResult::Changed(true)
+            } else {
+                PassResult::Unchanged(false)
+            }
+        })?;
+        target = next;
+        if unrolled {
+            stats.ast_dce_changed = true;
+            pea_clean = false;
+            promote_clean = false;
+            if runs_dce {
+                let (next, _) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
+                target = next;
+            }
+            if passes.ssa_gvn() {
+                let (next, _) =
+                    run_licm_and_gvn(target, cx, &dce_options, stats, &mut any_changed)?;
+                target = next;
+            }
         }
     }
     if runs_pea && (!pea_clean || !promote_clean) && target.has_cells() {

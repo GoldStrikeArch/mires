@@ -274,8 +274,8 @@ fn mul_helpers(name: &'static str) -> Option<LinkItem> {
             format!(
                 "  let negA = false, negB = false, ual = al, uah = ah, ubl = bl, ubh = bh;\n  \
                  if (signed) {{\n    \
-                   if (ah < 0) {{ negA = true; ual = (-al) | 0; uah = (~ah + (ual === 0 ? 1 : 0)) | 0; }}\n    \
-                   if (bh < 0) {{ negB = true; ubl = (-bl) | 0; ubh = (~bh + (ubl === 0 ? 1 : 0)) | 0; }}\n  \
+                   if (ah < 0) {{ negA = true; ual = (-al) | 0; uah = (~ah + ((ual === 0) | 0)) | 0; }}\n    \
+                   if (bh < 0) {{ negB = true; ubl = (-bl) | 0; ubh = (~bh + ((ubl === 0) | 0)) | 0; }}\n  \
                  }}\n  \
                  const a0 = ual & 65535, a1 = (ual >>> 16) | 0;\n  \
                  const b0 = ubl & 65535, b1 = (ubl >>> 16) | 0;\n  \
@@ -289,7 +289,7 @@ fn mul_helpers(name: &'static str) -> Option<LinkItem> {
                  if (signed) {{\n    \
                    const negRes = negA !== negB;\n    \
                    {HELPER_OVF} = uovf || (negRes ? (hi < 0 && (lo !== 0 || hi !== -2147483648)) : hi < 0);\n    \
-                   if (negRes) {{ lo = (-lo) | 0; hi = (~hi + (lo === 0 ? 1 : 0)) | 0; }}\n  \
+                   if (negRes) {{ lo = (-lo) | 0; hi = (~hi + ((lo === 0) | 0)) | 0; }}\n  \
                  }} else {{\n    \
                    {HELPER_OVF} = uovf;\n  \
                  }}\n  \
@@ -343,8 +343,8 @@ fn div_generic_helper() -> LinkItem {
              }}\n  \
              let negA = false, negB = false;\n  \
              if (signed) {{\n    \
-               if (ah < 0) {{ negA = true; al = (-al) | 0; ah = (~ah + (al === 0 ? 1 : 0)) | 0; }}\n    \
-               if (bh < 0) {{ negB = true; bl = (-bl) | 0; bh = (~bh + (bl === 0 ? 1 : 0)) | 0; }}\n  \
+               if (ah < 0) {{ negA = true; al = (-al) | 0; ah = (~ah + ((al === 0) | 0)) | 0; }}\n    \
+               if (bh < 0) {{ negB = true; bl = (-bl) | 0; bh = (~bh + ((bl === 0) | 0)) | 0; }}\n  \
              }}\n  \
              const ual = al >>> 0, uah = ah >>> 0, ubl = bl >>> 0, ubh = bh >>> 0;\n  \
              let ql = 0, qh = 0, rl = 0, rh = 0;\n  \
@@ -371,7 +371,7 @@ fn div_generic_helper() -> LinkItem {
                    plo = (plo - ubl) >>> 0;\n      \
                  }}\n      \
                  let rlo = (ual - plo) >>> 0;\n      \
-                 let rhi = r0 - phi - (ual < plo ? 1 : 0);\n      \
+                 let rhi = r0 - phi - ((ual < plo) | 0);\n      \
                  while (rhi > 0 || rlo >= ubl) {{\n        \
                    est++;\n        \
                    if (rlo < ubl) rhi--;\n        \
@@ -404,15 +404,15 @@ fn div_generic_helper() -> LinkItem {
                let phi = est * ubh + Math.floor(t1 / 65536);\n    \
                while (phi > uah || (phi === uah && plo > ual)) {{\n      \
                  est--;\n      \
-                 const b = plo < ubl ? 1 : 0;\n      \
+                 const b = (plo < ubl) | 0;\n      \
                  plo = (plo - ubl) >>> 0;\n      \
                  phi -= ubh + b;\n    \
                }}\n    \
                let rlo = (ual - plo) >>> 0;\n    \
-               let rhi = uah - phi - (ual < plo ? 1 : 0);\n    \
+               let rhi = uah - phi - ((ual < plo) | 0);\n    \
                while (rhi > ubh || (rhi === ubh && rlo >= ubl)) {{\n      \
                  est++;\n      \
-                 const b = rlo < ubl ? 1 : 0;\n      \
+                 const b = (rlo < ubl) | 0;\n      \
                  rlo = (rlo - ubl) >>> 0;\n      \
                  rhi -= ubh + b;\n    \
                }}\n    \
@@ -424,7 +424,7 @@ fn div_generic_helper() -> LinkItem {
              let hi = (rem ? rh : qh) | 0;\n  \
              if (signed && (rem ? negA : negA !== negB)) {{\n    \
                lo = (-lo) | 0;\n    \
-               hi = (~hi + (lo === 0 ? 1 : 0)) | 0;\n  \
+               hi = (~hi + ((lo === 0) | 0)) | 0;\n  \
              }}\n  \
              {HELPER_HI} = hi;\n  \
              return lo;\n"
@@ -474,8 +474,8 @@ fn divrem_generic_helper() -> LinkItem {
              }}\n  \
              let negA = false, negB = false;\n  \
              if (signed) {{\n    \
-               if (ah < 0) {{ negA = true; al = (-al) | 0; ah = (~ah + (al === 0 ? 1 : 0)) | 0; }}\n    \
-               if (bh < 0) {{ negB = true; bl = (-bl) | 0; bh = (~bh + (bl === 0 ? 1 : 0)) | 0; }}\n  \
+               if (ah < 0) {{ negA = true; al = (-al) | 0; ah = (~ah + ((al === 0) | 0)) | 0; }}\n    \
+               if (bh < 0) {{ negB = true; bl = (-bl) | 0; bh = (~bh + ((bl === 0) | 0)) | 0; }}\n  \
              }}\n  \
              const ual = al >>> 0, uah = ah >>> 0, ubl = bl >>> 0, ubh = bh >>> 0;\n  \
              let ql = 0, qh = 0, rl = 0, rh = 0;\n  \
@@ -503,7 +503,7 @@ fn divrem_generic_helper() -> LinkItem {
                    plo = (plo - ubl) >>> 0;\n      \
                  }}\n      \
                  let rlo = (ual - plo) >>> 0;\n      \
-                 let rhi = r0 - phi - (ual < plo ? 1 : 0);\n      \
+                 let rhi = r0 - phi - ((ual < plo) | 0);\n      \
                  while (rhi > 0 || rlo >= ubl) {{\n        \
                    est++;\n        \
                    if (rlo < ubl) rhi--;\n        \
@@ -533,15 +533,15 @@ fn divrem_generic_helper() -> LinkItem {
                let phi = est * ubh + Math.floor(t1 / 65536);\n    \
                while (phi > uah || (phi === uah && plo > ual)) {{\n      \
                  est--;\n      \
-                 const b = plo < ubl ? 1 : 0;\n      \
+                 const b = (plo < ubl) | 0;\n      \
                  plo = (plo - ubl) >>> 0;\n      \
                  phi -= ubh + b;\n    \
                }}\n    \
                let rlo = (ual - plo) >>> 0;\n    \
-               let rhi = uah - phi - (ual < plo ? 1 : 0);\n    \
+               let rhi = uah - phi - ((ual < plo) | 0);\n    \
                while (rhi > ubh || (rhi === ubh && rlo >= ubl)) {{\n      \
                  est++;\n      \
-                 const b = rlo < ubl ? 1 : 0;\n      \
+                 const b = (rlo < ubl) | 0;\n      \
                  rlo = (rlo - ubl) >>> 0;\n      \
                  rhi -= ubh + b;\n    \
                }}\n    \
@@ -553,11 +553,11 @@ fn divrem_generic_helper() -> LinkItem {
              if (signed) {{\n    \
                if (negA !== negB) {{\n      \
                  qlo = (-qlo) | 0;\n      \
-                 qhi = (~qhi + (qlo === 0 ? 1 : 0)) | 0;\n    \
+                 qhi = (~qhi + ((qlo === 0) | 0)) | 0;\n    \
                }}\n    \
                if (negA) {{\n      \
                  rlo = (-rlo) | 0;\n      \
-                 rhi = (~rhi + (rlo === 0 ? 1 : 0)) | 0;\n    \
+                 rhi = (~rhi + ((rlo === 0) | 0)) | 0;\n    \
                }}\n  \
              }}\n  \
              {HELPER_HI} = qhi;\n  \
@@ -574,7 +574,7 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
             "  if (bh === 0 && bl > 0 && bl <= 2097152) {{\n    \
                const m = ah >> 31;\n    \
                const sal = ((al ^ m) - m) | 0;\n    \
-               const sah = ((ah ^ m) + ((sal === 0 ? 1 : 0) & m)) >>> 0;\n    \
+               const sah = ((ah ^ m) + (((sal === 0) | 0) & m)) >>> 0;\n    \
                const inv = 1 / bl;\n    \
                let qh = (sah * inv) | 0;\n    \
                let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
@@ -584,7 +584,7 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                const rl = (sal - Math.imul(ql, bl)) | 0;\n    \
                if (rl < 0) ql = (ql - 1) | 0; else if (rl >= bl) ql = (ql + 1) | 0;\n    \
                const lo = ((ql ^ m) - m) | 0;\n    \
-               {HELPER_HI} = ((qh ^ m) + ((lo === 0 ? 1 : 0) & m)) | 0;\n    \
+               {HELPER_HI} = ((qh ^ m) + (((lo === 0) | 0) & m)) | 0;\n    \
                return lo;\n  \
              }}\n  \
              if (ah === (al >> 31) && bh === (bl >> 31) && (al !== -2147483648 || bl !== -1)) {{\n    \
@@ -618,7 +618,7 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
             "  if (bh === 0 && bl > 0 && bl <= 2097152) {{\n    \
                const m = ah >> 31;\n    \
                const sal = ((al ^ m) - m) | 0;\n    \
-               const sah = ((ah ^ m) + ((sal === 0 ? 1 : 0) & m)) >>> 0;\n    \
+               const sah = ((ah ^ m) + (((sal === 0) | 0) & m)) >>> 0;\n    \
                const inv = 1 / bl;\n    \
                let qh = (sah * inv) | 0;\n    \
                let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
@@ -674,7 +674,7 @@ fn divrem_specialized_helpers(name: &'static str) -> Option<LinkItem> {
             "  if (bh === 0 && bl > 0 && bl <= 2097152) {{\n    \
                const m = ah >> 31;\n    \
                const sal = ((al ^ m) - m) | 0;\n    \
-               const sah = ((ah ^ m) + ((sal === 0 ? 1 : 0) & m)) >>> 0;\n    \
+               const sah = ((ah ^ m) + (((sal === 0) | 0) & m)) >>> 0;\n    \
                const inv = 1 / bl;\n    \
                let qh = (sah * inv) | 0;\n    \
                let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
@@ -685,7 +685,7 @@ fn divrem_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                if (r < 0) {{ ql = (ql - 1) | 0; r = (r + bl) | 0; }} else if (r >= bl) {{ ql = (ql + 1) | 0; r = (r - bl) | 0; }}\n    \
                const rlo = ((r ^ m) - m) | 0;\n    \
                const qlo = ((ql ^ m) - m) | 0;\n    \
-               {HELPER_HI} = ((qh ^ m) + ((qlo === 0 ? 1 : 0) & m)) | 0;\n    \
+               {HELPER_HI} = ((qh ^ m) + (((qlo === 0) | 0) & m)) | 0;\n    \
                {HELPER_RL} = rlo;\n    \
                {HELPER_RH} = rlo >> 31;\n    \
                return qlo;\n  \

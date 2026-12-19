@@ -25,6 +25,52 @@ use super::{
 };
 
 impl<'a> JsCx<'a> {
+    /// True iff `from_pointee -> to_pointee` is a non-slice 1-byte single-field struct-to-scalar
+    /// cast (e.g. `*mut Align1<u8> -> *mut u8` / `*mut AtomicU8 -> *mut u8`) that qualifies for
+    /// [`Self::emit_non_arithmetic_offset0_cast`]'s zero-Proxy field projection fast path.
+    pub(in super::super) fn prefers_non_arithmetic_byte_struct_cast(
+        &mut self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+    ) -> bool {
+        let table = self.table;
+        let from = table.peeled(from_pointee);
+        let to = table.peeled(to_pointee);
+        self.opts.is_optimized()
+            && !table.crosses_transparent_union(from_pointee)
+            && self.pod_flat_layout(from).is_none()
+            && self.pod_flat_layout(to).is_none()
+            && size_of(table, from) == Some(1)
+            && size_of(table, to) == Some(1)
+            && !table.is_indirect(to)
+            && self.offset0_struct_field_chain(from, to).is_some()
+            && self.offset0_cast_mode(from, to) != Offset0CastMode::None
+    }
+
+    /// Compile-time fast path for 1-byte single-field struct casts (`UnsafeCell<u8>`,
+    /// `Align1<u8>`, `AtomicU8` -> `u8`): emits inline field-chain dereferencing with `$pr`
+    /// provenance preservation and lazy fallback to `__rt.pod_view`.
+    pub(in super::super) fn fold_single_field_pod_view(
+        &mut self,
+        from: TypeId,
+        to: TypeId,
+        value: &Expr,
+        read_arrow: Expr,
+        write_arrow: Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let interns = self.interns;
+        fold_single_field_pod_view_with(
+            table,
+            interns,
+            from,
+            to,
+            value,
+            &mut || self.alloc_temp(),
+            |slot| shim_call(ShimHelper::PodView, vec![slot, read_arrow, write_arrow]),
+        )
+    }
+
     /// Compile-time fast path for `count == 1` single-field struct chains (`UnsafeCell<usize>`,
     /// `AtomicUsize`, `AtomicPtr`, `Cell<usize>`): emits inline field-chain dereferencing with
     /// `$pr` provenance preservation and lazy fallback to `__rt.pod_elem_view` for uninitialized
@@ -244,41 +290,44 @@ impl<'a> JsCx<'a> {
         };
 
         let make_fallback = |this: &mut Self, slot: Expr| -> Expr {
-            if mode == Offset0CastMode::ReadWrite {
-                if from_size == 1
-                    && to_size == 1
-                    && !this.table.is_indirect(to)
-                    && this.pod_flat_layout(from).is_none()
-                {
-                    if !this.byte_views.elide_scale_scalar() {
-                        if let Some(TypeKind::Integer {
-                            signed,
-                            width: IntWidth::W8,
-                        }) = value::kind(this.table, to)
+            if from_size == 1
+                && to_size == 1
+                && !this.table.is_indirect(to)
+                && this.pod_flat_layout(from).is_none()
+            {
+                if !this.byte_views.elide_scale_scalar() {
+                    if let Some(TypeKind::Integer {
+                        signed,
+                        width: IntWidth::W8,
+                    }) = value::kind(this.table, to)
+                    {
+                        if let Some((
+                            super::super::pod_codec::PodByteKind::HomogeneousBytes,
+                            size,
+                            dag,
+                        )) = this.classify_pod_byte_dag(from)
                         {
-                            if let Some((
-                                super::super::pod_codec::PodByteKind::HomogeneousBytes,
-                                size,
-                                dag,
-                            )) = this.classify_pod_byte_dag(from)
-                            {
-                                let mut arguments = vec![slot, jsast::num(size as f64), dag];
-                                if *signed {
-                                    arguments.push(Expr::Bool(true));
-                                }
-                                return shim_call(ShimHelper::PodByteView, arguments);
+                            let mut arguments = vec![slot, jsast::num(size as f64), dag];
+                            if *signed {
+                                arguments.push(Expr::Bool(true));
                             }
+                            return shim_call(ShimHelper::PodByteView, arguments);
                         }
                     }
-                    if let Some(read_arrow) =
-                        super::super::pod_codec::pod_transmute_arrow(this, from, to, true)
-                    {
-                        let write_arrow =
-                            super::super::pod_codec::pod_transmute_arrow(this, to, from, true)
-                                .unwrap_or_else(jsast::null);
-                        return shim_call(ShimHelper::PodView, vec![slot, read_arrow, write_arrow]);
-                    }
                 }
+                if let Some(read_arrow) =
+                    super::super::pod_codec::pod_transmute_arrow(this, from, to, true)
+                {
+                    let write_arrow = if mode == Offset0CastMode::ReadWrite {
+                        super::super::pod_codec::pod_transmute_arrow(this, to, from, true)
+                            .unwrap_or_else(jsast::null)
+                    } else {
+                        jsast::null()
+                    };
+                    return shim_call(ShimHelper::PodView, vec![slot, read_arrow, write_arrow]);
+                }
+            }
+            if mode == Offset0CastMode::ReadWrite {
                 if let Some(fb) =
                     this.cast_pod_elem_aggregate_ptr(from, to, from_size, to_size, &slot, false)
                 {
@@ -419,6 +468,7 @@ impl<'a> JsCx<'a> {
         value: Expr,
         depth: u32,
         allow_temp: bool,
+        materialization: super::cast::CastMaterialization,
     ) -> Option<Expr> {
         let table = self.table;
         // Null/sentinel-niche enum (e.g. `Option<String>`, `Option<Vec<T>>`) stores its `Some`
@@ -432,7 +482,8 @@ impl<'a> JsCx<'a> {
         if is_erased_tail_struct_pair(table, self.interns, self.pod_flat, from, to) {
             return Some(value);
         }
-        if to_size == 1
+        if materialization == super::cast::CastMaterialization::AllowDeferred
+            && to_size == 1
             && !table.is_indirect(to)
             && self.opts.is_optimized()
             && self.all_scale_casts_flow_only_to_dealloc(from, to)
@@ -466,7 +517,8 @@ impl<'a> JsCx<'a> {
                 ));
             }
         }
-        if self.opts.is_optimized()
+        if materialization == super::cast::CastMaterialization::AllowDeferred
+            && self.opts.is_optimized()
             && allow_temp
             && !table.crosses_transparent_union(from_pointee)
             && self.pod_flat_layout(from).is_none()
@@ -657,6 +709,7 @@ impl<'a> JsCx<'a> {
                 to,
                 to_size,
                 ScaledSlotExpr::from_expr(value),
+                materialization,
             ));
         }
         // C-style `#[repr(C)]` flattened struct-prefix narrowing cast: both types are `#[repr(C)]`
@@ -825,6 +878,10 @@ impl<'a> JsCx<'a> {
             .any(|copy| copy.cell == cell)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "byte-pointer unscale lowering threads raw/peeled pointees, target size, slot expr, and materialization mode"
+    )]
     fn cast_byte_ptr_to_aggregate(
         &mut self,
         from_pointee: TypeId,
@@ -833,9 +890,13 @@ impl<'a> JsCx<'a> {
         to: TypeId,
         to_size: u64,
         value: ScaledSlotExpr,
+        materialization: super::cast::CastMaterialization,
     ) -> Expr {
         let table = self.table;
-        if self.opts.is_optimized()
+        if materialization == super::cast::CastMaterialization::AllowDeferred
+            && self.opts.is_optimized()
+            && table.peeled(from_pointee) == from
+            && table.peeled(to_pointee) == to
             && !table.crosses_transparent_union(from_pointee)
             && scalar_int_le_spec(table, to).is_some()
             && matches!(
@@ -845,11 +906,17 @@ impl<'a> JsCx<'a> {
                     ..
                 })
             )
-            && self.all_unscale_scalar_casts_are_intrinsic_access(from, to)
         {
-            return jsast::undefined();
+            if self.all_unscale_scalar_casts_are_intrinsic_access(from, to) {
+                return jsast::undefined();
+            }
+            if self.all_deferred_unscale_scalar_casts(from, to) {
+                return ptr::slot(value.into_expr(), jsast::num(0));
+            }
         }
-        let fresh_non_zeroed_whole_store = self.opts.is_optimized()
+        let fresh_non_zeroed_whole_store = materialization
+            == super::cast::CastMaterialization::AllowDeferred
+            && self.opts.is_optimized()
             && !table.crosses_transparent_union(from_pointee)
             && self.all_unscale_casts_fresh_non_zeroed_whole_store(from, to);
         let unscaled = self.unscale_byte_ptr_to_inner(
@@ -1745,7 +1812,7 @@ pub(super) fn single_field_struct_chain_for(
         return None;
     }
     let mut keys = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let desc = table.get(current)?;
         if !desc.layout.is_sized()
             || desc.layout.is_zst()
@@ -1764,7 +1831,7 @@ pub(super) fn single_field_struct_chain_for(
         };
         let mut live = fields.iter().filter(|f| !table.is_zst(f.ty));
         let field = live.next()?;
-        if live.next().is_some() || field.offset != 0 {
+        if live.next().is_some() || field.offset != 0 || table.crosses_transparent_union(field.ty) {
             return None;
         }
         let FieldKey::Name(name_id) = field.key else {
@@ -2225,6 +2292,7 @@ mod tests {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::item::JsName;
     use crate::jir::summary::ItemSummary;
+    use crate::lower::js::ptr::cast::CastMaterialization;
     use crate::lower::js::ProgramPlans;
     use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef, ValueId};
     use mires_object::index_vec::IndexVec;
@@ -2628,7 +2696,18 @@ mod tests {
         //     to `{ $b: self, $o: "value" }` even under RawByteDerefs (zero PodByteView / PodView).
         let boxed_self = shim_call(ShimHelper::Box, vec![jsast::id("self")]);
         let res_boxed = cx_raw_bytes
-            .cast_initialized_aggregate_ptr(T_UC_U8, T_U8, T_UC_U8, T_U8, 1, 1, boxed_self, 0, true)
+            .cast_initialized_aggregate_ptr(
+                T_UC_U8,
+                T_U8,
+                T_UC_U8,
+                T_U8,
+                1,
+                1,
+                boxed_self,
+                0,
+                true,
+                CastMaterialization::AllowDeferred,
+            )
             .expect("non-arithmetic UnsafeCell<u8> -> u8 cast");
         let js_boxed = jsast::expr_to_string(&res_boxed);
         assert!(
@@ -2703,7 +2782,18 @@ mod tests {
             (PtrProp::ByteOff.as_str(), jsast::num(0.0)),
         ]);
         let res_esc_field = cx_esc_raw
-            .cast_initialized_aggregate_ptr(T_UC_U8, T_U8, T_UC_U8, T_U8, 1, 1, field_slot, 0, true)
+            .cast_initialized_aggregate_ptr(
+                T_UC_U8,
+                T_U8,
+                T_UC_U8,
+                T_U8,
+                1,
+                1,
+                field_slot,
+                0,
+                true,
+                CastMaterialization::AllowDeferred,
+            )
             .expect("escaping field UnsafeCell<u8> -> u8");
         let js_esc_field = jsast::expr_to_string(&res_esc_field);
         assert!(
@@ -2713,7 +2803,18 @@ mod tests {
 
         let arr_slot = ptr::slot(jsast::id("arr"), jsast::num(0.0));
         let res_esc_arr = cx_esc_raw
-            .cast_initialized_aggregate_ptr(T_UC_U8, T_U8, T_UC_U8, T_U8, 1, 1, arr_slot, 0, true)
+            .cast_initialized_aggregate_ptr(
+                T_UC_U8,
+                T_U8,
+                T_UC_U8,
+                T_U8,
+                1,
+                1,
+                arr_slot,
+                0,
+                true,
+                CastMaterialization::AllowDeferred,
+            )
             .expect("escaping array UnsafeCell<u8> -> u8");
         let js_esc_arr = jsast::expr_to_string(&res_esc_arr);
         assert!(
@@ -2746,6 +2847,7 @@ mod tests {
                 jsast::id("p"),
                 0,
                 true,
+                CastMaterialization::AllowDeferred,
             )
             .expect("1-byte Wrap([UnsafeCell<u8>; 1]) -> u8");
         let js_wrap = jsast::expr_to_string(&res_wrap);
@@ -2768,6 +2870,7 @@ mod tests {
                 jsast::id("p"),
                 0,
                 true,
+                CastMaterialization::AllowDeferred,
             )
             .expect("Pair -> u8 under RawByteDerefs");
         let js_pair_raw = jsast::expr_to_string(&res_pair_raw);
@@ -2787,12 +2890,791 @@ mod tests {
                 jsast::id("p"),
                 0,
                 true,
+                CastMaterialization::AllowDeferred,
             )
             .expect("Pair -> u8 under ByteViewPlan::None");
         let js_pair_clean = jsast::expr_to_string(&res_pair_clean);
         assert!(
             js_pair_clean.contains("__rt.scale(") && !js_pair_clean.contains("$o: \"a\""),
             "multi-byte Pair(u8, u8) -> u8 MUST NOT hit cast_offset0_prefix: {js_pair_clean}"
+        );
+
+        // 7. Single-field 1-byte wrappers (`Align1<u8>` `{ _0: u8 }`, `AtomicU8` `{ v: Align1<u8> }`)
+        //    under BOTH ReadWrite (`atomic_cxchgweak_acqrel_acquire`) AND ReadOnly
+        //    (`atomic_load_relaxed`): zero `pod_view` Proxy allocation on fast path, sound
+        //    `pod_view` fallback for uninit/scaled pointers, and `prefers_non_arithmetic_byte_struct_cast`.
+        let s_align1 = interns.intern_str("Align1");
+        let s_f0 = interns.intern_str("_0");
+        let s_atomic_u8 = interns.intern_str("AtomicU8");
+        let s_v = interns.intern_str("v");
+        let s_cxchg = interns.intern_str("atomic_cxchgweak_acqrel_acquire");
+        const T_ALIGN1_U8: TypeId = TypeId(20);
+        const T_ATOMIC_U8: TypeId = TypeId(21);
+        const T_PTR_ALIGN1_U8: TypeId = TypeId(22);
+        const T_PTR_ATOMIC_U8: TypeId = TypeId(23);
+        const T_BOOL: TypeId = TypeId(24);
+        const T_CAS_RET: TypeId = TypeId(25);
+        const T_I8: TypeId = TypeId(26);
+        const T_ALIGN1_I8: TypeId = TypeId(27);
+        const T_PTR_ALIGN1_I8: TypeId = TypeId(28);
+        const T_PTR_I8: TypeId = TypeId(29);
+
+        interns.intern_type(mk_struct(
+            T_ALIGN1_U8,
+            20,
+            s_align1,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: T_U8,
+                offset: 0,
+            }],
+            1,
+        ));
+        interns.intern_type(mk_struct(
+            T_ATOMIC_U8,
+            21,
+            s_atomic_u8,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_v),
+                ty: T_ALIGN1_U8,
+                offset: 0,
+            }],
+            1,
+        ));
+        interns.intern_type(mk(
+            T_PTR_ALIGN1_U8,
+            TypeKind::RawPointer {
+                pointee: T_ALIGN1_U8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_PTR_ATOMIC_U8,
+            TypeKind::RawPointer {
+                pointee: T_ATOMIC_U8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(T_BOOL, TypeKind::Bool, 1, false, None));
+        interns.intern_type(mk(
+            T_CAS_RET,
+            TypeKind::Tuple(vec![T_U8, T_BOOL]),
+            2,
+            true,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_I8,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        interns.intern_type(mk_struct(
+            T_ALIGN1_I8,
+            27,
+            s_align1,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: T_I8,
+                offset: 0,
+            }],
+            1,
+        ));
+        interns.intern_type(mk(
+            T_PTR_ALIGN1_I8,
+            TypeKind::RawPointer {
+                pointee: T_ALIGN1_I8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_PTR_I8,
+            TypeKind::RawPointer {
+                pointee: T_I8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        let func_cas_atomic_u8 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_PTR_ATOMIC_U8, T_U8, T_U8],
+                result: T_CAS_RET,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_PTR_ATOMIC_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_CAS_RET,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(3),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: T_PTR_ATOMIC_U8,
+                            to: T_PTR_U8,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(4),
+                        OriginId(0),
+                        OpKind::Intrinsic {
+                            name: s_cxchg,
+                            types: vec![T_U8],
+                            args: vec![ValueId(3), ValueId(1), ValueId(2)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+
+        let func_load_align1_i8 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 21,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_PTR_ALIGN1_I8],
+                result: T_I8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_PTR_ALIGN1_I8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_I8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_I8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: T_PTR_ALIGN1_I8,
+                            to: T_PTR_I8,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Intrinsic {
+                            name: s_load,
+                            types: vec![T_I8],
+                            args: vec![ValueId(1)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+
+        let plan_cas =
+            crate::lower::fuse::plan(&func_cas_atomic_u8, None, &interns.types, &interns, &opts);
+        let mut cx_cas = super::super::JsCx::with_plans(
+            &func_cas_atomic_u8,
+            &plan_cas,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                ..ProgramPlans::default()
+            },
+        );
+        assert!(
+            cx_cas.prefers_non_arithmetic_byte_struct_cast(T_ATOMIC_U8, T_U8),
+            "non-arithmetic AtomicU8 -> u8 must prefer zero-Proxy offset0 fast path"
+        );
+        assert!(
+            !cx_cas.prefers_non_arithmetic_byte_struct_cast(T_PAIR_U8, T_U8),
+            "multi-byte Pair(u8, u8) -> u8 must NOT prefer 1-byte offset0 fast path"
+        );
+        let cas_field = jsast::object_of(vec![
+            (BUF, jsast::id("mutex")),
+            (OFF, jsast::string("state")),
+            (ptr::FIELD_OWNED, jsast::num(1.0)),
+        ]);
+        let cas_field_expr = cx_cas
+            .cast_initialized_aggregate_ptr(
+                T_ATOMIC_U8,
+                T_U8,
+                T_ATOMIC_U8,
+                T_U8,
+                1,
+                1,
+                cas_field,
+                0,
+                true,
+                CastMaterialization::AllowDeferred,
+            )
+            .expect("AtomicU8 -> u8 field cast");
+        let cas_field_js = jsast::expr_to_string(&cas_field_expr);
+        assert!(
+            cas_field_js.contains("$o: \"_0\"") && cas_field_js.contains("? "),
+            "AtomicU8 field cast must emit zero-Proxy `_0` slot fast path with conditional fallback: {cas_field_js}"
+        );
+        let cas_param_expr = cx_cas
+            .cast_initialized_aggregate_ptr(
+                T_ATOMIC_U8,
+                T_U8,
+                T_ATOMIC_U8,
+                T_U8,
+                1,
+                1,
+                jsast::id("p"),
+                0,
+                true,
+                CastMaterialization::AllowDeferred,
+            )
+            .expect("AtomicU8 -> u8 param cast");
+        let cas_param_js = jsast::expr_to_string(&cas_param_expr);
+        assert!(
+            cas_param_js.contains("$o: \"_0\"") && cas_param_js.contains("__rt.pod_view("),
+            "AtomicU8 param cast must fast-path `{{ $b, $o: \"_0\" }}` and fall back to pod_view: {cas_param_js}"
+        );
+
+        let plan_load_i8 =
+            crate::lower::fuse::plan(&func_load_align1_i8, None, &interns.types, &interns, &opts);
+        let mut cx_load_i8 = super::super::JsCx::with_plans(
+            &func_load_align1_i8,
+            &plan_load_i8,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                ..ProgramPlans::default()
+            },
+        );
+        assert!(cx_load_i8.prefers_non_arithmetic_byte_struct_cast(T_ALIGN1_I8, T_I8));
+        let load_i8_expr = cx_load_i8
+            .cast_initialized_aggregate_ptr(
+                T_ALIGN1_I8,
+                T_I8,
+                T_ALIGN1_I8,
+                T_I8,
+                1,
+                1,
+                jsast::id("p"),
+                0,
+                true,
+                CastMaterialization::AllowDeferred,
+            )
+            .expect("ReadOnly Align1<i8> -> i8 param cast");
+        let load_i8_js = jsast::expr_to_string(&load_i8_expr);
+        assert!(
+            load_i8_js.contains("$o: \"_0\"") && load_i8_js.contains("__rt.pod_view("),
+            "ReadOnly Align1<i8> -> i8 must STILL emit pod_view fallback (not bare slot): {load_i8_js}"
+        );
+
+        // Execute generated AtomicU8 CAS fast path + ReadOnly i8 fast path in Node, proving
+        // 0 pod_view calls on initialized objects AND exact aliasing mutation of `mutex.state.v._0`.
+        let cas_temps = cx_cas.temps().join(", ");
+        let load_temps = cx_load_i8.temps().join(", ");
+        let script = format!(
+            "{shim}\n\
+             let podViewCalls = 0;\n\
+             const origPodView = __rt.pod_view;\n\
+             __rt.pod_view = (...a) => {{ podViewCalls++; return origPodView(...a); }};\n\
+             const castField = (mutex) => {{ let {cas_temps}; return {cas_field_js}; }};\n\
+             const castParam = (p) => {{ let {cas_temps}; return {cas_param_js}; }};\n\
+             const castLoadI8 = (p) => {{ let {load_temps}; return {load_i8_js}; }};\n\
+             const mutex = {{ state: {{ v: {{ _0: 0 }} }} }};\n\
+             const s1 = castField(mutex);\n\
+             if (s1.$b[s1.$o] !== 0) throw new Error('init read');\n\
+             s1.$b[s1.$o] = 1;\n\
+             if (mutex.state.v._0 !== 1) throw new Error('aliasing write field');\n\
+             const s2 = castParam({{ $b: [{{ v: {{ _0: 7 }} }}], $o: 0 }});\n\
+             if (s2.$b[s2.$o] !== 7) throw new Error('param read');\n\
+             s2.$b[s2.$o] = 9;\n\
+             if (s2.$b._0 !== 9) throw new Error('param write');\n\
+             const s3 = castLoadI8({{ $b: [{{ _0: -5 }}], $o: 0 }});\n\
+             if (s3.$b[s3.$o] !== -5) throw new Error('load i8');\n\
+             if (podViewCalls !== 0) throw new Error('expected 0 pod_view calls, got ' + podViewCalls);\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+
+        // 8. Call-escaping `*mut Align1<u8> -> *mut u8` (e.g. `AtomicU8::compare_exchange` calling
+        //    `core::sync::atomic::atomic_compare_exchange_weak`) where
+        //    `prefers_non_arithmetic_byte_struct_cast` is false: `rvalue/cast.rs` must still fold
+        //    via `fold_single_field_pod_view` (preserving `$pr` provenance and guarding numeric
+        //    array slots / uninitialized fields cleanly to `__rt.pod_view`).
+        let s_atomic_call = interns.intern_str("atomic_compare_exchange_weak");
+        let func_call_escape = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 22,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_PTR_ALIGN1_U8],
+                result: T_U8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_PTR_ALIGN1_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(1),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: T_PTR_ALIGN1_U8,
+                            to: T_PTR_U8,
+                        },
+                    ),
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Call {
+                            callee: mires_jir_ssa::repr::RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 8,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_atomic_call,
+                            },
+                            args: vec![ValueId(1)],
+                            semantic: mires_object::jir::semantic::CallSemantic::Ordinary,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+
+        let plan_call =
+            crate::lower::fuse::plan(&func_call_escape, None, &interns.types, &interns, &opts);
+        let mut cx_call = super::super::JsCx::with_plans(
+            &func_call_escape,
+            &plan_call,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                ..ProgramPlans::default()
+            },
+        );
+        assert!(
+            !cx_call.prefers_non_arithmetic_byte_struct_cast(T_ALIGN1_U8, T_U8),
+            "call-escaping Align1<u8> -> u8 must NOT drop $pr via offset0 fast path"
+        );
+        let call_field_slot = jsast::object_of(vec![
+            (BUF, jsast::id("mutex")),
+            (OFF, jsast::string("v")),
+            (ptr::FIELD_OWNED, jsast::num(1.0)),
+            (PtrProp::ByteOff.as_str(), jsast::num(0.0)),
+        ]);
+        let call_field_expr = cx_call
+            .cast(
+                CastKind::PtrToPtr,
+                T_PTR_ALIGN1_U8,
+                T_PTR_U8,
+                call_field_slot,
+            )
+            .expect("call-escaping field cast");
+        let call_field_js = jsast::expr_to_string(&call_field_expr);
+        assert!(
+            call_field_js.contains("$o: \"_0\"")
+                && call_field_js.contains("$pr:")
+                && call_field_js.contains("__rt.pod_view("),
+            "call-escaping field cast must emit `$o: \"_0\"` + `$pr` with lazy pod_view fallback:\n{call_field_js}"
+        );
+        let call_ident_expr = cx_call
+            .cast(
+                CastKind::PtrToPtr,
+                T_PTR_ALIGN1_U8,
+                T_PTR_U8,
+                jsast::id("p"),
+            )
+            .expect("call-escaping ident cast");
+        let call_ident_js = jsast::expr_to_string(&call_ident_expr);
+        assert!(
+            call_ident_js.contains("typeof p.$o === \"string\"")
+                && call_ident_js.contains("$o: \"_0\"")
+                && call_ident_js.contains("$pr: p")
+                && call_ident_js.contains("__rt.pod_view("),
+            "call-escaping ident cast must guard string `$o`, preserve `$pr: p`, and fall back to pod_view:\n{call_ident_js}"
+        );
+        let call_temps = cx_call.temps().join(", ");
+        let script_call = format!(
+            "{shim}\n\
+             let podViewCalls = 0;\n\
+             const origPodView = __rt.pod_view;\n\
+             __rt.pod_view = (...a) => {{ podViewCalls++; return origPodView(...a); }};\n\
+             const castField = (mutex) => {{ let {call_temps}; return {call_field_js}; }};\n\
+             const castIdent = (p) => {{ let {call_temps}; return {call_ident_js}; }};\n\
+             const mutex = {{ v: {{ _0: 3 }} }};\n\
+             const origSlot = {{ $b: mutex, $o: 'v', $f: 1, $bo: 0 }};\n\
+             const s1 = castField(mutex);\n\
+             if (s1.$b[s1.$o] !== 3) throw new Error('call field init');\n\
+             s1.$b[s1.$o] = 11;\n\
+             if (mutex.v._0 !== 11) throw new Error('call field alias write');\n\
+             if (__rt.addr(s1) !== __rt.addr(origSlot)) throw new Error('call field addr provenance');\n\
+             const s2 = castIdent(origSlot);\n\
+             if (s2.$b[s2.$o] !== 11) throw new Error('call ident read');\n\
+             s2.$b[s2.$o] = 22;\n\
+             if (mutex.v._0 !== 22) throw new Error('call ident write');\n\
+             if (__rt.addr(s2) !== __rt.addr(origSlot)) throw new Error('call ident addr provenance');\n\
+             if (podViewCalls !== 0) throw new Error('expected 0 pod_view on initialized field slots, got ' + podViewCalls);\n\
+             // Numeric array slot must fall back cleanly to __rt.pod_view (supports pointer arithmetic).\n\
+             const arr = [{{ _0: 5 }}, {{ _0: 9 }}];\n\
+             const sArr = castIdent({{ $b: arr, $o: 0 }});\n\
+             if (sArr.$b[sArr.$o] !== 5 || sArr.$b[sArr.$o + 1] !== 9) throw new Error('numeric array fallback read');\n\
+             sArr.$b[sArr.$o] = 42;\n\
+             if (arr[0]._0 !== 42) throw new Error('numeric array fallback write');\n\
+             if (podViewCalls !== 1) throw new Error('expected 1 pod_view for numeric array slot, got ' + podViewCalls);\n\
+             // Uninitialized field (`undefined`) must also fall back cleanly to __rt.pod_view.\n\
+             const uninit = {{ v: undefined }};\n\
+             const sUninit = castField(uninit);\n\
+             if (podViewCalls !== 2 || !sUninit) throw new Error('expected pod_view fallback on uninit field');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out_call = test_node::run(test_node::Node::Stdin(&script_call)).expect("node failed");
+        assert!(
+            out_call.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out_call.stderr),
+            String::from_utf8_lossy(&out_call.stdout),
+        );
+    }
+
+    #[test]
+    fn slice_to_scalar_ptr_cast_does_not_inherit_deferred_thin_unscale() {
+        const T_U8: TypeId = TypeId(0);
+        const T_U32: TypeId = TypeId(1);
+        const T_SLICE_U8: TypeId = TypeId(2);
+        const T_PTR_U8: TypeId = TypeId(3);
+        const T_PTR_U32: TypeId = TypeId(4);
+        const T_PTR_SLICE_U8: TypeId = TypeId(5);
+
+        let mut interns = Interns::default();
+        let mk = |id: TypeId,
+                  kind: TypeKind,
+                  size: u64,
+                  unsized_ty: bool,
+                  pf: Option<PointerForm>| {
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            let byte_element = size == 1
+                && matches!(
+                    kind,
+                    TypeKind::Integer {
+                        width: IntWidth::W8,
+                        ..
+                    }
+                );
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: if unsized_ty {
+                    LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap())
+                } else {
+                    LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap())
+                },
+                js: JsFacts {
+                    int,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: pf,
+                    byte_element,
+                    fields: Vec::new(),
+                },
+            }
+        };
+        interns.intern_type(mk(
+            T_U8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(
+            T_U32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.intern_type(mk(T_SLICE_U8, TypeKind::Slice(T_U8), 0, true, None));
+        interns.intern_type(mk(
+            T_PTR_U8,
+            TypeKind::RawPointer {
+                pointee: T_U8,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_PTR_U32,
+            TypeKind::RawPointer {
+                pointee: T_U32,
+                mutable: true,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk(
+            T_PTR_SLICE_U8,
+            TypeKind::RawPointer {
+                pointee: T_SLICE_U8,
+                mutable: false,
+            },
+            8,
+            false,
+            Some(PointerForm::FatSlice),
+        ));
+
+        // One function containing BOTH:
+        //   (a) closed thin `*mut u8 -> *mut u32` used by two `Read`s (non-inline -> eligible for
+        //       deferred unscale `{ $b: p, $o: 0 }`),
+        //   (b) escaping fat `*const [u8] -> *mut u32` returned directly (peels `Slice(u8) -> u8`
+        //       recursively, which MUST materialize `__rt.unscale_scalar` instead of `{ $b, $o: 0 }`).
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 403,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![T_PTR_U8, T_PTR_SLICE_U8],
+                result: T_PTR_U32,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: T_PTR_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_SLICE_U8,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_U32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_U32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_U32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: T_PTR_U32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    Op::value(
+                        ValueId(2),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: T_PTR_U8,
+                            to: T_PTR_U32,
+                        },
+                    ),
+                    Op::value(ValueId(3), OriginId(0), OpKind::Deref(ValueId(2))),
+                    Op::value(ValueId(4), OriginId(0), OpKind::Deref(ValueId(2))),
+                    Op::value(
+                        ValueId(5),
+                        OriginId(0),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: T_PTR_SLICE_U8,
+                            to: T_PTR_U32,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        };
+
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let summary = ItemSummary::synthetic_available(JsName::from("slice_unscale_403"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::default(),
+        );
+
+        let thin_expr = cx
+            .cast_pointer(T_U8, T_U32, jsast::id("p_thin"))
+            .expect("thin u8 -> u32 cast");
+        let thin_js = jsast::expr_to_string(&thin_expr);
+        assert!(
+            !thin_js.contains("unscale_scalar") && thin_js.contains("$b: p_thin"),
+            "direct closed thin *mut u8 -> *mut u32 should still defer unscale_scalar: {thin_js}"
+        );
+
+        let slice_expr = cx
+            .cast_pointer(T_SLICE_U8, T_U32, jsast::id("p_slice"))
+            .expect("slice [u8] -> u32 cast");
+        let slice_js = jsast::expr_to_string(&slice_expr);
+        assert!(
+            slice_js.contains("__rt.unscale_scalar("),
+            "peeled *const [u8] -> *mut u32 MUST materialize unscale_scalar instead of inheriting deferred thin unscale: {slice_js}"
+        );
+
+        let mat_expr = cx
+            .cast_pointer_materialized(T_U8, T_U32, jsast::id("p_off"))
+            .expect("materialized u8 -> u32 cast");
+        let mat_js = jsast::expr_to_string(&mat_expr);
+        assert!(
+            mat_js.contains("__rt.unscale_scalar("),
+            "cast_pointer_materialized must always emit unscale_scalar: {mat_js}"
         );
     }
 }

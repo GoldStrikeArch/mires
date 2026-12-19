@@ -52,14 +52,20 @@ impl Intrinsic<'_, '_> {
         }
         let src_val = self.args.get(source).copied();
         let dst_val = self.args.get(target).copied();
-        let count_is_one = self.args.get(2).is_some_and(|v| {
-            self.cx.def_of(*v).is_some_and(|op| {
-                matches!(
-                    op.kind,
-                    OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar { bits: 1, .. })
-                )
-            })
-        });
+        let const_count = self.constant_copy_count(2);
+        let count_is_zero = const_count == Some(0);
+        let count_is_one = const_count == Some(1);
+        if !volatile && count_is_zero && self.cx.opts.is_optimized() {
+            let (dst, src) = (self.arg(target)?, self.arg(source)?);
+            let mut stmts = Vec::new();
+            if !jsast::is_droppable(&src) {
+                stmts.push(jsast::expr_stmt(src));
+            }
+            if !jsast::is_droppable(&dst) {
+                stmts.push(jsast::expr_stmt(dst));
+            }
+            return Ok(Outcome::Done(stmts));
+        }
         let both_w2 = self.cx.ptr_world_of_val(dst_val).is_world2_linear()
             && self.cx.ptr_world_of_val(src_val).is_world2_linear();
         if both_w2 {
@@ -89,6 +95,9 @@ impl Intrinsic<'_, '_> {
             ));
         }
         let (dst, src) = (self.arg(target)?, self.arg(source)?);
+        if !volatile && count_is_one && self.can_inline_copy_one(source, target, pointee) {
+            return self.inline_copy_one(pointee, dst, src, dst_val, src_val, overlapping);
+        }
         if !volatile && !count_is_one && self.can_inline_ta_copy(source, target, pointee) {
             return self.inline_ta_copy(source, target, pointee, dst, src, overlapping);
         }
@@ -107,6 +116,168 @@ impl Intrinsic<'_, '_> {
             overlapping,
             count_is_one,
         )))
+    }
+
+    /// Resolves a compile-time constant `usize` copy count, peeling `Copy`/`Move` hops.
+    fn constant_copy_count(&self, index: usize) -> Option<u64> {
+        let mut cur = *self.args.get(index)?;
+        for _ in 0..8 {
+            let op = self.cx.def_of(cur)?;
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => return u64::try_from(*bits).ok(),
+                OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether a non-volatile 1-element `copy` / `copy_nonoverlapping` on `pointee` can lower
+    /// directly to a typed element read + write using per-component pointer-world and byte-view
+    /// soundness facts (avoiding `__rt.copy_nonoverlapping` / `_copy_slow` even when unrelated
+    /// parts of the program use raw allocations or byte views).
+    fn can_inline_copy_one(&self, source: usize, target: usize, pointee: TypeId) -> bool {
+        if !self.cx.opts.is_optimized() {
+            return false;
+        }
+        let table = self.cx.table;
+        if table.is_zst(pointee)
+            || self.cx.soa_layout(pointee).is_some()
+            || !value::is_slot_pointee(table, pointee)
+            || self.cx.flat_array_shape(pointee).is_some()
+            || matches!(
+                value::kind(table, table.peeled(pointee)),
+                Some(TypeKind::Array { .. })
+            )
+        {
+            return false;
+        }
+        let src_sum = self.cx.ptr_summary_of_val(self.args.get(source).copied());
+        let dst_sum = self.cx.ptr_summary_of_val(self.args.get(target).copied());
+        if src_sum.world.is_world2_linear()
+            || dst_sum.world.is_world2_linear()
+            || src_sum.world.needs_w2_guard()
+            || dst_sum.world.needs_w2_guard()
+            || src_sum.has_int_to_ptr
+            || dst_sum.has_int_to_ptr
+            || src_sum.byte_view.raw_byte_derefs()
+            || dst_sum.byte_view.raw_byte_derefs()
+            || !src_sum.byte_view.elide_scale_scalar()
+            || !dst_sum.byte_view.elide_scale_scalar()
+        {
+            return false;
+        }
+        let (Ok(src_ty), Ok(dst_ty)) = (self.arg_ty(source), self.arg_ty(target)) else {
+            return false;
+        };
+        table.pointer_form(src_ty) == Some(mires_object::jir::types::PointerForm::Slot)
+            && table.pointer_form(dst_ty) == Some(mires_object::jir::types::PointerForm::Slot)
+    }
+
+    /// Whether a slot destination pointer is provably backed by a numeric index (`typeof $o ===
+    /// "number"`), so direct `dst.$b[dst.$o] = val` can never hit `Object.prototype.__proto__`
+    /// even when an unrelated `"__proto__"` string exists in `interns`.
+    fn is_numeric_slot_dst(&self, dst: &Expr, dst_val: Option<ValueId>) -> bool {
+        if let Some((_, off)) = super::unwrap_safe_slot(dst) {
+            if matches!(
+                off,
+                Expr::Num(_)
+                    | Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::UShr, _, _)
+            ) {
+                return true;
+            }
+        }
+        let Some(mut cur) = dst_val else {
+            return false;
+        };
+        for _ in 0..8 {
+            let Some(def) = self.cx.def_of(cur) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(inner)
+                | OpKind::Move(inner)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: inner,
+                    ..
+                } => cur = *inner,
+                OpKind::SliceView { .. }
+                | OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    ..
+                } => return true,
+                OpKind::Call { semantic, .. } => {
+                    return matches!(
+                        semantic,
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            mires_object::jir::semantic::StandardOperation::VecAsSlice
+                                | mires_object::jir::semantic::StandardOperation::VecAsMutSlice
+                                | mires_object::jir::semantic::StandardOperation::NativeVecAsSlice
+                                | mires_object::jir::semantic::StandardOperation::NativeVecAsMutSlice
+                        )
+                    );
+                }
+                OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                    return matches!(
+                        path.last(),
+                        Some(Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. })
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn inline_copy_one(
+        &mut self,
+        pointee: TypeId,
+        dst: Expr,
+        src: Expr,
+        dst_val: Option<ValueId>,
+        src_val: Option<ValueId>,
+        overlapping: bool,
+    ) -> Res<Outcome> {
+        let mut stmts = Vec::new();
+        let src_elem = self.cx.deref_read_val(pointee, src, src_val);
+        let value = if self.cx.table.needs_clone(pointee) {
+            let (bind, tmp) = self.cx.temp(src_elem);
+            stmts.push(bind);
+            let policy = if self.cx.opts.profile == Some(mires_object::opts::Profile::ReleaseSize) {
+                value::ClonePolicy::Size
+            } else {
+                value::ClonePolicy::Speed
+            };
+            self.cx.clone_value_with_policy(pointee, tmp, policy)
+        } else if overlapping || !jsast::is_droppable(&dst) {
+            let (bind, tmp) = self.cx.temp(src_elem);
+            stmts.push(bind);
+            tmp
+        } else {
+            src_elem
+        };
+        if !self.cx.table.is_indirect(pointee)
+            && self.cx.interns.contains_str("__proto__")
+            && !self.is_numeric_slot_dst(&dst, dst_val)
+        {
+            let (db, doff) = if let Some((b, o)) = super::unwrap_safe_slot(&dst) {
+                (b, o)
+            } else if matches!(dst, Expr::Ident(_)) {
+                (ptr::slot_buf(dst.clone()), ptr::slot_off(dst))
+            } else {
+                let (bind_d, d_id) = self.cx.temp(dst);
+                stmts.push(bind_d);
+                (ptr::slot_buf(d_id.clone()), ptr::slot_off(d_id))
+            };
+            stmts.push(jsast::expr_stmt(shim_call(
+                ShimHelper::Put,
+                vec![db, doff, value],
+            )));
+            return Ok(Outcome::Done(stmts));
+        }
+        stmts.extend(self.cx.deref_write_val(pointee, dst, dst_val, value)?);
+        Ok(Outcome::Done(stmts))
     }
 
     /// Whether a non-volatile `copy` / `copy_nonoverlapping` on numeric scalar `pointee`
@@ -464,12 +635,10 @@ impl Intrinsic<'_, '_> {
                 fallback_helper,
                 vec![dst_fallback, src_fallback, n.clone()],
             ))];
-            let else_branch = if is_byte_scalar && const_count.is_none_or(|c| c <= 128) {
+            let else_branch = if is_byte_scalar {
                 let plain_cond = build_plain_byte_array_copy_cond(
                     &db,
                     &sb,
-                    &n,
-                    const_count,
                     dst_scale_guard,
                     src_scale_guard,
                     blk_guards.as_ref(),
@@ -3035,25 +3204,16 @@ fn build_ta_copy_fast_cond(
 }
 
 /// Condition for the inline non-`_blk` plain JS byte-array copy fast path (`[MaybeUninit<u8>; N]` /
-/// `[u8; N]` stack buffers with `n <= 128`).
+/// `[u8; N]` stack buffers).
 fn build_plain_byte_array_copy_cond(
     db: &Expr,
     sb: &Expr,
-    n: &Expr,
-    const_count: Option<u32>,
     dst_scale_guard: Option<Expr>,
     src_scale_guard: Option<Expr>,
     blk_guards: Option<&(Expr, Expr)>,
 ) -> Expr {
     let is_array = |buf: Expr| jsast::method_call(jsast::id("Array"), "isArray", vec![buf]);
     let mut cond = jsast::binary(BinOp::And, is_array(db.clone()), is_array(sb.clone()));
-    if const_count.is_none() {
-        cond = jsast::binary(
-            BinOp::And,
-            cond,
-            jsast::binary(BinOp::Le, n.clone(), jsast::num(128)),
-        );
-    }
     if let Some((db_blk, sb_blk)) = blk_guards {
         cond = jsast::binary(
             BinOp::And,
@@ -7058,6 +7218,254 @@ mod tests {
         assert!(
             js_field.contains("__rt.copy_nonoverlapping("),
             "struct field pointer copy must retain __rt.copy_nonoverlapping:\n{js_field}"
+        );
+    }
+
+    #[test]
+    fn const_one_and_zero_copy_inline_without_copy_shim_and_respect_per_component_guards() {
+        use mires_jir_ssa::repr::FuncBuilder;
+
+        const O: OriginId = OriginId(0);
+        let mut interns = Interns::new();
+        // Verify an unrelated `"__proto__"` string literal in CGU `interns` does NOT block
+        // 1-element copy inlining (fallback uses `__rt._put` for unknown-offset direct slots).
+        let _unrelated_proto = interns.intern_str("__proto__");
+        let copy_nonoverlap_sym = interns.intern_str("copy_nonoverlapping");
+        let copy_sym = interns.intern_str("copy");
+
+        let unit = TypeId(1);
+        let i32_ty = TypeId(2);
+        let usize_ty = TypeId(3);
+        let ptr_const_i32 = TypeId(4);
+        let ptr_mut_i32 = TypeId(5);
+        let ref_i32 = TypeId(6);
+        let ref_mut_i32 = TypeId(7);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let mk_ptr = |id: u128, kind: TypeKind| {
+            let mut d = mk_desc(id, kind, 4);
+            d.js.pointer_form = Some(PointerForm::Slot);
+            d
+        };
+        interns.types.insert(mk_ptr(
+            4,
+            TypeKind::RawPointer {
+                pointee: i32_ty,
+                mutable: false,
+            },
+        ));
+        interns.types.insert(mk_ptr(
+            5,
+            TypeKind::RawPointer {
+                pointee: i32_ty,
+                mutable: true,
+            },
+        ));
+        interns.types.insert(mk_ptr(
+            6,
+            TypeKind::Reference {
+                pointee: i32_ty,
+                mutable: false,
+            },
+        ));
+        interns.types.insert(mk_ptr(
+            7,
+            TypeKind::Reference {
+                pointee: i32_ty,
+                mutable: true,
+            },
+        ));
+
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSize),
+            ..crate::opts::Opts::default()
+        };
+
+        let build_copy = |sym: mires_object::jir::StrId, count: u128, hash: u64| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_i32, ref_mut_i32],
+                    result: unit,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let src_ref = b.param(ref_i32, O);
+            let dst_ref = b.param(ref_mut_i32, O);
+            let src = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: src_ref,
+                    from: ref_i32,
+                    to: ptr_const_i32,
+                },
+                ptr_const_i32,
+                O,
+            );
+            let dst = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: dst_ref,
+                    from: ref_mut_i32,
+                    to: ptr_mut_i32,
+                },
+                ptr_mut_i32,
+                O,
+            );
+            let n = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: count,
+                    bytes: 4,
+                }),
+                usize_ty,
+                O,
+            );
+            let n_copy = b.op(e, OpKind::Copy(n), usize_ty, O);
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: vec![i32_ty],
+                    fallback: None,
+                    args: vec![src, dst, n_copy],
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        let lower_one =
+            |name: &str, func: &Func, byte_views: ByteViewPlan, has_int_to_ptr: bool| {
+                let js_name = JsName::new(name.to_owned());
+                let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+                let dummy_body = Body::Function(FnBody {
+                    item: func.item,
+                    signature: func.sig.clone(),
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                });
+                // Global heap has non-Rc raw allocs enabled (BlkRegistered), yet our component is
+                // pure World1Managed so per-component inlining must still fire.
+                let heap = HeapPlan {
+                    non_rc_raw_alloc_reachable: true,
+                    ..HeapPlan::default()
+                };
+                let input = LowerInput {
+                    name: &js_name,
+                    body: crate::item::BodyRef::Decoded(&dummy_body),
+                    origins: None,
+                    interns: &interns,
+                    table: &interns.types,
+                    summary: &summary,
+                    opts: &opts,
+                    items: &items,
+                    drop_glue: host::EMPTY_DROP_GLUE,
+                    vtables: &vtables,
+                    byte_views,
+                    heap: Some(&heap),
+                    str_repr: crate::lower::StrWireRepr::Bytes,
+                    phase: crate::lower::LoweringPhase::BuildOnly,
+                    call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                    track_panic_unwind: false,
+                    nested_clone: NestedClone::default(),
+                };
+                let verified = func
+                    .clone()
+                    .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                    .expect("func verifies")
+                    .into_abi_rewritten_unchanged();
+                let plans = crate::lower::LowerPassPlans {
+                    has_int_to_ptr,
+                    ..crate::lower::LowerPassPlans::default()
+                };
+                let lowered = crate::lower::lower_func_with_pass_plans(&input, &verified, plans)
+                    .expect("lowers");
+                jsast::stmt_to_string(&lowered.decl)
+            };
+
+        let f_nonoverlap_1 = build_copy(copy_nonoverlap_sym, 1, 1001);
+        let js_nonoverlap_1 = lower_one(
+            "copy_nonoverlap_1",
+            &f_nonoverlap_1,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            !js_nonoverlap_1.contains("__rt.copy_nonoverlapping("),
+            "constant 1-element copy_nonoverlapping must inline without shim:\n{js_nonoverlap_1}"
+        );
+
+        let f_overlap_1 = build_copy(copy_sym, 1, 1002);
+        let js_overlap_1 = lower_one(
+            "copy_overlap_1",
+            &f_overlap_1,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            !js_overlap_1.contains("__rt.copy("),
+            "constant 1-element overlapping copy must inline without shim:\n{js_overlap_1}"
+        );
+
+        let f_zero = build_copy(copy_nonoverlap_sym, 0, 1003);
+        let js_zero = lower_one(
+            "copy_zero",
+            &f_zero,
+            ByteViewPlan::ProxyFreeElideScalar,
+            false,
+        );
+        assert!(
+            !js_zero.contains("__rt.copy_nonoverlapping("),
+            "constant 0-element copy_nonoverlapping must lower as no-op:\n{js_zero}"
+        );
+
+        // Negative: raw byte derefs + int_to_ptr must retain `__rt.copy_nonoverlapping`.
+        let js_guard = lower_one(
+            "copy_nonoverlap_1_full",
+            &f_nonoverlap_1,
+            ByteViewPlan::RawByteDerefs,
+            true,
+        );
+        assert!(
+            js_guard.contains("__rt.copy_nonoverlapping("),
+            "1-element copy must retain shim when byte views / int_to_ptr are active:\n{js_guard}"
         );
     }
 }

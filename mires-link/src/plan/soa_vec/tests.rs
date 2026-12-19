@@ -3698,3 +3698,1308 @@ fn soa_v2_accepts_internal_repr_c_boxed_slice_and_rejects_box_t_custom_alloc_and
         );
     }
 }
+
+#[test]
+fn profitability_rejects_small_vec_churn_and_retains_bulk_and_mixed_cold_literal() {
+    use crate::jir::repr::{BlockTarget, SwitchCase};
+    use crate::jir::semantic::BinaryOp;
+
+    let opts = speed_opts();
+    let heap = enabled_heap(Some(TypeId(6)));
+
+    let run_multi = |entries: Vec<(&str, Func, Interns, bool)>, run_opts: &Opts| -> SoaPlan {
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for (name, func, interns, exported) in entries {
+            let js = JsName::new(name.to_owned());
+            table.insert(js.clone(), make_link_item(name, interns, exported));
+            funcs.insert(js.clone(), Ok(func));
+            live.insert(js);
+        }
+        let repr_bodies: BTreeMap<JsName, ()> = BTreeMap::new();
+        plan(&table, &funcs, &repr_bodies, &live, run_opts, &heap)
+    };
+
+    let make_node_val = |b: &mut FuncBuilder, blk: RBlockId, f: &Fixture, x_bits: u128| {
+        let x = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: x_bits,
+                bytes: 8,
+            }),
+            f.t_f64,
+            OriginId(0),
+        );
+        let prev = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            f.t_u32,
+            OriginId(0),
+        );
+        let z = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            f.t_i32,
+            OriginId(0),
+        );
+        let st = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            f.t_bool,
+            OriginId(0),
+        );
+        b.op(
+            blk,
+            OpKind::Aggregate {
+                ty: f.t_node,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, prev, z, st],
+            },
+            f.t_node,
+            OriginId(0),
+        )
+    };
+
+    let emit_from_arr2 =
+        |b: &mut FuncBuilder, blk: RBlockId, f: &Fixture, s_from_arr: StrId| -> ValueId {
+            let n0 = make_node_val(b, blk, f, 1.0f64.to_bits() as u128);
+            let n1 = make_node_val(b, blk, f, 2.0f64.to_bits() as u128);
+            let arr = b.op(
+                blk,
+                OpKind::Aggregate {
+                    ty: f.t_arr2_node,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![n0, n1],
+                },
+                f.t_arr2_node,
+                OriginId(0),
+            );
+            b.op(
+                blk,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 20,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_from_arr,
+                    },
+                    args: vec![arr],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                },
+                f.t_vec,
+                OriginId(0),
+            )
+        };
+
+    let emit_with_cap =
+        |b: &mut FuncBuilder, blk: RBlockId, f: &Fixture, s_wcap: StrId, cap: ValueId| -> ValueId {
+            b.op(
+                blk,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 21,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_wcap,
+                    },
+                    args: vec![cap],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+                },
+                f.t_vec,
+                OriginId(0),
+            )
+        };
+
+    let build_loop_fn = |local_hash: u64,
+                         f: &Fixture,
+                         body_fn: &dyn Fn(&mut FuncBuilder, RBlockId, ValueId)|
+     -> Func {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![f.t_u32],
+                result: f.t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n_in = b.param(f.t_u32, OriginId(0));
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            f.t_u32,
+            OriginId(0),
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(header, vec![c0])),
+        );
+        let i = b.block_param(header, f.t_u32, OriginId(0));
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n_in,
+                ty: f.t_u32,
+            },
+            f.t_bool,
+            OriginId(0),
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: f.t_bool,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(body),
+                }],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        body_fn(&mut b, body, n_in);
+        let c1 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            f.t_u32,
+            OriginId(0),
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: f.t_u32,
+            },
+            f.t_u32,
+            OriginId(0),
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(None));
+        b.finish()
+    };
+
+    // 1. Small fixed-literal `vec![a, b]` directly inside a loop -> disqualified.
+    {
+        let mut f = build_node_fixture();
+        let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+        let func = build_loop_fn(101, &f, &|b, body, _| {
+            let _ = emit_from_arr2(b, body, &f, s_from_arr);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true).is_empty(),
+            "looped NativeVecFromArray(len=2) must be disqualified by profitability model"
+        );
+    }
+
+    // 2. Small fixed-literal helper called from inside a loop in caller (inter-procedural
+    //    call-loop churn, matching `extend` called from `enclose`) -> disqualified.
+    {
+        let mut f = build_node_fixture();
+        let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+        let s_helper = f.interns.intern_str("make_pair");
+        let mut bh = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 102,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: f.t_vec,
+                abi: AbiSignature::default(),
+            },
+        );
+        let v = emit_from_arr2(&mut bh, FuncBuilder::ENTRY, &f, s_from_arr);
+        bh.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        let helper_fn = bh.finish();
+
+        let driver_fn = build_loop_fn(103, &f, &|b, body, _| {
+            b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 102,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_helper,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                f.t_vec,
+                OriginId(0),
+            );
+        });
+        let soa = run_multi(
+            vec![
+                ("driver", driver_fn, f.interns.clone(), true),
+                ("make_pair", helper_fn, f.interns, false),
+            ],
+            &opts,
+        );
+        assert!(
+            soa.is_empty(),
+            "small-literal helper called from a loop must be disqualified"
+        );
+    }
+
+    // 3. `Vec::with_capacity(const 4)` inside a loop with no bulk constructors -> disqualified.
+    {
+        let mut f = build_node_fixture();
+        let s_wcap = f.interns.intern_str("mires_vec_with_capacity");
+        let func = build_loop_fn(104, &f, &|b, body, _| {
+            let c4 = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                f.t_u32,
+                OriginId(0),
+            );
+            let _ = emit_with_cap(b, body, &f, s_wcap, c4);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true).is_empty(),
+            "looped NativeVecWithCapacity(const 4) must be disqualified"
+        );
+    }
+
+    // 4. Cold-only small fixed-literal `vec![a, b]` (no bulk, no Vec::new, no loop growth) -> disqualified.
+    {
+        let mut f = build_node_fixture();
+        let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 105,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: f.t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let _ = emit_from_arr2(&mut b, FuncBuilder::ENTRY, &f, s_from_arr);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        assert!(
+            run_plan(b.finish(), f.interns, &opts, &heap, true).is_empty(),
+            "cold-only small fixed-literal Vec with no bulk or loop growth must be disqualified"
+        );
+    }
+
+    // 5. Bulk `Vec::with_capacity(dynamic_n)` (even inside a loop) -> retained!
+    {
+        let mut f = build_node_fixture();
+        let s_wcap = f.interns.intern_str("mires_vec_with_capacity");
+        let func = build_loop_fn(106, &f, &|b, body, n_in| {
+            let _ = emit_with_cap(b, body, &f, s_wcap, n_in);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "bulk Vec::with_capacity(dynamic) must retain SoA"
+        );
+    }
+
+    // 6. Bulk `Vec::with_capacity(const 64)` (> SMALL_CONST_VEC_MAX) inside a loop -> retained!
+    {
+        let mut f = build_node_fixture();
+        let s_wcap = f.interns.intern_str("mires_vec_with_capacity");
+        let func = build_loop_fn(107, &f, &|b, body, _| {
+            let c64 = b.op(
+                body,
+                OpKind::Const(ConstTree::Scalar { bits: 64, bytes: 4 }),
+                f.t_u32,
+                OriginId(0),
+            );
+            let _ = emit_with_cap(b, body, &f, s_wcap, c64);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "large constant Vec::with_capacity(64) must retain SoA"
+        );
+    }
+
+    // 7. Mixed cold `vec![a, b]` (depth 0) + bulk `Vec::with_capacity(dynamic_n)` (depth 0),
+    //    even when both live in `run_once` called from an outer benchmark loop `run_iters` -> retained!
+    {
+        let mut f = build_node_fixture();
+        let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+        let s_wcap = f.interns.intern_str("mires_vec_with_capacity");
+        let s_run_once = f.interns.intern_str("run_once");
+        let mut bo = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 108,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![f.t_u32],
+                result: f.t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n_in = bo.param(f.t_u32, OriginId(0));
+        let _seed = emit_from_arr2(&mut bo, FuncBuilder::ENTRY, &f, s_from_arr);
+        let _bulk = emit_with_cap(&mut bo, FuncBuilder::ENTRY, &f, s_wcap, n_in);
+        bo.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let run_once_fn = bo.finish();
+
+        // Standalone (depth 0): retained.
+        assert!(
+            run_plan(run_once_fn.clone(), f.interns.clone(), &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "cold vec![a, b] alongside bulk Vec::with_capacity(n) must retain SoA"
+        );
+
+        // Called from an outer benchmark loop (both at effective depth 1): still retained.
+        let run_iters_fn = build_loop_fn(109, &f, &|b, body, n_arg| {
+            b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 108,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_run_once,
+                    },
+                    args: vec![n_arg],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                f.t_unit,
+                OriginId(0),
+            );
+        });
+        let soa = run_multi(
+            vec![
+                ("run_iters", run_iters_fn, f.interns.clone(), true),
+                ("run_once", run_once_fn, f.interns, false),
+            ],
+            &opts,
+        );
+        assert!(
+            soa.layouts.contains_key(&f.t_node),
+            "outer driver loop over run_once(cold vec![a,b] + bulk with_capacity) must retain SoA"
+        );
+    }
+
+    // 8. Seeded arena (`vec![a, b]` at depth 0 + `push` inside a loop) -> retained!
+    {
+        let mut f = build_node_fixture();
+        let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+        let s_push = f.interns.intern_str("mires_vec_push");
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 110,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![f.t_u32],
+                result: f.t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n_in = b.param(f.t_u32, OriginId(0));
+        let v_cell = b.cell(f.t_vec, false, OriginId(0));
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(v_cell), OriginId(0));
+        let seed = emit_from_arr2(&mut b, FuncBuilder::ENTRY, &f, s_from_arr);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore {
+                cell: v_cell,
+                v: seed,
+            },
+            OriginId(0),
+        );
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            f.t_u32,
+            OriginId(0),
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(header, vec![c0])),
+        );
+        let i = b.block_param(header, f.t_u32, OriginId(0));
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n_in,
+                ty: f.t_u32,
+            },
+            f.t_bool,
+            OriginId(0),
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: f.t_bool,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(body),
+                }],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let elem = make_node_val(&mut b, body, &f, 3.0f64.to_bits() as u128);
+        let v_mut = b.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Cell(v_cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            f.t_mut_vec,
+            OriginId(0),
+        );
+        b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 22,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_push,
+                },
+                args: vec![v_mut, elem],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            f.t_unit,
+            OriginId(0),
+        );
+        let c1 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            f.t_u32,
+            OriginId(0),
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: f.t_u32,
+            },
+            f.t_u32,
+            OriginId(0),
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(None));
+        assert!(
+            run_plan(b.finish(), f.interns, &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "seeded arena (depth-0 vec![a, b] + loop push) must retain SoA"
+        );
+    }
+
+    // 9. Bulk `Vec::with_capacity(n)` at depth 1 + inner-loop helper returning `vec![a, b]`
+    //    at depth 2 (exact `d3::Circle` shape: small-const strictly deeper than bulk) -> disqualified!
+    {
+        let mut f = build_node_fixture();
+        let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+        let s_wcap = f.interns.intern_str("mires_vec_with_capacity");
+        let s_extend = f.interns.intern_str("extend_basis");
+        let s_enclose = f.interns.intern_str("enclose_loop");
+
+        let mut be = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 111,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: f.t_vec,
+                abi: AbiSignature::default(),
+            },
+        );
+        let v = emit_from_arr2(&mut be, FuncBuilder::ENTRY, &f, s_from_arr);
+        be.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        let extend_fn = be.finish();
+
+        let enclose_fn = build_loop_fn(112, &f, &|b, body, _| {
+            b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 111,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_extend,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                f.t_vec,
+                OriginId(0),
+            );
+        });
+
+        let pack_fn = build_loop_fn(113, &f, &|b, body, n_in| {
+            let _ = emit_with_cap(b, body, &f, s_wcap, n_in);
+            b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 112,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_enclose,
+                    },
+                    args: vec![n_in],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                f.t_unit,
+                OriginId(0),
+            );
+        });
+
+        let soa = run_multi(
+            vec![
+                ("pack_loop", pack_fn, f.interns.clone(), true),
+                ("enclose_loop", enclose_fn, f.interns.clone(), false),
+                ("extend_basis", extend_fn, f.interns, false),
+            ],
+            &opts,
+        );
+        assert!(
+            soa.is_empty(),
+            "small-literal helper strictly deeper than bulk constructor must be disqualified"
+        );
+    }
+}
+
+#[test]
+fn lower_soa_vec_from_array_writes_directly_without_temp_arrays_or_set_and_preserves_order() {
+    use crate::lower::js::soa::needed_helper_items;
+    use crate::lower::js::JsCx;
+
+    let mut f = build_node_fixture();
+    let s_from_arr = f.interns.intern_str("mires_vec_from_array");
+    let s_push = f.interns.intern_str("mires_vec_push");
+    let s_cap = f.interns.intern_str("mires_vec_capacity");
+    let s_slice = f.interns.intern_str("mires_vec_as_slice");
+    let s_with_cap = f.interns.intern_str("mires_vec_with_capacity");
+    let s_arr1 = f.interns.intern_str("[Node; 1]");
+    let s_tick = f.interns.intern_str("tick");
+
+    // Add `[Node; 1]` so we also exercise `vec![single]` -> push -> `soa_grow` clamping `1 -> 4`.
+    let t_arr1_node = TypeId(40);
+    let mut arr1_d = TypeDescriptor {
+        id: t_arr1_node,
+        name: Some(s_arr1),
+        kind: TypeKind::Array {
+            element: f.t_node,
+            length: 1,
+        },
+        layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_arr1_node),
+    };
+    arr1_d.js.is_indirect = true;
+    arr1_d.js.needs_clone = true;
+    f.interns.types.insert(arr1_d);
+
+    let lower_fn = |func: &Func, fn_name: &str, f: &Fixture, soa: &SoaPlan, heap: &HeapPlan| {
+        let opts = speed_opts();
+        let plan_fn = crate::lower::fuse::plan(func, None, &f.interns.types, &f.interns, &opts);
+        let structured = crate::lower::structure::structure(func, &plan_fn, &f.interns.types)
+            .expect("structure");
+        let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+        let mut cx = JsCx::new(
+            func,
+            &plan_fn,
+            &f.interns.types,
+            &f.interns,
+            &opts,
+            &summary,
+            None,
+        )
+        .with_heap(Some(heap))
+        .with_soa(Some(soa));
+        let (body, _tmps) = crate::lower::js::emit::emit(&mut cx, structured.region).expect("emit");
+        let mut prelude = Vec::new();
+        for v in &plan_fn.declared_order {
+            if let Some(n) = plan_fn.names.get(v) {
+                prelude.push(mires_jsast::jsast::Stmt::Let(n.clone(), None));
+            }
+        }
+        for n in plan_fn.cell_names.values() {
+            prelude.push(mires_jsast::jsast::Stmt::Let(n.clone(), None));
+        }
+        for n in cx.temps() {
+            prelude.push(mires_jsast::jsast::Stmt::Let(n, None));
+        }
+        prelude.extend(body);
+        let params = func
+            .params()
+            .iter()
+            .map(|v| plan_fn.names.get(v).cloned().unwrap_or_default())
+            .collect();
+        let decl = mires_jsast::jsast::function(fn_name.to_owned(), params, prelude);
+        mires_jsast::jsast::stmt_to_string(&decl)
+    };
+
+    // Build an SoA plan via a clean bulk constructor function so lowering exercises committed SoA.
+    let opts = speed_opts();
+    let heap = enabled_heap(Some(f.t_node));
+    let mut b_plan = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 200,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![f.t_u32],
+            result: f.t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let cap_in = b_plan.param(f.t_u32, OriginId(0));
+    b_plan.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 200,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_with_cap,
+            },
+            args: vec![cap_in],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    b_plan.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    let soa = run_plan(b_plan.finish(), f.interns.clone(), &opts, &heap, true);
+    assert!(soa.layouts.contains_key(&f.t_node));
+
+    // Function 1: Fused inline `Aggregate([Node; 2])` with side-effect calls, `+0.0`, `-0.0`,
+    // `bool` true/false, and `SmiU32`, plus `vec![n0]` followed by `push` -> `capacity` (4!).
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![f.t_arr2_node],
+            result: f.t_vec,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let opaque_arr = b.param(f.t_arr2_node, OriginId(0));
+
+    // Side-effectful calls returning f64 for element 0 then element 1.
+    let c1_tag = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        f.t_u32,
+        OriginId(0),
+    );
+    let x0 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_tick,
+            },
+            args: vec![c1_tag],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        f.t_f64,
+        OriginId(0),
+    );
+    let c0_u32 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        f.t_u32,
+        OriginId(0),
+    );
+    let c_neg0 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar {
+            bits: (-0.0f64).to_bits() as u128,
+            bytes: 8,
+        }),
+        f.t_f64,
+        OriginId(0),
+    );
+    let c_max_u32 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar {
+            bits: u128::from(u32::MAX),
+            bytes: 4,
+        }),
+        f.t_u32,
+        OriginId(0),
+    );
+    let c_z0 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        f.t_i32,
+        OriginId(0),
+    );
+    let c_z1 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 9, bytes: 4 }),
+        f.t_i32,
+        OriginId(0),
+    );
+    let c_false = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+        f.t_bool,
+        OriginId(0),
+    );
+    let c_true = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        f.t_bool,
+        OriginId(0),
+    );
+    let n0 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: f.t_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![x0, c0_u32, c_z0, c_false],
+        },
+        f.t_node,
+        OriginId(0),
+    );
+    let c2_tag = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+        f.t_u32,
+        OriginId(0),
+    );
+    let _tick2 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_tick,
+            },
+            args: vec![c2_tag],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        f.t_f64,
+        OriginId(0),
+    );
+    let n1 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: f.t_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![c_neg0, c_max_u32, c_z1, c_true],
+        },
+        f.t_node,
+        OriginId(0),
+    );
+    let agg2 = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: f.t_arr2_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![n0, n1],
+        },
+        f.t_arr2_node,
+        OriginId(0),
+    );
+    let vec_fused = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 201,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_from_arr,
+            },
+            args: vec![agg2],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    // Also exercise opaque unfused `[Node; 2]` parameter -> `NativeVecFromArray`.
+    let _vec_opaque = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 202,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_from_arr,
+            },
+            args: vec![opaque_arr],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(vec_fused)));
+    let fn_fused = b.finish();
+    let js_fused = lower_fn(&fn_fused, "test_from_array", &f, &soa, &heap);
+    assert!(
+        !js_fused.contains(".set("),
+        "small fused & opaque NativeVecFromArray must not call .set():\n{js_fused}"
+    );
+
+    // Function 2: Fused inline `Repeat([Node; 2])` and `Const([Node; 2])`, plus `vec![one]` + `push`
+    // verifying `soa_grow` jumps directly from `cap = 1` to `min_cap = 4`.
+    let mut b2 = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 203,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: Vec::new(),
+            result: f.t_u32,
+            abi: AbiSignature::default(),
+        },
+    );
+    let rx = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 7.5f64.to_bits() as u128,
+            bytes: 8,
+        }),
+        f.t_f64,
+        OriginId(0),
+    );
+    let rprev = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+        f.t_u32,
+        OriginId(0),
+    );
+    let rz = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        f.t_i32,
+        OriginId(0),
+    );
+    let rst = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        f.t_bool,
+        OriginId(0),
+    );
+    let rnode = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: f.t_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![rx, rprev, rz, rst],
+        },
+        f.t_node,
+        OriginId(0),
+    );
+    let rep2 = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Repeat { v: rnode, count: 2 },
+        f.t_arr2_node,
+        OriginId(0),
+    );
+    let _vec_rep = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 204,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_from_arr,
+            },
+            args: vec![rep2],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    let const_arr = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Aggregate(vec![
+            ConstTree::Aggregate(vec![
+                ConstTree::Scalar {
+                    bits: 1.25f64.to_bits() as u128,
+                    bytes: 8,
+                },
+                ConstTree::Scalar { bits: 5, bytes: 4 },
+                ConstTree::Scalar { bits: 0, bytes: 4 },
+                ConstTree::Scalar { bits: 0, bytes: 1 },
+            ]),
+            ConstTree::Aggregate(vec![
+                ConstTree::Scalar {
+                    bits: 2.5f64.to_bits() as u128,
+                    bytes: 8,
+                },
+                ConstTree::Scalar { bits: 6, bytes: 4 },
+                ConstTree::Scalar { bits: 11, bytes: 4 },
+                ConstTree::Scalar { bits: 1, bytes: 1 },
+            ]),
+        ])),
+        f.t_arr2_node,
+        OriginId(0),
+    );
+    let _vec_const = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 205,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_from_arr,
+            },
+            args: vec![const_arr],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    // `let mut v = vec![n]; v.push(n); v.capacity()` -> must jump directly from 1 to 4!
+    let single_x = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 9.0f64.to_bits() as u128,
+            bytes: 8,
+        }),
+        f.t_f64,
+        OriginId(0),
+    );
+    let single_node = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: f.t_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![single_x, rprev, rz, rst],
+        },
+        f.t_node,
+        OriginId(0),
+    );
+    let arr1 = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: t_arr1_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![single_node],
+        },
+        t_arr1_node,
+        OriginId(0),
+    );
+    let v_cell = b2.cell(f.t_vec, false, OriginId(0));
+    b2.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(v_cell), OriginId(0));
+    let v1 = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 206,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_from_arr,
+            },
+            args: vec![arr1],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+        },
+        f.t_vec,
+        OriginId(0),
+    );
+    b2.effect(
+        FuncBuilder::ENTRY,
+        OpKind::CellStore {
+            cell: v_cell,
+            v: v1,
+        },
+        OriginId(0),
+    );
+    let v_mut = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::BorrowView {
+            root: Root::Cell(v_cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        f.t_mut_vec,
+        OriginId(0),
+    );
+    let second_node = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: f.t_node,
+            variant: 0,
+            active_field: None,
+            fields: vec![rx, rprev, rz, rst],
+        },
+        f.t_node,
+        OriginId(0),
+    );
+    b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 207,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_push,
+            },
+            args: vec![v_mut, second_node],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+        },
+        f.t_unit,
+        OriginId(0),
+    );
+    let v_ref = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::BorrowView {
+            root: Root::Cell(v_cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        f.t_ref_vec,
+        OriginId(0),
+    );
+    let _sl = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 208,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_slice,
+            },
+            args: vec![v_ref],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+        },
+        f.t_ref_slice,
+        OriginId(0),
+    );
+    let cap_after = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 209,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_cap,
+            },
+            args: vec![v_ref],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecCapacity),
+        },
+        f.t_u32,
+        OriginId(0),
+    );
+    b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cap_after)));
+    let fn_rep = b2.finish();
+    let js_rep = lower_fn(&fn_rep, "test_rep_const_grow", &f, &soa, &heap);
+    assert!(
+        !js_rep.contains(".set("),
+        "small repeat & const NativeVecFromArray must not call .set():\n{js_rep}"
+    );
+
+    let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+    let helpers = needed_helper_items(&soa, &refs, &BTreeSet::new());
+    let mut program = String::from(
+        "const __rt = { js_abort(m) { throw new Error(m); } };\n\
+         const log = [];\n\
+         function tick(n) { log.push(n); return n * 10.5; }\n",
+    );
+    for h in &helpers {
+        program.push_str(&h.js);
+    }
+    program.push_str(&js_fused);
+    program.push('\n');
+    program.push_str(&js_rep);
+    program.push_str(
+        "\nconst opaque = { f0: [1, 2], f1: [3, 4], f2: [5, 6], f3: [0, 1] };\n\
+         const v = test_from_array(opaque);\n\
+         if (log.join(',') !== '1,2') throw new Error('bad eval order: ' + log.join(','));\n\
+         if (v.len !== 2) throw new Error('bad len: ' + v.len);\n\
+         if (v.buf.f0[0] !== 10.5 || !Object.is(v.buf.f0[1], -0)) {\n\
+           throw new Error('bad f0: ' + v.buf.f0[0] + ', ' + v.buf.f0[1]);\n\
+         }\n\
+         if (v.buf.f1[0] !== 0 || v.buf.f1[1] !== -1) {\n\
+           throw new Error('bad f1: ' + v.buf.f1[0] + ', ' + v.buf.f1[1]);\n\
+         }\n\
+         if (v.buf.f2[0] !== 0 || v.buf.f2[1] !== 9) {\n\
+           throw new Error('bad f2: ' + v.buf.f2[0] + ', ' + v.buf.f2[1]);\n\
+         }\n\
+         if (v.buf.f3[0] !== 0 || v.buf.f3[1] !== 1) {\n\
+           throw new Error('bad f3: ' + v.buf.f3[0] + ', ' + v.buf.f3[1]);\n\
+         }\n\
+         const cap = test_rep_const_grow();\n\
+         if (cap !== 4) throw new Error('expected grow cap 1 -> 4, got ' + cap);\n\
+         console.log('FROM_ARRAY_OK');\n",
+    );
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("FROM_ARRAY_OK"),
+        "node execution failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        program
+    );
+}

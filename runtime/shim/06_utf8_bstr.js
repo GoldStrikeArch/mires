@@ -537,19 +537,22 @@ globalThis.__rt._bstr_memo_clear = () => {
   if (_bsub_clear !== undefined) _bsub_clear();
 };
 
-// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 5-entry long (pinned root +
-// 4-slot child ring) and 256-slot direct-mapped short-string caches outside
-// `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
+// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 6-entry long (2-slot MRU
+// parent cache + 4-slot child ring) and 256-slot direct-mapped short-string
+// caches outside `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
 globalThis.__rt._bstr_sub_reset = () => {
-  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = "";
-  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = undefined;
+  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = _bsub_k5 = _bsub_miss0 = _bsub_miss1 = "";
+  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = _bsub_v5 = undefined;
   _bsub_i = 0;
   if (_bshort_dirty) {
     _bshort_k.fill("");
     _bshort_v.fill(undefined);
     _bshort_dirty = false;
   }
-  if (globalThis.__rt._bstr_memo.map.size === 0) globalThis.__rt._bsub_prop = null;
+  if (globalThis.__rt._bstr_memo.map.size === 0) {
+    _bsub_max_len = 0;
+    globalThis.__rt._bsub_prop = null;
+  }
 };
 let _bsub_k0 = "";
 let _bsub_v0;
@@ -561,6 +564,11 @@ let _bsub_k3 = "";
 let _bsub_v3;
 let _bsub_k4 = "";
 let _bsub_v4;
+let _bsub_k5 = "";
+let _bsub_v5;
+let _bsub_miss0 = "";
+let _bsub_miss1 = "";
+let _bsub_max_len = 0;
 let _bsub_i = 0;
 const _bshort_k = new Array(256).fill("");
 const _bshort_v = new Array(256).fill(undefined);
@@ -573,22 +581,31 @@ function _bshort_put(k, v) {
   _bshort_v[h] = v;
   _bshort_dirty = true;
 }
+function _bsub_ring(k, v) {
+  if (_bsub_i === 0) { _bsub_k2 = k; _bsub_v2 = v; }
+  else if (_bsub_i === 1) { _bsub_k3 = k; _bsub_v3 = v; }
+  else if (_bsub_i === 2) { _bsub_k4 = k; _bsub_v4 = v; }
+  else { _bsub_k5 = k; _bsub_v5 = v; }
+  _bsub_i = (_bsub_i + 1) & 3;
+}
+function _bsub_promote(k, v) {
+  if (_bsub_k1 !== "") _bsub_ring(_bsub_k1, _bsub_v1);
+  if (_bsub_k0 !== "") { _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0; }
+  _bsub_k0 = k; _bsub_v0 = v;
+}
 function _bsub_set(k, v, child) {
-  if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length === _bsub_k0.length)) {
-    if (_bsub_k0 !== "") {
-      _bsub_k4 = _bsub_k3; _bsub_v4 = _bsub_v3;
-      _bsub_k3 = _bsub_k2; _bsub_v3 = _bsub_v2;
-      _bsub_k2 = _bsub_k1; _bsub_v2 = _bsub_v1;
-      _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0;
-    }
-    _bsub_k0 = k; _bsub_v0 = v;
+  if (k === _bsub_miss0) _bsub_miss0 = "";
+  if (k === _bsub_miss1) _bsub_miss1 = "";
+  if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length >= (_bsub_k0.length >>> 2))) {
+    _bsub_promote(k, v);
     return;
   }
-  if (_bsub_i === 0) { _bsub_k1 = k; _bsub_v1 = v; }
-  else if (_bsub_i === 1) { _bsub_k2 = k; _bsub_v2 = v; }
-  else if (_bsub_i === 2) { _bsub_k3 = k; _bsub_v3 = v; }
-  else { _bsub_k4 = k; _bsub_v4 = v; }
-  _bsub_i = (_bsub_i + 1) & 3;
+  if (!child) {
+    if (_bsub_k1 !== "") _bsub_ring(_bsub_k1, _bsub_v1);
+    _bsub_k1 = k; _bsub_v1 = v;
+    return;
+  }
+  _bsub_ring(k, v);
 }
 function _bsub_put(k, v, child) {
   if (k === _bsub_k0) { _bsub_k0 = k; _bsub_v0 = v; return; }
@@ -596,6 +613,7 @@ function _bsub_put(k, v, child) {
   if (k === _bsub_k2) { _bsub_k2 = k; _bsub_v2 = v; return; }
   if (k === _bsub_k3) { _bsub_k3 = k; _bsub_v3 = v; return; }
   if (k === _bsub_k4) { _bsub_k4 = k; _bsub_v4 = v; return; }
+  if (k === _bsub_k5) { _bsub_k5 = k; _bsub_v5 = v; return; }
   _bsub_set(k, v, child);
 }
 
@@ -659,11 +677,12 @@ function _bstr_bytes_long(s, n) {
     if (s === _bsub_k2) { _bsub_k2 = s; return _bsub_v2; }
     if (s === _bsub_k3) { _bsub_k3 = s; return _bsub_v3; }
     if (s === _bsub_k4) { _bsub_k4 = s; return _bsub_v4; }
+    if (s === _bsub_k5) { _bsub_k5 = s; return _bsub_v5; }
   }
   const memo = globalThis.__rt._bstr_memo;
-  let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
+  let record = n <= _bsub_max_len && s !== _bsub_miss0 && s !== _bsub_miss1 && memo.map.size !== 0 ? memo.map.get(s) : undefined;
   if (record !== undefined) {
-    _bsub_set(s, record, true);
+    _bsub_set(s, record, false);
     if (globalThis.__rt._bsub_prop === null) {
       _bsub_clear = globalThis.__rt._bstr_sub_reset;
       globalThis.__rt._bsub_prop = _bstr_sub_propagate;
@@ -688,6 +707,7 @@ function _bstr_bytes_long(s, n) {
     _bsrc_v = s;
   }
   _bstr_memo_put(memo.map, s, record, n);
+  if (n > _bsub_max_len) _bsub_max_len = n;
   _bsub_set(s, record, false);
   if (globalThis.__rt._bsub_prop === null) {
     _bsub_clear = globalThis.__rt._bstr_sub_reset;
@@ -719,15 +739,49 @@ function _bstr_sub_propagate(s, start, sub, buf) {
     } else {
       if (_bsub_k0 !== "") {
         if (s === _bsub_k0) { _bsub_k0 = s; parent = _bsub_v0; }
-        else if (s === _bsub_k1) { _bsub_k1 = s; parent = _bsub_v1; }
-        else if (s === _bsub_k2) { _bsub_k2 = s; parent = _bsub_v2; }
-        else if (s === _bsub_k3) { _bsub_k3 = s; parent = _bsub_v3; }
-        else if (s === _bsub_k4) { _bsub_k4 = s; parent = _bsub_v4; }
+        else if (s === _bsub_k1) {
+          parent = _bsub_v1;
+          if (sn >= _bsub_k0.length) {
+            _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0;
+            _bsub_k0 = s; _bsub_v0 = parent;
+          } else {
+            _bsub_k1 = s;
+          }
+        } else if (s === _bsub_k2) {
+          parent = _bsub_v2;
+          _bsub_k2 = _bsub_k1; _bsub_v2 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        } else if (s === _bsub_k3) {
+          parent = _bsub_v3;
+          _bsub_k3 = _bsub_k1; _bsub_v3 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        } else if (s === _bsub_k4) {
+          parent = _bsub_v4;
+          _bsub_k4 = _bsub_k1; _bsub_v4 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        } else if (s === _bsub_k5) {
+          parent = _bsub_v5;
+          _bsub_k5 = _bsub_k1; _bsub_v5 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        }
       }
       if (parent === undefined) {
+        if (sn > _bsub_max_len) return;
+        if (s === _bsub_miss0) { _bsub_miss0 = s; return; }
+        if (s === _bsub_miss1) { _bsub_miss1 = s; return; }
         const map = globalThis.__rt._bstr_memo.map;
         if (map.size === 0) return;
         parent = map.get(s);
+        if (parent === undefined) {
+          if (sn >= _bsub_miss0.length) {
+            _bsub_miss1 = _bsub_miss0;
+            _bsub_miss0 = s;
+          } else {
+            _bsub_miss1 = s;
+          }
+          return;
+        }
+        _bsub_promote(s, parent);
       }
     }
     if (parent === undefined) return;

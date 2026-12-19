@@ -1,19 +1,25 @@
 //! Pointer dereference read/write, slot-struct/array inline overwrite fast paths, and
 //! little-endian bitwise byte load/store lowering.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::opt::dynamic_witness::{self, WitnessPass};
-use mires_jir_ssa::repr::{OpKind, ValueId};
-use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
-use mires_jsast::ptr::{self, PtrProp};
-use mires_object::jir::semantic::CastKind;
+use mires_jir_ssa::repr::{Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt, UnOp};
+use mires_jsast::ptr::{self, PtrProp, BUF, OFF};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{BinaryOp, CastKind, DropGlue};
 use mires_object::jir::types::{
-    AdtKind, EnumRepr, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, EnumRepr, FieldKey, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind,
+    TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::ast_util::is_one_num;
+use super::super::ast_util::{expr_mentions_ident, is_one_num, is_zero_num};
 use super::super::value::{self, is_slot_pointee, size_of};
 use super::super::{match_shim_member, shim_call, JsCx, Res};
+use super::cast::type_fp;
+use super::use_index::PtrUseSite;
 use super::{
     is_non_object_literal, parse_slot_literal, peel_seq, peel_seq_ref, peel_seq_stmts, prop_access,
     sequenced_vec, slot_element_read, unwrap_offset_cond, unwrap_rt_box, RawPtrExpr, SlotExpr,
@@ -2085,6 +2091,11 @@ impl<'a> JsCx<'a> {
     /// where `p.$b` may be either a bare JS `string` (from `&[u16]` / `slice::Iter<u16>`) or a
     /// JS Array / `Uint16Array` (from a stack local cell or fixed `[u16; N]`).
     pub(in super::super) fn emit_read_u16_slot(&mut self, pointer: Expr) -> Expr {
+        if self.opts.is_optimized() {
+            if let Some(inlined) = self.try_inline_unscale_scalar_read_from_ast(&pointer) {
+                return inlined;
+            }
+        }
         let (p_setup, p) = self.reread(pointer, &[ptr::BUF, ptr::OFF]);
         let (b_setup, b) = self.reread(ptr::slot_buf(p.clone()), &[]);
         let off = ptr::slot_off(p);
@@ -2108,87 +2119,1155 @@ impl<'a> JsCx<'a> {
         sequenced_vec(seq, read)
     }
 
-    /// Rewrites a syntactic `__rt.unscale_scalar(src, size, mk, kind[, tfp])` read using the
-    /// scalar kind tag in `args[3]` (`"u16"`, `"i16"`, `"u32"`, `"i32"`, `"u64"`, `"i64"`).
+    /// True iff `self.func` contains at least one `*const/mut u8|i8 -> *const/mut Int` cast
+    /// matching `(from_peeled, to_peeled)` and EVERY such cast stays inside World-1, uses only
+    /// non-wrapping `PtrOffset` chains (`BinaryOp::Offset` / `Intrinsic("offset")`), closed PHIs,
+    /// same-origin `ptr_offset_from`, and non-escaping local struct field slots, and flows
+    /// exclusively through at least one non-inline SSA local into terminal scalar reads/writes.
+    ///
+    /// When true, `cast_byte_ptr_to_aggregate` emits the zero-shim deferred carrier
+    /// `{ $b: byte_ptr, $o: 0 }`: `offset.rs::ptr_add` accumulates element deltas in `$o` while
+    /// preserving `byte_ptr` in `$b`, `read_write.rs` fuses the terminal read/write into inline
+    /// bitwise LE byte loads/stores (with lazy `__rt.unscale_scalar` fallback), and `jsast::sroa`
+    /// scalarizes `{ $b, $o }` with zero object allocation.
+    pub(super) fn all_deferred_unscale_scalar_casts(
+        &mut self,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> bool {
+        self.compute_deferred_unscale_scalar_set(from_peeled, to_peeled)
+            .is_some()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single unified forward closure over Cast/Offset/BorrowView/PHI/local-struct-field slots guaranteeing producer/consumer agreement"
+    )]
+    fn compute_deferred_unscale_scalar_set(
+        &mut self,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> Option<DeferredUnscaleScalarSet> {
+        if !self.opts.is_optimized()
+            || scalar_int_le_spec(self.table, to_peeled).is_none()
+            || !matches!(
+                value::kind(self.table, from_peeled),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                })
+            )
+            || self.all_unscale_scalar_casts_are_intrinsic_access(from_peeled, to_peeled)
+        {
+            return None;
+        }
+
+        let candidates: Vec<(ValueId, ValueId)> = {
+            let table = self.table;
+            let mut out = Vec::new();
+            for block in &self.func.blocks {
+                for op in block.all_ops() {
+                    let OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } = &op.kind
+                    else {
+                        continue;
+                    };
+                    let Some(fp) = value::pointee_of(table, table.peeled(*from)) else {
+                        continue;
+                    };
+                    let Some(tp) = value::pointee_of(table, table.peeled(*to)) else {
+                        continue;
+                    };
+                    if table.peeled(fp) != from_peeled || table.peeled(tp) != to_peeled {
+                        continue;
+                    }
+                    if table.crosses_transparent_union(fp) {
+                        return None;
+                    }
+                    let res = op.result?;
+                    out.push((res, *v));
+                }
+            }
+            out
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Pre-check `is_direct_ref_copy_cast` while `self.state.ptr_use_index` is not borrowed.
+        for &(cand, _) in &candidates {
+            if self.is_direct_ref_copy_cast(cand) {
+                return None;
+            }
+        }
+
+        let env = &self.env;
+        let table = env.table;
+        let func = env.func;
+        let interns = env.interns;
+        let mut may_raw_alloc = false;
+        let mut elide_scale = true;
+        for &(_, src) in &candidates {
+            let summary = env.ptr_summary_of_val(Some(src));
+            may_raw_alloc |= summary.may_be_raw_alloc;
+            elide_scale &= summary.byte_view.elide_scale_scalar();
+        }
+        let _ = self.state.ptr_use_index(func, table, interns);
+        let direct_ref_copy_set = self.state.direct_ref_copy_casts.as_ref();
+        let idx = self
+            .state
+            .ptr_use_index
+            .as_ref()
+            .expect("invariant: ptr_use_index populated above");
+
+        // Worklist state:
+        // - `Ptr`: SSA value holding a deferred `{ $b: byte_ptr, $o: elem_delta }` pointer.
+        // - `Agg`: non-escaping local struct value holding a deferred pointer at nested `path`.
+        // - `AggRef`: reference (`&` / `&mut`) to a non-escaping local struct with field `suffix`.
+        // - `FieldRef`: reference (`&` / `&mut`) directly to the tracked pointer field slot.
+        #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+        enum WorkItem {
+            Ptr {
+                val: ValueId,
+                seen_non_inline: bool,
+                has_offset: bool,
+                src_val: ValueId,
+            },
+            Agg {
+                val: ValueId,
+                path: Vec<u32>,
+                src_val: ValueId,
+            },
+            AggRef {
+                val: ValueId,
+                suffix: Vec<u32>,
+                src_val: ValueId,
+            },
+            FieldRef {
+                val: ValueId,
+                src_val: ValueId,
+            },
+        }
+
+        let mut seen: BTreeSet<WorkItem> = BTreeSet::new();
+        let mut queue: Vec<WorkItem> = candidates
+            .into_iter()
+            .map(|(res, src)| WorkItem::Ptr {
+                val: res,
+                seen_non_inline: false,
+                has_offset: false,
+                src_val: src,
+            })
+            .collect();
+        let mut deferred_vals: BTreeSet<ValueId> = BTreeSet::new();
+        let mut offset_vals: BTreeSet<ValueId> = BTreeSet::new();
+        let mut origin_srcs: BTreeMap<ValueId, BTreeSet<ValueId>> = BTreeMap::new();
+        let mut container_origin_srcs: BTreeMap<(ValueId, Vec<u32>), BTreeSet<ValueId>> =
+            BTreeMap::new();
+        let mut phi_params: BTreeSet<ValueId> = BTreeSet::new();
+        let mut required_deferred_values: Vec<ValueId> = Vec::new();
+        let mut required_field_ref_ptrs: Vec<ValueId> = Vec::new();
+        let mut required_agg_values: Vec<(ValueId, Vec<u32>)> = Vec::new();
+        let mut required_agg_ref_ptrs: Vec<(ValueId, Vec<u32>)> = Vec::new();
+        let mut container_write_edges: Vec<(ValueId, Vec<u32>, ValueId, Vec<u32>)> = Vec::new();
+        let mut offset_from_sites: Vec<(ValueId, ValueId)> = Vec::new();
+        let mut saw_terminal_access = false;
+
+        while let Some(item) = queue.pop() {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            match item {
+                WorkItem::Ptr {
+                    val: cur,
+                    seen_non_inline,
+                    has_offset,
+                    src_val,
+                } => {
+                    let has_non_inline = seen_non_inline || !env.is_inline(cur);
+                    deferred_vals.insert(cur);
+                    if has_offset {
+                        offset_vals.insert(cur);
+                    }
+                    origin_srcs.entry(cur).or_default().insert(src_val);
+                    let cur_world = env.ptr_world_of_val(Some(cur));
+                    if env.byte_view(cur).is_some()
+                        || cur_world.is_world2_linear()
+                        || cur_world.needs_w2_guard()
+                        || env.is_split_i64_ptr(cur)
+                        || direct_ref_copy_set.is_some_and(|set| set.contains(&cur))
+                    {
+                        return None;
+                    }
+                    if !env.is_inline(cur) {
+                        let cur_name = env.plan.names.get(&cur)?;
+                        if env.plan.names.values().filter(|n| *n == cur_name).count() != 1 {
+                            return None;
+                        }
+                    }
+                    let cur_ty = env.ty_of(cur).ok()?;
+                    let cur_peeled = table.peeled(cur_ty);
+                    for site in idx.uses_of(func, cur) {
+                        match site {
+                            PtrUseSite::EdgeArg(phi_param) => {
+                                let phi_ty = env.ty_of(phi_param).ok()?;
+                                let phi_pt = value::pointee_of(table, table.peeled(phi_ty))?;
+                                if table.peeled(phi_pt) != to_peeled || env.is_inline(phi_param) {
+                                    return None;
+                                }
+                                phi_params.insert(phi_param);
+                                queue.push(WorkItem::Ptr {
+                                    val: phi_param,
+                                    seen_non_inline: true,
+                                    has_offset: true,
+                                    src_val,
+                                });
+                            }
+                            PtrUseSite::Escape => return None,
+                            PtrUseSite::Op(op) => match &op.kind {
+                                OpKind::Copy(_) | OpKind::Move(_) => {
+                                    let r = op.result?;
+                                    queue.push(WorkItem::Ptr {
+                                        val: r,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::Aggregate {
+                                    variant: 0,
+                                    active_field: None,
+                                    fields,
+                                    ..
+                                } => {
+                                    let r = op.result?;
+                                    let r_ty = env.ty_of(r).ok()?;
+                                    if fields.len() == 1 && table.peeled(r_ty) == cur_peeled {
+                                        queue.push(WorkItem::Ptr {
+                                            val: r,
+                                            seen_non_inline: has_non_inline,
+                                            has_offset,
+                                            src_val,
+                                        });
+                                    } else {
+                                        let mut matched = false;
+                                        for (f_idx, &fv) in fields.iter().enumerate() {
+                                            if fv == cur {
+                                                matched = true;
+                                                queue.push(WorkItem::Agg {
+                                                    val: r,
+                                                    path: vec![f_idx as u32],
+                                                    src_val,
+                                                });
+                                            }
+                                        }
+                                        if !matched {
+                                            return None;
+                                        }
+                                    }
+                                }
+                                OpKind::Field { base, field: 0, .. } if *base == cur => {
+                                    let r = op.result?;
+                                    let r_ty = env.ty_of(r).ok()?;
+                                    if table.peeled(r_ty) != cur_peeled {
+                                        return None;
+                                    }
+                                    queue.push(WorkItem::Ptr {
+                                        val: r,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::BorrowView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                } if *rv == cur && path.as_slice() == [Proj::Deref] => {
+                                    let r = op.result?;
+                                    let r_ty = env.ty_of(r).ok()?;
+                                    let r_pt = value::pointee_of(table, table.peeled(r_ty))?;
+                                    if table.peeled(r_pt) != to_peeled {
+                                        return None;
+                                    }
+                                    queue.push(WorkItem::Ptr {
+                                        val: r,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::Cast {
+                                    kind: CastKind::Subtype,
+                                    v,
+                                    ..
+                                } if *v == cur => {
+                                    let r = op.result?;
+                                    queue.push(WorkItem::Ptr {
+                                        val: r,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::Cast {
+                                    kind:
+                                        CastKind::PtrToPtr
+                                        | CastKind::PointerCoercion
+                                        | CastKind::Transmute,
+                                    v,
+                                    from,
+                                    to,
+                                } if *v == cur => {
+                                    let r = op.result?;
+                                    let fp = value::pointee_of(table, table.peeled(*from))?;
+                                    let tp = value::pointee_of(table, table.peeled(*to))?;
+                                    if table.peeled(fp) != to_peeled
+                                        || table.peeled(tp) != to_peeled
+                                    {
+                                        return None;
+                                    }
+                                    queue.push(WorkItem::Ptr {
+                                        val: r,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::Binary {
+                                    op: BinaryOp::Offset,
+                                    l,
+                                    r,
+                                    ..
+                                } if *l == cur && *r != cur => {
+                                    let res = op.result?;
+                                    let res_ty = env.ty_of(res).ok()?;
+                                    let res_pt = value::pointee_of(table, table.peeled(res_ty))?;
+                                    if table.peeled(res_pt) != to_peeled {
+                                        return None;
+                                    }
+                                    queue.push(WorkItem::Ptr {
+                                        val: res,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset: true,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::Intrinsic { name, args, .. }
+                                    if interns.str(*name) == Some("offset")
+                                        && args.first() == Some(&cur)
+                                        && args.get(1) != Some(&cur) =>
+                                {
+                                    let res = op.result?;
+                                    let res_ty = env.ty_of(res).ok()?;
+                                    let res_pt = value::pointee_of(table, table.peeled(res_ty))?;
+                                    if table.peeled(res_pt) != to_peeled {
+                                        return None;
+                                    }
+                                    queue.push(WorkItem::Ptr {
+                                        val: res,
+                                        seen_non_inline: has_non_inline,
+                                        has_offset: true,
+                                        src_val,
+                                    });
+                                }
+                                OpKind::Intrinsic { name, args, .. }
+                                    if matches!(
+                                        interns.str(*name),
+                                        Some("ptr_offset_from" | "ptr_offset_from_unsigned")
+                                    ) && args.len() == 2
+                                        && (args[0] == cur || args[1] == cur) =>
+                                {
+                                    offset_from_sites.push((args[0], args[1]));
+                                }
+                                OpKind::Deref(p) if *p == cur => {
+                                    if !has_non_inline {
+                                        return None;
+                                    }
+                                    saw_terminal_access = true;
+                                }
+                                OpKind::StoreThrough { ptr, v } if *ptr == cur && *v != cur => {
+                                    if !has_non_inline {
+                                        return None;
+                                    }
+                                    saw_terminal_access = true;
+                                }
+                                OpKind::StoreThrough { ptr, v } if *v == cur && *ptr != cur => {
+                                    // Storing a deferred pointer into a tracked local struct field
+                                    // slot is validated after closure; any other store fails closed.
+                                    required_field_ref_ptrs.push(*ptr);
+                                }
+                                OpKind::Intrinsic {
+                                    name, types, args, ..
+                                } if matches!(
+                                    interns.str(*name),
+                                    Some(
+                                        "read_via_copy"
+                                            | "volatile_load"
+                                            | "unaligned_volatile_load"
+                                            | "write_via_move"
+                                            | "volatile_store"
+                                            | "unaligned_volatile_store"
+                                            | "nontemporal_store"
+                                    )
+                                ) && types
+                                    .first()
+                                    .is_some_and(|t| table.peeled(*t) == to_peeled)
+                                    && args.first() == Some(&cur)
+                                    && args.get(1) != Some(&cur) =>
+                                {
+                                    if !has_non_inline {
+                                        return None;
+                                    }
+                                    saw_terminal_access = true;
+                                }
+                                OpKind::Drop {
+                                    glue: DropGlue::None,
+                                    ..
+                                } => {}
+                                _ => return None,
+                            },
+                        }
+                    }
+                }
+                WorkItem::Agg {
+                    val: agg,
+                    path,
+                    src_val,
+                } => {
+                    container_origin_srcs
+                        .entry((agg, path.clone()))
+                        .or_default()
+                        .insert(src_val);
+                    for site in idx.uses_of(func, agg) {
+                        let PtrUseSite::Op(op) = site else {
+                            return None;
+                        };
+                        match &op.kind {
+                            OpKind::Copy(_) | OpKind::Move(_) => {
+                                let r = op.result?;
+                                queue.push(WorkItem::Agg {
+                                    val: r,
+                                    path: path.clone(),
+                                    src_val,
+                                });
+                            }
+                            OpKind::Aggregate {
+                                variant: 0,
+                                active_field: None,
+                                fields,
+                                ..
+                            } => {
+                                let r = op.result?;
+                                let mut matched = false;
+                                for (f_idx, &fv) in fields.iter().enumerate() {
+                                    if fv == agg {
+                                        matched = true;
+                                        let mut next_path = Vec::with_capacity(path.len() + 1);
+                                        next_path.push(f_idx as u32);
+                                        next_path.extend_from_slice(&path);
+                                        queue.push(WorkItem::Agg {
+                                            val: r,
+                                            path: next_path,
+                                            src_val,
+                                        });
+                                    }
+                                }
+                                if !matched {
+                                    return None;
+                                }
+                            }
+                            OpKind::Field {
+                                base,
+                                variant: None,
+                                field,
+                            } if *base == agg => {
+                                if *field != path[0] {
+                                    continue;
+                                }
+                                let r = op.result?;
+                                if path.len() == 1 {
+                                    queue.push(WorkItem::Ptr {
+                                        val: r,
+                                        seen_non_inline: false,
+                                        has_offset: true,
+                                        src_val,
+                                    });
+                                } else {
+                                    queue.push(WorkItem::Agg {
+                                        val: r,
+                                        path: path[1..].to_vec(),
+                                        src_val,
+                                    });
+                                }
+                            }
+                            OpKind::SetField {
+                                base,
+                                variant: None,
+                                field,
+                                v,
+                            } if *base == agg && *v != agg => {
+                                if *field != path[0] {
+                                    continue;
+                                }
+                                if path.len() == 1 {
+                                    required_deferred_values.push(*v);
+                                    container_write_edges.push((agg, path.clone(), *v, Vec::new()));
+                                } else {
+                                    let sub_path = path[1..].to_vec();
+                                    required_agg_values.push((*v, sub_path.clone()));
+                                    container_write_edges.push((agg, path.clone(), *v, sub_path));
+                                }
+                            }
+                            OpKind::StoreThrough { ptr, v } if *v == agg && *ptr != agg => {
+                                required_agg_ref_ptrs.push((*ptr, path.clone()));
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(rv),
+                                path: bv_path,
+                                ..
+                            } if *rv == agg => {
+                                let mut p_fields = Vec::with_capacity(bv_path.len());
+                                for proj in bv_path {
+                                    let Proj::Field { field, .. } = *proj else {
+                                        return None;
+                                    };
+                                    p_fields.push(field);
+                                }
+                                let common = p_fields.len().min(path.len());
+                                if p_fields[..common] != path[..common] {
+                                    continue;
+                                }
+                                let r = op.result?;
+                                if p_fields.len() < path.len() {
+                                    queue.push(WorkItem::AggRef {
+                                        val: r,
+                                        suffix: path[p_fields.len()..].to_vec(),
+                                        src_val,
+                                    });
+                                } else if p_fields.len() == path.len() {
+                                    queue.push(WorkItem::FieldRef { val: r, src_val });
+                                } else {
+                                    return None;
+                                }
+                            }
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => {}
+                            _ => return None,
+                        }
+                    }
+                }
+                WorkItem::AggRef {
+                    val: aref,
+                    suffix,
+                    src_val,
+                } => {
+                    container_origin_srcs
+                        .entry((aref, suffix.clone()))
+                        .or_default()
+                        .insert(src_val);
+                    for site in idx.uses_of(func, aref) {
+                        let PtrUseSite::Op(op) = site else {
+                            return None;
+                        };
+                        match &op.kind {
+                            OpKind::Copy(_) | OpKind::Move(_) => {
+                                let r = op.result?;
+                                queue.push(WorkItem::AggRef {
+                                    val: r,
+                                    suffix: suffix.clone(),
+                                    src_val,
+                                });
+                            }
+                            OpKind::Deref(p) if *p == aref => {
+                                let r = op.result?;
+                                queue.push(WorkItem::Agg {
+                                    val: r,
+                                    path: suffix.clone(),
+                                    src_val,
+                                });
+                            }
+                            OpKind::StoreThrough { ptr, v } if *ptr == aref && *v != aref => {
+                                required_agg_values.push((*v, suffix.clone()));
+                                container_write_edges.push((
+                                    aref,
+                                    suffix.clone(),
+                                    *v,
+                                    suffix.clone(),
+                                ));
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(rv),
+                                path: bv_path,
+                                ..
+                            } if *rv == aref => {
+                                let Some((Proj::Deref, rest)) = bv_path.split_first() else {
+                                    return None;
+                                };
+                                let mut p_fields = Vec::with_capacity(rest.len());
+                                for proj in rest {
+                                    let Proj::Field { field, .. } = *proj else {
+                                        return None;
+                                    };
+                                    p_fields.push(field);
+                                }
+                                let common = p_fields.len().min(suffix.len());
+                                if p_fields[..common] != suffix[..common] {
+                                    continue;
+                                }
+                                let r = op.result?;
+                                if p_fields.len() < suffix.len() {
+                                    queue.push(WorkItem::AggRef {
+                                        val: r,
+                                        suffix: suffix[p_fields.len()..].to_vec(),
+                                        src_val,
+                                    });
+                                } else if p_fields.len() == suffix.len() {
+                                    queue.push(WorkItem::FieldRef { val: r, src_val });
+                                } else {
+                                    return None;
+                                }
+                            }
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => {}
+                            _ => return None,
+                        }
+                    }
+                }
+                WorkItem::FieldRef { val: fref, src_val } => {
+                    container_origin_srcs
+                        .entry((fref, Vec::new()))
+                        .or_default()
+                        .insert(src_val);
+                    for site in idx.uses_of(func, fref) {
+                        let PtrUseSite::Op(op) = site else {
+                            return None;
+                        };
+                        match &op.kind {
+                            OpKind::Copy(_) | OpKind::Move(_) => {
+                                let r = op.result?;
+                                queue.push(WorkItem::FieldRef { val: r, src_val });
+                            }
+                            OpKind::Deref(p) if *p == fref => {
+                                let r = op.result?;
+                                queue.push(WorkItem::Ptr {
+                                    val: r,
+                                    seen_non_inline: false,
+                                    has_offset: true,
+                                    src_val,
+                                });
+                            }
+                            OpKind::StoreThrough { ptr, v } if *ptr == fref && *v != fref => {
+                                required_deferred_values.push(*v);
+                                container_write_edges.push((fref, Vec::new(), *v, Vec::new()));
+                            }
+                            OpKind::Drop {
+                                glue: DropGlue::None,
+                                ..
+                            } => {}
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+        if !saw_terminal_access {
+            return None;
+        }
+        let tracked_field_refs: BTreeSet<ValueId> = seen
+            .iter()
+            .filter_map(|item| match *item {
+                WorkItem::FieldRef { val, .. } => Some(val),
+                _ => None,
+            })
+            .collect();
+        let tracked_aggs: BTreeSet<(ValueId, Vec<u32>)> = seen
+            .iter()
+            .filter_map(|item| match item {
+                WorkItem::Agg { val, path, .. } => Some((*val, path.clone())),
+                _ => None,
+            })
+            .collect();
+        let tracked_agg_refs: BTreeSet<(ValueId, Vec<u32>)> = seen
+            .iter()
+            .filter_map(|item| match item {
+                WorkItem::AggRef { val, suffix, .. } => Some((*val, suffix.clone())),
+                _ => None,
+            })
+            .collect();
+        if required_deferred_values
+            .iter()
+            .any(|v| !deferred_vals.contains(v))
+            || required_field_ref_ptrs
+                .iter()
+                .any(|p| !tracked_field_refs.contains(p))
+            || required_agg_values
+                .iter()
+                .any(|k| !tracked_aggs.contains(k))
+            || required_agg_ref_ptrs
+                .iter()
+                .any(|k| !tracked_agg_refs.contains(k))
+        {
+            return None;
+        }
+        if !verify_deferred_unscale_closure(
+            func,
+            table,
+            interns,
+            &deferred_vals,
+            &origin_srcs,
+            &container_origin_srcs,
+            &phi_params,
+            &offset_from_sites,
+            &container_write_edges,
+        ) {
+            return None;
+        }
+        Some(DeferredUnscaleScalarSet {
+            vals: deferred_vals,
+            offset_vals,
+            may_raw_alloc,
+            elide_scale,
+        })
+    }
+
+    fn deferred_unscale_scalar_info(
+        &mut self,
+        start: ValueId,
+    ) -> Option<DeferredUnscaleScalarInfo> {
+        if !self.opts.is_optimized() {
+            return None;
+        }
+        let table = self.table;
+        let start_ty = self.ty_of(start).ok()?;
+        let tp = value::pointee_of(table, table.peeled(start_ty))?;
+        let tp_peeled = table.peeled(tp);
+        let (signed, bits) = scalar_int_le_spec(table, tp_peeled)?;
+
+        let mut byte_sources: Vec<TypeId> = Vec::new();
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                let OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let Some(fp) = value::pointee_of(table, table.peeled(*from)) else {
+                    continue;
+                };
+                let Some(ct) = value::pointee_of(table, table.peeled(*to)) else {
+                    continue;
+                };
+                let fp_peeled = table.peeled(fp);
+                if table.peeled(ct) == tp_peeled
+                    && matches!(
+                        value::kind(table, fp_peeled),
+                        Some(TypeKind::Integer {
+                            width: IntWidth::W8,
+                            ..
+                        })
+                    )
+                    && !byte_sources.contains(&fp_peeled)
+                {
+                    byte_sources.push(fp_peeled);
+                }
+            }
+        }
+        for fp_peeled in byte_sources {
+            if let Some(set) = self.compute_deferred_unscale_scalar_set(fp_peeled, tp_peeled) {
+                if set.vals.contains(&start) {
+                    return Some(DeferredUnscaleScalarInfo {
+                        to_pointee: tp,
+                        to_peeled: tp_peeled,
+                        signed,
+                        bits,
+                        width: u64::from(bits / 8),
+                        has_offset: set.offset_vals.contains(&start),
+                        may_raw_alloc: set.may_raw_alloc,
+                        elide_scale: set.elide_scale,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Peels zero or more `ptr_add` / `ptr_wrapping_add` offset layers surrounding either a
+    /// syntactic `__rt.unscale_scalar(src, size, mk, kind[, tfp])` call or an identifier naming an
+    /// elided non-inline byte-to-scalar `Cast`.
+    fn extract_unscale_scalar_access(
+        &mut self,
+        expected_pointee: Option<TypeId>,
+        pointer: &Expr,
+    ) -> Option<UnscaleScalarAccess> {
+        let expected_spec = match expected_pointee {
+            Some(ty) => Some(scalar_int_le_spec(self.table, ty)?),
+            None => None,
+        };
+        let expected_width = expected_spec.map(|(_, bits)| u64::from(bits / 8));
+
+        let mut cur = pointer;
+        let mut steps: Vec<PeeledOffsetStep> = Vec::new();
+        let mut pre_src: Vec<Expr> = Vec::new();
+        const MAX_OFFSET_PEEL: usize = 16;
+
+        for _ in 0..MAX_OFFSET_PEEL {
+            if let Some(peeled) = peel_unscale_offset_step(cur, expected_width) {
+                pre_src.extend(peeled.before_base);
+                steps.push(PeeledOffsetStep {
+                    after_base: peeled.after_base,
+                    deltas: peeled.deltas,
+                    wrapping_width: peeled.wrapping_width,
+                });
+                cur = peeled.base;
+                continue;
+            }
+            if let Expr::Seq(items) = cur {
+                if items.len() >= 2 {
+                    pre_src.extend(items[..items.len() - 1].iter().cloned());
+                    cur = items.last()?;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let (src_expr, src_val, force_may_raw_alloc, tail_args, signed, bits, width) = match cur {
+            Expr::Call(callee, args)
+                if match_shim_member(callee) == Some(ShimHelper::UnscaleScalar)
+                    && (4..=5).contains(&args.len()) =>
+            {
+                let Expr::Str(kind) = args[3].as_value()? else {
+                    return None;
+                };
+                let (signed, bits) = match kind.as_str() {
+                    "u16" => (false, 16u32),
+                    "i16" => (true, 16u32),
+                    "u32" => (false, 32u32),
+                    "i32" => (true, 32u32),
+                    "u64" => (false, 64u32),
+                    "i64" => (true, 64u32),
+                    _ => return None,
+                };
+                if let Some((exp_signed, exp_bits)) = expected_spec {
+                    if bits != exp_bits || signed != exp_signed {
+                        // Allow signedness mismatch only if caller explicitly passed `expected_pointee`
+                        // and bits match (preserving existing `try_inline_unscale_scalar_read` behavior).
+                        if bits != exp_bits {
+                            return None;
+                        }
+                    }
+                }
+                let (signed, bits) = expected_spec.unwrap_or((signed, bits));
+                let width = u64::from(bits / 8);
+                if args[1].as_value() != Some(&jsast::num(width as f64)) {
+                    return None;
+                }
+                let mut all_args = args
+                    .iter()
+                    .map(|arg| arg.as_value().cloned())
+                    .collect::<Option<Vec<Expr>>>()?;
+                let src_expr = all_args.remove(0);
+                let src_val = match &src_expr {
+                    Expr::Ident(name) => self.unique_ssa_ident_value(name),
+                    _ => None,
+                };
+                (src_expr, src_val, None, all_args, signed, bits, width)
+            }
+            Expr::Ident(name) => {
+                let ptr_val = self.unique_ssa_ident_value(name)?;
+                let info = self.deferred_unscale_scalar_info(ptr_val)?;
+                if let Some((_, exp_bits)) = expected_spec {
+                    if info.bits != exp_bits {
+                        return None;
+                    }
+                }
+                let (signed, bits) = expected_spec.unwrap_or((info.signed, info.bits));
+                let slot_id = jsast::id(name.clone());
+                let src_expr = ptr::slot_buf(slot_id.clone());
+                if info.has_offset {
+                    steps.push(PeeledOffsetStep {
+                        after_base: Vec::new(),
+                        deltas: vec![ptr::slot_off(slot_id)],
+                        wrapping_width: None,
+                    });
+                }
+                let kind_expr = self.scalar_view_kind(info.to_pointee)?;
+                let mk = self.zero_factory(info.to_pointee);
+                let mut tail_args = vec![jsast::num(info.width as f64), mk, kind_expr];
+                if !info.elide_scale {
+                    tail_args.push(jsast::num(f64::from(type_fp(self.table, info.to_peeled))));
+                }
+                (
+                    src_expr,
+                    None,
+                    Some(info.may_raw_alloc),
+                    tail_args,
+                    signed,
+                    bits,
+                    info.width,
+                )
+            }
+            _ => return None,
+        };
+
+        if steps
+            .iter()
+            .any(|s| s.wrapping_width.is_some_and(|w| w != width))
+        {
+            return None;
+        }
+        steps.reverse();
+        Some(UnscaleScalarAccess {
+            pre_src,
+            src_expr,
+            src_val,
+            force_may_raw_alloc,
+            tail_args,
+            signed,
+            bits,
+            width,
+            steps,
+        })
+    }
+
+    /// Rewrites a syntactic `__rt.unscale_scalar(src, size, mk, kind[, tfp])` read (optionally
+    /// wrapped in `PtrOffset` chains, or referencing an elided non-inline byte-to-scalar cast)
+    /// using the scalar kind tag in `args[3]` (`"u16"`, `"i16"`, `"u32"`, `"i32"`, `"u64"`, `"i64"`).
     pub(super) fn try_inline_unscale_scalar_read_from_ast(
         &mut self,
         pointer: &Expr,
     ) -> Option<Expr> {
-        let Expr::Call(callee, args) = pointer else {
-            return None;
-        };
-        if match_shim_member(callee) != Some(ShimHelper::UnscaleScalar)
-            || !(4..=5).contains(&args.len())
-        {
-            return None;
-        }
-        let Some(Expr::Str(kind)) = args[3].as_value() else {
-            return None;
-        };
-        let (signed, bits) = match kind.as_str() {
-            "u16" => (false, 16u32),
-            "i16" => (true, 16u32),
-            "u32" => (false, 32u32),
-            "i32" => (true, 32u32),
-            "u64" => (false, 64u32),
-            "i64" => (true, 64u32),
-            _ => return None,
-        };
-        let width = u64::from(bits / 8);
-        if args[1].as_value() != Some(&jsast::num(width as f64)) {
-            return None;
-        }
-        self.emit_inline_unscale_scalar_read(args, signed, bits, width)
+        let access = self.extract_unscale_scalar_access(None, pointer)?;
+        self.emit_inline_unscale_scalar_read_access(access)
     }
 
     /// Rewrites a single-access deref read of `__rt.unscale_scalar(src, size, mk, kind[, tfp])`
+    /// (optionally wrapped in `PtrOffset` chains, or referencing an elided non-inline cast)
     /// on `u16|i16|u32|i32|u64|i64` to an inline bitwise LE load on flat byte buffers, falling
     /// back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
     fn try_inline_unscale_scalar_read(&mut self, pointee: TypeId, pointer: &Expr) -> Option<Expr> {
-        let (signed, bits) = scalar_int_le_spec(self.table, pointee)?;
-        let width = u64::from(bits / 8);
-        let Expr::Call(callee, args) = pointer else {
-            return None;
-        };
-        if match_shim_member(callee) != Some(ShimHelper::UnscaleScalar)
-            || !(4..=5).contains(&args.len())
-        {
-            return None;
-        }
-        if args[1].as_value() != Some(&jsast::num(width as f64)) {
-            return None;
-        }
-        self.emit_inline_unscale_scalar_read(args, signed, bits, width)
+        let access = self.extract_unscale_scalar_access(Some(pointee), pointer)?;
+        self.emit_inline_unscale_scalar_read_access(access)
     }
 
-    fn emit_inline_unscale_scalar_read(
+    /// Materializes `access` left-to-right (prefixes -> `p` -> offset setups -> materialized
+    /// element deltas), returning `(p, byte_delta, slow_steps, may_raw_alloc)`.
+    fn materialize_unscale_scalar_access(
         &mut self,
-        args: &[jsast::ArgOrElem],
-        signed: bool,
-        bits: u32,
-        width: u64,
-    ) -> Option<Expr> {
-        let mut fb_args = args
-            .iter()
-            .map(|arg| arg.as_value().cloned())
-            .collect::<Option<Vec<Expr>>>()?;
-        let src_expr = fb_args[0].clone();
-        let mut seq = Vec::new();
-        let p = if matches!(src_expr, Expr::Ident(_)) {
-            src_expr
+        access: UnscaleScalarAccess,
+        prelude: &mut Vec<Expr>,
+    ) -> (Expr, Option<Expr>, Vec<(Expr, bool)>, bool) {
+        prelude.extend(access.pre_src);
+        let may_raw_alloc = access.force_may_raw_alloc.unwrap_or_else(|| {
+            self.ptr_summary_of_val_or_expr(access.src_val, &access.src_expr)
+                .may_be_raw_alloc
+        });
+        let src_written_later = matches!(
+            &access.src_expr,
+            Expr::Ident(name)
+                if access.steps.iter().any(|s| {
+                    s.after_base.iter().any(|e| expr_mentions_ident(e, name))
+                        || s.deltas.iter().any(|d| expr_mentions_ident(d, name))
+                })
+        );
+        let p = if matches!(access.src_expr, Expr::Ident(_)) && !src_written_later {
+            access.src_expr
         } else {
-            let (bind_p, id_p) = self.temp(src_expr);
-            if let Stmt::ExprStmt(e) = bind_p {
-                seq.push(e);
-            }
-            id_p
+            let name = self.alloc_temp();
+            prelude.push(jsast::assign(
+                AssignTarget::ident(name.clone()),
+                access.src_expr,
+            ));
+            jsast::id(name)
         };
-        fb_args[0] = p.clone();
+
+        // Flatten step-by-step in exact inner-to-outer execution order, coalescing consecutive
+        // non-wrapping steps while keeping each wrapping step separate for exact slow fallback.
+        let mut slow_steps: Vec<(Expr, bool)> = Vec::new();
+        let mut pending_nonwrap: Option<Expr> = None;
+
+        let flush_nonwrap = |cx: &mut JsCx<'_>,
+                             pending: &mut Option<Expr>,
+                             prelude: &mut Vec<Expr>,
+                             out: &mut Vec<(Expr, bool)>| {
+            let Some(delta) = pending.take() else {
+                return;
+            };
+            if is_zero_num(&delta) {
+                return;
+            }
+            let atom = if matches!(delta, Expr::Ident(_) | Expr::Num(_)) {
+                delta
+            } else {
+                let name = cx.alloc_temp();
+                prelude.push(jsast::assign(AssignTarget::ident(name.clone()), delta));
+                jsast::id(name)
+            };
+            out.push((atom, false));
+        };
+
+        for step in access.steps {
+            let is_wrapping = step.wrapping_width.is_some();
+            if !step.after_base.is_empty() {
+                if let Some(prev) = pending_nonwrap.as_mut() {
+                    if !matches!(prev, Expr::Ident(_) | Expr::Num(_)) {
+                        let name = self.alloc_temp();
+                        let val = std::mem::replace(prev, jsast::id(name.clone()));
+                        prelude.push(jsast::assign(AssignTarget::ident(name), val));
+                    }
+                }
+                prelude.extend(step.after_base);
+            }
+            if is_wrapping {
+                flush_nonwrap(self, &mut pending_nonwrap, prelude, &mut slow_steps);
+                for delta in step.deltas {
+                    let atom = if matches!(delta, Expr::Ident(_) | Expr::Num(_)) {
+                        delta
+                    } else {
+                        let name = self.alloc_temp();
+                        prelude.push(jsast::assign(AssignTarget::ident(name.clone()), delta));
+                        jsast::id(name)
+                    };
+                    slow_steps.push((atom, true));
+                }
+            } else {
+                for delta in step.deltas {
+                    pending_nonwrap = Some(match pending_nonwrap {
+                        None => delta,
+                        Some(prev) => add_elem_deltas(prev, delta),
+                    });
+                }
+            }
+        }
+        flush_nonwrap(self, &mut pending_nonwrap, prelude, &mut slow_steps);
+
+        let mut total_delta: Option<Expr> = None;
+        for (d, _) in &slow_steps {
+            total_delta = Some(match total_delta {
+                None => d.clone(),
+                Some(prev) => add_elem_deltas(prev, d.clone()),
+            });
+        }
+        let byte_delta = match total_delta {
+            None => None,
+            Some(ref e) if is_zero_num(e) => None,
+            Some(ref e)
+                if const_int_f64(e)
+                    .is_some_and(|n| (n * access.width as f64).abs() <= SAFE_OFFSET_LIMIT) =>
+            {
+                let n = const_int_f64(e).expect("checked Some");
+                Some(jsast::num(n * access.width as f64))
+            }
+            Some(other) => {
+                let d_atom = if matches!(other, Expr::Ident(_) | Expr::Num(_)) {
+                    other
+                } else {
+                    let name = self.alloc_temp();
+                    prelude.push(jsast::assign(AssignTarget::ident(name.clone()), other));
+                    jsast::id(name)
+                };
+                // Multiply in JS f64 (never `<<`), so huge/negative offsets cannot wrap mod 2^32
+                // and forge an in-bounds byte offset.
+                Some(jsast::binary(
+                    BinOp::Mul,
+                    d_atom,
+                    jsast::num(access.width as f64),
+                ))
+            }
+        };
+
+        (p, byte_delta, slow_steps, may_raw_alloc)
+    }
+
+    fn apply_slow_unscale_steps(
+        &mut self,
+        unscaled: Expr,
+        slow_steps: Vec<(Expr, bool)>,
+        width: u64,
+    ) -> Expr {
+        let mut cur = unscaled;
+        for (delta, is_wrapping) in slow_steps {
+            if is_wrapping {
+                cur = shim_call(
+                    ShimHelper::Offset,
+                    vec![cur, delta, jsast::num(width as f64)],
+                );
+            } else if is_zero_num(&delta) {
+                continue;
+            } else {
+                let mut seq = Vec::new();
+                let u = if matches!(cur, Expr::Ident(_)) {
+                    cur
+                } else {
+                    let name = self.alloc_temp();
+                    seq.push(jsast::assign(AssignTarget::ident(name.clone()), cur));
+                    jsast::id(name)
+                };
+                let shifted = ptr::slot(
+                    ptr::slot_buf(u.clone()),
+                    jsast::binary(BinOp::Add, ptr::slot_off(u.clone()), delta.clone()),
+                );
+                let step_expr = if const_int_f64(&delta).is_some_and(|n| n != 0.0) {
+                    shifted
+                } else {
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, delta, jsast::num(0)),
+                        u,
+                        shifted,
+                    )
+                };
+                cur = sequenced_vec(seq, step_expr);
+            }
+        }
+        cur
+    }
+
+    fn emit_inline_unscale_scalar_read_access(
+        &mut self,
+        access: UnscaleScalarAccess,
+    ) -> Option<Expr> {
+        let signed = access.signed;
+        let bits = access.bits;
+        let width = access.width;
+        let mut fb_args = Vec::with_capacity(1 + access.tail_args.len());
+        let tail_args = access.tail_args.clone();
+        let mut seq = Vec::new();
+        let (p, byte_delta, slow_steps, may_raw_alloc) =
+            self.materialize_unscale_scalar_access(access, &mut seq);
+        fb_args.push(p.clone());
+        fb_args.extend(tail_args);
         let buf_var = self.alloc_temp();
         let off_var = self.alloc_temp();
         let buf_id = jsast::id(buf_var.clone());
         let off_id = jsast::id(off_var.clone());
-        let guard = flat_byte_buf_guard(self, &p, &buf_var, &off_var, width, true);
+        let guard = flat_byte_buf_guard_at(
+            self,
+            &p,
+            &buf_var,
+            &off_var,
+            width,
+            true,
+            byte_delta.as_ref(),
+            may_raw_alloc,
+        );
         let fast = match bits {
             16 | 32 => le_byte_load_32(&buf_id, &off_id, 0, bits, signed, true, false),
             64 => {
@@ -2197,11 +3276,17 @@ impl<'a> JsCx<'a> {
             }
             _ => return None,
         };
-        let slow = SlotExpr::from_expr(shim_call(ShimHelper::UnscaleScalar, fb_args)).read(self);
+        let slow_slot = self.apply_slow_unscale_steps(
+            shim_call(ShimHelper::UnscaleScalar, fb_args),
+            slow_steps,
+            width,
+        );
+        let slow = SlotExpr::from_expr(slow_slot).read(self);
         Some(sequenced_vec(seq, jsast::cond(guard, fast, slow)))
     }
 
     /// Rewrites a single-access deref write through `__rt.unscale_scalar(src, size, mk, kind[, tfp])`
+    /// (optionally wrapped in `PtrOffset` chains, or referencing an elided non-inline cast)
     /// on `u16|i16|u32|i32|u64|i64` to inline bitwise LE byte stores on flat byte buffers, falling
     /// back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
     pub(in super::super) fn try_inline_unscale_scalar_write(
@@ -2222,32 +3307,14 @@ impl<'a> JsCx<'a> {
                 return Some(stmts);
             }
         }
-        let (_signed, bits) = scalar_int_le_spec(self.table, pointee)?;
-        let width = u64::from(bits / 8);
-        let Expr::Call(callee, args) = pointer else {
-            return None;
-        };
-        if match_shim_member(callee) != Some(ShimHelper::UnscaleScalar)
-            || !(4..=5).contains(&args.len())
-        {
-            return None;
-        }
-        if args[1].as_value() != Some(&jsast::num(width as f64)) {
-            return None;
-        }
-        let mut fb_args = args
-            .iter()
-            .map(|arg| arg.as_value().cloned())
-            .collect::<Option<Vec<Expr>>>()?;
-        let mut stmts = Vec::new();
-        let src_expr = fb_args[0].clone();
-        let p = if matches!(src_expr, Expr::Ident(_)) {
-            src_expr
-        } else {
-            let (bp, id_p) = self.temp(src_expr);
-            stmts.push(bp);
-            id_p
-        };
+        let access = self.extract_unscale_scalar_access(Some(pointee), pointer)?;
+        let bits = access.bits;
+        let width = access.width;
+        let tail_args = access.tail_args.clone();
+        let mut prelude = Vec::new();
+        let (p, byte_delta, slow_steps, may_raw_alloc) =
+            self.materialize_unscale_scalar_access(access, &mut prelude);
+        let mut stmts: Vec<Stmt> = prelude.into_iter().map(jsast::expr_stmt).collect();
         let v = if matches!(value, Expr::Ident(_) | Expr::Num(_)) {
             value.clone()
         } else {
@@ -2255,15 +3322,24 @@ impl<'a> JsCx<'a> {
             stmts.push(bv);
             id_v
         };
-        fb_args[0] = p.clone();
+        let mut fb_args = Vec::with_capacity(1 + tail_args.len());
+        fb_args.push(p.clone());
+        fb_args.extend(tail_args);
         let buf_var = self.alloc_temp();
         let off_var = self.alloc_temp();
         let buf_id = jsast::id(buf_var.clone());
         let off_id = jsast::id(off_var.clone());
-        // `try_inline_unscale_scalar_write` operates on lowered AST without the source pointer's
-        // `u8` vs `i8` JIR type, so only fast-path `Uint8Array` (unsigned 0..255); `intrinsics.rs`
-        // handles both `Uint8Array`, `Int8Array`, and plain JS `Array` with exact `from_signed`.
-        let guard = flat_u8_ta_guard(self, &p, &buf_var, &off_var, width);
+        // Only fast-path `Uint8Array` (unsigned 0..255) and non-`i8` raw heap `Array`s; `Int8Array`
+        // falls back cleanly to `__rt.unscale_scalar`.
+        let guard = flat_u8_ta_guard_at(
+            self,
+            &p,
+            &buf_var,
+            &off_var,
+            width,
+            byte_delta.as_ref(),
+            may_raw_alloc,
+        );
         let fast = if bits == 64 {
             let (lo_e, hi_e) = super::super::i64_pair::unpack_bigint_exprs(v.clone());
             let (bl, lo_id) = self.temp(lo_e);
@@ -2281,12 +3357,677 @@ impl<'a> JsCx<'a> {
         } else {
             le_byte_store_stmts(&buf_id, &off_id, &v, None, width, false)
         };
-        let (mut slow, target) =
-            SlotExpr::from_expr(shim_call(ShimHelper::UnscaleScalar, fb_args)).element_target(self);
+        let slow_slot = self.apply_slow_unscale_steps(
+            shim_call(ShimHelper::UnscaleScalar, fb_args),
+            slow_steps,
+            width,
+        );
+        let (mut slow, target) = SlotExpr::from_expr(slow_slot).element_target(self);
         slow.push(jsast::assign_stmt(target, v));
         stmts.push(jsast::if_else(guard, fast, slow));
         Some(stmts)
     }
+}
+
+struct DeferredUnscaleScalarSet {
+    vals: BTreeSet<ValueId>,
+    offset_vals: BTreeSet<ValueId>,
+    may_raw_alloc: bool,
+    elide_scale: bool,
+}
+
+struct DeferredUnscaleScalarInfo {
+    to_pointee: TypeId,
+    to_peeled: TypeId,
+    signed: bool,
+    bits: u32,
+    width: u64,
+    has_offset: bool,
+    may_raw_alloc: bool,
+    elide_scale: bool,
+}
+
+struct PeeledOffsetStep {
+    after_base: Vec<Expr>,
+    deltas: Vec<Expr>,
+    wrapping_width: Option<u64>,
+}
+
+struct UnscaleScalarAccess {
+    pre_src: Vec<Expr>,
+    src_expr: Expr,
+    src_val: Option<ValueId>,
+    force_may_raw_alloc: Option<bool>,
+    tail_args: Vec<Expr>,
+    signed: bool,
+    bits: u32,
+    width: u64,
+    steps: Vec<PeeledOffsetStep>,
+}
+
+/// Validates closed-PHI and same-origin `ptr_offset_from` invariants for deferred unscale casts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal closure validator threading already-collected deferred-unscale sets"
+)]
+fn verify_deferred_unscale_closure(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    deferred_vals: &BTreeSet<ValueId>,
+    origin_srcs: &BTreeMap<ValueId, BTreeSet<ValueId>>,
+    container_origin_srcs: &BTreeMap<(ValueId, Vec<u32>), BTreeSet<ValueId>>,
+    phi_params: &BTreeSet<ValueId>,
+    offset_from_sites: &[(ValueId, ValueId)],
+    container_write_edges: &[(ValueId, Vec<u32>, ValueId, Vec<u32>)],
+) -> bool {
+    if !phi_params.is_empty() {
+        let incoming = collect_block_param_incoming(func, phi_params);
+        for &phi in phi_params {
+            let Some(args) = incoming.get(&phi) else {
+                return false;
+            };
+            if args.is_empty() || args.iter().any(|inc| !deferred_vals.contains(inc)) {
+                return false;
+            }
+        }
+    }
+    if !offset_from_sites.is_empty() {
+        // When any `ptr_offset_from` consumes deferred pointers, every write back into a local
+        // struct container field must preserve the destination slot's byte-pointer origin so reads
+        // out of the container cannot silently carry an untracked `$b` origin.
+        for (dst_val, dst_path, written_val, written_path) in container_write_edges {
+            let Some(dst_srcs) = container_origin_srcs.get(&(*dst_val, dst_path.clone())) else {
+                return false;
+            };
+            let written_srcs = if written_path.is_empty() {
+                origin_srcs.get(written_val)
+            } else {
+                container_origin_srcs.get(&(*written_val, written_path.clone()))
+            };
+            let Some(written_srcs) = written_srcs else {
+                return false;
+            };
+            if dst_srcs.is_empty() || written_srcs.is_empty() {
+                return false;
+            }
+            for &sw in written_srcs {
+                for &sd in dst_srcs {
+                    if !same_js_byte_ptr_origin(func, table, interns, sw, sd) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for &(lhs, rhs) in offset_from_sites {
+        if !deferred_vals.contains(&lhs) || !deferred_vals.contains(&rhs) {
+            return false;
+        }
+        let (Some(lhs_srcs), Some(rhs_srcs)) = (origin_srcs.get(&lhs), origin_srcs.get(&rhs))
+        else {
+            return false;
+        };
+        if lhs_srcs.is_empty() || rhs_srcs.is_empty() {
+            return false;
+        }
+        for &sa in lhs_srcs {
+            for &sb in rhs_srcs {
+                if !same_js_byte_ptr_origin(func, table, interns, sa, sb) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Collects every incoming edge argument supplying each block parameter in `wanted`.
+fn collect_block_param_incoming(
+    func: &Func,
+    wanted: &BTreeSet<ValueId>,
+) -> BTreeMap<ValueId, Vec<ValueId>> {
+    let mut out: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    let mut record = |target: &mires_jir_ssa::repr::BlockTarget| {
+        let params = &func.blocks[target.block].params;
+        for (&param, &arg) in params.iter().zip(target.args.iter()) {
+            if wanted.contains(&param) {
+                out.entry(param).or_default().push(arg);
+            }
+        }
+    };
+    for block in &func.blocks {
+        match &block.term {
+            RTerm::Goto(target) => record(target),
+            RTerm::Switch { cases, default, .. } => {
+                for case in cases {
+                    record(&case.target);
+                }
+                record(default);
+            }
+            RTerm::Invoke { normal, unwind, .. } => {
+                record(normal);
+                record(unwind);
+            }
+            RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BytePtrPathStep {
+    Deref,
+    Field { variant: Option<u32>, field: u32 },
+}
+
+fn find_def_op(func: &Func, v: ValueId) -> Option<&mires_jir_ssa::repr::Op> {
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if op.result == Some(v) {
+                return Some(op);
+            }
+        }
+    }
+    None
+}
+
+fn peel_identity_byte_ptr(func: &Func, table: &TypeTable, mut v: ValueId) -> ValueId {
+    let mut seen = BTreeSet::new();
+    while seen.insert(v) {
+        let Some(op) = find_def_op(func, v) else {
+            break;
+        };
+        let cur_ty = func.values[v].ty;
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+            OpKind::Aggregate { fields, .. } if fields.len() == 1 => {
+                if table.peeled(cur_ty) == table.peeled(func.values[fields[0]].ty) {
+                    v = fields[0];
+                } else {
+                    break;
+                }
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let base_ty = func.values[*base].ty;
+                let transparent = table
+                    .field(base_ty, *variant, *field)
+                    .is_some_and(|fd| fd.key == FieldKey::Transparent);
+                if transparent {
+                    v = *base;
+                } else {
+                    break;
+                }
+            }
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: inner,
+                ..
+            } => v = *inner,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                v: inner,
+                from,
+                to,
+            } => {
+                let fp = table.peeled(*from);
+                let tp = table.peeled(*to);
+                let same_raw = value::is_raw(table, fp)
+                    && value::is_raw(table, tp)
+                    && value::pointee_of(table, fp)
+                        .zip(value::pointee_of(table, tp))
+                        .is_some_and(|(a, b)| table.peeled(a) == table.peeled(b));
+                if fp == tp || same_raw {
+                    v = *inner;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Resolves `val` to a canonical `(entry_shared_ref_param, steps)` path whose leaf value is
+/// provably immutable throughout `func` (shared `&T` parameter, no `UnsafeCell` or union along
+/// the path, and no mutating op directly rooted at the parameter).
+fn canonical_immutable_shared_field_path(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    val: ValueId,
+) -> Option<(ValueId, Vec<BytePtrPathStep>)> {
+    let mut rev_steps = Vec::new();
+    let mut cur = peel_identity_byte_ptr(func, table, val);
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur) {
+        let Some(op) = find_def_op(func, cur) else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => {
+                cur = peel_identity_byte_ptr(func, table, *inner);
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                let base_ty = func.values[*base].ty;
+                let transparent = table
+                    .field(base_ty, *variant, *field)
+                    .is_some_and(|fd| fd.key == FieldKey::Transparent);
+                if !transparent {
+                    rev_steps.push(BytePtrPathStep::Field {
+                        variant: *variant,
+                        field: *field,
+                    });
+                }
+                cur = peel_identity_byte_ptr(func, table, *base);
+            }
+            OpKind::Deref(ptr) => {
+                let ptr_root = peel_identity_byte_ptr(func, table, *ptr);
+                if let Some(view_op) = find_def_op(func, ptr_root) {
+                    if let OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        mutable: false,
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(rv),
+                        path,
+                        mutable: false,
+                    } = &view_op.kind
+                    {
+                        let mut view_steps = Vec::new();
+                        let mut walk_ty = func.values[*rv].ty;
+                        let mut active_variant: Option<u32> = None;
+                        for proj in path {
+                            match *proj {
+                                Proj::Deref => {
+                                    walk_ty = value::pointee_of(table, table.peeled(walk_ty))?;
+                                    active_variant = None;
+                                    view_steps.push(BytePtrPathStep::Deref);
+                                }
+                                Proj::Downcast { variant: v_idx } => {
+                                    active_variant = Some(v_idx);
+                                }
+                                Proj::Field { field: f_idx, .. } => {
+                                    let fd = table.field(walk_ty, active_variant, f_idx)?;
+                                    if fd.key != FieldKey::Transparent {
+                                        view_steps.push(BytePtrPathStep::Field {
+                                            variant: active_variant,
+                                            field: f_idx,
+                                        });
+                                    }
+                                    walk_ty = fd.ty;
+                                    active_variant = None;
+                                }
+                                Proj::Index(_)
+                                | Proj::ConstantIndex { .. }
+                                | Proj::Subslice { .. } => {
+                                    return None;
+                                }
+                            }
+                        }
+                        for step in view_steps.into_iter().rev() {
+                            rev_steps.push(step);
+                        }
+                        cur = peel_identity_byte_ptr(func, table, *rv);
+                        continue;
+                    }
+                }
+                rev_steps.push(BytePtrPathStep::Deref);
+                cur = ptr_root;
+            }
+            _ => return None,
+        }
+    }
+    if rev_steps.is_empty() || !func.blocks[RBlockId(0)].params.contains(&cur) {
+        return None;
+    }
+    rev_steps.reverse();
+    let steps = rev_steps;
+    if !matches!(steps.first(), Some(BytePtrPathStep::Deref)) {
+        return None;
+    }
+    // Verify forward along `steps`: every deref is through a shared immutable `&T` reference and
+    // no type along the path is an `UnsafeCell` or union.
+    let mut ty = func.values[cur].ty;
+    let ty_is_clean = |t: TypeId| -> bool {
+        if table.crosses_transparent_union(t) {
+            return false;
+        }
+        for cand in [t, table.peeled(t)] {
+            if let Some(desc) = table.get(cand) {
+                if crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns)
+                    || matches!(
+                        desc.kind,
+                        TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if !ty_is_clean(ty) {
+        return None;
+    }
+    for step in &steps {
+        match *step {
+            BytePtrPathStep::Deref => {
+                let Some(TypeKind::Reference {
+                    mutable: false,
+                    pointee,
+                }) = value::kind(table, table.peeled(ty))
+                else {
+                    return None;
+                };
+                ty = *pointee;
+            }
+            BytePtrPathStep::Field { variant, field } => {
+                // Skip through transparent newtype wrappers when locating the recorded field.
+                let mut field_ty = None;
+                let mut probe = ty;
+                for _ in 0..8 {
+                    if !ty_is_clean(probe) {
+                        return None;
+                    }
+                    if let Some(fd) = table.field(probe, variant, field) {
+                        if fd.key != FieldKey::Transparent {
+                            field_ty = Some(fd.ty);
+                            break;
+                        }
+                    }
+                    let peeled = table.peeled(probe);
+                    if peeled == probe {
+                        break;
+                    }
+                    probe = peeled;
+                }
+                ty = field_ty?;
+            }
+        }
+        if !ty_is_clean(ty) {
+            return None;
+        }
+    }
+    // Belt-and-suspenders: ensure no direct mutating op in `func` targets `cur` or a deref of it.
+    let mut root_aliases = BTreeSet::from([cur]);
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Copy(u) | OpKind::Move(u) | OpKind::Deref(u)
+                    if root_aliases.contains(u) =>
+                {
+                    if let Some(r) = op.result {
+                        root_aliases.insert(r);
+                    }
+                }
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. }
+                    if root_aliases.contains(base) =>
+                {
+                    return None;
+                }
+                OpKind::StoreThrough { ptr, .. } if root_aliases.contains(ptr) => return None,
+                OpKind::BorrowView {
+                    root: Root::Value(rv),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(rv),
+                    mutable: true,
+                    ..
+                } if root_aliases.contains(rv) => return None,
+                _ => {}
+            }
+        }
+    }
+    Some((cur, steps))
+}
+
+/// True iff byte-pointer SSA values `a` and `b` are provably identical JS values (`===`) at
+/// runtime (same SSA origin after identity peels, or identical non-`UnsafeCell` field loads from
+/// the same shared `&T` entry parameter).
+fn same_js_byte_ptr_origin(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    a: ValueId,
+    b: ValueId,
+) -> bool {
+    if peel_identity_byte_ptr(func, table, a) == peel_identity_byte_ptr(func, table, b) {
+        return true;
+    }
+    match (
+        canonical_immutable_shared_field_path(func, table, interns, a),
+        canonical_immutable_shared_field_path(func, table, interns, b),
+    ) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+struct PeeledStepRef<'a> {
+    before_base: Vec<Expr>,
+    base: &'a Expr,
+    after_base: Vec<Expr>,
+    deltas: Vec<Expr>,
+    wrapping_width: Option<u64>,
+}
+
+const SAFE_OFFSET_LIMIT: f64 = 4_503_599_627_370_495.0;
+
+fn const_int_f64(expr: &Expr) -> Option<f64> {
+    let n = match expr {
+        Expr::Num(n) => *n,
+        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::Num(n) => -*n,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (n.is_finite() && n.fract() == 0.0).then_some(n)
+}
+
+fn add_elem_deltas(a: Expr, b: Expr) -> Expr {
+    if is_zero_num(&b) {
+        return a;
+    }
+    if is_zero_num(&a) {
+        return b;
+    }
+    if let (Some(x), Some(y)) = (const_int_f64(&a), const_int_f64(&b)) {
+        if (x + y).abs() <= SAFE_OFFSET_LIMIT {
+            return jsast::num(x + y);
+        }
+    }
+    jsast::binary(BinOp::Add, a, b)
+}
+
+fn peel_member_off_adds(expr: &Expr, base_obj: &Expr) -> Option<Vec<Expr>> {
+    let mut deltas = Vec::new();
+    let mut cur = expr;
+    for _ in 0..16 {
+        match cur {
+            Expr::Binary(BinOp::Add, lhs, rhs) => {
+                deltas.push((**rhs).clone());
+                cur = lhs;
+            }
+            Expr::Member(obj, prop) if prop == OFF && obj.as_ref() == base_obj => {
+                if deltas.is_empty() {
+                    return None;
+                }
+                deltas.reverse();
+                return Some(deltas);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn match_ident_binding_in_prefix<'a>(
+    prefix: &'a [Expr],
+    ident: &str,
+    deltas: &[Expr],
+) -> Option<(Vec<Expr>, &'a Expr, Vec<Expr>)> {
+    let bind_idx = prefix.iter().rposition(|e| {
+        matches!(
+            e,
+            Expr::Assign(AssignTarget::Ident(lhs), _) if lhs == ident
+        )
+    })?;
+    let Expr::Assign(_, rhs) = &prefix[bind_idx] else {
+        return None;
+    };
+    if prefix[..bind_idx]
+        .iter()
+        .any(|e| expr_mentions_ident(e, ident))
+        || prefix[bind_idx + 1..]
+            .iter()
+            .any(|e| expr_mentions_ident(e, ident))
+        || deltas.iter().any(|d| expr_mentions_ident(d, ident))
+    {
+        return None;
+    }
+    Some((
+        prefix[..bind_idx].to_vec(),
+        rhs.as_ref(),
+        prefix[bind_idx + 1..].to_vec(),
+    ))
+}
+
+fn peel_unscale_offset_step<'a>(
+    expr: &'a Expr,
+    expected_width: Option<u64>,
+) -> Option<PeeledStepRef<'a>> {
+    // 1. Wrapping offset: `__rt.offset(base, delta, width)` (size 2, 4, or 8).
+    if let Expr::Call(callee, args) = expr {
+        if match_shim_member(callee) == Some(ShimHelper::Offset) && args.len() == 3 {
+            let base = args[0].as_value()?;
+            let delta = args[1].as_value()?;
+            let Expr::Num(w) = args[2].as_value()? else {
+                return None;
+            };
+            let width = match *w as u64 {
+                2 if *w == 2.0 => 2,
+                4 if *w == 4.0 => 4,
+                8 if *w == 8.0 => 8,
+                _ => return None,
+            };
+            if expected_width.is_some_and(|ew| ew != width) {
+                return None;
+            }
+            return Some(PeeledStepRef {
+                before_base: Vec::new(),
+                base,
+                after_base: Vec::new(),
+                deltas: vec![delta.clone()],
+                wrapping_width: Some(width),
+            });
+        }
+    }
+
+    let (prefix, tail) = peel_seq_ref(expr);
+
+    // 2. Zero-guarded offset: `(prefix..., c === 0 ? base : { $b: base.$b, $o: base.$o + c })`.
+    if let Expr::Cond(cond, then_e, else_e) = tail {
+        if let Expr::Binary(BinOp::StrictEq, lhs, rhs) = cond.as_ref() {
+            let c_cmp = if is_zero_num(rhs) {
+                lhs.as_ref()
+            } else if is_zero_num(lhs) {
+                rhs.as_ref()
+            } else {
+                return None;
+            };
+            let slot = parse_slot_literal(else_e)?;
+            if !matches!(slot.kind, SlotLiteralKind::Plain) || !slot.extras_droppable {
+                return None;
+            }
+            let Expr::Member(buf_obj, buf_prop) = slot.buf else {
+                return None;
+            };
+            if buf_prop != BUF || buf_obj.as_ref() != then_e.as_ref() {
+                return None;
+            }
+            let Expr::Binary(BinOp::Add, off_lhs, off_rhs) = slot.off else {
+                return None;
+            };
+            let Expr::Member(off_obj, off_prop) = off_lhs.as_ref() else {
+                return None;
+            };
+            if off_prop != OFF || off_obj.as_ref() != then_e.as_ref() || off_rhs.as_ref() != c_cmp {
+                return None;
+            }
+            let deltas = vec![c_cmp.clone()];
+            if let Expr::Ident(base_var) = then_e.as_ref() {
+                if let Some((before_base, base_rhs, after_base)) =
+                    match_ident_binding_in_prefix(prefix, base_var, &deltas)
+                {
+                    return Some(PeeledStepRef {
+                        before_base,
+                        base: base_rhs,
+                        after_base,
+                        deltas,
+                        wrapping_width: None,
+                    });
+                }
+            }
+            return Some(PeeledStepRef {
+                before_base: Vec::new(),
+                base: then_e.as_ref(),
+                after_base: prefix.to_vec(),
+                deltas,
+                wrapping_width: None,
+            });
+        }
+    }
+
+    // 3. Unconditional offset slot literal: `(prefix..., { $b: base.$b, $o: base.$o + c1 [+ c2 ...] })`.
+    if let Some(slot) = parse_slot_literal(tail) {
+        if matches!(slot.kind, SlotLiteralKind::Plain) && slot.extras_droppable {
+            if let Expr::Member(buf_obj, buf_prop) = slot.buf {
+                if buf_prop == BUF {
+                    if let Some(deltas) = peel_member_off_adds(slot.off, buf_obj.as_ref()) {
+                        if let Expr::Ident(base_var) = buf_obj.as_ref() {
+                            if let Some((before_base, base_rhs, after_base)) =
+                                match_ident_binding_in_prefix(prefix, base_var, &deltas)
+                            {
+                                return Some(PeeledStepRef {
+                                    before_base,
+                                    base: base_rhs,
+                                    after_base,
+                                    deltas,
+                                    wrapping_width: None,
+                                });
+                            }
+                        }
+                        return Some(PeeledStepRef {
+                            before_base: Vec::new(),
+                            base: buf_obj.as_ref(),
+                            after_base: prefix.to_vec(),
+                            deltas,
+                            wrapping_width: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Extracts `(prefix, array_expr)` from an owned struct/tuple/enum `[E; N]` field slot
@@ -2384,7 +4125,6 @@ fn is_pure_local_scalar_expr(expr: &Expr) -> bool {
 
 /// Simplifies `off + i` for a constant element stride `i`, folding `k + i` and `(base + k) + i`.
 fn add_const_offset(off: &Expr, i: u64) -> Expr {
-    const SAFE_OFFSET_LIMIT: f64 = 4_503_599_627_370_495.0;
     if i == 0 {
         return off.clone();
     }
@@ -2639,6 +4379,33 @@ pub(in super::super) fn flat_byte_buf_guard(
     width: u64,
     allow_i8: bool,
 ) -> Expr {
+    let may_raw_alloc = cx.ptr_may_be_raw_alloc_of_expr(ptr_id);
+    flat_byte_buf_guard_at(
+        cx,
+        ptr_id,
+        buf_var,
+        off_var,
+        width,
+        allow_i8,
+        None,
+        may_raw_alloc,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared flat byte-buffer guard with optional signed byte delta and raw-alloc flag"
+)]
+fn flat_byte_buf_guard_at(
+    cx: &mut JsCx<'_>,
+    ptr_id: &Expr,
+    buf_var: &str,
+    off_var: &str,
+    width: u64,
+    allow_i8: bool,
+    byte_delta: Option<&Expr>,
+    may_raw_alloc: bool,
+) -> Expr {
     let buf_id = jsast::id(buf_var);
     let off_id = jsast::id(off_var);
     let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
@@ -2720,21 +4487,7 @@ pub(in super::super) fn flat_byte_buf_guard(
         ),
         buf_kind,
     ]);
-    let off_bounds = and(
-        and(
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::unary(UnOp::TypeOf, off_id.clone()),
-                jsast::string("number"),
-            ),
-            jsast::binary(BinOp::Ge, off_id.clone(), jsast::num(0)),
-        ),
-        jsast::binary(
-            BinOp::Le,
-            offset_plus(&off_id, width),
-            jsast::member(buf_id.clone(), "length"),
-        ),
-    );
+    let off_bounds = flat_off_bounds_check(off_var, &off_id, &buf_id, width, byte_delta);
     let bind_and_check_off = jsast::seq(vec![
         jsast::assign(
             jsast::AssignTarget::ident(off_var),
@@ -2746,7 +4499,7 @@ pub(in super::super) fn flat_byte_buf_guard(
         and(and(is_obj, no_tags), bind_and_check_buf),
         bind_and_check_off,
     );
-    if cx.ptr_may_be_raw_alloc_of_expr(ptr_id) {
+    if may_raw_alloc {
         let not_freed_or_retyped = and(
             jsast::binary(
                 BinOp::StrictNe,
@@ -2791,22 +4544,63 @@ pub(in super::super) fn flat_byte_buf_guard(
     guard
 }
 
-/// Narrower variant of [`flat_byte_buf_guard`] accepting `Uint8Array` (unsigned 0..255) and, when
-/// raw allocations may reach `ptr_id`, non-fresh unsigned 1-byte raw heap `Array`s (`es === 1 &&
-/// !fresh && sk !== "i8" && regions === undefined`) so raw byte-slab scalar writes inline directly
-/// without allocating `_scalar_view` Proxies.
-fn flat_u8_ta_guard(
+fn flat_off_bounds_check(
+    off_var: &str,
+    off_id: &Expr,
+    buf_id: &Expr,
+    width: u64,
+    byte_delta: Option<&Expr>,
+) -> Expr {
+    let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
+    let base_nonneg = and(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, off_id.clone()),
+            jsast::string("number"),
+        ),
+        jsast::binary(BinOp::Ge, off_id.clone(), jsast::num(0)),
+    );
+    let checked_base = match byte_delta {
+        Some(delta) if !is_zero_num(delta) => and(
+            base_nonneg,
+            jsast::binary(
+                BinOp::Ge,
+                jsast::assign(
+                    AssignTarget::ident(off_var),
+                    jsast::binary(BinOp::Add, off_id.clone(), delta.clone()),
+                ),
+                jsast::num(0),
+            ),
+        ),
+        _ => base_nonneg,
+    };
+    and(
+        checked_base,
+        jsast::binary(
+            BinOp::Le,
+            offset_plus(off_id, width),
+            jsast::member(buf_id.clone(), "length"),
+        ),
+    )
+}
+
+/// Narrower variant of [`flat_byte_buf_guard_at`] accepting `Uint8Array` (unsigned 0..255) and,
+/// when raw allocations may reach `ptr_id`, non-fresh unsigned 1-byte raw heap `Array`s
+/// (`es === 1 && !fresh && sk !== "i8" && regions === undefined`) so raw byte-slab scalar writes
+/// inline directly without allocating `_scalar_view` Proxies.
+fn flat_u8_ta_guard_at(
     cx: &mut JsCx<'_>,
     ptr_id: &Expr,
     buf_var: &str,
     off_var: &str,
     width: u64,
+    byte_delta: Option<&Expr>,
+    may_raw_alloc: bool,
 ) -> Expr {
     let buf_id = jsast::id(buf_var);
     let off_id = jsast::id(off_var);
     let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
     let rt_prop = |name: &str| jsast::member(jsast::id("__rt"), name);
-    let may_raw_alloc = cx.ptr_may_be_raw_alloc_of_expr(ptr_id);
     let is_obj = and(
         jsast::binary(BinOp::StrictNe, ptr_id.clone(), jsast::null()),
         jsast::binary(
@@ -2865,21 +4659,7 @@ fn flat_u8_ta_guard(
         ),
         buf_kind,
     ]);
-    let off_bounds = and(
-        and(
-            jsast::binary(
-                BinOp::StrictEq,
-                jsast::unary(UnOp::TypeOf, off_id.clone()),
-                jsast::string("number"),
-            ),
-            jsast::binary(BinOp::Ge, off_id.clone(), jsast::num(0)),
-        ),
-        jsast::binary(
-            BinOp::Le,
-            offset_plus(&off_id, width),
-            jsast::member(buf_id.clone(), "length"),
-        ),
-    );
+    let off_bounds = flat_off_bounds_check(off_var, &off_id, &buf_id, width, byte_delta);
     let bind_and_check_off = jsast::seq(vec![
         jsast::assign(
             jsast::AssignTarget::ident(off_var),
@@ -2941,4 +4721,1749 @@ fn flat_u8_ta_guard(
         guard = and(and(guard, not_freed_or_retyped), blk_ok);
     }
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::plan::Plan;
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{OptimizerConfig, Opts, Profile};
+    use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, ConstTree, DefinitionId, FnBody, ItemId, Signature,
+    };
+    use mires_object::jir::types::{IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
+
+    fn mk_desc(
+        id: u128,
+        kind: TypeKind,
+        size: u64,
+        pointer_form: Option<PointerForm>,
+    ) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR and Node.js test covering inline and named cast offset chains, all scalar widths, and slow fallbacks"
+    )]
+    fn unscale_scalar_ptroffset_chains_fuse_inline_and_named_casts_in_node() {
+        let mut interns = Interns::new();
+        let sym_read = interns.intern_str("read_via_copy");
+        let sym_write = interns.intern_str("write_via_move");
+        let sym_arith_off = interns.intern_str("arith_offset");
+
+        let t_unit = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_u16 = TypeId(3);
+        let t_i16 = TypeId(4);
+        let t_u32 = TypeId(5);
+        let t_i32 = TypeId(6);
+        let t_u64 = TypeId(7);
+        let t_i64 = TypeId(8);
+        let t_ptr_u8 = TypeId(9);
+        let t_ptr_u32 = TypeId(12);
+        let t_ptr_u64 = TypeId(14);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, None));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W16,
+            },
+            2,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W16,
+            },
+            2,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            7,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            8,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W64,
+            },
+            8,
+            None,
+        ));
+        for (id, pointee) in [
+            (9, t_u8),
+            (10, t_u16),
+            (11, t_i16),
+            (12, t_u32),
+            (13, t_i32),
+            (14, t_u64),
+            (15, t_i64),
+        ] {
+            interns.types.insert(mk_desc(
+                id,
+                TypeKind::RawPointer {
+                    pointee,
+                    mutable: true,
+                },
+                4,
+                Some(PointerForm::Slot),
+            ));
+        }
+
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let lower_fn = |name: &str, func: &Func| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: None,
+                nested_clone: NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let abi = |parameters: u16| AbiSignature {
+            parameters,
+            ..AbiSignature::default()
+        };
+        let const_neg1 = || {
+            OpKind::Const(ConstTree::Scalar {
+                bits: u32::MAX as u128,
+                bytes: 4,
+            })
+        };
+
+        // 1. Inline hashbrown pattern: `ctrl.cast::<u32>().offset(-idx).offset(-1).read_via_copy()`
+        //    and `write_via_move(..., val)`.
+        let f_bucket_read = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 41,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_i32],
+                result: t_u32,
+                abi: abi(2),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),  // 0: ctrl
+                vdef(t_i32),     // 1: neg_idx
+                vdef(t_ptr_u32), // 2: cast
+                vdef(t_ptr_u32), // 3: off1 = cast.offset(neg_idx)
+                vdef(t_i32),     // 4: -1
+                vdef(t_ptr_u32), // 5: off2 = off1.offset(-1)
+                vdef(t_u32),     // 6: read
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(2),
+                            r: ValueId(1),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(4), const_neg1()),
+                    mk_op(
+                        Some(5),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(4),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(6),
+                        OpKind::Intrinsic {
+                            name: sym_read,
+                            types: vec![t_u32],
+                            fallback: None,
+                            args: vec![ValueId(5)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(6))),
+            }]),
+        };
+
+        let f_bucket_write = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 41,
+                    local_hash: 2,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_i32, t_u32],
+                result: t_unit,
+                abi: abi(3),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),  // 0: ctrl
+                vdef(t_i32),     // 1: neg_idx
+                vdef(t_u32),     // 2: val
+                vdef(t_ptr_u32), // 3: cast
+                vdef(t_ptr_u32), // 4: off1
+                vdef(t_i32),     // 5: -1
+                vdef(t_ptr_u32), // 6: off2
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(1),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(5), const_neg1()),
+                    mk_op(
+                        Some(6),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(4),
+                            r: ValueId(5),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_write,
+                            types: vec![t_u32],
+                            fallback: None,
+                            args: vec![ValueId(6), ValueId(2)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        // 2. Named (non-inline, multi-use) `let p = ctrl.cast::<u32>()`:
+        //    reads `p.offset(d1).offset(-1)` AND writes `p.offset(d2).offset(-1)`!
+        //    `p` must be elided (no eager unscale_scalar at def), both ops inline LE fast paths.
+        let f_named_cast_rw = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 41,
+                    local_hash: 3,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_i32, t_i32],
+                result: t_u32,
+                abi: abi(3),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),  // 0: ctrl
+                vdef(t_i32),     // 1: d1
+                vdef(t_i32),     // 2: d2
+                vdef(t_ptr_u32), // 3: p (multi-use -> non-inline!)
+                vdef(t_ptr_u32), // 4: p.offset(d1)
+                vdef(t_i32),     // 5: -1
+                vdef(t_ptr_u32), // 6: p.offset(d1).offset(-1)
+                vdef(t_u32),     // 7: read val
+                vdef(t_ptr_u32), // 8: p.offset(d2)
+                vdef(t_i32),     // 9: -1
+                vdef(t_ptr_u32), // 10: p.offset(d2).offset(-1)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(1),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(5), const_neg1()),
+                    mk_op(
+                        Some(6),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(4),
+                            r: ValueId(5),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(7), OpKind::Deref(ValueId(6))),
+                    mk_op(
+                        Some(8),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(2),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(9), const_neg1()),
+                    mk_op(
+                        Some(10),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(8),
+                            r: ValueId(9),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(10),
+                            v: ValueId(7),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(7))),
+            }]),
+        };
+
+        // 3. Wrapping `arith_offset` + positive offset on `u64` (`ctrl.cast::<u64>().wrapping_offset(idx)`).
+        let f_wrap_u64 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 41,
+                    local_hash: 4,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_i32],
+                result: t_u64,
+                abi: abi(2),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),  // 0: ctrl
+                vdef(t_i32),     // 1: delta
+                vdef(t_ptr_u64), // 2: cast
+                vdef(t_ptr_u64), // 3: arith_offset
+                vdef(t_u64),     // 4: Deref
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u64,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Intrinsic {
+                            name: sym_arith_off,
+                            types: vec![t_u64],
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(Some(4), OpKind::Deref(ValueId(3))),
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+
+        // 4. Fail-closed: non-inline intermediate offset `let b = p.offset(d)` used for BOTH
+        //    read and write -> `p` MUST NOT be elided to `undefined` (would crash on `p.$b`).
+        let f_named_offset_rw = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 41,
+                    local_hash: 5,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_i32, t_u32],
+                result: t_u32,
+                abi: abi(3),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),  // 0: ctrl
+                vdef(t_i32),     // 1: delta
+                vdef(t_u32),     // 2: new_val
+                vdef(t_ptr_u32), // 3: p
+                vdef(t_ptr_u32), // 4: b = p.offset(delta) (2 uses -> non-inline!)
+                vdef(t_u32),     // 5: old = *b
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(1),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(5), OpKind::Deref(ValueId(4))),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(4),
+                            v: ValueId(2),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        };
+
+        // 5. Signed `i16`, unsigned `u16`, signed `i32`, signed `i64` offset reads/writes via AST API.
+        let summary = ItemSummary::synthetic_available(JsName::from("offset_ast_test"), None);
+        let plan = Plan::default();
+        let mut cx = JsCx::new(
+            &f_bucket_read,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        cx.env.byte_views = ByteViewPlan::ProxyFreeElideScalar;
+        let mk_unscale = |width: f64, kind: &str| {
+            shim_call(
+                ShimHelper::UnscaleScalar,
+                vec![
+                    jsast::id("p"),
+                    jsast::num(width),
+                    jsast::arrow(vec![], jsast::num(0)),
+                    jsast::string(kind),
+                ],
+            )
+        };
+        let off_ptr = |cx: &mut JsCx<'_>, pointee: TypeId, width: f64, kind: &str, d: Expr| {
+            let base = mk_unscale(width, kind);
+            cx.ptr_add(pointee, base, d)
+        };
+        let p_i16 = off_ptr(&mut cx, t_i16, 2.0, "i16", jsast::id("d"));
+        let r_i16 = jsast::expr_to_string(&cx.slot_element_read_scalar(p_i16));
+        let p_u16 = off_ptr(&mut cx, t_u16, 2.0, "u16", jsast::id("d"));
+        let r_u16 = jsast::expr_to_string(&cx.slot_element_read_scalar(p_u16));
+        let p_i32 = off_ptr(&mut cx, t_i32, 4.0, "i32", jsast::id("d"));
+        let r_i32 = jsast::expr_to_string(&cx.slot_element_read_scalar(p_i32));
+        let p_i64 = off_ptr(&mut cx, t_i64, 8.0, "i64", jsast::id("d"));
+        let r_i64 = jsast::expr_to_string(&cx.slot_element_read_scalar(p_i64));
+        let p_wrap_u64 = cx.ptr_wrapping_add(t_u64, mk_unscale(8.0, "u64"), jsast::id("d"));
+        let r_wrap_u64 = jsast::expr_to_string(&cx.slot_element_read_scalar(p_wrap_u64));
+        assert!(
+            r_wrap_u64.contains("<< 24") && r_wrap_u64.contains("__rt.offset("),
+            "inline wrapping u64 load must inline LE load with __rt.offset fallback:\n{r_wrap_u64}"
+        );
+        let pw_i16 = off_ptr(&mut cx, t_i16, 2.0, "i16", jsast::id("d"));
+        let w_i16 = jsast::stmt_to_string(&Stmt::Block(
+            cx.try_inline_unscale_scalar_write(t_i16, &pw_i16, &jsast::id("val"))
+                .expect("i16 offset write"),
+        ));
+        let pw_i64 = off_ptr(&mut cx, t_i64, 8.0, "i64", jsast::id("d"));
+        let w_i64 = jsast::stmt_to_string(&Stmt::Block(
+            cx.try_inline_unscale_scalar_write(t_i64, &pw_i64, &jsast::id("val"))
+                .expect("i64 offset write"),
+        ));
+        let cx_temps = cx.temps().join(", ");
+
+        let js_bucket_read = lower_fn("bucket_read", &f_bucket_read);
+        let js_bucket_write = lower_fn("bucket_write", &f_bucket_write);
+        let js_named_cast_rw = lower_fn("named_cast_rw", &f_named_cast_rw);
+        let js_wrap_u64 = lower_fn("wrap_u64", &f_wrap_u64);
+        let js_named_offset_rw = lower_fn("named_offset_rw", &f_named_offset_rw);
+
+        assert!(
+            js_bucket_read.contains("<< 24") && js_bucket_read.contains("Uint8Array"),
+            "bucket_read must inline LE u32 load:\n{js_bucket_read}"
+        );
+        assert!(
+            js_bucket_write.contains(">>> 24") && js_bucket_write.contains("Uint8Array"),
+            "bucket_write must inline LE u32 store:\n{js_bucket_write}"
+        );
+        assert!(
+            js_named_cast_rw.contains("<< 24") && js_named_cast_rw.contains(">>> 24"),
+            "named_cast_rw must inline both read and write through non-inline cast:\n{js_named_cast_rw}"
+        );
+        assert!(
+            js_named_offset_rw.contains("<< 24") && js_named_offset_rw.contains(">>> 24"),
+            "named_offset_rw must inline both read and write through non-inline offset:\n{js_named_offset_rw}"
+        );
+        assert!(
+            js_wrap_u64.contains("__rt.offset("),
+            "non-inline arith_offset must preserve __rt.offset semantics:\n{js_wrap_u64}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             let unscaleCalls = 0;\n\
+             const origUnscale = __rt.unscale_scalar;\n\
+             __rt.unscale_scalar = (...args) => {{ unscaleCalls++; return origUnscale(...args); }};\n\
+             let {cx_temps};\n\
+             {js_bucket_read}\n\
+             {js_bucket_write}\n\
+             {js_named_cast_rw}\n\
+             {js_wrap_u64}\n\
+             {js_named_offset_rw}\n\
+             const readI16 = (p, d) => {r_i16};\n\
+             const readU16 = (p, d) => {r_u16};\n\
+             const readI32 = (p, d) => {r_i32};\n\
+             const readI64 = (p, d) => {r_i64};\n\
+             const readWrapU64 = (p, d) => {r_wrap_u64};\n\
+             const writeI16 = (p, d, val) => {w_i16};\n\
+             const writeI64 = (p, d, val) => {w_i64};\n\
+             // Hashbrown-shaped buffer: 4 u32 buckets followed by ctrl bytes at offset 16.\n\
+             const buf = new Uint8Array(24);\n\
+             const ctrl = {{ $b: buf, $o: 16 }};\n\
+             unscaleCalls = 0;\n\
+             bucket_write(ctrl, 0, 0x11223344);\n\
+             bucket_write(ctrl, -1, 0x55667788);\n\
+             bucket_write(ctrl, -2, 0x99aabbcc);\n\
+             bucket_write(ctrl, -3, 0xddeeff00);\n\
+             if (bucket_read(ctrl, 0) !== 0x11223344) throw new Error('bucket 0');\n\
+             if (bucket_read(ctrl, -1) !== 0x55667788) throw new Error('bucket 1');\n\
+             if (bucket_read(ctrl, -2) !== 0x99aabbcc) throw new Error('bucket 2');\n\
+             if (bucket_read(ctrl, -3) !== 0xddeeff00) throw new Error('bucket 3');\n\
+             // Named multi-use cast copies bucket 2 -> bucket 0 with ZERO unscale_scalar calls!\n\
+             const copied = named_cast_rw(ctrl, -2, 0);\n\
+             if (copied !== 0x99aabbcc) throw new Error('named_cast_rw ret');\n\
+             if (bucket_read(ctrl, 0) !== 0x99aabbcc) throw new Error('named_cast_rw write');\n\
+             // Named intermediate offset also executes with ZERO unscale_scalar calls on hot path!\n\
+             const oldVal = named_offset_rw({{ $b: buf, $o: 16 }}, -1, 0x12345678);\n\
+             if (oldVal !== 0x99aabbcc || bucket_read(ctrl, 0) !== 0x12345678) throw new Error('named_offset_rw');\n\
+             // Wrapping u64 read at positive and negative offsets.\n\
+             const u64buf = new Uint8Array(24);\n\
+             writeI64({{ $b: u64buf, $o: 8 }}, 1, -0x0123456789abcdefn);\n\
+             if (readI64({{ $b: u64buf, $o: 16 }}, 0) !== -0x0123456789abcdefn) throw new Error('i64');\n\
+             if (readWrapU64({{ $b: u64buf, $o: 8 }}, 1) !== BigInt.asUintN(64, -0x0123456789abcdefn)) throw new Error('readWrapU64');\n\
+             writeI16({{ $b: u64buf, $o: 6 }}, -2, -2);\n\
+             if (readI16({{ $b: u64buf, $o: 6 }}, -2) !== -2) throw new Error('i16 neg');\n\
+             if (readU16({{ $b: u64buf, $o: 6 }}, -2) !== 0xfffe) throw new Error('u16 neg');\n\
+             if (readI32({{ $b: buf, $o: 16 }}, -1) !== (0x12345678 | 0)) throw new Error('i32 neg');\n\
+             if (unscaleCalls !== 0) throw new Error('expected 0 unscale_scalar calls on hot path, got ' + unscaleCalls);\n\
+             // Fail-closed non-inline arith_offset still works cleanly.\n\
+             if (wrap_u64({{ $b: u64buf, $o: 8 }}, 1) !== BigInt.asUintN(64, -0x0123456789abcdefn)) throw new Error('wrap_u64');\n\
+             unscaleCalls = 0;\n\
+             // Scaled Uint32Array via `scale_scalar` shares an ArrayBuffer Uint8Array view ->\n\
+             // hits the fast LE path with ZERO unscale_scalar calls!\n\
+             const u32src = new Uint32Array([0xaaaa1111, 0xbbbb2222, 0xcccc3333]);\n\
+             const scaledEnd = __rt.scale_scalar({{ $b: u32src, $o: 3 }}, 4, 'u32');\n\
+             if (bucket_read(scaledEnd, 0) !== 0xcccc3333) throw new Error('scaled fast 0');\n\
+             if (bucket_read(scaledEnd, -2) !== 0xaaaa1111) throw new Error('scaled fast -2');\n\
+             bucket_write(scaledEnd, -1, 0xdeadbeef);\n\
+             if (u32src[1] !== 0xdeadbeef) throw new Error('scaled fast write');\n\
+             if (unscaleCalls !== 0) throw new Error('expected 0 unscale_scalar on scale_scalar TA, got ' + unscaleCalls);\n\
+             // Scaled non-Uint8Array (`$s: 4` slot) MUST fall back cleanly to __rt.unscale_scalar.\n\
+             const u32arr = [0x1111aaaa, 0x2222bbbb, 0x3333cccc];\n\
+             const scaledArrEnd = __rt.scale({{ $b: u32arr, $o: 3 }}, 4);\n\
+             if (bucket_read(scaledArrEnd, 0) !== 0x3333cccc) throw new Error('scaled fallback 0');\n\
+             if (bucket_read(scaledArrEnd, -2) !== 0x1111aaaa) throw new Error('scaled fallback -2');\n\
+             bucket_write(scaledArrEnd, -1, 0xfeedface);\n\
+             if (u32arr[1] !== 0xfeedface) throw new Error('scaled write fallback');\n\
+             if (unscaleCalls < 3) throw new Error('expected fallback calls, got ' + unscaleCalls);\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR and Node.js test verifying deferred unscale_scalar closure across local struct containers, BorrowView([Deref]), closed PHIs, same-origin ptr_offset_from, and adversarial fail-closed shapes"
+    )]
+    fn deferred_unscale_scalar_local_struct_phi_offset_from_and_fail_closed_in_node() {
+        use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
+        use mires_object::jir::types::{AdtMeta, FieldDescriptor};
+
+        let mut interns = Interns::new();
+        let sym_offset_from = interns.intern_str("ptr_offset_from");
+        let sym_ptr = interns.intern_str("ptr");
+        let sym_count = interns.intern_str("count");
+        let sym_cur = interns.intern_str("cur");
+        let sym_range = interns.intern_str("range");
+        let sym_rem = interns.intern_str("rem");
+        let sym_ctrl = interns.intern_str("ctrl");
+        let sym_cursor = interns.intern_str("Cursor");
+        let sym_range_ty = interns.intern_str("Range");
+        let sym_iter_ty = interns.intern_str("Iter");
+        let sym_table_ty = interns.intern_str("Table");
+
+        let t_u8 = TypeId(2);
+        let t_u32 = TypeId(5);
+        let t_i32 = TypeId(6);
+        let t_ptr_u8 = TypeId(9);
+        let t_ptr_u32 = TypeId(12);
+        let t_ptr_const_u32 = TypeId(16);
+        let t_ref_u32 = TypeId(17);
+        let t_ref_mut_u32 = TypeId(18);
+        let t_cursor = TypeId(19);
+        let t_range = TypeId(20);
+        let t_iter = TypeId(21);
+        let t_table = TypeId(22);
+        let t_ref_table = TypeId(23);
+        let t_ref_mut_table = TypeId(24);
+        let t_ref_mut_range = TypeId(25);
+        let t_ref_mut_cursor = TypeId(26);
+
+        let mk_struct = |id: u128,
+                         hash: u64,
+                         name: mires_object::jir::interns::StrId,
+                         fields: Vec<(mires_object::jir::interns::StrId, TypeId, u64)>,
+                         size: u64| {
+            let tid = TypeId(id);
+            let field_descs: Vec<FieldDescriptor> = fields
+                .into_iter()
+                .map(|(fname, ty, offset)| FieldDescriptor {
+                    key: FieldKey::Name(fname),
+                    ty,
+                    offset,
+                })
+                .collect();
+            TypeDescriptor {
+                id: tid,
+                name: Some(name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 42,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: field_descs.clone(),
+                    },
+                    meta: AdtMeta::default(),
+                },
+                layout: LayoutFacts::sized(
+                    size,
+                    std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap(),
+                ),
+                js: JsFacts {
+                    int: None,
+                    is_indirect: true,
+                    needs_clone: false,
+                    peeled: tid,
+                    transparent: None,
+                    crosses_transparent_union: false,
+                    enum_repr: None,
+                    unsized_tail: None,
+                    byte_element: false,
+                    pointer_form: None,
+                    fields: field_descs,
+                },
+            }
+        };
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, None));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            9,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            4,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            12,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: true,
+            },
+            4,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            16,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: false,
+            },
+            4,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            17,
+            TypeKind::Reference {
+                pointee: t_u32,
+                mutable: false,
+            },
+            4,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            18,
+            TypeKind::Reference {
+                pointee: t_u32,
+                mutable: true,
+            },
+            4,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_struct(
+            19,
+            101,
+            sym_cursor,
+            vec![(sym_ptr, t_ptr_u32, 0)],
+            4,
+        ));
+        interns.types.insert(mk_struct(
+            20,
+            102,
+            sym_range_ty,
+            vec![(sym_count, t_u32, 0), (sym_cur, t_cursor, 4)],
+            8,
+        ));
+        interns.types.insert(mk_struct(
+            21,
+            103,
+            sym_iter_ty,
+            vec![(sym_range, t_range, 0), (sym_rem, t_u32, 8)],
+            12,
+        ));
+        interns.types.insert(mk_struct(
+            22,
+            104,
+            sym_table_ty,
+            vec![(sym_ctrl, t_ptr_u8, 0)],
+            4,
+        ));
+        interns.types.insert(mk_desc(
+            23,
+            TypeKind::Reference {
+                pointee: t_table,
+                mutable: false,
+            },
+            4,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            24,
+            TypeKind::Reference {
+                pointee: t_table,
+                mutable: true,
+            },
+            4,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            25,
+            TypeKind::Reference {
+                pointee: t_range,
+                mutable: true,
+            },
+            4,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            26,
+            TypeKind::Reference {
+                pointee: t_cursor,
+                mutable: true,
+            },
+            4,
+            Some(PointerForm::Thin),
+        ));
+
+        let opts = Opts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let lower_fn = |name: &str, func: &Func| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: None,
+                nested_clone: NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let abi = |parameters: u16| AbiSignature {
+            parameters,
+            ..AbiSignature::default()
+        };
+        let const_i32 = |n: i32| {
+            OpKind::Const(ConstTree::Scalar {
+                bits: (n as u32) as u128,
+                bytes: 4,
+            })
+        };
+        let const_u32 = |n: u32| {
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(n),
+                bytes: 4,
+            })
+        };
+
+        // 1. Positive closure test: local nested struct container (`Iter { range: Range { cur: Cursor { ptr } } }`)
+        //    updated via `BorrowView([Deref, Field(1)])` + `StoreThrough`, `ptr_offset_from` against
+        //    a second load of the same immutable `&Table.ctrl`, `BorrowView([Deref])` read, and
+        //    destination write through a closed block-param PHI.
+        let f_clone_iter = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 42,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_mut_table, t_ref_table, t_i32],
+                result: t_u32,
+                abi: abi(3),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ref_mut_table),  // 0: a (&mut Table)
+                vdef(t_ref_table),      // 1: b (&Table)
+                vdef(t_i32),            // 2: step (e.g. -1)
+                vdef(t_table),          // 3: *b
+                vdef(t_ptr_u8),         // 4: b.ctrl (load 1)
+                vdef(t_ptr_u32),        // 5: cast 1
+                vdef(t_cursor),         // 6: Cursor { ptr: v5 }
+                vdef(t_u32),            // 7: 0u32
+                vdef(t_range),          // 8: Range { count: 0, cur: v6 }
+                vdef(t_iter),           // 9: Iter { range: v8, rem: 0 }
+                vdef(t_ref_mut_range),  // 10: &mut iter.range
+                vdef(t_range),          // 11: *v10
+                vdef(t_cursor),         // 12: v11.cur
+                vdef(t_ptr_u32),        // 13: v12.ptr
+                vdef(t_i32),            // 14: -1
+                vdef(t_ptr_u32),        // 15: v13.offset(-1)
+                vdef(t_cursor),         // 16: Cursor { ptr: v15 }
+                vdef(t_ref_mut_cursor), // 17: &mut (*v10).cur
+                vdef(t_range),          // 18: *v10 (after update)
+                vdef(t_cursor),         // 19: v18.cur
+                vdef(t_ptr_u32),        // 20: v19.ptr
+                vdef(t_ptr_u32),        // 21: elem = v20.offset(step) (multi-use -> non-inline)
+                vdef(t_table),          // 22: *b (load 2)
+                vdef(t_ptr_u8),         // 23: b.ctrl (load 2)
+                vdef(t_ptr_const_u32),  // 24: cast 2 (*const u32)
+                vdef(t_ptr_const_u32),  // 25: elem as *const u32
+                vdef(t_i32),            // 26: dist = ptr_offset_from(v24, v25)
+                vdef(t_i32),            // 27: -1
+                vdef(t_ptr_u32),        // 28: elem.offset(-1)
+                vdef(t_ref_u32),        // 29: BorrowView(v28, [Deref], false)
+                vdef(t_u32),            // 30: val = *v29
+                vdef(t_table),          // 31: *a
+                vdef(t_ptr_u8),         // 32: a.ctrl
+                vdef(t_ptr_u32),        // 33: cast 3
+                vdef(t_i32),            // 34: 0i32
+                vdef(t_i32),            // 35: -dist
+                vdef(t_ptr_u32),        // 36: v33.offset(-dist)
+                vdef(t_i32),            // 37: -1
+                vdef(t_ptr_u32),        // 38: v36.offset(-1)
+                vdef(t_ptr_u32),        // 39: BB1 phi dst_p
+                vdef(t_ref_mut_u32),    // 40: BorrowView(v39, [Deref], true)
+            ]),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                    plain_ops: vec![
+                        mk_op(Some(3), OpKind::Deref(ValueId(1))),
+                        mk_op(
+                            Some(4),
+                            OpKind::Field {
+                                base: ValueId(3),
+                                variant: None,
+                                field: 0,
+                            },
+                        ),
+                        mk_op(
+                            Some(5),
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                v: ValueId(4),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                        mk_op(
+                            Some(6),
+                            OpKind::Aggregate {
+                                ty: t_cursor,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![ValueId(5)],
+                            },
+                        ),
+                        mk_op(Some(7), const_u32(0)),
+                        mk_op(
+                            Some(8),
+                            OpKind::Aggregate {
+                                ty: t_range,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![ValueId(7), ValueId(6)],
+                            },
+                        ),
+                        mk_op(
+                            Some(9),
+                            OpKind::Aggregate {
+                                ty: t_iter,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![ValueId(8), ValueId(7)],
+                            },
+                        ),
+                        mk_op(
+                            Some(10),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(9)),
+                                path: vec![Proj::Field {
+                                    field: 0,
+                                    ty: t_range,
+                                }],
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(Some(11), OpKind::Deref(ValueId(10))),
+                        mk_op(
+                            Some(12),
+                            OpKind::Field {
+                                base: ValueId(11),
+                                variant: None,
+                                field: 1,
+                            },
+                        ),
+                        mk_op(
+                            Some(13),
+                            OpKind::Field {
+                                base: ValueId(12),
+                                variant: None,
+                                field: 0,
+                            },
+                        ),
+                        mk_op(Some(14), const_i32(-1)),
+                        mk_op(
+                            Some(15),
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                l: ValueId(13),
+                                r: ValueId(14),
+                                ty: t_ptr_u32,
+                            },
+                        ),
+                        mk_op(
+                            Some(16),
+                            OpKind::Aggregate {
+                                ty: t_cursor,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![ValueId(15)],
+                            },
+                        ),
+                        mk_op(
+                            Some(17),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(10)),
+                                path: vec![
+                                    Proj::Deref,
+                                    Proj::Field {
+                                        field: 1,
+                                        ty: t_cursor,
+                                    },
+                                ],
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(17),
+                                v: ValueId(16),
+                            },
+                        ),
+                        mk_op(Some(18), OpKind::Deref(ValueId(10))),
+                        mk_op(
+                            Some(19),
+                            OpKind::Field {
+                                base: ValueId(18),
+                                variant: None,
+                                field: 1,
+                            },
+                        ),
+                        mk_op(
+                            Some(20),
+                            OpKind::Field {
+                                base: ValueId(19),
+                                variant: None,
+                                field: 0,
+                            },
+                        ),
+                        mk_op(
+                            Some(21),
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                l: ValueId(20),
+                                r: ValueId(2),
+                                ty: t_ptr_u32,
+                            },
+                        ),
+                        mk_op(Some(22), OpKind::Deref(ValueId(1))),
+                        mk_op(
+                            Some(23),
+                            OpKind::Field {
+                                base: ValueId(22),
+                                variant: None,
+                                field: 0,
+                            },
+                        ),
+                        mk_op(
+                            Some(24),
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                v: ValueId(23),
+                                from: t_ptr_u8,
+                                to: t_ptr_const_u32,
+                            },
+                        ),
+                        mk_op(
+                            Some(25),
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                v: ValueId(21),
+                                from: t_ptr_u32,
+                                to: t_ptr_const_u32,
+                            },
+                        ),
+                        mk_op(
+                            Some(26),
+                            OpKind::Intrinsic {
+                                name: sym_offset_from,
+                                types: vec![t_u32],
+                                fallback: None,
+                                args: vec![ValueId(24), ValueId(25)],
+                                track_caller: CallerLocation::None,
+                            },
+                        ),
+                        mk_op(Some(27), const_i32(-1)),
+                        mk_op(
+                            Some(28),
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                l: ValueId(21),
+                                r: ValueId(27),
+                                ty: t_ptr_u32,
+                            },
+                        ),
+                        mk_op(
+                            Some(29),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(28)),
+                                path: vec![Proj::Deref],
+                                mutable: false,
+                            },
+                        ),
+                        mk_op(Some(30), OpKind::Deref(ValueId(29))),
+                        mk_op(Some(31), OpKind::Deref(ValueId(0))),
+                        mk_op(
+                            Some(32),
+                            OpKind::Field {
+                                base: ValueId(31),
+                                variant: None,
+                                field: 0,
+                            },
+                        ),
+                        mk_op(
+                            Some(33),
+                            OpKind::Cast {
+                                kind: CastKind::Transmute,
+                                v: ValueId(32),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                        mk_op(Some(34), const_i32(0)),
+                        mk_op(
+                            Some(35),
+                            OpKind::Binary {
+                                op: BinaryOp::Sub,
+                                l: ValueId(34),
+                                r: ValueId(26),
+                                ty: t_i32,
+                            },
+                        ),
+                        mk_op(
+                            Some(36),
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                l: ValueId(33),
+                                r: ValueId(35),
+                                ty: t_ptr_u32,
+                            },
+                        ),
+                        mk_op(Some(37), const_i32(-1)),
+                        mk_op(
+                            Some(38),
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                l: ValueId(36),
+                                r: ValueId(37),
+                                ty: t_ptr_u32,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Goto(BlockTarget {
+                        block: RBlockId(1),
+                        args: vec![ValueId(38)],
+                    }),
+                },
+                RBlock {
+                    params: vec![ValueId(39)],
+                    plain_ops: vec![
+                        mk_op(
+                            Some(40),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(39)),
+                                path: vec![Proj::Deref],
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(40),
+                                v: ValueId(30),
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(Some(ValueId(30))),
+                },
+            ]),
+        };
+
+        // 2. Fail-closed (a): open PHI mixing a deferred cast with a regular `*mut u32` parameter.
+        let f_open_phi = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 42,
+                    local_hash: 2,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_u32, t_ptr_u8, t_ptr_u32],
+                result: t_u32,
+                abi: abi(3),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_u32),     // 0: flag
+                vdef(t_ptr_u8),  // 1: byte_ptr
+                vdef(t_ptr_u32), // 2: raw_u32_ptr
+                vdef(t_ptr_u32), // 3: cast
+                vdef(t_ptr_u32), // 4: phi
+                vdef(t_u32),     // 5: *phi
+            ]),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                    plain_ops: vec![mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    )],
+                    term: RTerm::Switch {
+                        scrut: ValueId(0),
+                        scrut_ty: t_u32,
+                        cases: vec![SwitchCase {
+                            value: 0,
+                            target: BlockTarget {
+                                block: RBlockId(1),
+                                args: vec![ValueId(2)],
+                            },
+                        }],
+                        default: BlockTarget {
+                            block: RBlockId(1),
+                            args: vec![ValueId(3)],
+                        },
+                    },
+                },
+                RBlock {
+                    params: vec![ValueId(4)],
+                    plain_ops: vec![mk_op(Some(5), OpKind::Deref(ValueId(4)))],
+                    term: RTerm::Return(Some(ValueId(5))),
+                },
+            ]),
+        };
+
+        // 3. Fail-closed (b): `ptr_offset_from` between casts of two DIFFERENT byte pointers
+        //    (e.g. `b.ctrl` vs `c.ctrl` pointing into the same underlying buffer at different offsets).
+        let f_diff_origin_offset_from = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 42,
+                    local_hash: 3,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_table, t_ref_table],
+                result: t_i32,
+                abi: abi(2),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ref_table),     // 0: b
+                vdef(t_ref_table),     // 1: c
+                vdef(t_table),         // 2: *b
+                vdef(t_ptr_u8),        // 3: b.ctrl
+                vdef(t_ptr_const_u32), // 4: cast b (multi-use -> non-inline)
+                vdef(t_table),         // 5: *c
+                vdef(t_ptr_u8),        // 6: c.ctrl
+                vdef(t_ptr_const_u32), // 7: cast c
+                vdef(t_u32),           // 8: *v4 (terminal access so only origin check rejects)
+                vdef(t_i32),           // 9: ptr_offset_from(v4, v7)
+                vdef(t_i32),           // 10: v8 as i32
+                vdef(t_i32),           // 11: v9 + v10
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(Some(2), OpKind::Deref(ValueId(0))),
+                    mk_op(
+                        Some(3),
+                        OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 0,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(3),
+                            from: t_ptr_u8,
+                            to: t_ptr_const_u32,
+                        },
+                    ),
+                    mk_op(Some(5), OpKind::Deref(ValueId(1))),
+                    mk_op(
+                        Some(6),
+                        OpKind::Field {
+                            base: ValueId(5),
+                            variant: None,
+                            field: 0,
+                        },
+                    ),
+                    mk_op(
+                        Some(7),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(6),
+                            from: t_ptr_u8,
+                            to: t_ptr_const_u32,
+                        },
+                    ),
+                    mk_op(Some(8), OpKind::Deref(ValueId(4))),
+                    mk_op(
+                        Some(9),
+                        OpKind::Intrinsic {
+                            name: sym_offset_from,
+                            types: vec![t_u32],
+                            fallback: None,
+                            args: vec![ValueId(4), ValueId(7)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        Some(10),
+                        OpKind::Cast {
+                            kind: CastKind::IntToInt,
+                            v: ValueId(8),
+                            from: t_u32,
+                            to: t_i32,
+                        },
+                    ),
+                    mk_op(
+                        Some(11),
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            l: ValueId(9),
+                            r: ValueId(10),
+                            ty: t_i32,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(11))),
+            }]),
+        };
+
+        // 4. Fail-closed (c): storing a non-deferred `*mut u32` parameter into the tracked local
+        //    `Cursor` struct field via `StoreThrough`.
+        let f_polluted_container_store = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 42,
+                    local_hash: 4,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_ptr_u32],
+                result: t_u32,
+                abi: abi(2),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),         // 0: byte_ptr
+                vdef(t_ptr_u32),        // 1: raw_u32_ptr
+                vdef(t_ptr_u32),        // 2: cast
+                vdef(t_cursor),         // 3: Cursor { ptr: v2 }
+                vdef(t_u32),            // 4: 0u32
+                vdef(t_range),          // 5: Range { count: 0, cur: v3 }
+                vdef(t_ref_mut_cursor), // 6: &mut v5.cur
+                vdef(t_cursor),         // 7: Cursor { ptr: v1 } (non-deferred!)
+                vdef(t_cursor),         // 8: v5.cur
+                vdef(t_ptr_u32),        // 9: v8.ptr (multi-use -> non-inline)
+                vdef(t_ptr_u32),        // 10: v9.offset(0)
+                vdef(t_u32),            // 11: *v9
+                vdef(t_u32),            // 12: *v10
+                vdef(t_u32),            // 13: v11 + v12
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Aggregate {
+                            ty: t_cursor,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(2)],
+                        },
+                    ),
+                    mk_op(Some(4), const_u32(0)),
+                    mk_op(
+                        Some(5),
+                        OpKind::Aggregate {
+                            ty: t_range,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(4), ValueId(3)],
+                        },
+                    ),
+                    mk_op(
+                        Some(6),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(5)),
+                            path: vec![Proj::Field {
+                                field: 1,
+                                ty: t_cursor,
+                            }],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(7),
+                        OpKind::Aggregate {
+                            ty: t_cursor,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(1)],
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(6),
+                            v: ValueId(7),
+                        },
+                    ),
+                    mk_op(
+                        Some(8),
+                        OpKind::Field {
+                            base: ValueId(5),
+                            variant: None,
+                            field: 1,
+                        },
+                    ),
+                    mk_op(
+                        Some(9),
+                        OpKind::Field {
+                            base: ValueId(8),
+                            variant: None,
+                            field: 0,
+                        },
+                    ),
+                    mk_op(
+                        Some(10),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(9),
+                            r: ValueId(4),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(11), OpKind::Deref(ValueId(9))),
+                    mk_op(Some(12), OpKind::Deref(ValueId(10))),
+                    mk_op(
+                        Some(13),
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            l: ValueId(11),
+                            r: ValueId(12),
+                            ty: t_u32,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(13))),
+            }]),
+        };
+
+        let js_clone_iter = lower_fn("clone_iter", &f_clone_iter);
+        let js_open_phi = lower_fn("open_phi", &f_open_phi);
+        let js_diff_origin = lower_fn("diff_origin", &f_diff_origin_offset_from);
+        let js_polluted = lower_fn("polluted_store", &f_polluted_container_store);
+
+        assert!(
+            js_clone_iter.contains("<< 24") && js_clone_iter.contains(">>> 24"),
+            "clone_iter must inline both LE read and LE write:\n{js_clone_iter}"
+        );
+        assert!(
+            !js_open_phi.contains("<< 24"),
+            "open_phi mixing non-deferred param must NOT defer unscale_scalar:\n{js_open_phi}"
+        );
+        assert!(
+            !js_diff_origin.contains("<< 24"),
+            "diff_origin ptr_offset_from on distinct byte pointers must NOT defer:\n{js_diff_origin}"
+        );
+        assert!(
+            !js_polluted.contains("<< 24"),
+            "polluted_store overwriting tracked local struct field with non-deferred ptr must NOT defer:\n{js_polluted}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             let unscaleCalls = 0;\n\
+             const origUnscale = __rt.unscale_scalar;\n\
+             __rt.unscale_scalar = (...args) => {{ unscaleCalls++; return origUnscale(...args); }};\n\
+             {js_clone_iter}\n\
+             {js_open_phi}\n\
+             {js_diff_origin}\n\
+             {js_polluted}\n\
+             // Build two 16-byte Uint8Array tables (4 u32 buckets before ctrl at byte offset 16).\n\
+             const srcBuf = new Uint8Array(24);\n\
+             const dstBuf = new Uint8Array(24);\n\
+             const dv = new DataView(srcBuf.buffer);\n\
+             dv.setUint32(0, 0x11223344, true); // bucket -4\n\
+             dv.setUint32(4, 0x55667788, true); // bucket -3\n\
+             dv.setUint32(8, 0x99aabbcc, true); // bucket -2\n\
+             dv.setUint32(12, 0xddeeff00, true); // bucket -1\n\
+             const a = {{ ctrl: {{ $b: dstBuf, $o: 16 }} }};\n\
+             const b = {{ ctrl: {{ $b: srcBuf, $o: 16 }} }};\n\
+             // step = -1 -> cur becomes -1, elem = -2, dist = 0 - (-2) = 2, reads elem-1 = -3 (byte 4 = 0x55667788), writes dst[-2-1=-3] (byte 4)!\n\
+             unscaleCalls = 0;\n\
+             const got = clone_iter(a, b, -1);\n\
+             if (got !== 0x55667788) throw new Error('clone_iter ret: ' + got.toString(16));\n\
+             const dstDv = new DataView(dstBuf.buffer);\n\
+             if (dstDv.getUint32(4, true) !== 0x55667788) throw new Error('clone_iter dst: ' + dstDv.getUint32(4, true).toString(16));\n\
+             if (unscaleCalls !== 0) throw new Error('expected 0 unscale_scalar calls in clone_iter, got ' + unscaleCalls);\n\
+             // Fallback on scaled JS Array ($s: 4) must also execute with exact values.\n\
+             const srcArr = [0x11110000, 0x22220000, 0x33330000, 0x44440000];\n\
+             const dstArr = [0, 0, 0, 0];\n\
+             const aScaled = {{ ctrl: __rt.scale({{ $b: dstArr, $o: 4 }}, 4) }};\n\
+             const bScaled = {{ ctrl: __rt.scale({{ $b: srcArr, $o: 4 }}, 4) }};\n\
+             const gotScaled = clone_iter(aScaled, bScaled, -1);\n\
+             if (gotScaled !== 0x22220000 || dstArr[1] !== 0x22220000) throw new Error('clone_iter scaled fallback');\n\
+             // Fail-closed functions must remain 100% sound on both branches.\n\
+             const rawU32 = {{ $b: new Uint32Array([0xabcdef01]), $o: 0 }};\n\
+             if (open_phi(0, {{ $b: srcBuf, $o: 0 }}, rawU32) !== 0xabcdef01) throw new Error('open_phi raw');\n\
+             if (open_phi(1, {{ $b: srcBuf, $o: 0 }}, rawU32) !== 0x11223344) throw new Error('open_phi cast');\n\
+             const t0 = {{ ctrl: {{ $b: srcBuf, $o: 12 }} }};\n\
+             const t1 = {{ ctrl: {{ $b: srcBuf, $o: 4 }} }};\n\
+             // *t0.ctrl = 0xddeeff00 (as i32 = -571539712), offset_from(12, 4) = 2\n\
+             const diffRes = diff_origin(t0, t1);\n\
+             if (diffRes !== ((0xddeeff00 | 0) + 2 | 0)) throw new Error('diff_origin: ' + diffRes);\n\
+             if (polluted_store({{ $b: srcBuf, $o: 0 }}, rawU32) !== ((0xabcdef01 + 0xabcdef01) >>> 0)) throw new Error('polluted_store');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+    }
 }

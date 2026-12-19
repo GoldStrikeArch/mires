@@ -6342,3 +6342,985 @@ fn sweeps_dead_pure_intrinsics_and_preserves_impure_or_zombie_intrinsics() {
         .count();
     assert_eq!(remaining, 6);
 }
+
+#[test]
+fn same_block_cell_field_forwarding_folds_pre_mutation_flags_and_stops_at_mut_borrow() {
+    use crate::jir::types::{FieldDescriptor, FieldKey, IntWidth};
+
+    const U32: TypeId = TypeId(10);
+    const OPTS: TypeId = TypeId(11);
+    const FMT: TypeId = TypeId(12);
+    const REF_MUT_FMT: TypeId = TypeId(13);
+    const BOOL: TypeId = TypeId(14);
+    const UNIT: TypeId = TypeId(15);
+
+    let mut interns = Interns::new();
+    let k_flags = FieldKey::Name(interns.intern_str("flags"));
+    let k_options = FieldKey::Name(interns.intern_str("options"));
+    let s_opts = interns.intern_str("FormattingOptions");
+    let s_fmt = interns.intern_str("Formatter");
+    let mut tbl = TypeTable::new();
+    let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mut u32_js = mk_js(U32, false);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: u32_js,
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(BOOL, false),
+    });
+    tbl.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(UNIT, false),
+    });
+    tbl.insert(TypeDescriptor {
+        id: OPTS,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 500,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_opts,
+                fields: vec![FieldDescriptor {
+                    key: k_flags,
+                    ty: U32,
+                    offset: 0,
+                }],
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(OPTS, true),
+    });
+    tbl.insert(TypeDescriptor {
+        id: FMT,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 501,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_fmt,
+                fields: vec![FieldDescriptor {
+                    key: k_options,
+                    ty: OPTS,
+                    offset: 0,
+                }],
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(FMT, true),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_MUT_FMT,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: FMT,
+            mutable: true,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(REF_MUT_FMT, false),
+    });
+
+    let callee_sym = interns.intern_str("mutate_fmt");
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 502,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: U32,
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let c = b.cell(FMT, false, NO_ORIGIN);
+    b.effect(e, OpKind::CellAlloc(c), NO_ORIGIN);
+    let c_flags = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0x6000_0020,
+            bytes: 4,
+        }),
+        U32,
+        NO_ORIGIN,
+    );
+    let opts_val = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: OPTS,
+            variant: 0,
+            fields: vec![c_flags],
+            active_field: None,
+        },
+        OPTS,
+        NO_ORIGIN,
+    );
+    let fmt_val = b.op(
+        e,
+        OpKind::Aggregate {
+            ty: FMT,
+            variant: 0,
+            fields: vec![opts_val],
+            active_field: None,
+        },
+        FMT,
+        NO_ORIGIN,
+    );
+    b.effect(
+        e,
+        OpKind::CellStore {
+            cell: c,
+            v: fmt_val,
+        },
+        NO_ORIGIN,
+    );
+    // Read before mutable borrow: MUST fold to 0x6000_0020.
+    let loaded_before = b.op(e, OpKind::CellLoad(c), FMT, NO_ORIGIN);
+    let opts_before = b.op(
+        e,
+        OpKind::Field {
+            base: loaded_before,
+            variant: None,
+            field: 0,
+        },
+        OPTS,
+        NO_ORIGIN,
+    );
+    let flags_before = b.op(
+        e,
+        OpKind::Field {
+            base: opts_before,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let mut_ref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Cell(c),
+            path: Vec::new(),
+            mutable: true,
+        },
+        REF_MUT_FMT,
+        NO_ORIGIN,
+    );
+    let _call = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 503,
+                    },
+                    instantiation: 0,
+                },
+                link_name: callee_sym,
+            },
+            semantic: CallSemantic::Ordinary,
+            args: vec![mut_ref],
+            track_caller: CallerLocation::NotTracked,
+        },
+        UNIT,
+        NO_ORIGIN,
+    );
+    // Read after mutable borrow: MUST NOT fold.
+    let loaded_after = b.op(e, OpKind::CellLoad(c), FMT, NO_ORIGIN);
+    let opts_after = b.op(
+        e,
+        OpKind::Field {
+            base: loaded_after,
+            variant: None,
+            field: 0,
+        },
+        OPTS,
+        NO_ORIGIN,
+    );
+    let flags_after = b.op(
+        e,
+        OpKind::Field {
+            base: opts_after,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let sum = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: flags_before,
+            r: flags_after,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(e, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+    func.verify(&tbl).expect("func verifies");
+
+    assert!(copy_elide::forward_same_block_cell_field_loads(
+        &mut func, &tbl
+    ));
+    func.verify(&tbl).expect("forwarded func verifies");
+
+    let before_op = func.blocks[e]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(flags_before))
+        .expect("flags_before op");
+    assert!(
+        matches!(
+            before_op.kind,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0x6000_0020,
+                bytes: 4
+            })
+        ),
+        "pre-mutation cell field read must fold to constant, got {:?}",
+        before_op.kind
+    );
+    let after_op = func.blocks[e]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(flags_after))
+        .expect("flags_after op");
+    assert!(
+        matches!(after_op.kind, OpKind::Field { .. }),
+        "post-mutation cell field read must NOT fold, got {:?}",
+        after_op.kind
+    );
+}
+
+#[test]
+fn dominating_discriminant_folds_loop_invariant_default_arm_and_rejects_clobber() {
+    use crate::jir::types::{FieldDescriptor, FieldKey, IntWidth, VariantDescriptor, WireEnumRepr};
+
+    const U8: TypeId = TypeId(20);
+    const U32: TypeId = TypeId(21);
+    const PAYLOAD: TypeId = TypeId(22);
+    const ENUM_TY: TypeId = TypeId(23);
+    const OUTER: TypeId = TypeId(24);
+    const REF_MUT_OUTER: TypeId = TypeId(25);
+    const REF_MUT_U32: TypeId = TypeId(26);
+    const REF_MUT_ENUM: TypeId = TypeId(27);
+
+    let mut interns = Interns::new();
+    let v0_name = interns.intern_str("Empty");
+    let v1_name = interns.intern_str("OneByte");
+    let v2_name = interns.intern_str("TwoWay");
+    let k_pos = FieldKey::Name(interns.intern_str("pos"));
+    let k_payload = FieldKey::Name(interns.intern_str("_0"));
+    let k_searcher = FieldKey::Name(interns.intern_str("searcher"));
+    let s_payload = interns.intern_str("EmptyNeedle");
+    let s_outer = interns.intern_str("StrSearcher");
+
+    let mut tbl = TypeTable::new();
+    let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mut u8_js = mk_js(U8, false);
+    u8_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W8,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: u8_js,
+    });
+    let mut u32_js = mk_js(U32, false);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: u32_js,
+    });
+    tbl.insert(TypeDescriptor {
+        id: PAYLOAD,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 600,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_payload,
+                fields: vec![FieldDescriptor {
+                    key: k_pos,
+                    ty: U32,
+                    offset: 0,
+                }],
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(PAYLOAD, true),
+    });
+    let mut enum_js = mk_js(ENUM_TY, true);
+    enum_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    tbl.insert(TypeDescriptor {
+        id: ENUM_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 601,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: v0_name,
+                        fields: vec![FieldDescriptor {
+                            key: k_payload,
+                            ty: PAYLOAD,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v1_name,
+                        fields: vec![FieldDescriptor {
+                            key: k_payload,
+                            ty: U32,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: v2_name,
+                        fields: vec![FieldDescriptor {
+                            key: k_payload,
+                            ty: U32,
+                            offset: 0,
+                        }],
+                        logical_discr: 2,
+                    },
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: enum_js,
+    });
+    tbl.insert(TypeDescriptor {
+        id: OUTER,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 602,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_outer,
+                fields: vec![FieldDescriptor {
+                    key: k_searcher,
+                    ty: ENUM_TY,
+                    offset: 0,
+                }],
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(OUTER, true),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_MUT_OUTER,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: OUTER,
+            mutable: true,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(REF_MUT_OUTER, false),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_MUT_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(REF_MUT_U32, false),
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_MUT_ENUM,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ENUM_TY,
+            mutable: true,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: mk_js(REF_MUT_ENUM, false),
+    });
+
+    let build = |clobber_enum: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 603,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![REF_MUT_OUTER],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(REF_MUT_OUTER, NO_ORIGIN);
+        let d0_outer = b.op(e, OpKind::Deref(p), OUTER, NO_ORIGIN);
+        let d0_enum = b.op(
+            e,
+            OpKind::Field {
+                base: d0_outer,
+                variant: None,
+                field: 0,
+            },
+            ENUM_TY,
+            NO_ORIGIN,
+        );
+        let discr_outer = b.op(e, OpKind::Discriminant(d0_enum), U8, NO_ORIGIN);
+
+        let b_one = b.block();
+        let b_two = b.block();
+        let b_loop = b.block();
+        let b_inner0 = b.block();
+        let b_inner_other = b.block();
+        let b_exit = b.block();
+
+        let r1 = b.op(
+            b_one,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(b_one, RTerm::Return(Some(r1)));
+        let r2 = b.op(
+            b_two,
+            OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(b_two, RTerm::Return(Some(r2)));
+
+        // Default arm (only remaining variant is 0): loop re-switching on `p.searcher`.
+        let d1_outer = b.op(b_loop, OpKind::Deref(p), OUTER, NO_ORIGIN);
+        let d1_enum = b.op(
+            b_loop,
+            OpKind::Field {
+                base: d1_outer,
+                variant: None,
+                field: 0,
+            },
+            ENUM_TY,
+            NO_ORIGIN,
+        );
+        let discr_inner = b.op(b_loop, OpKind::Discriminant(d1_enum), U8, NO_ORIGIN);
+        b.terminate(
+            b_loop,
+            RTerm::Switch {
+                scrut: discr_inner,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(0, b_inner0)],
+                default: BlockTarget::bare(b_inner_other),
+            },
+        );
+
+        let c7 = b.op(
+            b_inner0,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        if clobber_enum {
+            // Overwrite the whole enum: MUST block folding!
+            let enum_ref = b.op(
+                b_inner0,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: ENUM_TY,
+                        },
+                    ],
+                    mutable: true,
+                },
+                REF_MUT_ENUM,
+                NO_ORIGIN,
+            );
+            let new_enum = b.op(
+                b_inner0,
+                OpKind::Aggregate {
+                    ty: ENUM_TY,
+                    variant: 1,
+                    fields: vec![c7],
+                    active_field: None,
+                },
+                ENUM_TY,
+                NO_ORIGIN,
+            );
+            b.effect(
+                b_inner0,
+                OpKind::StoreThrough {
+                    ptr: enum_ref,
+                    v: new_enum,
+                },
+                NO_ORIGIN,
+            );
+        } else {
+            // Mutate only a field inside variant 0 (`Downcast(0).0.pos`): safe!
+            let pos_ref = b.op(
+                b_inner0,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: ENUM_TY,
+                        },
+                        Proj::Downcast { variant: 0 },
+                        Proj::Field {
+                            field: 0,
+                            ty: PAYLOAD,
+                        },
+                        Proj::Field { field: 0, ty: U32 },
+                    ],
+                    mutable: true,
+                },
+                REF_MUT_U32,
+                NO_ORIGIN,
+            );
+            b.effect(
+                b_inner0,
+                OpKind::StoreThrough {
+                    ptr: pos_ref,
+                    v: c7,
+                },
+                NO_ORIGIN,
+            );
+        }
+        // Loop back to `b_loop` or exit based on a runtime-like discriminant check.
+        b.terminate(
+            b_inner0,
+            RTerm::Switch {
+                scrut: c7,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, b_exit)],
+                default: BlockTarget::bare(b_loop),
+            },
+        );
+
+        let r99 = b.op(
+            b_inner_other,
+            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(b_inner_other, RTerm::Return(Some(r99)));
+
+        let r0 = b.op(
+            b_exit,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(b_exit, RTerm::Return(Some(r0)));
+
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: discr_outer,
+                scrut_ty: U8,
+                cases: vec![SwitchCase::bare(1, b_one), SwitchCase::bare(2, b_two)],
+                default: BlockTarget::bare(b_loop),
+            },
+        );
+        b.finish()
+    };
+
+    // Positive: mutating only inside `Downcast(0)` preserves `TAG == 0`; inner switch folds and
+    // deletes `b_inner_other` (`99`).
+    let mut f_ok = build(false);
+    f_ok.verify(&tbl).expect("f_ok verifies");
+    assert!(run(&mut f_ok, &tbl));
+    f_ok.verify(&tbl).expect("folded f_ok verifies");
+    let has_99 = f_ok.blocks.iter().any(|blk| {
+        blk.plain_ops.iter().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+            )
+        })
+    });
+    assert!(
+        !has_99,
+        "unreachable inner switch arm (`99`) must be pruned by dominating discriminant fold"
+    );
+
+    // Negative: overwriting `p.searcher` inside the loop MUST preserve `b_inner_other` (`99`).
+    let mut f_clobber = build(true);
+    f_clobber.verify(&tbl).expect("f_clobber verifies");
+    let _ = run(&mut f_clobber, &tbl);
+    f_clobber.verify(&tbl).expect("f_clobber verifies");
+    let still_has_99 = f_clobber.blocks.iter().any(|blk| {
+        blk.plain_ops.iter().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+            )
+        })
+    });
+    assert!(
+        still_has_99,
+        "clobbering `p.searcher` must block dominating discriminant fold and keep arm `99`"
+    );
+}
+
+#[test]
+fn dominating_int_tag_value_and_switch_value_fold() {
+    use mires_object::jir::types::{
+        AdtKind, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+        LayoutFacts, PointerForm, SpecializedEnumRepr, TypeDescriptor, TypeKind, TypeTable,
+        VariantDescriptor, WireEnumRepr,
+    };
+
+    const U32_T: TypeId = TypeId(10_499);
+    const ENUM_TY: TypeId = TypeId(10_500);
+    const REF_U32: TypeId = TypeId(10_501);
+    const DISCR_I32: TypeId = TypeId(10_502);
+
+    let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mut tbl = TypeTable::new();
+    let mut u32_js = mk_js(U32_T, false);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_T,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+    let mut discr_js = mk_js(DISCR_I32, false);
+    discr_js.int = Some(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: DISCR_I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: discr_js,
+    });
+    let mut enum_js = mk_js(ENUM_TY, true);
+    enum_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    tbl.insert(TypeDescriptor {
+        id: ENUM_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 10_500,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(2),
+                        logical_discr: 0,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }],
+                    },
+                    VariantDescriptor {
+                        name: StrId(3),
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }],
+                    },
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: enum_js,
+    });
+    tbl.set_specialized_enum_repr(ENUM_TY, SpecializedEnumRepr::IntTag { fieldless: false });
+    let mut ref_u32_js = mk_js(REF_U32, false);
+    ref_u32_js.pointer_form = Some(PointerForm::Slot);
+    tbl.insert(TypeDescriptor {
+        id: REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32_T,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: ref_u32_js,
+    });
+
+    // Entry switches on `Discriminant(e)` (where `e` is a `Value` with `EnumRepr::IntTag`).
+    // In arm `0`, we take a mutable sub-borrow of variant 0's payload AND in a sibling arm we take
+    // a mutable sub-borrow of variant 1's payload; neither clobbers `TAG`, so the inner switch
+    // on `Discriminant(e)` in arm `0` must fold to `0`, pruning the `99` branch. Also verify
+    // `fold_dominating_switch_values` folds a repeated switch on the same scalar discriminant.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 10_501,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ENUM_TY],
+            result: U32_T,
+        },
+    );
+    let e_blk = FuncBuilder::ENTRY;
+    let e_val = b.param(ENUM_TY, NO_ORIGIN);
+    let d0 = b.op(e_blk, OpKind::Discriminant(e_val), DISCR_I32, NO_ORIGIN);
+    let b_arm0 = b.block();
+    let b_arm1 = b.block();
+    let b_inner0 = b.block();
+    let b_dead99 = b.block();
+    let b_scalar0 = b.block();
+    let b_scalar_dead88 = b.block();
+
+    // Mutate variant 0 payload inside `b_arm0`, then re-read discriminant.
+    let sub0 = b.op(
+        b_arm0,
+        OpKind::BorrowView {
+            root: Root::Value(e_val),
+            path: vec![
+                Proj::Downcast { variant: 0 },
+                Proj::Field {
+                    field: 0,
+                    ty: U32_T,
+                },
+            ],
+            mutable: true,
+        },
+        REF_U32,
+        NO_ORIGIN,
+    );
+    let c5 = b.op(
+        b_arm0,
+        OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b.effect(b_arm0, OpKind::StoreThrough { ptr: sub0, v: c5 }, NO_ORIGIN);
+    let d_re = b.op(b_arm0, OpKind::Discriminant(e_val), DISCR_I32, NO_ORIGIN);
+    b.terminate(
+        b_arm0,
+        RTerm::Switch {
+            scrut: d_re,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, b_inner0)],
+            default: BlockTarget::bare(b_dead99),
+        },
+    );
+
+    // Repeated switch on already-known `d0` (must be folded by `fold_dominating_switch_values`).
+    b.terminate(
+        b_inner0,
+        RTerm::Switch {
+            scrut: d0,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, b_scalar0)],
+            default: BlockTarget::bare(b_scalar_dead88),
+        },
+    );
+    let r1 = b.op(
+        b_scalar0,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b.terminate(b_scalar0, RTerm::Return(Some(r1)));
+    let r88 = b.op(
+        b_scalar_dead88,
+        OpKind::Const(ConstTree::Scalar { bits: 88, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b.terminate(b_scalar_dead88, RTerm::Return(Some(r88)));
+    let r99 = b.op(
+        b_dead99,
+        OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b.terminate(b_dead99, RTerm::Return(Some(r99)));
+
+    // Sibling arm mutates variant 1 payload (must NOT poison `compute_discr_aliases`).
+    let sub1 = b.op(
+        b_arm1,
+        OpKind::BorrowView {
+            root: Root::Value(e_val),
+            path: vec![
+                Proj::Downcast { variant: 1 },
+                Proj::Field {
+                    field: 0,
+                    ty: U32_T,
+                },
+            ],
+            mutable: true,
+        },
+        REF_U32,
+        NO_ORIGIN,
+    );
+    let c2 = b.op(
+        b_arm1,
+        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b.effect(b_arm1, OpKind::StoreThrough { ptr: sub1, v: c2 }, NO_ORIGIN);
+    b.terminate(b_arm1, RTerm::Return(Some(c2)));
+
+    b.terminate(
+        e_blk,
+        RTerm::Switch {
+            scrut: d0,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, b_arm0)],
+            default: BlockTarget::bare(b_arm1),
+        },
+    );
+
+    let mut func = b.finish();
+    func.verify(&tbl).expect("pre-dce verifies");
+    assert!(run(&mut func, &tbl));
+    func.verify(&tbl).expect("post-dce verifies");
+    for dead_bits in [88u128, 99u128] {
+        assert!(
+            !func.blocks.iter().any(|blk| blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }) if bits == dead_bits
+                )
+            })),
+            "unreachable arm returning `{dead_bits}` must be pruned by IntTag + dominating switch folds"
+        );
+    }
+}

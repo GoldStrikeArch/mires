@@ -619,6 +619,8 @@ define_runtime_registry! {
         FmtIntHex => ("fmt_int_hex", ALLOC, true, arity!(5..=6)),
         FmtIntDec => ("fmt_int_dec", ALLOC, true, arity!(3..=4)),
         MiresFmtFloatParts => ("mires_fmt_float_parts", READ_WRITE_ALLOC, true, arity!(7)),
+        MiresFmtF64Parts => ("mires_fmt_f64_parts", READ_WRITE_ALLOC, true, arity!(6)),
+        MiresFmtF32Parts => ("mires_fmt_f32_parts", READ_WRITE_ALLOC, true, arity!(6)),
         ParseF64 => ("parse_f64", READ, true, arity!(1)),
         ParseF32 => ("parse_f32", READ_WRITE, true, arity!(1)),
         SyncBoxes => ("sync_boxes", READ_WRITE_ALLOC, true, arity!(3)),

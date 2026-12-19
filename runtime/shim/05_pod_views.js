@@ -397,6 +397,78 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) return p;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  // Single-element field or boxed-local fast path: a plain accessor object avoids `new Proxy`,
+  // `parseIdx`, `Reflect.*`, and `_field_view` WeakMap/Map churn on hot atomic/mutex casts.
+  if (p.$s === undefined && p.$w === undefined && p.$b !== null && typeof p.$b === "object") {
+    if (isFieldKey) {
+      const obj = p.$b;
+      const key = p.$o;
+      const isStrKey = typeof key === "string";
+      const view = _tag_view({
+        length: 1,
+        get 0() {
+          const cur = isStrKey && !Object.prototype.hasOwnProperty.call(obj, key)
+            ? undefined
+            : obj[key];
+          return readFn(cur);
+        },
+        set 0(value) {
+          if (typeof writeFn !== "function") {
+            throw __rt.abort_error(new Error(
+              "mires: cannot write through a read-only POD pointer view",
+            ));
+          }
+          globalThis.__rt._put(obj, key, writeFn(value));
+        },
+      });
+      _has_views = true;
+      if (p.$pr !== undefined) {
+        globalThis.__rt._pod_view_of.set(view, { buf: obj });
+        return { $b: view, $o: 0, $pr: p };
+      }
+      if (p.$f === 1 || p.$bo !== undefined) {
+        if (globalThis.__rt._field_view_of === null) globalThis.__rt._field_view_of = new WeakMap();
+        const info = { obj, key };
+        if (p.$bo !== undefined) info.bo = p.$bo;
+        if (p.$f === 1) info.f = true;
+        if (p.$ps !== undefined) info.ps = p.$ps;
+        globalThis.__rt._field_view_of.set(view, info);
+        globalThis.__rt._pod_view_of.set(view, { buf: obj });
+        return { $b: view, $o: 0 };
+      }
+      globalThis.__rt._pod_view_of.set(view, {
+        buf: globalThis.__rt._field_view(obj, key, p.$bo, false, p.$ps),
+      });
+      return { $b: view, $o: 0 };
+    }
+    if (
+      p.$o === 0 &&
+      p.$pr === undefined &&
+      Array.isArray(p.$b) &&
+      p.$b.length === 1 &&
+      globalThis.__rt._boxed !== null &&
+      globalThis.__rt._boxed.has(p.$b)
+    ) {
+      const boxBuf = p.$b;
+      const view = _tag_view({
+        length: 1,
+        get 0() {
+          return readFn(boxBuf[0]);
+        },
+        set 0(value) {
+          if (typeof writeFn !== "function") {
+            throw __rt.abort_error(new Error(
+              "mires: cannot write through a read-only POD pointer view",
+            ));
+          }
+          globalThis.__rt._put(boxBuf, 0, writeFn(value));
+        },
+      });
+      _has_views = true;
+      globalThis.__rt._pod_view_of.set(view, { buf: boxBuf });
+      return { $b: view, $o: 0 };
+    }
+  }
   const srcBuf = isFieldKey
     ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
     : p.$b;

@@ -505,6 +505,82 @@ impl RawPtrExpr {
         shim_call(ShimHelper::PtrEq, vec![self.0, rhs.0])
     }
 
+    /// Inline pointer equality for plain World-1 / proxy-free pointers (such as
+    /// `core::task::wake::RawWaker::data` handles: primitives, JS functions, bare objects,
+    /// or plain `{ $b, $o[, $bo, $s, $pr] }` slots) without pulling `__rt.ptr_eq` /
+    /// `__rt._ptr_eq_slow`.
+    pub(in super::super) fn eq_plain_slot_or_ident(self, rhs: Self, cx: &mut JsCx<'_>) -> Expr {
+        use mires_jsast::jsast::UnOp;
+        use mires_jsast::ptr::PtrProp;
+
+        let reads = &[
+            PtrProp::Buf.as_str(),
+            PtrProp::Off.as_str(),
+            PtrProp::ByteOff.as_str(),
+            PtrProp::Scale.as_str(),
+            PtrProp::Provenance.as_str(),
+        ];
+        let (setup_l, a) = cx.reread(self.0, reads);
+        let (setup_r, b) = cx.reread(rhs.0, reads);
+        let strict_eq = jsast::binary(BinOp::StrictEq, a.clone(), b.clone());
+        let is_non_null_obj = |x: &Expr| {
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, x.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, x.clone()),
+                    jsast::string("object"),
+                ),
+            )
+        };
+        let prop_eq = |p: PtrProp| {
+            jsast::binary(
+                BinOp::StrictEq,
+                ptr::prop(a.clone(), p),
+                ptr::prop(b.clone(), p),
+            )
+        };
+        let slot_eq = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::And, is_non_null_obj(&a), is_non_null_obj(&b)),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        ptr::prop(a.clone(), PtrProp::Buf),
+                        jsast::undefined(),
+                    ),
+                    prop_eq(PtrProp::Buf),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    prop_eq(PtrProp::Off),
+                    jsast::binary(
+                        BinOp::And,
+                        prop_eq(PtrProp::ByteOff),
+                        jsast::binary(
+                            BinOp::And,
+                            prop_eq(PtrProp::Scale),
+                            prop_eq(PtrProp::Provenance),
+                        ),
+                    ),
+                ),
+            ),
+        );
+        let cmp = jsast::binary(BinOp::Or, strict_eq, slot_eq);
+        let mut seq = Vec::new();
+        if let Some(sl) = setup_l {
+            seq.push(sl);
+        }
+        if let Some(sr) = setup_r {
+            seq.push(sr);
+        }
+        sequenced_vec(seq, cmp)
+    }
+
     pub(in super::super) fn cmp(self, op: BinOp, rhs: Self, elem_size: u64) -> Expr {
         jsast::binary(
             op,

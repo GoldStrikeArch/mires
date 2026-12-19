@@ -295,11 +295,11 @@ fn repeat_and_aggregate_emit_typed_arrays_for_maybe_uninit_and_splats() {
         "new Array(300).fill(false)"
     );
 
-    // `bool as u8` under optimized mode emits ternary `cond ? 1 : 0` (no oddball `| 0`).
+    // `bool as u8` emits branchless `cond | 0` (Int32 `0`/`1`, `cset` in V8 TurboFan).
     let bool_cast = cx
         .int_to_int(t_bool, t_u8, jsast::id("flag"), false, false)
         .unwrap();
-    assert_eq!(jsast::expr_to_string(&bool_cast), "flag ? 1 : 0");
+    assert_eq!(jsast::expr_to_string(&bool_cast), "flag | 0");
 
     // `needs_clone` repeat: `count == 0` -> `[]`, `count <= 4` -> inline literal, `count > 4` -> `__rt.arr_repeat_fn`.
     let pair_lit = jsast::array(vec![jsast::num(1), jsast::num(2)]);

@@ -6678,6 +6678,78 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) return p;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   const isFieldKey = typeof p.$o === "string" || p.$f === 1;
+  // Single-element field or boxed-local fast path: a plain accessor object avoids `new Proxy`,
+  // `parseIdx`, `Reflect.*`, and `_field_view` WeakMap/Map churn on hot atomic/mutex casts.
+  if (p.$s === undefined && p.$w === undefined && p.$b !== null && typeof p.$b === "object") {
+    if (isFieldKey) {
+      const obj = p.$b;
+      const key = p.$o;
+      const isStrKey = typeof key === "string";
+      const view = _tag_view({
+        length: 1,
+        get 0() {
+          const cur = isStrKey && !Object.prototype.hasOwnProperty.call(obj, key)
+            ? undefined
+            : obj[key];
+          return readFn(cur);
+        },
+        set 0(value) {
+          if (typeof writeFn !== "function") {
+            throw __rt.abort_error(new Error(
+              "mires: cannot write through a read-only POD pointer view",
+            ));
+          }
+          globalThis.__rt._put(obj, key, writeFn(value));
+        },
+      });
+      _has_views = true;
+      if (p.$pr !== undefined) {
+        globalThis.__rt._pod_view_of.set(view, { buf: obj });
+        return { $b: view, $o: 0, $pr: p };
+      }
+      if (p.$f === 1 || p.$bo !== undefined) {
+        if (globalThis.__rt._field_view_of === null) globalThis.__rt._field_view_of = new WeakMap();
+        const info = { obj, key };
+        if (p.$bo !== undefined) info.bo = p.$bo;
+        if (p.$f === 1) info.f = true;
+        if (p.$ps !== undefined) info.ps = p.$ps;
+        globalThis.__rt._field_view_of.set(view, info);
+        globalThis.__rt._pod_view_of.set(view, { buf: obj });
+        return { $b: view, $o: 0 };
+      }
+      globalThis.__rt._pod_view_of.set(view, {
+        buf: globalThis.__rt._field_view(obj, key, p.$bo, false, p.$ps),
+      });
+      return { $b: view, $o: 0 };
+    }
+    if (
+      p.$o === 0 &&
+      p.$pr === undefined &&
+      Array.isArray(p.$b) &&
+      p.$b.length === 1 &&
+      globalThis.__rt._boxed !== null &&
+      globalThis.__rt._boxed.has(p.$b)
+    ) {
+      const boxBuf = p.$b;
+      const view = _tag_view({
+        length: 1,
+        get 0() {
+          return readFn(boxBuf[0]);
+        },
+        set 0(value) {
+          if (typeof writeFn !== "function") {
+            throw __rt.abort_error(new Error(
+              "mires: cannot write through a read-only POD pointer view",
+            ));
+          }
+          globalThis.__rt._put(boxBuf, 0, writeFn(value));
+        },
+      });
+      _has_views = true;
+      globalThis.__rt._pod_view_of.set(view, { buf: boxBuf });
+      return { $b: view, $o: 0 };
+    }
+  }
   const srcBuf = isFieldKey
     ? globalThis.__rt._field_view(p.$b, p.$o, p.$bo, p.$f === 1, p.$ps)
     : p.$b;
@@ -10339,19 +10411,22 @@ globalThis.__rt._bstr_memo_clear = () => {
   if (_bsub_clear !== undefined) _bsub_clear();
 };
 
-// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 5-entry long (pinned root +
-// 4-slot child ring) and 256-slot direct-mapped short-string caches outside
-// `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
+// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 6-entry long (2-slot MRU
+// parent cache + 4-slot child ring) and 256-slot direct-mapped short-string
+// caches outside `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
 globalThis.__rt._bstr_sub_reset = () => {
-  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = "";
-  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = undefined;
+  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = _bsub_k5 = _bsub_miss0 = _bsub_miss1 = "";
+  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = _bsub_v5 = undefined;
   _bsub_i = 0;
   if (_bshort_dirty) {
     _bshort_k.fill("");
     _bshort_v.fill(undefined);
     _bshort_dirty = false;
   }
-  if (globalThis.__rt._bstr_memo.map.size === 0) globalThis.__rt._bsub_prop = null;
+  if (globalThis.__rt._bstr_memo.map.size === 0) {
+    _bsub_max_len = 0;
+    globalThis.__rt._bsub_prop = null;
+  }
 };
 let _bsub_k0 = "";
 let _bsub_v0;
@@ -10363,6 +10438,11 @@ let _bsub_k3 = "";
 let _bsub_v3;
 let _bsub_k4 = "";
 let _bsub_v4;
+let _bsub_k5 = "";
+let _bsub_v5;
+let _bsub_miss0 = "";
+let _bsub_miss1 = "";
+let _bsub_max_len = 0;
 let _bsub_i = 0;
 const _bshort_k = new Array(256).fill("");
 const _bshort_v = new Array(256).fill(undefined);
@@ -10375,22 +10455,31 @@ function _bshort_put(k, v) {
   _bshort_v[h] = v;
   _bshort_dirty = true;
 }
+function _bsub_ring(k, v) {
+  if (_bsub_i === 0) { _bsub_k2 = k; _bsub_v2 = v; }
+  else if (_bsub_i === 1) { _bsub_k3 = k; _bsub_v3 = v; }
+  else if (_bsub_i === 2) { _bsub_k4 = k; _bsub_v4 = v; }
+  else { _bsub_k5 = k; _bsub_v5 = v; }
+  _bsub_i = (_bsub_i + 1) & 3;
+}
+function _bsub_promote(k, v) {
+  if (_bsub_k1 !== "") _bsub_ring(_bsub_k1, _bsub_v1);
+  if (_bsub_k0 !== "") { _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0; }
+  _bsub_k0 = k; _bsub_v0 = v;
+}
 function _bsub_set(k, v, child) {
-  if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length === _bsub_k0.length)) {
-    if (_bsub_k0 !== "") {
-      _bsub_k4 = _bsub_k3; _bsub_v4 = _bsub_v3;
-      _bsub_k3 = _bsub_k2; _bsub_v3 = _bsub_v2;
-      _bsub_k2 = _bsub_k1; _bsub_v2 = _bsub_v1;
-      _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0;
-    }
-    _bsub_k0 = k; _bsub_v0 = v;
+  if (k === _bsub_miss0) _bsub_miss0 = "";
+  if (k === _bsub_miss1) _bsub_miss1 = "";
+  if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length >= (_bsub_k0.length >>> 2))) {
+    _bsub_promote(k, v);
     return;
   }
-  if (_bsub_i === 0) { _bsub_k1 = k; _bsub_v1 = v; }
-  else if (_bsub_i === 1) { _bsub_k2 = k; _bsub_v2 = v; }
-  else if (_bsub_i === 2) { _bsub_k3 = k; _bsub_v3 = v; }
-  else { _bsub_k4 = k; _bsub_v4 = v; }
-  _bsub_i = (_bsub_i + 1) & 3;
+  if (!child) {
+    if (_bsub_k1 !== "") _bsub_ring(_bsub_k1, _bsub_v1);
+    _bsub_k1 = k; _bsub_v1 = v;
+    return;
+  }
+  _bsub_ring(k, v);
 }
 function _bsub_put(k, v, child) {
   if (k === _bsub_k0) { _bsub_k0 = k; _bsub_v0 = v; return; }
@@ -10398,6 +10487,7 @@ function _bsub_put(k, v, child) {
   if (k === _bsub_k2) { _bsub_k2 = k; _bsub_v2 = v; return; }
   if (k === _bsub_k3) { _bsub_k3 = k; _bsub_v3 = v; return; }
   if (k === _bsub_k4) { _bsub_k4 = k; _bsub_v4 = v; return; }
+  if (k === _bsub_k5) { _bsub_k5 = k; _bsub_v5 = v; return; }
   _bsub_set(k, v, child);
 }
 
@@ -10461,11 +10551,12 @@ function _bstr_bytes_long(s, n) {
     if (s === _bsub_k2) { _bsub_k2 = s; return _bsub_v2; }
     if (s === _bsub_k3) { _bsub_k3 = s; return _bsub_v3; }
     if (s === _bsub_k4) { _bsub_k4 = s; return _bsub_v4; }
+    if (s === _bsub_k5) { _bsub_k5 = s; return _bsub_v5; }
   }
   const memo = globalThis.__rt._bstr_memo;
-  let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
+  let record = n <= _bsub_max_len && s !== _bsub_miss0 && s !== _bsub_miss1 && memo.map.size !== 0 ? memo.map.get(s) : undefined;
   if (record !== undefined) {
-    _bsub_set(s, record, true);
+    _bsub_set(s, record, false);
     if (globalThis.__rt._bsub_prop === null) {
       _bsub_clear = globalThis.__rt._bstr_sub_reset;
       globalThis.__rt._bsub_prop = _bstr_sub_propagate;
@@ -10490,6 +10581,7 @@ function _bstr_bytes_long(s, n) {
     _bsrc_v = s;
   }
   _bstr_memo_put(memo.map, s, record, n);
+  if (n > _bsub_max_len) _bsub_max_len = n;
   _bsub_set(s, record, false);
   if (globalThis.__rt._bsub_prop === null) {
     _bsub_clear = globalThis.__rt._bstr_sub_reset;
@@ -10521,15 +10613,49 @@ function _bstr_sub_propagate(s, start, sub, buf) {
     } else {
       if (_bsub_k0 !== "") {
         if (s === _bsub_k0) { _bsub_k0 = s; parent = _bsub_v0; }
-        else if (s === _bsub_k1) { _bsub_k1 = s; parent = _bsub_v1; }
-        else if (s === _bsub_k2) { _bsub_k2 = s; parent = _bsub_v2; }
-        else if (s === _bsub_k3) { _bsub_k3 = s; parent = _bsub_v3; }
-        else if (s === _bsub_k4) { _bsub_k4 = s; parent = _bsub_v4; }
+        else if (s === _bsub_k1) {
+          parent = _bsub_v1;
+          if (sn >= _bsub_k0.length) {
+            _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0;
+            _bsub_k0 = s; _bsub_v0 = parent;
+          } else {
+            _bsub_k1 = s;
+          }
+        } else if (s === _bsub_k2) {
+          parent = _bsub_v2;
+          _bsub_k2 = _bsub_k1; _bsub_v2 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        } else if (s === _bsub_k3) {
+          parent = _bsub_v3;
+          _bsub_k3 = _bsub_k1; _bsub_v3 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        } else if (s === _bsub_k4) {
+          parent = _bsub_v4;
+          _bsub_k4 = _bsub_k1; _bsub_v4 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        } else if (s === _bsub_k5) {
+          parent = _bsub_v5;
+          _bsub_k5 = _bsub_k1; _bsub_v5 = _bsub_v1;
+          _bsub_k1 = s; _bsub_v1 = parent;
+        }
       }
       if (parent === undefined) {
+        if (sn > _bsub_max_len) return;
+        if (s === _bsub_miss0) { _bsub_miss0 = s; return; }
+        if (s === _bsub_miss1) { _bsub_miss1 = s; return; }
         const map = globalThis.__rt._bstr_memo.map;
         if (map.size === 0) return;
         parent = map.get(s);
+        if (parent === undefined) {
+          if (sn >= _bsub_miss0.length) {
+            _bsub_miss1 = _bsub_miss0;
+            _bsub_miss0 = s;
+          } else {
+            _bsub_miss1 = s;
+          }
+          return;
+        }
+        _bsub_promote(s, parent);
       }
     }
     if (parent === undefined) return;
@@ -12163,11 +12289,12 @@ globalThis.__rt.fmt_int_dec = (val, width, zeroPad, signPlus) => {
   return sign + digits;
 };
 
-// Host-delegated core::fmt::float parts builder for Formatter::pad_formatted_parts.
+// Shared core for host-delegated core::fmt::float parts builders (`mires_fmt_f64_parts`,
+// `mires_fmt_f32_parts`, and `mires_fmt_float_parts`) feeding Formatter::pad_formatted_parts.
 // Modes: 0=fixed(prec), 1=shortest(minPrec), 2=exp_exact_lo(prec), 3=exp_exact_hi(prec),
 // 4=exp_short_lo, 5=exp_short_hi. Writes ASCII bytes into outPtr (len >= 800) and part
 // descriptors into metaPtr (len >= 10). Never throws.
-globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) => {
+globalThis.__rt._fmt_float_core = (val, mode, param, forceSign, outPtr, metaPtr, shortestFn) => {
   const obuf = outPtr.$b;
   const ooff = outPtr.$o;
   const mbuf = metaPtr.$b;
@@ -12269,9 +12396,7 @@ globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, out
     }
   } else if (mode === 1) {
     const minPrec = param;
-    const dk = mag === 0
-      ? ["0", 1]
-      : (isF32 ? globalThis.__rt._f32_shortest_dk(mag) : globalThis.__rt._f64_shortest_dk(mag));
+    const dk = mag === 0 ? ["0", 1] : shortestFn(mag);
     const digits = dk[0];
     const k = dk[1];
     if (k <= 0) {
@@ -12290,9 +12415,7 @@ globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, out
     }
   } else if (mode === 4 || mode === 5) {
     const eChar = mode === 5 ? "E" : "e";
-    const dk = mag === 0
-      ? ["0", 1]
-      : (isF32 ? globalThis.__rt._f32_shortest_dk(mag) : globalThis.__rt._f64_shortest_dk(mag));
+    const dk = mag === 0 ? ["0", 1] : shortestFn(mag);
     const digits = dk[0];
     const k = dk[1];
     const mantStr = digits.length === 1 ? digits : digits[0] + "." + digits.slice(1);
@@ -12358,6 +12481,23 @@ globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, out
   }
   mbuf[moff + 1] = np;
 };
+
+globalThis.__rt.mires_fmt_f64_parts = (val, mode, param, forceSign, outPtr, metaPtr) =>
+  globalThis.__rt._fmt_float_core(val, mode, param, forceSign, outPtr, metaPtr, globalThis.__rt._f64_shortest_dk);
+
+globalThis.__rt.mires_fmt_f32_parts = (val, mode, param, forceSign, outPtr, metaPtr) =>
+  globalThis.__rt._fmt_float_core(val, mode, param, forceSign, outPtr, metaPtr, globalThis.__rt._f32_shortest_dk);
+
+globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) =>
+  globalThis.__rt._fmt_float_core(
+    val,
+    mode,
+    param,
+    forceSign,
+    outPtr,
+    metaPtr,
+    isF32 ? globalThis.__rt._f32_shortest_dk : globalThis.__rt._f64_shortest_dk,
+  );
 
 // Host-delegated Rust dec2flt (`<f64 as FromStr>::from_str` & `<f32 as FromStr>::from_str`).
 // Strict Rust Float EBNF grammar (ASCII-only, no whitespace, no underscores, no 0x).

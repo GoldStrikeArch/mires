@@ -290,11 +290,12 @@ globalThis.__rt.fmt_int_dec = (val, width, zeroPad, signPlus) => {
   return sign + digits;
 };
 
-// Host-delegated core::fmt::float parts builder for Formatter::pad_formatted_parts.
+// Shared core for host-delegated core::fmt::float parts builders (`mires_fmt_f64_parts`,
+// `mires_fmt_f32_parts`, and `mires_fmt_float_parts`) feeding Formatter::pad_formatted_parts.
 // Modes: 0=fixed(prec), 1=shortest(minPrec), 2=exp_exact_lo(prec), 3=exp_exact_hi(prec),
 // 4=exp_short_lo, 5=exp_short_hi. Writes ASCII bytes into outPtr (len >= 800) and part
 // descriptors into metaPtr (len >= 10). Never throws.
-globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) => {
+globalThis.__rt._fmt_float_core = (val, mode, param, forceSign, outPtr, metaPtr, shortestFn) => {
   const obuf = outPtr.$b;
   const ooff = outPtr.$o;
   const mbuf = metaPtr.$b;
@@ -396,9 +397,7 @@ globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, out
     }
   } else if (mode === 1) {
     const minPrec = param;
-    const dk = mag === 0
-      ? ["0", 1]
-      : (isF32 ? globalThis.__rt._f32_shortest_dk(mag) : globalThis.__rt._f64_shortest_dk(mag));
+    const dk = mag === 0 ? ["0", 1] : shortestFn(mag);
     const digits = dk[0];
     const k = dk[1];
     if (k <= 0) {
@@ -417,9 +416,7 @@ globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, out
     }
   } else if (mode === 4 || mode === 5) {
     const eChar = mode === 5 ? "E" : "e";
-    const dk = mag === 0
-      ? ["0", 1]
-      : (isF32 ? globalThis.__rt._f32_shortest_dk(mag) : globalThis.__rt._f64_shortest_dk(mag));
+    const dk = mag === 0 ? ["0", 1] : shortestFn(mag);
     const digits = dk[0];
     const k = dk[1];
     const mantStr = digits.length === 1 ? digits : digits[0] + "." + digits.slice(1);
@@ -485,6 +482,23 @@ globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, out
   }
   mbuf[moff + 1] = np;
 };
+
+globalThis.__rt.mires_fmt_f64_parts = (val, mode, param, forceSign, outPtr, metaPtr) =>
+  globalThis.__rt._fmt_float_core(val, mode, param, forceSign, outPtr, metaPtr, globalThis.__rt._f64_shortest_dk);
+
+globalThis.__rt.mires_fmt_f32_parts = (val, mode, param, forceSign, outPtr, metaPtr) =>
+  globalThis.__rt._fmt_float_core(val, mode, param, forceSign, outPtr, metaPtr, globalThis.__rt._f32_shortest_dk);
+
+globalThis.__rt.mires_fmt_float_parts = (val, isF32, mode, param, forceSign, outPtr, metaPtr) =>
+  globalThis.__rt._fmt_float_core(
+    val,
+    mode,
+    param,
+    forceSign,
+    outPtr,
+    metaPtr,
+    isF32 ? globalThis.__rt._f32_shortest_dk : globalThis.__rt._f64_shortest_dk,
+  );
 
 // Host-delegated Rust dec2flt (`<f64 as FromStr>::from_str` & `<f32 as FromStr>::from_str`).
 // Strict Rust Float EBNF grammar (ASCII-only, no whitespace, no underscores, no 0x).

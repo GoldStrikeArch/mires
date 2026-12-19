@@ -9,17 +9,17 @@ use mires_object::index_vec::IndexVec;
 use crate::descriptor::{BindingRoot, Descriptor, JsOp, ReturnKind};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, HostPayload, TypeId, UnaryOp};
+use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, HostPayload, TypeId, UnaryOp};
 use crate::jir::types::{AdtKind, EnumRepr, FloatWidth, IntWidth, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits};
 use super::super::witness::{CmpOp, ConstArithOp, IntBytes, ScalarBits, Witness};
 use super::{
-    is_direct_non_cloned, peeled_desc, ptr_info_fast, reset_index_vec, signed_value, CfgMutation,
-    DceScratch, OpPresence, RoundCache,
+    is_direct_non_cloned, peeled_desc, ptr_info_fast, reset_index_vec, signed_value, CfgCache,
+    CfgMutation, DceScratch, OpPresence, RoundCache,
 };
 
 /// Whether `tree` is a self-contained value tree that can materialize directly as `OpKind::Const`
@@ -3020,6 +3020,1118 @@ pub(super) fn collapse_exhaustive_enum_switches(func: &mut Func, table: &TypeTab
         }
     }
     CfgMutation::CfgChanged
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DiscrRoot {
+    DerefParam(ValueId),
+    Cell(CellId),
+    Value(ValueId),
+}
+
+struct DiscrPlace {
+    root: DiscrRoot,
+    root_ty: TypeId,
+    fields: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DiscrAlias {
+    Unrelated,
+    SafeSubBorrow,
+    RefAt(u16),
+    ValAt(u16),
+    MayAliasOther,
+}
+
+impl DiscrAlias {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::Unrelated, x) | (x, Self::Unrelated) => x,
+            (Self::SafeSubBorrow, x) | (x, Self::SafeSubBorrow) => x,
+            _ => Self::MayAliasOther,
+        }
+    }
+
+    fn is_ref_or_other(self) -> bool {
+        matches!(self, Self::RefAt(_) | Self::MayAliasOther)
+    }
+
+    fn is_sensitive(self) -> bool {
+        matches!(self, Self::RefAt(_) | Self::ValAt(_) | Self::MayAliasOther)
+    }
+}
+
+fn is_struct_or_tuple(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        peeled_desc(table, ty).map(|d| &d.kind),
+        Some(
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            } | TypeKind::Tuple(_)
+        )
+    )
+}
+
+fn resolve_discr_place(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    def_op: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    entry_params: &BTreeSet<ValueId>,
+    base: ValueId,
+) -> Option<DiscrPlace> {
+    let mut fields_rev: Vec<u32> = Vec::new();
+    let mut cur = base;
+    let mut in_ptr_mode = false;
+
+    for _ in 0..32 {
+        if in_ptr_mode {
+            if entry_params.contains(&cur) {
+                let (pointee, mutable, is_raw) = ptr_info_fast(table, func.values[cur].ty)?;
+                if is_raw {
+                    return None;
+                }
+                if contains_interior_mutability(table, interns, pointee) {
+                    return None;
+                }
+                if !mutable {
+                    // Already checked `!contains_interior_mutability`; freeze `&T` cannot alias mutations.
+                }
+                fields_rev.reverse();
+                return Some(DiscrPlace {
+                    root: DiscrRoot::DerefParam(cur),
+                    root_ty: pointee,
+                    fields: fields_rev,
+                });
+            }
+            let (bid, oi) = def_op[cur]?;
+            match &func.blocks[bid].plain_ops.get(oi)?.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    cur = *src;
+                }
+                OpKind::BorrowView { root, path, .. } => match *root {
+                    Root::Cell(cell) => {
+                        let cell_ty = func.cells.get(cell)?.ty;
+                        if contains_interior_mutability(table, interns, cell_ty) {
+                            return None;
+                        }
+                        let mut cur_ty = cell_ty;
+                        let mut step_fields: Vec<u32> = Vec::with_capacity(path.len());
+                        for proj in path {
+                            let Proj::Field { field, ty } = *proj else {
+                                return None;
+                            };
+                            if !is_struct_or_tuple(table, cur_ty) {
+                                return None;
+                            }
+                            step_fields.push(field);
+                            cur_ty = ty;
+                        }
+                        for f in step_fields.into_iter().rev() {
+                            fields_rev.push(f);
+                        }
+                        fields_rev.reverse();
+                        return Some(DiscrPlace {
+                            root: DiscrRoot::Cell(cell),
+                            root_ty: cell_ty,
+                            fields: fields_rev,
+                        });
+                    }
+                    Root::Value(src) => {
+                        if matches!(path.first(), Some(Proj::Deref)) {
+                            let (mut cur_ty, _, is_raw) =
+                                ptr_info_fast(table, func.values[src].ty)?;
+                            if is_raw {
+                                return None;
+                            }
+                            let mut step_fields: Vec<u32> =
+                                Vec::with_capacity(path.len().saturating_sub(1));
+                            for proj in &path[1..] {
+                                let Proj::Field { field, ty } = *proj else {
+                                    return None;
+                                };
+                                if !is_struct_or_tuple(table, cur_ty) {
+                                    return None;
+                                }
+                                step_fields.push(field);
+                                cur_ty = ty;
+                            }
+                            for f in step_fields.into_iter().rev() {
+                                fields_rev.push(f);
+                            }
+                            cur = src;
+                        } else {
+                            let mut cur_ty = func.values[src].ty;
+                            let mut step_fields: Vec<u32> = Vec::with_capacity(path.len());
+                            for proj in path {
+                                let Proj::Field { field, ty } = *proj else {
+                                    return None;
+                                };
+                                if !is_struct_or_tuple(table, cur_ty) {
+                                    return None;
+                                }
+                                step_fields.push(field);
+                                cur_ty = ty;
+                            }
+                            for f in step_fields.into_iter().rev() {
+                                fields_rev.push(f);
+                            }
+                            cur = src;
+                            in_ptr_mode = false;
+                        }
+                    }
+                },
+                _ => return None,
+            }
+        } else {
+            let Some((bid, oi)) = def_op[cur] else {
+                let val_ty = func.values[cur].ty;
+                if contains_interior_mutability(table, interns, val_ty) {
+                    return None;
+                }
+                fields_rev.reverse();
+                return Some(DiscrPlace {
+                    root: DiscrRoot::Value(cur),
+                    root_ty: val_ty,
+                    fields: fields_rev,
+                });
+            };
+            match &func.blocks[bid].plain_ops.get(oi)?.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    cur = *src;
+                }
+                OpKind::Field {
+                    base: src,
+                    variant: None,
+                    field,
+                } => {
+                    if !is_struct_or_tuple(table, func.values[*src].ty) {
+                        return None;
+                    }
+                    fields_rev.push(*field);
+                    cur = *src;
+                }
+                OpKind::CellLoad(cell) => {
+                    let cell_ty = func.cells.get(*cell)?.ty;
+                    if contains_interior_mutability(table, interns, cell_ty) {
+                        return None;
+                    }
+                    fields_rev.reverse();
+                    return Some(DiscrPlace {
+                        root: DiscrRoot::Cell(*cell),
+                        root_ty: cell_ty,
+                        fields: fields_rev,
+                    });
+                }
+                OpKind::Deref(ptr) => {
+                    cur = *ptr;
+                    in_ptr_mode = true;
+                }
+                _ => {
+                    let val_ty = func.values[cur].ty;
+                    if contains_interior_mutability(table, interns, val_ty) {
+                        return None;
+                    }
+                    fields_rev.reverse();
+                    return Some(DiscrPlace {
+                        root: DiscrRoot::Value(cur),
+                        root_ty: val_ty,
+                        fields: fields_rev,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_proj_path(
+    table: &TypeTable,
+    mut cur_ty: TypeId,
+    mut depth: usize,
+    sub_path: &[Proj],
+    fields: &[u32],
+    tag_enum_repr: bool,
+) -> DiscrAlias {
+    for (idx, proj) in sub_path.iter().enumerate() {
+        if depth < fields.len() {
+            let Proj::Field { field, ty } = *proj else {
+                return DiscrAlias::MayAliasOther;
+            };
+            if !is_struct_or_tuple(table, cur_ty) {
+                return DiscrAlias::MayAliasOther;
+            }
+            if field == fields[depth] {
+                depth += 1;
+                cur_ty = ty;
+            } else {
+                return DiscrAlias::SafeSubBorrow;
+            }
+        } else {
+            if let Proj::Downcast { .. } = *proj {
+                if tag_enum_repr && matches!(sub_path.get(idx + 1), Some(Proj::Field { .. })) {
+                    return DiscrAlias::SafeSubBorrow;
+                }
+            }
+            return DiscrAlias::MayAliasOther;
+        }
+    }
+    u16::try_from(depth).map_or(DiscrAlias::MayAliasOther, DiscrAlias::RefAt)
+}
+
+fn field_ty_at_depth(
+    table: &TypeTable,
+    root_ty: TypeId,
+    fields: &[u32],
+    depth: usize,
+) -> Option<TypeId> {
+    let mut ty = root_ty;
+    for &f in &fields[..depth] {
+        ty = table.field(ty, None, f)?.ty;
+    }
+    Some(ty)
+}
+
+fn compute_discr_aliases(
+    func: &Func,
+    table: &TypeTable,
+    place: &DiscrPlace,
+    tag_enum_repr: bool,
+) -> Option<IndexVec<ValueId, DiscrAlias>> {
+    let mut alias: IndexVec<ValueId, DiscrAlias> =
+        IndexVec::from_elem(DiscrAlias::Unrelated, func.values.len());
+    match place.root {
+        DiscrRoot::DerefParam(p) => alias[p] = DiscrAlias::RefAt(0),
+        DiscrRoot::Value(v) => alias[v] = DiscrAlias::ValAt(0),
+        DiscrRoot::Cell(_) => {}
+    }
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                let next = match &op.kind {
+                    OpKind::CellLoad(cell) if place.root == DiscrRoot::Cell(*cell) => {
+                        DiscrAlias::ValAt(0)
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path,
+                        ..
+                    } if place.root == DiscrRoot::Cell(*cell) => classify_proj_path(
+                        table,
+                        place.root_ty,
+                        0,
+                        path,
+                        &place.fields,
+                        tag_enum_repr,
+                    ),
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        ..
+                    } => match alias[*src] {
+                        DiscrAlias::Unrelated => DiscrAlias::Unrelated,
+                        DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
+                        DiscrAlias::RefAt(d) => {
+                            if matches!(path.first(), Some(Proj::Deref)) {
+                                if let Some(cur_ty) = field_ty_at_depth(
+                                    table,
+                                    place.root_ty,
+                                    &place.fields,
+                                    d as usize,
+                                ) {
+                                    classify_proj_path(
+                                        table,
+                                        cur_ty,
+                                        d as usize,
+                                        &path[1..],
+                                        &place.fields,
+                                        tag_enum_repr,
+                                    )
+                                } else {
+                                    DiscrAlias::MayAliasOther
+                                }
+                            } else {
+                                DiscrAlias::MayAliasOther
+                            }
+                        }
+                        DiscrAlias::ValAt(d) => {
+                            if let Some(cur_ty) =
+                                field_ty_at_depth(table, place.root_ty, &place.fields, d as usize)
+                            {
+                                classify_proj_path(
+                                    table,
+                                    cur_ty,
+                                    d as usize,
+                                    path,
+                                    &place.fields,
+                                    tag_enum_repr,
+                                )
+                            } else {
+                                DiscrAlias::MayAliasOther
+                            }
+                        }
+                        DiscrAlias::MayAliasOther => DiscrAlias::MayAliasOther,
+                    },
+                    OpKind::Deref(src) => match alias[*src] {
+                        DiscrAlias::Unrelated => DiscrAlias::Unrelated,
+                        DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
+                        DiscrAlias::RefAt(d) => DiscrAlias::ValAt(d),
+                        DiscrAlias::ValAt(_) | DiscrAlias::MayAliasOther => {
+                            DiscrAlias::MayAliasOther
+                        }
+                    },
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } => match alias[*base] {
+                        DiscrAlias::Unrelated => DiscrAlias::Unrelated,
+                        DiscrAlias::SafeSubBorrow => DiscrAlias::SafeSubBorrow,
+                        DiscrAlias::ValAt(d) => {
+                            let depth = d as usize;
+                            if variant.is_none() && depth < place.fields.len() {
+                                if is_struct_or_tuple(table, func.values[*base].ty) {
+                                    if *field == place.fields[depth] {
+                                        u16::try_from(depth + 1)
+                                            .map_or(DiscrAlias::MayAliasOther, DiscrAlias::ValAt)
+                                    } else {
+                                        DiscrAlias::Unrelated
+                                    }
+                                } else {
+                                    DiscrAlias::MayAliasOther
+                                }
+                            } else if depth == place.fields.len()
+                                && tag_enum_repr
+                                && variant.is_some()
+                            {
+                                DiscrAlias::SafeSubBorrow
+                            } else {
+                                DiscrAlias::MayAliasOther
+                            }
+                        }
+                        DiscrAlias::RefAt(_) | DiscrAlias::MayAliasOther => {
+                            DiscrAlias::MayAliasOther
+                        }
+                    },
+                    OpKind::Copy(src) | OpKind::Move(src) => alias[*src],
+                    _ => DiscrAlias::Unrelated,
+                };
+                let joined = alias[res].join(next);
+                if joined != alias[res] {
+                    alias[res] = joined;
+                    changed = true;
+                }
+            }
+            // Propagate across block-target args conservatively.
+            let mut mark_target = |target: &crate::jir::repr::BlockTarget| {
+                let params = &func.blocks[target.block].params;
+                for (&arg, &param) in target.args.iter().zip(params.iter()) {
+                    let next = alias[arg];
+                    if next != DiscrAlias::Unrelated {
+                        let joined = alias[param].join(next);
+                        if joined != alias[param] {
+                            alias[param] = joined;
+                            changed = true;
+                        }
+                    }
+                }
+            };
+            match &block.term {
+                RTerm::Goto(t) => mark_target(t),
+                RTerm::Switch { cases, default, .. } => {
+                    for c in cases {
+                        mark_target(&c.target);
+                    }
+                    mark_target(default);
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    mark_target(normal);
+                    mark_target(unwind);
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Reject if `root` ever escapes through raw pointers, pointer casts, or storing a reference
+    // alias into memory/cells/aggregates anywhere in `func`.
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } if place.root == DiscrRoot::Cell(*c) => return None,
+                OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } if alias[*v].is_sensitive() => return None,
+                OpKind::Cast {
+                    kind:
+                        CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::PointerCoercion
+                        | CastKind::PointerExposeProvenance,
+                    v,
+                    ..
+                } if alias[*v].is_sensitive() => return None,
+                OpKind::StoreThrough { v, .. }
+                | OpKind::CellStore { v, .. }
+                | OpKind::SpillWrite { v, .. }
+                | OpKind::Repeat { v, .. }
+                    if alias[*v].is_ref_or_other() =>
+                {
+                    return None;
+                }
+                OpKind::SetField { v, .. } if alias[*v].is_ref_or_other() => return None,
+                OpKind::Aggregate { fields, .. }
+                    if fields.iter().any(|&f| alias[f].is_ref_or_other()) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(alias)
+}
+
+fn op_may_clobber_discr(
+    op: &Op,
+    func: &Func,
+    table: &TypeTable,
+    place: &DiscrPlace,
+    alias: &IndexVec<ValueId, DiscrAlias>,
+    tag_enum_repr: bool,
+) -> bool {
+    match &op.kind {
+        OpKind::CellAlloc(cell) | OpKind::CellStore { cell, .. } => {
+            place.root == DiscrRoot::Cell(*cell)
+        }
+        OpKind::StoreThrough { ptr, .. } => alias[*ptr].is_ref_or_other(),
+        OpKind::SetDiscriminant { base, .. } => alias[*base].is_sensitive(),
+        OpKind::SetField {
+            base,
+            variant,
+            field,
+            ..
+        } => match alias[*base] {
+            DiscrAlias::Unrelated | DiscrAlias::SafeSubBorrow => false,
+            DiscrAlias::ValAt(d) => {
+                let depth = d as usize;
+                let disjoint_sibling = variant.is_none()
+                    && depth < place.fields.len()
+                    && is_struct_or_tuple(table, func.values[*base].ty)
+                    && *field != place.fields[depth];
+                let inside_variant =
+                    depth == place.fields.len() && tag_enum_repr && variant.is_some();
+                !(disjoint_sibling || inside_variant)
+            }
+            DiscrAlias::RefAt(_) | DiscrAlias::MayAliasOther => true,
+        },
+        OpKind::Drop { root, glue, .. } => {
+            if matches!(glue, DropGlue::None) {
+                return false;
+            }
+            match *root {
+                Root::Cell(c) => place.root == DiscrRoot::Cell(c),
+                Root::Value(v) => alias[v].is_sensitive(),
+            }
+        }
+        OpKind::RawView { root, .. } => match *root {
+            Root::Cell(c) => place.root == DiscrRoot::Cell(c),
+            Root::Value(v) => alias[v].is_sensitive(),
+        },
+        OpKind::Call { args, .. } | OpKind::Intrinsic { args, .. } | OpKind::Host { args, .. } => {
+            args.iter().any(|&a| match alias[a] {
+                DiscrAlias::RefAt(_) | DiscrAlias::MayAliasOther => true,
+                DiscrAlias::ValAt(_) => table.is_indirect(func.values[a].ty),
+                DiscrAlias::Unrelated | DiscrAlias::SafeSubBorrow => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+struct DomDiscrArmCtx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    cfg: &'a crate::opt::cfg::Cfg,
+    copy_src: &'a IndexVec<ValueId, Option<ValueId>>,
+    place: &'a DiscrPlace,
+    place_depth: u16,
+    peeled_enum: TypeId,
+    tag_enum_repr: bool,
+    sw_bb: RBlockId,
+    discr_val: ValueId,
+    discr_oi: usize,
+    scrut_ty: TypeId,
+    scrut_bytes: u8,
+}
+
+fn try_fold_switch_arm_discriminants(
+    ctx: &DomDiscrArmCtx<'_>,
+    target_bb: RBlockId,
+    target_discr: u128,
+    rewrites: &mut BTreeMap<(RBlockId, usize), (u128, u8)>,
+) {
+    let doms = &ctx.cfg.doms;
+    let Some(alias) = compute_discr_aliases(ctx.func, ctx.table, ctx.place, ctx.tag_enum_repr)
+    else {
+        return;
+    };
+    let sw_block = &ctx.func.blocks[ctx.sw_bb];
+    if sw_block.plain_ops[ctx.discr_oi + 1..].iter().any(|op| {
+        op_may_clobber_discr(
+            op,
+            ctx.func,
+            ctx.table,
+            ctx.place,
+            &alias,
+            ctx.tag_enum_repr,
+        )
+    }) {
+        return;
+    }
+
+    let peel_copy = |mut v: ValueId| -> ValueId {
+        for _ in 0..8 {
+            if let Some(src) = ctx.copy_src[v] {
+                v = src;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut worklist: Vec<RBlockId> = vec![target_bb];
+    let mut matched_discrs: Vec<(RBlockId, usize, ValueId, u8)> = Vec::new();
+    let mut matched_vals: BTreeSet<ValueId> = BTreeSet::new();
+    matched_vals.insert(ctx.discr_val);
+
+    while let Some(bb) = worklist.pop() {
+        if !visited.insert(bb) {
+            continue;
+        }
+        let block = &ctx.func.blocks[bb];
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if op_may_clobber_discr(
+                op,
+                ctx.func,
+                ctx.table,
+                ctx.place,
+                &alias,
+                ctx.tag_enum_repr,
+            ) {
+                return;
+            }
+            if let (Some(res), OpKind::Discriminant(inner_base)) = (op.result, &op.kind) {
+                if alias[*inner_base] == DiscrAlias::ValAt(ctx.place_depth)
+                    && ctx.table.peeled(ctx.func.values[*inner_base].ty) == ctx.peeled_enum
+                {
+                    let rdef = ctx.func.values[res];
+                    if rdef.carrier == Carrier::Baseline
+                        && ctx.table.peeled(rdef.ty) == ctx.table.peeled(ctx.scrut_ty)
+                    {
+                        matched_discrs.push((bb, oi, res, ctx.scrut_bytes));
+                        matched_vals.insert(res);
+                    }
+                }
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            if op_may_clobber_discr(
+                inv,
+                ctx.func,
+                ctx.table,
+                ctx.place,
+                &alias,
+                ctx.tag_enum_repr,
+            ) {
+                return;
+            }
+        }
+
+        match &block.term {
+            RTerm::Switch {
+                scrut: inner_scrut,
+                scrut_ty: inner_ty,
+                cases: inner_cases,
+                default: inner_default,
+            } => {
+                let inner_val = peel_copy(*inner_scrut);
+                if matched_vals.contains(&inner_val)
+                    && ctx.table.peeled(*inner_ty) == ctx.table.peeled(ctx.scrut_ty)
+                {
+                    let next_bb = inner_cases
+                        .iter()
+                        .find(|c| mask(c.value, ctx.scrut_bytes) == target_discr)
+                        .map_or(inner_default.block, |c| c.target.block);
+                    if doms.dominates(target_bb, next_bb) && !visited.contains(&next_bb) {
+                        worklist.push(next_bb);
+                    }
+                } else {
+                    for c in inner_cases {
+                        let nb = c.target.block;
+                        if doms.dominates(target_bb, nb) && !visited.contains(&nb) {
+                            worklist.push(nb);
+                        }
+                    }
+                    let db = inner_default.block;
+                    if doms.dominates(target_bb, db) && !visited.contains(&db) {
+                        worklist.push(db);
+                    }
+                }
+            }
+            other => {
+                for (nb, _) in other.edges() {
+                    if doms.dominates(target_bb, nb) && !visited.contains(&nb) {
+                        worklist.push(nb);
+                    }
+                }
+            }
+        }
+    }
+
+    for (bb, oi, _, bytes) in matched_discrs {
+        rewrites.entry((bb, oi)).or_insert((target_discr, bytes));
+    }
+}
+
+/// Folds dominated `OpKind::Discriminant` reloads inside a switch arm whose outer `RTerm::Switch`
+/// already fixed the discriminant of the same non-escaping place (entry `&mut T`/`&T` parameter or
+/// local `Cell`, optionally projected through struct/tuple fields).
+///
+/// Uses an optimistic region walk restricted to `dom(target_bb)` so loop-invariant enum state
+/// machines (such as `StrSearcher::next_match` re-switching on `self.searcher` inside its
+/// `Empty` arm loop while mutating only fields inside variant `Empty`) fold the inner switch to
+/// a constant and prune unreachable variant arms.
+pub(super) fn fold_dominating_discriminants(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    cfg: &mut CfgCache,
+) -> bool {
+    if func.blocks.len() < 2 {
+        return false;
+    }
+
+    let mut discr_count = 0usize;
+    let mut def_op: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut copy_src: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (bid, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                def_op[res] = Some((bid, oi));
+                match &op.kind {
+                    OpKind::Discriminant(_) => discr_count += 1,
+                    OpKind::Copy(src) | OpKind::Move(src) => copy_src[res] = Some(*src),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if discr_count < 2 {
+        return false;
+    }
+
+    let peel_copy = |mut v: ValueId| -> ValueId {
+        for _ in 0..8 {
+            if let Some(src) = copy_src[v] {
+                v = src;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+
+    let entry_params: BTreeSet<ValueId> = func.blocks[RBlockId(0)].params.iter().copied().collect();
+    let cfg_ref = cfg.get(func);
+    let doms = &cfg_ref.doms;
+
+    let mut rewrites: BTreeMap<(RBlockId, usize), (u128, u8)> = BTreeMap::new();
+
+    for (sw_bb, sw_block) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(sw_bb) {
+            continue;
+        }
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &sw_block.term
+        else {
+            continue;
+        };
+        let Some((_, scrut_bits)) = table.int_info(*scrut_ty) else {
+            continue;
+        };
+        let Some(scrut_bytes) = IntBytes::from_bits(scrut_bits).map(IntBytes::as_u8) else {
+            continue;
+        };
+        let discr_val = peel_copy(*scrut);
+        let Some((discr_bb, discr_oi)) = def_op[discr_val] else {
+            continue;
+        };
+        if discr_bb != sw_bb {
+            continue;
+        }
+        let OpKind::Discriminant(outer_base) = sw_block.plain_ops[discr_oi].kind else {
+            continue;
+        };
+        let outer_base_ty = func.values[outer_base].ty;
+        let Some(place) =
+            resolve_discr_place(func, table, interns, &def_op, &entry_params, outer_base)
+        else {
+            continue;
+        };
+        let Some(place_depth) = u16::try_from(place.fields.len()).ok() else {
+            continue;
+        };
+
+        let peeled_enum = table.peeled(outer_base_ty);
+        let enum_repr = table.enum_repr(peeled_enum);
+        let tag_enum_repr = matches!(
+            enum_repr,
+            Some(EnumRepr::Tag { .. } | EnumRepr::IntTag { .. })
+        );
+        let enum_variants = match table.get(peeled_enum).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) if table.transparent_field(outer_base_ty).is_none() => Some(variants.as_slice()),
+            _ => None,
+        };
+
+        let mut target_arm_count: BTreeMap<RBlockId, usize> = BTreeMap::new();
+        for c in cases {
+            *target_arm_count.entry(c.target.block).or_insert(0) += 1;
+        }
+        *target_arm_count.entry(default.block).or_insert(0) += 1;
+
+        let mut candidate_arms: Vec<(RBlockId, u128, Option<u32>)> = Vec::new();
+        for c in cases {
+            let masked = mask(c.value, scrut_bytes);
+            let var_idx = enum_variants.and_then(|vs| {
+                vs.iter().enumerate().find_map(|(i, v)| {
+                    (mask(v.logical_discr as u128, scrut_bytes) == masked)
+                        .then_some(u32::try_from(i).ok()?)
+                })
+            });
+            candidate_arms.push((c.target.block, masked, var_idx));
+        }
+
+        if let Some(variants) = enum_variants {
+            if !matches!(enum_repr, Some(EnumRepr::State)) {
+                let case_discrs: BTreeSet<u128> =
+                    cases.iter().map(|c| mask(c.value, scrut_bytes)).collect();
+                let mut remaining: Vec<(u128, u32)> = Vec::new();
+                for (i, v) in variants.iter().enumerate() {
+                    if v.fields.iter().any(|f| uninhabited(table, f.ty)) {
+                        continue;
+                    }
+                    let d = mask(v.logical_discr as u128, scrut_bytes);
+                    if !case_discrs.contains(&d) {
+                        if let Ok(idx) = u32::try_from(i) {
+                            remaining.push((d, idx));
+                        }
+                    }
+                }
+                if remaining.len() == 1 {
+                    candidate_arms.push((default.block, remaining[0].0, Some(remaining[0].1)));
+                }
+            }
+        }
+
+        let arm_ctx = DomDiscrArmCtx {
+            func,
+            table,
+            cfg: cfg_ref,
+            copy_src: &copy_src,
+            place: &place,
+            place_depth,
+            peeled_enum,
+            tag_enum_repr,
+            sw_bb,
+            discr_val,
+            discr_oi,
+            scrut_ty: *scrut_ty,
+            scrut_bytes,
+        };
+
+        for (target_bb, target_discr, _target_variant) in candidate_arms {
+            if target_bb == sw_bb
+                || target_bb == RBlockId(0)
+                || target_arm_count.get(&target_bb).copied().unwrap_or(0) != 1
+                || !doms.is_reachable(target_bb)
+                || !cfg_ref
+                    .reachable_preds(target_bb)
+                    .all(|p| p == sw_bb || doms.dominates(target_bb, p))
+            {
+                continue;
+            }
+            try_fold_switch_arm_discriminants(&arm_ctx, target_bb, target_discr, &mut rewrites);
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+    for ((bb, oi), (bits, bytes)) in rewrites {
+        if let Some(op) = func.blocks[bb].plain_ops.get_mut(oi) {
+            op.kind = OpKind::Const(ConstTree::Scalar { bits, bytes });
+        }
+    }
+    true
+}
+
+/// Folds inner `RTerm::Switch` terminators dominated by an outer `RTerm::Switch` on the same
+/// immutable SSA scalar value (`p`), including the `default` arm whenever `p` is a block parameter
+/// whose every reachable incoming edge feeds a compile-time constant scalar (`domain(p)`) and
+/// `domain(p) \ cases` leaves a single remaining value.
+///
+/// This catches scalarized enum tags (e.g. PEA-scalarized `StrSearcherImpl` where `r ∈ {0, 1, 2}`
+/// switches on `1 | 2` before a `default` loop re-switching on `r`), pruning unreachable arms
+/// without relying on any specific type or crate name.
+pub(super) fn fold_dominating_switch_values(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+) -> bool {
+    if func.blocks.len() < 2 {
+        return false;
+    }
+
+    let mut copy_src: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut const_scalar: IndexVec<ValueId, Option<(u128, u8)>> =
+        IndexVec::from_elem(None, func.values.len());
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let Some(res) = op.result {
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => copy_src[res] = Some(*src),
+                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                        const_scalar[res] = Some((*bits, *bytes));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let peel_copy = |mut v: ValueId| -> ValueId {
+        for _ in 0..8 {
+            if let Some(src) = copy_src[v] {
+                v = src;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+
+    let cfg_ref = cfg.get(func);
+    let doms = &cfg_ref.doms;
+
+    // Collect finite constant domains for reachable non-entry block parameters.
+    let mut incoming: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bid) {
+            continue;
+        }
+        let mut record_target = |t: &crate::jir::repr::BlockTarget| {
+            let params = &func.blocks[t.block].params;
+            for (&arg, &param) in t.args.iter().zip(params.iter()) {
+                incoming.entry(param).or_default().push(peel_copy(arg));
+            }
+        };
+        match &block.term {
+            RTerm::Goto(t) => record_target(t),
+            RTerm::Switch { cases, default, .. } => {
+                for c in cases {
+                    record_target(&c.target);
+                }
+                record_target(default);
+            }
+            RTerm::Invoke { normal, unwind, .. } => {
+                record_target(normal);
+                record_target(unwind);
+            }
+            _ => {}
+        }
+    }
+
+    let mut param_domains: BTreeMap<ValueId, (BTreeSet<u128>, u8)> = BTreeMap::new();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        if bid == RBlockId(0) || !doms.is_reachable(bid) {
+            continue;
+        }
+        for &p in &block.params {
+            let p_ty = func.values[p].ty;
+            let bytes = match table.int_info(p_ty) {
+                Some((_, bits)) => match IntBytes::from_bits(bits).map(IntBytes::as_u8) {
+                    Some(b) => b,
+                    None => continue,
+                },
+                None if matches!(
+                    table.get(table.peeled(p_ty)).map(|d| &d.kind),
+                    Some(TypeKind::Bool)
+                ) =>
+                {
+                    1
+                }
+                None => continue,
+            };
+            let Some(args) = incoming.get(&p) else {
+                continue;
+            };
+            if args.is_empty() {
+                continue;
+            }
+            let mut vals: BTreeSet<u128> = BTreeSet::new();
+            let mut all_const = true;
+            for &arg in args {
+                if arg == p {
+                    continue;
+                }
+                if let Some((bits, cbytes)) = const_scalar[arg] {
+                    if cbytes == bytes {
+                        vals.insert(mask(bits, bytes));
+                    } else {
+                        all_const = false;
+                        break;
+                    }
+                } else {
+                    all_const = false;
+                    break;
+                }
+            }
+            if all_const && !vals.is_empty() && vals.len() <= 32 {
+                param_domains.insert(p, (vals, bytes));
+            }
+        }
+    }
+
+    let mut switch_rewrites: BTreeMap<RBlockId, crate::jir::repr::BlockTarget> = BTreeMap::new();
+
+    for (sw_bb, sw_block) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(sw_bb) {
+            continue;
+        }
+        let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &sw_block.term
+        else {
+            continue;
+        };
+        let scrut_bytes = match table.int_info(*scrut_ty) {
+            Some((_, bits)) => match IntBytes::from_bits(bits).map(IntBytes::as_u8) {
+                Some(b) => b,
+                None => continue,
+            },
+            None if matches!(
+                table.get(table.peeled(*scrut_ty)).map(|d| &d.kind),
+                Some(TypeKind::Bool)
+            ) =>
+            {
+                1
+            }
+            None => continue,
+        };
+        let root_v = peel_copy(*scrut);
+
+        let mut target_arm_count: BTreeMap<RBlockId, usize> = BTreeMap::new();
+        for c in cases {
+            *target_arm_count.entry(c.target.block).or_insert(0) += 1;
+        }
+        *target_arm_count.entry(default.block).or_insert(0) += 1;
+
+        let mut candidate_arms: Vec<(RBlockId, u128)> = cases
+            .iter()
+            .map(|c| (c.target.block, mask(c.value, scrut_bytes)))
+            .collect();
+
+        if let Some((dom_vals, dom_bytes)) = param_domains.get(&root_v) {
+            if *dom_bytes == scrut_bytes {
+                let case_vals: BTreeSet<u128> =
+                    cases.iter().map(|c| mask(c.value, scrut_bytes)).collect();
+                let mut remaining = dom_vals.iter().copied().filter(|v| !case_vals.contains(v));
+                if let (Some(only), None) = (remaining.next(), remaining.next()) {
+                    candidate_arms.push((default.block, only));
+                }
+            }
+        }
+
+        for (target_bb, known_bits) in candidate_arms {
+            if target_bb == sw_bb
+                || target_bb == RBlockId(0)
+                || target_arm_count.get(&target_bb).copied().unwrap_or(0) != 1
+                || !doms.is_reachable(target_bb)
+                || !cfg_ref
+                    .reachable_preds(target_bb)
+                    .all(|p| p == sw_bb || doms.dominates(target_bb, p))
+            {
+                continue;
+            }
+            for (bb, block) in func.blocks.iter_enumerated() {
+                if !doms.is_reachable(bb)
+                    || !doms.dominates(target_bb, bb)
+                    || switch_rewrites.contains_key(&bb)
+                {
+                    continue;
+                }
+                let RTerm::Switch {
+                    scrut: inner_scrut,
+                    scrut_ty: inner_ty,
+                    cases: inner_cases,
+                    default: inner_default,
+                } = &block.term
+                else {
+                    continue;
+                };
+                if peel_copy(*inner_scrut) != root_v
+                    || table.peeled(*inner_ty) != table.peeled(*scrut_ty)
+                {
+                    continue;
+                }
+                let chosen = inner_cases
+                    .iter()
+                    .find(|c| mask(c.value, scrut_bytes) == known_bits)
+                    .map_or_else(|| inner_default.clone(), |c| c.target.clone());
+                switch_rewrites.insert(bb, chosen);
+            }
+        }
+    }
+
+    if switch_rewrites.is_empty() {
+        return false;
+    }
+    for (bb, target) in switch_rewrites {
+        func.blocks[bb].term = RTerm::Goto(target);
+    }
+    cfg.record(CfgMutation::CfgChanged)
 }
 
 /// The discriminant of a value of type `ty`, when the layout fixes it at compile time.

@@ -102,6 +102,80 @@ impl<'a> JsCx<'a> {
         // `$w`/`$s`/`$f`/`$pr`/`$es` provenance fields is never dangling, so emit a monomorphic
         // `{ $b, $o }` slot directly instead of `count === 0 ? pointer : slot` (which mixes a
         // 3-property slice hidden class with a 2-property slot hidden class in hot loops).
+        if is_array && !needs_w2_guard {
+            let (prefix, tail) = peel_seq(ptr_expr);
+            if let Some(lit) = parse_slot_literal(&tail) {
+                let const_width = match lit.kind {
+                    SlotLiteralKind::Window { width } => match width {
+                        Expr::Num(w) if w.is_finite() && *w >= 1.0 && w.fract() == 0.0 => {
+                            Some(*w as u64)
+                        }
+                        _ => None,
+                    },
+                    SlotLiteralKind::Extended if lit.extras_droppable => {
+                        if let Expr::Object(entries) = &tail {
+                            let mut found_w = None;
+                            let mut ok = true;
+                            for (k, v) in entries {
+                                match k.as_str() {
+                                    BUF | OFF | LEN => {}
+                                    other if other == ptr::WINDOW => {
+                                        if let Expr::Num(w) = v {
+                                            if w.is_finite() && *w >= 1.0 && w.fract() == 0.0 {
+                                                found_w = Some(*w as u64);
+                                            } else {
+                                                ok = false;
+                                            }
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                    _ => ok = false,
+                                }
+                            }
+                            if ok {
+                                found_w
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(w) = const_width {
+                    if lit.extras_droppable
+                        && jsast::is_droppable(lit.off)
+                        && self.is_definitely_number_expr(lit.off)
+                    {
+                        let buf = lit.buf.clone();
+                        let step = if w == 1 {
+                            count
+                        } else if let Expr::Num(n) = count {
+                            let prod = n * (w as f64);
+                            if prod.is_finite() && prod.fract() == 0.0 {
+                                jsast::num(prod)
+                            } else {
+                                jsast::binary(BinOp::Mul, Expr::Num(n), jsast::num(w as f64))
+                            }
+                        } else {
+                            jsast::binary(BinOp::Mul, count, jsast::num(w as f64))
+                        };
+                        let off = if is_zero_num(lit.off) {
+                            step
+                        } else {
+                            jsast::binary(BinOp::Add, lit.off.clone(), step)
+                        };
+                        return RawPtrExpr::from_expr(sequenced_vec(
+                            prefix,
+                            ptr::window_slot(buf, off, w),
+                        ));
+                    }
+                }
+            }
+            ptr_expr = sequenced_vec(prefix, tail);
+        }
         if !is_array && !needs_w2_guard {
             let (prefix, tail) = peel_seq(ptr_expr);
             if let Some(lit) = parse_slot_literal(&tail) {
@@ -916,7 +990,7 @@ impl<'a> JsCx<'a> {
                             if table.peeled(fp) != table.peeled(*element)
                                 && self.flat_array_shape(fp).is_some() =>
                         {
-                            self.cast_pointer(fp, *element, data)?
+                            self.cast_pointer_materialized(fp, *element, data)?
                         }
                         _ => data,
                     };
@@ -1031,7 +1105,7 @@ impl<'a> JsCx<'a> {
                 }
             }
             _ if table.get(pointee).is_some_and(|d| d.layout.is_sized()) => match from_pointee {
-                Some(fp) => self.cast_pointer(fp, pointee, raw_data(data)),
+                Some(fp) => self.cast_pointer_materialized(fp, pointee, raw_data(data)),
                 None => {
                     let size = size_of(table, pointee).unwrap_or(0);
                     let signed_byte = matches!(
@@ -1126,7 +1200,7 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        self.cast_pointer(from_pointee, element, data)
+        self.cast_pointer_materialized(from_pointee, element, data)
     }
 
     /// Lowers `__rt.unwindow(value, length)` directly to `{ $b: x.f, $o: 0 }` when `value` is a
@@ -2210,6 +2284,98 @@ pub(super) fn extract_window_slot(
     }
 }
 
+/// Decomposed `ptr_add_raw` expression for an array (`is_array = true`) pointer so
+/// `raw_array_to_ref_for` can guard and compute `base.$o + count * base.$w` on the fast path
+/// without allocating a transient `{ $b, $o, $w }` slot object.
+pub(super) struct WindowPtrAdd {
+    pub(super) prefix: Vec<Expr>,
+    pub(super) base: Expr,
+    pub(super) count: Expr,
+    pub(super) fallback_slot: Expr,
+}
+
+/// Matches the array-pointer offset shape emitted by [`JsCx::ptr_add_raw`]:
+/// `[prefix...,] [count === 0 ? base :] (base.$w !== void 0 ? { $b: base.$b, $o: base.$o + count * base.$w, $w: base.$w } : { $b: base.$b, $o: base.$o + count })`.
+pub(super) fn extract_window_ptr_add(expr: &Expr) -> Option<WindowPtrAdd> {
+    let (prefix, tail) = peel_seq_ref(expr);
+    let (inner, zero_guard) = match tail {
+        Expr::Cond(c, t, e) => match c.as_ref() {
+            Expr::Binary(BinOp::StrictEq, lhs, rhs) if is_zero_num(rhs) => {
+                (e.as_ref(), Some((t.as_ref(), lhs.as_ref())))
+            }
+            _ => (tail, None),
+        },
+        _ => (tail, None),
+    };
+    let Expr::Cond(win_cond, win_arm, plain_arm) = inner else {
+        return None;
+    };
+    let Expr::Binary(BinOp::StrictNe, win_lhs, win_rhs) = win_cond.as_ref() else {
+        return None;
+    };
+    if !matches!(win_rhs.as_ref(), Expr::Undefined) {
+        return None;
+    }
+    let Expr::Member(base, win_prop) = win_lhs.as_ref() else {
+        return None;
+    };
+    if win_prop != ptr::WINDOW || !matches!(base.as_ref(), Expr::Ident(_)) {
+        return None;
+    }
+    if let Some((zg_base, _)) = zero_guard {
+        if zg_base != base.as_ref() {
+            return None;
+        }
+    }
+    let expected_buf = ptr::slot_buf(base.as_ref().clone());
+    let expected_off = ptr::slot_off(base.as_ref().clone());
+    let expected_win = ptr::slot_window(base.as_ref().clone());
+
+    let win_lit = parse_slot_literal(win_arm)?;
+    let SlotLiteralKind::Window { width } = win_lit.kind else {
+        return None;
+    };
+    if win_lit.buf != &expected_buf || width != &expected_win {
+        return None;
+    }
+    let Expr::Binary(BinOp::Add, w_off_l, w_off_r) = win_lit.off else {
+        return None;
+    };
+    if w_off_l.as_ref() != &expected_off {
+        return None;
+    }
+    let Expr::Binary(BinOp::Mul, count_w, mul_w) = w_off_r.as_ref() else {
+        return None;
+    };
+    if mul_w.as_ref() != &expected_win || !matches!(count_w.as_ref(), Expr::Ident(_) | Expr::Num(_))
+    {
+        return None;
+    }
+    if let Some((_, zg_count)) = zero_guard {
+        if zg_count != count_w.as_ref() {
+            return None;
+        }
+    }
+
+    let plain_lit = parse_slot_literal(plain_arm)?;
+    if !matches!(plain_lit.kind, SlotLiteralKind::Plain) || plain_lit.buf != &expected_buf {
+        return None;
+    }
+    let Expr::Binary(BinOp::Add, p_off_l, p_off_r) = plain_lit.off else {
+        return None;
+    };
+    if p_off_l.as_ref() != &expected_off || p_off_r.as_ref() != count_w.as_ref() {
+        return None;
+    }
+
+    Some(WindowPtrAdd {
+        prefix: prefix.to_vec(),
+        base: base.as_ref().clone(),
+        count: count_w.as_ref().clone(),
+        fallback_slot: tail.clone(),
+    })
+}
+
 #[cfg(test)]
 mod offset_tests {
     use std::num::NonZeroU64;
@@ -2555,5 +2721,129 @@ mod offset_tests {
             raw_js.contains("__rt.sfp") || raw_js.contains("__rt.slice_from_parts"),
             "raw *const u8 param must fail closed and retain slice_from_parts/sfp:\n{raw_js}"
         );
+    }
+
+    #[test]
+    fn ptr_add_window_slot_and_raw_array_to_ref_avoid_fast_path_slot_allocation() {
+        let u8_ty = TypeId(1);
+        let arr4_ty = TypeId(2);
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u8_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: true,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr4_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: arr4_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 42,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: u8_ty,
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let plan = crate::lower::plan::Plan::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        cx.env.byte_views = crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar;
+        cx.state
+            .ptr_use_index(cx.env.func, cx.env.table, cx.env.interns)
+            .array_refs_identity_free
+            .insert(arr4_ty, true);
+
+        // 1. `ptr_add` on an identifier holding a windowed slice `[u8; 4]` followed by
+        //    `raw_array_to_ref` must check `i` directly without allocating `{ $b, $o, $w }`
+        //    before the fast-path `i.$b.subarray(...)`.
+        let stepped = cx.ptr_add(arr4_ty, jsast::id("i"), jsast::id("q"));
+        assert!(
+            super::extract_window_ptr_add(&stepped).is_some(),
+            "ptr_add on [u8; 4] must decompose via extract_window_ptr_add: {}",
+            jsast::expr_to_string(&stepped)
+        );
+        let arr_ref = cx.raw_array_to_ref(arr4_ty, u8_ty, 4, stepped);
+        let arr_ref_js = jsast::expr_to_string(&arr_ref);
+        let sub_pos = arr_ref_js
+            .find("i.$b.subarray(")
+            .unwrap_or_else(|| panic!("expected fast-path i.$b.subarray: {arr_ref_js}"));
+        let alloc_pos = arr_ref_js
+            .find("{ $b:")
+            .unwrap_or_else(|| panic!("expected cold fallback slot allocation: {arr_ref_js}"));
+        assert!(
+            sub_pos < alloc_pos,
+            "fast-path subarray must precede cold fallback slot allocation:\n{arr_ref_js}"
+        );
+
+        // 2. `ptr_add` on a literal window slot `{ $b: buf, $o: 0, $w: 4 }` folds directly into a
+        //    monomorphic window slot literal without `=== 0 ?` or `$w !== void 0 ?` checks.
+        let lit_stepped = cx.ptr_add(
+            arr4_ty,
+            ptr::window_slot(jsast::id("buf"), jsast::num(0.0), 4),
+            jsast::id("idx"),
+        );
+        let lit_js = jsast::expr_to_string(&lit_stepped);
+        assert_eq!(lit_js, "{ $b: buf, $o: idx * 4, $w: 4 }");
     }
 }

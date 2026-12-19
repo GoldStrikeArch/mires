@@ -172,7 +172,7 @@ impl<'a> JsCx<'a> {
     /// Intercepts thin pointer transmutes (`*mut ByteStruct <-> NonNull<u8>` / `*mut u8`) before
     /// `unsize.rs::try_transmute` delegates to `cast_pointer` (`reproject_to_field` / `pod_view`).
     pub(in super::super) fn try_transmute_byte_struct_ptr(
-        &self,
+        &mut self,
         from_ty: TypeId,
         to_ty: TypeId,
         value: &Expr,
@@ -209,7 +209,7 @@ impl<'a> JsCx<'a> {
     ///   mutations such as `Clone::clone_from` and `Drop::drop`), while existing byte buffers fall
     ///   back to `__rt.pod_view`.
     fn try_cast_byte_struct_pointees(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         value: &Expr,
@@ -240,11 +240,30 @@ impl<'a> JsCx<'a> {
                 && self.pod_flat_layout(ty).is_none()
         };
         if is_byte_int(to) && is_one_byte_indirect(elem_from) {
+            if from_peeled == elem_from
+                && self.prefers_non_arithmetic_byte_struct_cast(from_pointee, to_pointee)
+            {
+                return None;
+            }
             let read_arrow =
                 super::super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
             let write_arrow =
                 super::super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
                     .unwrap_or_else(jsast::null);
+            if from_peeled == elem_from
+                && self.opts.is_optimized()
+                && !table.crosses_transparent_union(from_pointee)
+            {
+                if let Some(folded) = self.fold_single_field_pod_view(
+                    elem_from,
+                    to,
+                    value,
+                    read_arrow.clone(),
+                    write_arrow.clone(),
+                ) {
+                    return Some(folded);
+                }
+            }
             return Some(shim_call(
                 ShimHelper::PodView,
                 vec![value.clone(), read_arrow, write_arrow],
@@ -784,7 +803,13 @@ impl<'a> JsCx<'a> {
         if value::is_bool(table, from_ty) {
             return Ok(match to_repr {
                 IntRepr::BigInt => jsast::cond(value, jsast::bigint(1), jsast::bigint(0)),
-                IntRepr::Number => jsast::cond(value, jsast::num(1), jsast::num(0)),
+                IntRepr::Number => match value {
+                    Expr::Bool(b) => jsast::num(if b { 1 } else { 0 }),
+                    // Emit branchless `cond | 0` (V8 TurboFan lowers comparisons to `cset` and
+                    // boolean locals to inline Oddball `ToInt32`, avoiding both ternary branches
+                    // and `ToNumber` builtin calls while guaranteeing a signed `Int32` Smi `0`/`1`).
+                    other => jsast::i32_wrap(other),
+                },
             });
         }
         Ok(match (table.int_repr(from_ty), to_repr) {
@@ -1155,4 +1180,136 @@ fn pack_bigint_array_expr_to_interleaved(src: Expr, len: usize) -> Expr {
         Stmt::Return(Some(o_id)),
     ];
     jsast::call(jsast::arrow_block(vec!["$a".to_owned()], body), vec![src])
+}
+
+#[cfg(test)]
+mod bool_to_int_tests {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+    use mires_jsast::jsast::{self, BinOp, Expr};
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+    };
+    use mires_object::opts::Opts;
+
+    use super::super::super::JsCx;
+    use crate::lower::plan::Plan;
+
+    fn int_desc(id: TypeId, signed: bool, width: IntWidth, bytes: u64) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(bytes, NonZeroU64::new(bytes).expect("non-zero")),
+            js: JsFacts {
+                int: Some(IntFacts { signed, width }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: bytes == 1,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn bool_to_number_emits_branchless_i32_wrap_and_keeps_bigint_ternary() {
+        let t_bool = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_i32 = TypeId(3);
+        let t_u32 = TypeId(4);
+        let t_u64 = TypeId(5);
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_bool,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_type(int_desc(t_u8, false, IntWidth::W8, 1));
+        interns.intern_type(int_desc(t_i32, true, IntWidth::W32, 4));
+        interns.intern_type(int_desc(t_u32, false, IntWidth::W32, 4));
+        interns.intern_type(int_desc(t_u64, false, IntWidth::W64, 8));
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: t_u8,
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let plan = Plan::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+        let opts = Opts::default();
+        let cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        for (target, int32_only) in [(t_u8, false), (t_i32, true), (t_u32, false), (t_u32, true)] {
+            let ident_cast = cx
+                .int_to_int(t_bool, target, jsast::id("flag"), int32_only, false)
+                .expect("bool -> number cast");
+            assert_eq!(jsast::expr_to_string(&ident_cast), "flag | 0");
+
+            let cmp = jsast::binary(BinOp::Lt, jsast::id("a"), jsast::id("b"));
+            let cmp_cast = cx
+                .int_to_int(t_bool, target, cmp, int32_only, false)
+                .expect("cmp bool -> number cast");
+            assert_eq!(jsast::expr_to_string(&cmp_cast), "a < b | 0");
+
+            let true_cast = cx
+                .int_to_int(t_bool, target, Expr::Bool(true), int32_only, false)
+                .expect("true -> number cast");
+            assert_eq!(jsast::expr_to_string(&true_cast), "1");
+
+            let false_cast = cx
+                .int_to_int(t_bool, target, Expr::Bool(false), int32_only, false)
+                .expect("false -> number cast");
+            assert_eq!(jsast::expr_to_string(&false_cast), "0");
+        }
+
+        // BigInt targets stay ES2018-safe ternary (`cond ? 1n : 0n`).
+        let big_cast = cx
+            .int_to_int(t_bool, t_u64, jsast::id("flag"), false, false)
+            .expect("bool -> u64 cast");
+        assert_eq!(jsast::expr_to_string(&big_cast), "flag ? 1n : 0n");
+    }
 }
