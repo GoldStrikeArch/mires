@@ -3565,18 +3565,42 @@ fn op_may_clobber_discr(
     }
 }
 
+fn find_discr_load_loc(
+    func: &Func,
+    def_op: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    base: ValueId,
+) -> Option<(RBlockId, usize)> {
+    let mut cur = base;
+    for _ in 0..32 {
+        let (bid, oi) = def_op[cur]?;
+        match &func.blocks[bid].plain_ops.get(oi)?.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Field {
+                base: src,
+                variant: None,
+                ..
+            } => cur = *src,
+            OpKind::Deref(_) | OpKind::CellLoad(_) => return Some((bid, oi)),
+            _ => return None,
+        }
+    }
+    None
+}
+
 struct DomDiscrArmCtx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
     cfg: &'a crate::opt::cfg::Cfg,
+    def_op: &'a IndexVec<ValueId, Option<(RBlockId, usize)>>,
     copy_src: &'a IndexVec<ValueId, Option<ValueId>>,
     place: &'a DiscrPlace,
     place_depth: u16,
     peeled_enum: TypeId,
     tag_enum_repr: bool,
     sw_bb: RBlockId,
+    outer_base: ValueId,
+    outer_load_oi: usize,
     discr_val: ValueId,
-    discr_oi: usize,
     scrut_ty: TypeId,
     scrut_bytes: u8,
 }
@@ -3593,18 +3617,34 @@ fn try_fold_switch_arm_discriminants(
         return;
     };
     let sw_block = &ctx.func.blocks[ctx.sw_bb];
-    if sw_block.plain_ops[ctx.discr_oi + 1..].iter().any(|op| {
-        op_may_clobber_discr(
-            op,
-            ctx.func,
-            ctx.table,
-            ctx.place,
-            &alias,
-            ctx.tag_enum_repr,
-        )
-    }) {
+    if sw_block.plain_ops[ctx.outer_load_oi + 1..]
+        .iter()
+        .any(|op| {
+            op_may_clobber_discr(
+                op,
+                ctx.func,
+                ctx.table,
+                ctx.place,
+                &alias,
+                ctx.tag_enum_repr,
+            )
+        })
+    {
         return;
     }
+    let value_root_clobbered_anywhere = matches!(ctx.place.root, DiscrRoot::Value(_))
+        && ctx.func.blocks.iter().any(|b| {
+            b.all_ops().any(|op| {
+                op_may_clobber_discr(
+                    op,
+                    ctx.func,
+                    ctx.table,
+                    ctx.place,
+                    &alias,
+                    ctx.tag_enum_repr,
+                )
+            })
+        });
 
     let peel_copy = |mut v: ValueId| -> ValueId {
         for _ in 0..8 {
@@ -3640,7 +3680,22 @@ fn try_fold_switch_arm_discriminants(
                 return;
             }
             if let (Some(res), OpKind::Discriminant(inner_base)) = (op.result, &op.kind) {
-                if alias[*inner_base] == DiscrAlias::ValAt(ctx.place_depth)
+                let inner_fresh = match ctx.place.root {
+                    DiscrRoot::DerefParam(_) | DiscrRoot::Cell(_) => {
+                        *inner_base == ctx.outer_base
+                            || find_discr_load_loc(ctx.func, ctx.def_op, *inner_base).is_some_and(
+                                |(load_bb, load_oi)| {
+                                    (load_bb == ctx.sw_bb && load_oi >= ctx.outer_load_oi)
+                                        || doms.dominates(target_bb, load_bb)
+                                },
+                            )
+                    }
+                    DiscrRoot::Value(_) => {
+                        !value_root_clobbered_anywhere || *inner_base == ctx.outer_base
+                    }
+                };
+                if inner_fresh
+                    && alias[*inner_base] == DiscrAlias::ValAt(ctx.place_depth)
                     && ctx.table.peeled(ctx.func.values[*inner_base].ty) == ctx.peeled_enum
                 {
                     let rdef = ctx.func.values[res];
@@ -3806,6 +3861,19 @@ pub(super) fn fold_dominating_discriminants(
         let Some(place_depth) = u16::try_from(place.fields.len()).ok() else {
             continue;
         };
+        let outer_load_oi = match place.root {
+            DiscrRoot::DerefParam(_) | DiscrRoot::Cell(_) => {
+                let Some((load_bb, load_oi)) = find_discr_load_loc(func, &def_op, outer_base)
+                else {
+                    continue;
+                };
+                if load_bb != sw_bb || load_oi >= discr_oi {
+                    continue;
+                }
+                load_oi
+            }
+            DiscrRoot::Value(_) => discr_oi,
+        };
 
         let peeled_enum = table.peeled(outer_base_ty);
         let enum_repr = table.enum_repr(peeled_enum);
@@ -3865,14 +3933,16 @@ pub(super) fn fold_dominating_discriminants(
             func,
             table,
             cfg: cfg_ref,
+            def_op: &def_op,
             copy_src: &copy_src,
             place: &place,
             place_depth,
             peeled_enum,
             tag_enum_repr,
             sw_bb,
+            outer_base,
+            outer_load_oi,
             discr_val,
-            discr_oi,
             scrut_ty: *scrut_ty,
             scrut_bytes,
         };

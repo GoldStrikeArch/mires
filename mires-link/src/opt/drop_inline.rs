@@ -37,8 +37,8 @@ use crate::jir::repr::{
     RCallee, RTerm, Root, ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, ConstTree, DirectItemRef, DropGlue, GlobalReference, ItemId,
-    StandardOperation, StaticStep, TypeId,
+    BodySemantic, CallSemantic, ConstTree, DirectItemRef, DropGlue, DropGlueLoop, GlobalReference,
+    ItemId, StandardOperation, StaticStep, TypeId,
 };
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, ExportFieldDefault, ExportFieldPolicy, ExportSchema,
@@ -351,6 +351,7 @@ fn is_direct_raw_alloc_call(callee: &RCallee, interns: &Interns) -> bool {
                         || name.contains("grow_impl")
                         || name.contains("_allocate$")
                         || name.contains("_grow$")))
+                || (name.starts_with("alloc$raw_vec$") && name.contains("deallocate"))
         }
         _ => false,
     }
@@ -661,6 +662,19 @@ fn classify_drop_callee(
     };
 
     let aliases = collect_p0_aliases(func, p0);
+
+    let callee_item = table.get(name);
+    if crate::analysis::heap::is_raw_vec_drop_glue(callee_item)
+        || matches!(
+            callee_item.and_then(|item| item.jir.semantic()),
+            Some(BodySemantic::DropGlue {
+                loop_bound: DropGlueLoop::BoundedStd,
+                ..
+            })
+        )
+    {
+        return None;
+    }
 
     // Check Tier A: single-block pure forwarding/field-drop wrapper.
     if func.blocks.len() == 1
@@ -1072,6 +1086,9 @@ fn match_tier_b_site(
     if *uses_deref_p0 && !path_supports_deref_load(path) {
         return None;
     }
+    if drop_path_crosses_standalone_container_field(caller, &caller_interns.types, *root, path) {
+        return None;
+    }
     let place_ty = resolve_place_ty(caller, &caller_interns.types, *root, path)?;
     if place_ty != *pointee_ty {
         return None;
@@ -1239,6 +1256,86 @@ fn resolve_place_ty(func: &Func, table: &TypeTable, root: Root, path: &[Proj]) -
         return None;
     }
     Some(ty)
+}
+
+fn drop_path_crosses_standalone_container_field(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+) -> bool {
+    let mut ty = match root {
+        Root::Value(v) => match func.values.get(v) {
+            Some(def) => def.ty,
+            None => return true,
+        },
+        Root::Cell(c) => match func.cells.get(c) {
+            Some(def) => def.ty,
+            None => return true,
+        },
+    };
+    let mut active_variant: Option<u32> = None;
+    for proj in path {
+        match proj {
+            Proj::Deref => {
+                active_variant = None;
+                let Some(desc) = table.get(table.peeled(ty)) else {
+                    return true;
+                };
+                ty = match &desc.kind {
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                        *pointee
+                    }
+                    _ => return true,
+                };
+            }
+            Proj::Downcast { variant } => {
+                active_variant = Some(*variant);
+            }
+            Proj::Field { field, ty: fty } => {
+                if is_standalone_container_drop_ty(table, ty)
+                    || is_standalone_container_drop_ty(table, table.peeled(ty))
+                {
+                    return true;
+                }
+                let expected = if let Some(var) = active_variant.take() {
+                    match table.get(ty).map(|d| &d.kind) {
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Enum { variants, .. },
+                            ..
+                        }) => variants
+                            .get(var as usize)
+                            .and_then(|v| v.fields.get(*field as usize))
+                            .map(|f| f.ty),
+                        _ => None,
+                    }
+                } else {
+                    step_struct_field_ty(table, ty, *field)
+                };
+                let Some(expected) = expected else {
+                    return true;
+                };
+                if expected != *fty {
+                    return true;
+                }
+                ty = *fty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                active_variant = None;
+                let Some(desc) = table.get(table.peeled(ty)) else {
+                    return true;
+                };
+                ty = match &desc.kind {
+                    TypeKind::Array { element, .. } | TypeKind::Slice(element) => *element,
+                    _ => return true,
+                };
+            }
+            Proj::Subslice { .. } => {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Validates that all types transitively referenced by a same-universe callee exist in `interns`
@@ -4498,5 +4595,516 @@ mod tests {
             )),
             "Invoke-site Arc::drop must keep drop_slow inside RTerm::Invoke"
         );
+    }
+
+    fn make_link_item_with_semantic(
+        name: &str,
+        debug_path: &str,
+        semantic: BodySemantic,
+        interns: Arc<Interns>,
+    ) -> LinkItem {
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: make_item_id(1),
+                locals: mires_object::index_vec::IndexVec::new(),
+                blocks: mires_object::index_vec::IndexVec::new(),
+                semantic,
+                signature: make_sig(Vec::new(), UNIT),
+            });
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::from(name),
+            Some(body.item()),
+        )
+        .with_kind(ItemKind::Fn);
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: debug_path.to_owned(),
+            crate_name: String::new(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(StrId(0)),
+                interns,
+            ),
+        }
+    }
+
+    struct ContainerDropTestFixture {
+        interns: Arc<Interns>,
+        s_raw_vec_dg: StrId,
+        s_splicable_dg: StrId,
+        s_raw_vec_dealloc: StrId,
+        s_vec_drop_impl: StrId,
+        s_ordinary_helper: StrId,
+    }
+
+    const TEST_RAW_VEC: TypeId = TypeId(90);
+    const TEST_REF_RAW_VEC: TypeId = TypeId(91);
+    const TEST_PTR_RAW_VEC: TypeId = TypeId(92);
+    const TEST_VEC_GUARD: TypeId = TypeId(93);
+    const TEST_PTR_VEC_GUARD: TypeId = TypeId(94);
+    const TEST_REF_VEC_GUARD: TypeId = TypeId(95);
+    const TEST_STRING_TY: TypeId = TypeId(96);
+    const TEST_WRAPPER_TY: TypeId = TypeId(97);
+
+    fn build_container_drop_test_fixture() -> ContainerDropTestFixture {
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = test_interns();
+        let s_raw_vec = interns.intern_str("RawVec");
+        let s_ptr = interns.intern_str("ptr");
+        let s_vec = interns.intern_str("Vec");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_string = interns.intern_str("String");
+        let s_vec_field = interns.intern_str("vec");
+        let s_wrapper = interns.intern_str("OrdinaryWrapper");
+        let s_field = interns.intern_str("f");
+
+        let s_raw_vec_dg = interns.intern_str("core$ptr$drop_in_place$alloc$raw_vec$RawVec$guard");
+        let s_splicable_dg = interns.intern_str("core$ptr$drop_glue$generic_field");
+        let s_raw_vec_dealloc = interns.intern_str("alloc$raw_vec$impl_8_deallocate$h1");
+        let s_vec_drop_impl = interns.intern_str("alloc$vec$Vec$drop$guard");
+        let s_ordinary_helper = interns.intern_str("user$ordinary_drop_helper");
+
+        let insert_struct = |t: &mut TypeTable,
+                             id: TypeId,
+                             args: Vec<TypeId>,
+                             name: StrId,
+                             fields: Vec<FieldDescriptor>,
+                             meta: AdtMeta,
+                             drop: DropKind| {
+            let mut js = base_js(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.fields = fields.clone();
+            t.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: id.0 as u64,
+                    },
+                    args,
+                    kind: AdtKind::Struct { name, fields },
+                    meta,
+                },
+                layout: LayoutFacts::sized(8, align4).with_drop(drop),
+                js,
+            });
+        };
+        let insert_ptr = |t: &mut TypeTable, id: TypeId, pointee: TypeId, is_ref: bool| {
+            let mut js = base_js(id);
+            js.pointer_form = Some(PointerForm::Slot);
+            t.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: if is_ref {
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    }
+                } else {
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: true,
+                    }
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js,
+            });
+        };
+
+        insert_struct(
+            &mut interns.types,
+            TEST_RAW_VEC,
+            vec![GUARD],
+            s_raw_vec,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_ptr),
+                ty: PTR_U32,
+                offset: 0,
+            }],
+            AdtMeta::default(),
+            DropKind::Own,
+        );
+        insert_ptr(&mut interns.types, TEST_REF_RAW_VEC, TEST_RAW_VEC, true);
+        insert_ptr(&mut interns.types, TEST_PTR_RAW_VEC, TEST_RAW_VEC, false);
+        insert_struct(
+            &mut interns.types,
+            TEST_VEC_GUARD,
+            vec![GUARD],
+            s_vec,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_buf),
+                    ty: TEST_RAW_VEC,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_len),
+                    ty: U32,
+                    offset: 4,
+                },
+            ],
+            AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+            DropKind::Own,
+        );
+        insert_ptr(
+            &mut interns.types,
+            TEST_PTR_VEC_GUARD,
+            TEST_VEC_GUARD,
+            false,
+        );
+        insert_ptr(&mut interns.types, TEST_REF_VEC_GUARD, TEST_VEC_GUARD, true);
+        insert_struct(
+            &mut interns.types,
+            TEST_STRING_TY,
+            Vec::new(),
+            s_string,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_vec_field),
+                ty: TEST_RAW_VEC,
+                offset: 0,
+            }],
+            AdtMeta {
+                candidate: RepresentationCandidate::String,
+                ..AdtMeta::default()
+            },
+            DropKind::Structural,
+        );
+        insert_struct(
+            &mut interns.types,
+            TEST_WRAPPER_TY,
+            Vec::new(),
+            s_wrapper,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_field),
+                ty: TEST_RAW_VEC,
+                offset: 0,
+            }],
+            AdtMeta::default(),
+            DropKind::Structural,
+        );
+
+        ContainerDropTestFixture {
+            interns: Arc::new(interns),
+            s_raw_vec_dg,
+            s_splicable_dg,
+            s_raw_vec_dealloc,
+            s_vec_drop_impl,
+            s_ordinary_helper,
+        }
+    }
+
+    impl ContainerDropTestFixture {
+        fn mk_raw_vec_drop_body(&self, item_hash: u64, callee_str: StrId) -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                make_item_id(item_hash),
+                make_sig(vec![TEST_PTR_RAW_VEC], UNIT),
+            );
+            let p0 = b.param(TEST_PTR_RAW_VEC, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(p0),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                TEST_REF_RAW_VEC,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(999),
+                        link_name: callee_str,
+                    },
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+                .into_verified::<PreAbi>(&self.interns.types)
+                .unwrap()
+        }
+
+        fn mk_vec_drop_glue(&self, item_hash: u64, buf_glue: StrId) -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(
+                make_item_id(item_hash),
+                make_sig(vec![TEST_PTR_VEC_GUARD], UNIT),
+            );
+            let p0 = b.param(TEST_PTR_VEC_GUARD, O);
+            let r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(p0),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                TEST_REF_VEC_GUARD,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(998),
+                        link_name: self.s_vec_drop_impl,
+                    },
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecDrop),
+                },
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(p0),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: TEST_RAW_VEC,
+                        },
+                    ],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(901),
+                        link_name: buf_glue,
+                    }),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+                .into_verified::<PreAbi>(&self.interns.types)
+                .unwrap()
+        }
+
+        fn mk_partial_field_caller(
+            &self,
+            item_hash: u64,
+            arg_ty: TypeId,
+            glue_str: StrId,
+        ) -> VerifiedFunc<PreAbi> {
+            let mut b = FuncBuilder::new(make_item_id(item_hash), make_sig(vec![arg_ty], UNIT));
+            let arg = b.param(arg_ty, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(arg),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: TEST_RAW_VEC,
+                    }],
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(902),
+                        link_name: glue_str,
+                    }),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+                .into_verified::<PreAbi>(&self.interns.types)
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn refuses_raw_vec_and_container_field_drop_tier_b_splices() {
+        let fx = build_container_drop_test_fixture();
+        let shared = &fx.interns;
+        let ty_table = &shared.types;
+
+        let raw_vec_dg = fx.mk_raw_vec_drop_body(901, fx.s_raw_vec_dealloc);
+        let splicable_dg = fx.mk_raw_vec_drop_body(902, fx.s_ordinary_helper);
+        let bounded_std_dg = fx.mk_raw_vec_drop_body(903, fx.s_ordinary_helper);
+
+        let n_raw_vec_dg =
+            JsName::new("core$ptr$drop_in_place$alloc$raw_vec$RawVec$guard".to_owned());
+        let n_splicable_dg = JsName::new("core$ptr$drop_glue$generic_field".to_owned());
+        let n_bounded_std_dg = JsName::new("core$ptr$drop_glue$into_iter_guard".to_owned());
+        let n_vec_dg = JsName::new("core$ptr$drop_in_place$alloc$vec$Vec$guard".to_owned());
+        let n_vec_dg_splicable =
+            JsName::new("core$ptr$drop_in_place$alloc$vec$Vec$guard_splicable".to_owned());
+        let n_caller_vec_buf = JsName::new("caller_partial_vec_buf".to_owned());
+        let n_caller_str_vec = JsName::new("caller_partial_str_vec".to_owned());
+        let n_caller_ordinary = JsName::new("caller_ordinary_field".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_raw_vec_dg.clone(),
+            make_link_item_with_semantic(
+                n_raw_vec_dg.as_str(),
+                "core::ptr::drop_in_place::<alloc::raw_vec::RawVec<Guard>>",
+                BodySemantic::drop_glue(TEST_RAW_VEC),
+                Arc::clone(shared),
+            ),
+        );
+        table.insert(
+            n_splicable_dg.clone(),
+            make_link_item_with_semantic(
+                n_splicable_dg.as_str(),
+                "core::ptr::drop_in_place::<user::Field>",
+                BodySemantic::drop_glue(TEST_RAW_VEC),
+                Arc::clone(shared),
+            ),
+        );
+        table.insert(
+            n_bounded_std_dg.clone(),
+            make_link_item_with_semantic(
+                n_bounded_std_dg.as_str(),
+                "core::ptr::drop_in_place::<alloc::vec::into_iter::DropGuard<Guard>>",
+                BodySemantic::DropGlue {
+                    ty: TEST_RAW_VEC,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+                Arc::clone(shared),
+            ),
+        );
+        for name in [&n_vec_dg, &n_vec_dg_splicable] {
+            table.insert(
+                name.clone(),
+                make_link_item_with_semantic(
+                    name.as_str(),
+                    "core::ptr::drop_in_place::<alloc::vec::Vec<Guard>>",
+                    BodySemantic::drop_glue(TEST_VEC_GUARD),
+                    Arc::clone(shared),
+                ),
+            );
+        }
+        for name in [&n_caller_vec_buf, &n_caller_str_vec, &n_caller_ordinary] {
+            table.insert(
+                name.clone(),
+                make_link_item(name.as_str(), Arc::clone(shared)),
+            );
+        }
+
+        // (c) `classify_drop_callee` must reject `raw_vec_dg` (via both `is_raw_vec_drop_glue`
+        //     and `alloc$raw_vec$...deallocate`) and `DropGlueLoop::BoundedStd`, while accepting
+        //     the ordinary non-container control callee.
+        assert!(
+            classify_drop_callee(&n_raw_vec_dg, raw_vec_dg.as_func(), shared, &table, true)
+                .is_none()
+        );
+        assert!(classify_drop_callee(
+            &n_raw_vec_dg,
+            raw_vec_dg.as_func(),
+            shared,
+            &BTreeMap::new(),
+            true,
+        )
+        .is_none());
+        assert!(
+            classify_drop_callee(&n_raw_vec_dg, splicable_dg.as_func(), shared, &table, true)
+                .is_none()
+        );
+        assert!(classify_drop_callee(
+            &n_bounded_std_dg,
+            bounded_std_dg.as_func(),
+            shared,
+            &table,
+            true,
+        )
+        .is_none());
+        assert!(matches!(
+            classify_drop_callee(
+                &n_splicable_dg,
+                splicable_dg.as_func(),
+                shared,
+                &table,
+                true
+            ),
+            Some(DropCalleeKind::SmallBody { .. })
+        ));
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_raw_vec_dg.clone(), Ok(raw_vec_dg));
+        funcs.insert(n_splicable_dg.clone(), Ok(splicable_dg));
+        funcs.insert(n_bounded_std_dg.clone(), Ok(bounded_std_dg));
+        funcs.insert(
+            n_vec_dg.clone(),
+            Ok(fx.mk_vec_drop_glue(904, fx.s_raw_vec_dg)),
+        );
+        funcs.insert(
+            n_vec_dg_splicable.clone(),
+            Ok(fx.mk_vec_drop_glue(905, fx.s_splicable_dg)),
+        );
+        funcs.insert(
+            n_caller_vec_buf.clone(),
+            Ok(fx.mk_partial_field_caller(906, TEST_VEC_GUARD, fx.s_splicable_dg)),
+        );
+        funcs.insert(
+            n_caller_str_vec.clone(),
+            Ok(fx.mk_partial_field_caller(907, TEST_STRING_TY, fx.s_splicable_dg)),
+        );
+        funcs.insert(
+            n_caller_ordinary.clone(),
+            Ok(fx.mk_partial_field_caller(908, TEST_WRAPPER_TY, fx.s_splicable_dg)),
+        );
+        let live: BTreeSet<JsName> = [
+            n_raw_vec_dg,
+            n_splicable_dg,
+            n_bounded_std_dg,
+            n_vec_dg.clone(),
+            n_vec_dg_splicable.clone(),
+            n_caller_vec_buf.clone(),
+            n_caller_str_vec.clone(),
+            n_caller_ordinary.clone(),
+        ]
+        .into_iter()
+        .collect();
+
+        let modified = run(&mut table, &mut funcs, &live, true);
+
+        // (a) `DropGlue(Vec<Guard, Global>)` and (b) non-`DropGlue` partial drops on `v.buf` or
+        //     `s.vec` must never Tier-B splice, while the ordinary struct field control splices.
+        for name in [
+            &n_vec_dg,
+            &n_vec_dg_splicable,
+            &n_caller_vec_buf,
+            &n_caller_str_vec,
+        ] {
+            assert!(
+                !modified.contains(name),
+                "{name} must not Tier-B splice Drop through standalone container field"
+            );
+            let f = funcs[name].as_ref().unwrap().as_func();
+            assert!(
+                f.blocks
+                    .iter()
+                    .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Drop { .. }))),
+                "{name} must keep OpKind::Drop intact"
+            );
+        }
+        assert!(modified.contains(&n_caller_ordinary));
+        let f_ord = funcs[&n_caller_ordinary].as_ref().unwrap().as_func();
+        f_ord
+            .verify(ty_table)
+            .expect("spliced control caller must pass SSA verification");
+        assert!(!f_ord
+            .blocks
+            .iter()
+            .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Drop { .. }))));
     }
 }

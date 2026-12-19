@@ -89,12 +89,12 @@ use boxes::{
     compute_safe_field_ref_params, scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx,
     BoxScanAcc,
 };
-pub(crate) use containers::vec_item_ty;
 use containers::{
     collect_embedded_arr_vecs, collect_unowned_vec_consumers, collect_vec_internals_uses,
-    func_uses_string_internals, is_raw_vec_drop_glue, rc_alloc_slice_item_tys,
-    scan_func_for_packed_arr_vecs_cached, vec_resize_is_ta, EmbeddedArrVecCache,
+    func_uses_string_internals, rc_alloc_slice_item_tys, scan_func_for_packed_arr_vecs_cached,
+    vec_resize_is_ta, EmbeddedArrVecCache,
 };
+pub(crate) use containers::{is_raw_vec_drop_glue, vec_item_ty};
 pub(crate) use isolation::leaf_unsized_tail_ty;
 use isolation::{
     scan_func_for_conversion_hooks_and_addr_taken, verify_tier_a_isolation, ConversionHookFlags,
@@ -2401,31 +2401,27 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                     }
                 }
                 if skip_native_vec {
-                    if !is_global_vec_drop_glue(Some(item)) {
-                        let before = local.vec_internally_accessed_types.len();
-                        let before_all = local.all_vecs_internally_accessed;
-                        collect_vec_internals_uses(
-                            func,
-                            &interns.types,
-                            interns,
-                            &mut local.vec_internally_accessed_types,
-                            &mut local.all_vecs_internally_accessed,
-                        );
-                        if debug_verbose()
-                            && (local.vec_internally_accessed_types.len() > before
-                                || local.all_vecs_internally_accessed != before_all)
+                    let before = local.vec_internally_accessed_types.len();
+                    let before_all = local.all_vecs_internally_accessed;
+                    collect_vec_internals_uses(
+                        func,
+                        &interns.types,
+                        interns,
+                        &mut local.vec_internally_accessed_types,
+                        &mut local.all_vecs_internally_accessed,
+                    );
+                    if debug_verbose()
+                        && (local.vec_internally_accessed_types.len() > before
+                            || local.all_vecs_internally_accessed != before_all)
+                    {
+                        if let Some(reason) =
+                            containers::describe_vec_internals_use(func, &interns.types, interns)
                         {
-                            if let Some(reason) = containers::describe_vec_internals_use(
-                                func,
-                                &interns.types,
-                                interns,
-                            ) {
-                                eprintln!(
-                                    "[heap.vec_int.jir] name={} path={} reason={reason}",
-                                    item.name.as_str(),
-                                    item.debug_path
-                                );
-                            }
+                            eprintln!(
+                                "[heap.vec_int.jir] name={} path={} reason={reason}",
+                                item.name.as_str(),
+                                item.debug_path
+                            );
                         }
                     }
                     collect_unowned_vec_consumers(

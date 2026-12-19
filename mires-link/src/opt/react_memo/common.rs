@@ -1343,18 +1343,15 @@ pub(super) fn host_closure_arg_specs(
         },
     ];
     match intrinsic {
+        HostIntrinsic::CallbackMut | HostIntrinsic::Task if n_args == 1 => SINGLE_JS,
         HostIntrinsic::Callback0
         | HostIntrinsic::Callback1
         | HostIntrinsic::Callback2
         | HostIntrinsic::Callback3
         | HostIntrinsic::Callback4
-        | HostIntrinsic::CallbackMut
-        | HostIntrinsic::Task
-            if n_args == 1 =>
-        {
-            SINGLE_JS
-        }
-        HostIntrinsic::CallbackOnce | HostIntrinsic::CallbackDisposable | HostIntrinsic::Try
+        | HostIntrinsic::CallbackOnce
+        | HostIntrinsic::CallbackDisposable
+        | HostIntrinsic::Try
             if n_args == 1 =>
         {
             SINGLE_JS_DROP

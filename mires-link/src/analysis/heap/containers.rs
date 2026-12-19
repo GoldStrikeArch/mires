@@ -1194,6 +1194,20 @@ pub fn ty_effectively_needs_drop_with_rcfree(
                             })
                         })
                 }
+                TypeKind::Closure { upvars, .. } => {
+                    upvars.is_empty()
+                        || upvars.iter().any(|&u| {
+                            go(
+                                table,
+                                u,
+                                native_string,
+                                native_vec_no_raw,
+                                committed_rcfree,
+                                visiting,
+                                known_no_drop,
+                            )
+                        })
+                }
                 _ => true,
             }
         };
@@ -1297,6 +1311,12 @@ pub fn ty_effectively_needs_drop_for_heap(
                             })
                         })
                 }
+                TypeKind::Closure { upvars, .. } => {
+                    upvars.is_empty()
+                        || upvars
+                            .iter()
+                            .any(|&u| go(table, u, heap, committed_rcfree, visiting, known_no_drop))
+                }
                 _ => true,
             }
         };
@@ -1369,7 +1389,7 @@ pub fn is_noop_global_vec_drop_glue_with_rcfree(
     }
 }
 
-pub(super) fn is_raw_vec_drop_glue(item: Option<&LinkItem>) -> bool {
+pub(crate) fn is_raw_vec_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
     };

@@ -16148,6 +16148,13 @@ globalThis.__rt.cb_disposable = (fn, drop) => {
   }
   return f;
 };
+globalThis.__rt.cb_fn = (fn, drop) => {
+  if (drop !== undefined) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.register(fn, drop, fn);
+  }
+  return fn;
+};
 globalThis.__rt.cb_scoped = (fn, scope) => {
   let dead = false;
   const wrapped = (...a) => {

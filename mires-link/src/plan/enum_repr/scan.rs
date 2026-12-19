@@ -18,8 +18,8 @@ use mires_object::jir::types::{
 use mires_object::object::ItemKind;
 
 use crate::analysis::type_escape::{
-    descriptor_escape_flags, for_each_child_type, is_js_boundary_item, lookup_desc, peel_global,
-    ChildTypeMode, InternsKey, TypeEscapeAudit, TypeEscapeFlags,
+    child_escape_flags, descriptor_escape_flags, for_each_child_type, is_js_boundary_item,
+    lookup_desc, peel_global, ChildTypeMode, InternsKey, TypeEscapeAudit, TypeEscapeFlags,
 };
 use crate::item::{JsName, LinkItem};
 use crate::opt::pass_config::PassConfig;
@@ -339,12 +339,15 @@ pub(super) fn propagate_closure_seeds(
         }
         *seen |= new_bits;
         if let Some(desc) = global_types.get(&ty) {
-            for_each_child_type(desc, None, ChildTypeMode::Full, |child| {
-                let child_seen = visited_bits.get(&child).copied().unwrap_or(0);
-                if (new_bits & !child_seen) != 0 {
-                    stack.push((child, new_bits));
-                }
-            });
+            let child_bits = flags_to_bits(child_escape_flags(desc, bits_to_flags(new_bits)));
+            if child_bits != 0 {
+                for_each_child_type(desc, None, ChildTypeMode::Full, |child| {
+                    let child_seen = visited_bits.get(&child).copied().unwrap_or(0);
+                    if (child_bits & !child_seen) != 0 {
+                        stack.push((child, child_bits));
+                    }
+                });
+            }
         }
         if let Some(sig_children) = fn_sig_edges.get(&ty) {
             for &child in sig_children {
@@ -1123,7 +1126,11 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             return None;
         };
         if check_drop && closure_desc.layout.needs_drop() {
-            let &glue_name = self.ctx.drop_glue_by_ty.get(&closure_peeled)?;
+            let &glue_name = self
+                .ctx
+                .drop_glue_by_ty
+                .get(&closure_peeled)
+                .or_else(|| self.ctx.drop_glue_by_ty.get(&ty))?;
             if !self.ctx.offered_set.contains(glue_name) {
                 return None;
             }
@@ -1166,6 +1173,104 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
     }
 
+    fn is_offered_box_borrow_callee(&self, ty: TypeId, interns: &Interns) -> bool {
+        let peeled = peel_global(ty, self.ctx.global_types);
+        let Some(desc) = lookup_desc(peeled, &interns.types, self.ctx.global_types) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Closure { .. } => self.resolve_offered_closure(ty, false).is_some(),
+            TypeKind::FnDef { def, instance, .. } => {
+                let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: peeled.0,
+                });
+                let target_name = self.ctx.items_by_id.get(&item_id).copied().or_else(|| {
+                    interns.types.get(peeled).and_then(|local_desc| {
+                        let TypeKind::FnDef {
+                            instance: Some(direct),
+                            ..
+                        } = &local_desc.kind
+                        else {
+                            return None;
+                        };
+                        interns.str(direct.link_name)
+                    })
+                });
+                target_name.is_some_and(|name| self.ctx.offered_set.contains(name))
+            }
+            _ => false,
+        }
+    }
+
+    /// Handles representation-opaque `HostBox<T>` markers (`boxnew`, `boxref`, `boxmut`,
+    /// `boxval`, `boxtake`, `boxdrop`, `boxalive`). Returns `Some(true)` if proven repr-opaque,
+    /// `Some(false)` if a fail-closed check failed, or `None` for non-`HostBox` intrinsics.
+    /// (`rawtojs` / `rawfromjs` pass raw Rust values directly as `JsValue` and MUST remain
+    /// excluded.)
+    fn handle_host_box_marker(
+        &self,
+        intrinsic: HostIntrinsic,
+        call: &Call,
+        interns: &Interns,
+    ) -> Option<bool> {
+        match intrinsic {
+            HostIntrinsic::BoxNew if matches!(call.arguments.len(), 1 | 2) => {
+                let val_ty = call.arguments[0].ty;
+                let val_peeled = peel_global(val_ty, self.ctx.global_types);
+                let Some(val_desc) = lookup_desc(val_ty, &interns.types, self.ctx.global_types)
+                    .or_else(|| self.ctx.global_types.get(&val_peeled))
+                else {
+                    return Some(false);
+                };
+                let peeled_needs_drop = self
+                    .ctx
+                    .global_types
+                    .get(&val_peeled)
+                    .is_some_and(|d| d.layout.needs_drop());
+                if val_desc.layout.needs_drop() || peeled_needs_drop {
+                    let Some(&glue_name) = self
+                        .ctx
+                        .drop_glue_by_ty
+                        .get(&val_ty)
+                        .or_else(|| self.ctx.drop_glue_by_ty.get(&val_peeled))
+                    else {
+                        return Some(false);
+                    };
+                    if !self.ctx.offered_set.contains(glue_name) {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            HostIntrinsic::BoxRef | HostIntrinsic::BoxMut if call.arguments.len() == 2 => {
+                Some(self.is_offered_box_borrow_callee(call.arguments[1].ty, interns))
+            }
+            HostIntrinsic::BoxVal if call.arguments.len() == 1 => {
+                if let Callee::Direct(target) = &call.callee {
+                    let target_name = self
+                        .ctx
+                        .items_by_id
+                        .get(&target.item)
+                        .copied()
+                        .or_else(|| interns.str(target.link_name));
+                    if target_name.is_some_and(|name| {
+                        self.ctx.table.contains_key(name) && !self.ctx.offered_set.contains(name)
+                    }) {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive
+                if call.arguments.len() == 1 =>
+            {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     /// Handles closure-taking and async-driver `mires.host.*` markers whose JS host wrappers store
     /// a Rust closure environment or coroutine future opaquely without inspecting its captured
     /// fields or saved locals.
@@ -1187,6 +1292,9 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             self.walk_both(call.arguments[0].ty, interns);
             self.walk_both(call.destination.ty, interns);
             return true;
+        }
+        if let Some(handled) = self.handle_host_box_marker(intrinsic, call, interns) {
+            return handled;
         }
 
         // 1a. Scoped two-closure markers: JS receives `(f, scope)` and returns `scope(wrapped)`
@@ -1241,6 +1349,11 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             let check_drop = matches!(
                 intrinsic,
                 HostIntrinsic::Try
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4
                     | HostIntrinsic::CallbackOnce
                     | HostIntrinsic::CallbackDisposable
             );

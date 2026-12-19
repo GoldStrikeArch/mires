@@ -14403,3 +14403,559 @@ fn tier_a_isolation_inlined_structural_predicate_equivalence_and_fail_closed() {
         );
     }
 }
+
+#[test]
+fn global_vec_drop_glue_scans_buf_borrow_and_preserves_clean_vec_drop() {
+    let mut interns = Interns::new();
+    let s_vec = interns.intern_str("Vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_droppable = interns.intern_str("Droppable");
+    let s_raw_vec = interns.intern_str("RawVec");
+    let s_val = interns.intern_str("val");
+    let sym_vec_dg = interns.intern_str("core$ptr$drop_in_place$vec_droppable");
+    let sym_vec_drop_impl = interns.intern_str("alloc$vec$Vec$drop$droppable");
+    let sym_raw_vec_dg = interns.intern_str("core$ptr$drop_in_place$alloc$raw_vec$RawVec$drop");
+
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let droppable_ty = TypeId(3);
+    let raw_vec_ty = TypeId(4);
+    let ref_raw_vec_ty = TypeId(5);
+    let vec_drop_ty = TypeId(6);
+    let ptr_vec_drop_ty = TypeId(7);
+    let ref_vec_drop_ty = TypeId(8);
+    let vec_clean_ty = TypeId(9);
+    let vec_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 200,
+    };
+
+    interns
+        .types
+        .insert(make_desc(unit_ty.0, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(make_desc(
+        u32_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mut droppable_desc = make_desc(
+        droppable_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_droppable,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_val),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        true,
+    );
+    droppable_desc.layout.drop = DropKind::Own;
+    interns.types.insert(droppable_desc);
+
+    let mut raw_vec_desc = make_desc(
+        raw_vec_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 202,
+            },
+            args: vec![droppable_ty],
+            kind: AdtKind::Struct {
+                name: s_raw_vec,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_val),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        true,
+    );
+    raw_vec_desc.layout.drop = DropKind::Own;
+    interns.types.insert(raw_vec_desc);
+
+    let mut ref_raw_vec_desc = make_desc(
+        ref_raw_vec_ty.0,
+        TypeKind::Reference {
+            pointee: raw_vec_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    );
+    ref_raw_vec_desc.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(ref_raw_vec_desc);
+
+    let make_vec_desc = |id: u128, elem: TypeId| {
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_buf),
+                ty: raw_vec_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_len),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ];
+        let mut d = make_desc(
+            id,
+            TypeKind::Adt {
+                def: vec_def,
+                args: vec![elem],
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: fields.clone(),
+                },
+                meta: AdtMeta {
+                    candidate: RepresentationCandidate::Vec,
+                    allocator: AllocatorIdentity::Global,
+                    ..AdtMeta::default()
+                },
+            },
+            8,
+            true,
+        );
+        d.layout.drop = DropKind::Own;
+        d.js.fields = fields;
+        d
+    };
+    interns
+        .types
+        .insert(make_vec_desc(vec_drop_ty.0, droppable_ty));
+    interns.types.insert(make_vec_desc(vec_clean_ty.0, u32_ty));
+
+    let mut ptr_vec_desc = make_desc(
+        ptr_vec_drop_ty.0,
+        TypeKind::RawPointer {
+            pointee: vec_drop_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    );
+    ptr_vec_desc.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(ptr_vec_desc);
+
+    let mut ref_vec_desc = make_desc(
+        ref_vec_drop_ty.0,
+        TypeKind::Reference {
+            pointee: vec_drop_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    );
+    ref_vec_desc.js.pointer_form = Some(PointerForm::Slot);
+    interns.types.insert(ref_vec_desc);
+
+    let val_def = |ty: TypeId| ValueDef {
+        ty,
+        origin: OriginId(0),
+        carrier: Carrier::Baseline,
+    };
+    let mk_item_id = |hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: hash,
+        },
+        instantiation: 1,
+    };
+
+    let run_case = |spliced_buf_borrow: bool| -> (HeapPlan, HeapPlan) {
+        let entry_name = JsName::new("entry".to_owned());
+        let vec_dg_name = JsName::new("core$ptr$drop_in_place$vec_droppable".to_owned());
+        let vec_drop_impl_name = JsName::new("alloc$vec$Vec$drop$droppable".to_owned());
+        let raw_vec_dg_name =
+            JsName::new("core$ptr$drop_in_place$alloc$raw_vec$RawVec$drop".to_owned());
+
+        let mut entry_fn = empty_func(
+            1,
+            vec![Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Drop {
+                    root: Root::Value(ValueId(0)),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(mires_object::jir::semantic::DirectItemRef {
+                        item: mk_item_id(2),
+                        link_name: sym_vec_dg,
+                    }),
+                },
+            }],
+            vec![val_def(vec_drop_ty)],
+        );
+        entry_fn.sig.arguments = vec![vec_drop_ty];
+        entry_fn.sig.result = unit_ty;
+        entry_fn.blocks[RBlockId(0)].params.push(ValueId(0));
+
+        let mut vec_dg_ops = vec![
+            Op {
+                result: Some(ValueId(1)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item_id(3),
+                        link_name: sym_vec_drop_impl,
+                    },
+                    args: vec![ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecDrop),
+                },
+            },
+        ];
+        let mut vec_dg_vals = vec![val_def(ptr_vec_drop_ty), val_def(ref_vec_drop_ty)];
+        if spliced_buf_borrow {
+            vec_dg_ops.push(Op {
+                result: Some(ValueId(2)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: raw_vec_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            });
+            vec_dg_vals.push(val_def(ref_raw_vec_ty));
+        } else {
+            vec_dg_ops.push(Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Drop {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: raw_vec_ty,
+                        },
+                    ],
+                    glue: DropGlue::Direct(mires_object::jir::semantic::DirectItemRef {
+                        item: mk_item_id(4),
+                        link_name: sym_raw_vec_dg,
+                    }),
+                },
+            });
+        }
+        let mut vec_dg_fn = empty_func(2, vec_dg_ops, vec_dg_vals);
+        vec_dg_fn.sig.arguments = vec![ptr_vec_drop_ty];
+        vec_dg_fn.sig.result = unit_ty;
+        vec_dg_fn.blocks[RBlockId(0)].params.push(ValueId(0));
+
+        let mut vec_drop_impl_fn = empty_func(3, Vec::new(), vec![val_def(ref_vec_drop_ty)]);
+        vec_drop_impl_fn.sig.arguments = vec![ref_vec_drop_ty];
+        vec_drop_impl_fn.sig.result = unit_ty;
+        vec_drop_impl_fn.blocks[RBlockId(0)].params.push(ValueId(0));
+
+        let mut raw_vec_dg_fn = empty_func(4, Vec::new(), vec![val_def(ref_raw_vec_ty)]);
+        raw_vec_dg_fn.sig.arguments = vec![ref_raw_vec_ty];
+        raw_vec_dg_fn.sig.result = unit_ty;
+        raw_vec_dg_fn.blocks[RBlockId(0)].params.push(ValueId(0));
+
+        let mut table = BTreeMap::new();
+        let mut entry_item = make_item(
+            entry_name.as_str(),
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        );
+        entry_item.refs.insert(vec_dg_name.clone());
+        table.insert(entry_name.clone(), entry_item);
+
+        let mut vec_dg_item = make_item(
+            vec_dg_name.as_str(),
+            "core::ptr::drop_in_place::<alloc::vec::Vec<Droppable>>",
+            ItemKind::Fn,
+            false,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::drop_glue(vec_drop_ty),
+        );
+        vec_dg_item.refs.insert(vec_drop_impl_name.clone());
+        vec_dg_item.refs.insert(raw_vec_dg_name.clone());
+        assert!(is_global_vec_drop_glue(Some(&vec_dg_item)));
+        assert!(!is_noop_global_vec_drop_glue(
+            Some(&vec_dg_item),
+            true,
+            true
+        ));
+        table.insert(vec_dg_name.clone(), vec_dg_item);
+
+        table.insert(
+            vec_drop_impl_name.clone(),
+            make_item(
+                vec_drop_impl_name.as_str(),
+                "<alloc::vec::Vec<Droppable> as core::ops::Drop>::drop",
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Standard(StandardOperation::VecDrop),
+            ),
+        );
+        table.insert(
+            raw_vec_dg_name.clone(),
+            make_item(
+                raw_vec_dg_name.as_str(),
+                "core::ptr::drop_in_place::<alloc::raw_vec::RawVec<Droppable>>",
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::drop_glue(raw_vec_ty),
+            ),
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(entry_name.clone(), Ok(entry_fn));
+        funcs.insert(vec_dg_name.clone(), Ok(vec_dg_fn));
+        funcs.insert(vec_drop_impl_name.clone(), Ok(vec_drop_impl_fn));
+        funcs.insert(raw_vec_dg_name.clone(), Ok(raw_vec_dg_fn));
+
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        let mono = analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            ByteViewPlan::proxy_free_elide_scalar(),
+        );
+        let pf = partition_facts::scan_partition_heap_facts(
+            &table,
+            &funcs,
+            &[entry_name, vec_dg_name, vec_drop_impl_name, raw_vec_dg_name],
+            &BTreeSet::new(),
+            None,
+        );
+        let solved = partition_facts::solve_heap_and_byte_views_from_partition_facts_with_allocator(
+            &[&pf],
+            AllocatorProvider::Default,
+            &opts,
+            false,
+            false,
+            &BTreeMap::new(),
+            None,
+        );
+        (mono, solved.analysis.plan)
+    };
+
+    let (clean_mono, clean_part) = run_case(false);
+    for (label, plan) in [("mono", &clean_mono), ("partition", &clean_part)] {
+        assert!(
+            plan.native_vec_enabled,
+            "{label}: clean vec drop keeps native_vec"
+        );
+        assert!(
+            plan.is_native_vec_ty(&interns.types, vec_drop_ty),
+            "{label}: clean DropGlue(Vec<Droppable, Global>) must stay native_vec-qualified"
+        );
+        assert!(
+            plan.is_native_vec_ty(&interns.types, vec_clean_ty),
+            "{label}: unrelated Vec<u32, Global> must stay native_vec-qualified"
+        );
+    }
+
+    let (spliced_mono, spliced_part) = run_case(true);
+    for (label, plan) in [("mono", &spliced_mono), ("partition", &spliced_part)] {
+        assert!(
+            plan.native_vec_enabled,
+            "{label}: per-type disqualification must keep global native_vec_enabled"
+        );
+        assert!(
+            !plan.is_native_vec_ty(&interns.types, vec_drop_ty),
+            "{label}: DropGlue(Vec<Droppable, Global>) with BorrowView([Deref, Field(0)]) must fail closed"
+        );
+        assert!(
+            plan.is_native_vec_ty(&interns.types, vec_clean_ty),
+            "{label}: unrelated Vec<u32, Global> must stay native_vec-qualified"
+        );
+    }
+}
+
+#[test]
+fn ty_effectively_needs_drop_for_heap_recurses_into_closure_upvars() {
+    let mut interns = Interns::new();
+    let s_rc = interns.intern_str("Rc");
+    let s_ptr = interns.intern_str("ptr");
+    let s_droppable = interns.intern_str("Droppable");
+    let s_val = interns.intern_str("val");
+
+    let u32_ty = TypeId(1);
+    let rc_ty = TypeId(2);
+    let droppable_ty = TypeId(3);
+    let closure_rcfree_only = TypeId(4);
+    let closure_with_droppable = TypeId(5);
+    let closure_empty_needs_drop = TypeId(6);
+
+    interns.types.insert(make_desc(
+        u32_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    let mut rc_desc = make_desc(
+        rc_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 20,
+            },
+            args: vec![u32_ty],
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::Rc,
+                allocator: AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+        },
+        4,
+        false,
+    );
+    rc_desc.layout.drop = DropKind::Own;
+    interns.types.insert(rc_desc);
+
+    let mut droppable_desc = make_desc(
+        droppable_ty.0,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 30,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_droppable,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_val),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        true,
+    );
+    droppable_desc.layout.drop = DropKind::Own;
+    interns.types.insert(droppable_desc);
+
+    let make_closure = |id: TypeId, hash: u64, upvars: Vec<TypeId>| {
+        let mut d = make_desc(
+            id.0,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                upvars,
+                fn_pointer_shim: None,
+            },
+            8,
+            true,
+        );
+        d.layout.drop = DropKind::Structural;
+        d
+    };
+    interns
+        .types
+        .insert(make_closure(closure_rcfree_only, 40, vec![rc_ty, u32_ty]));
+    interns.types.insert(make_closure(
+        closure_with_droppable,
+        41,
+        vec![rc_ty, droppable_ty],
+    ));
+    interns
+        .types
+        .insert(make_closure(closure_empty_needs_drop, 42, Vec::new()));
+
+    let table = &interns.types;
+    let heap = HeapPlan::default();
+    let empty_rcfree = BTreeSet::new();
+    let committed_rcfree = BTreeSet::from([rc_ty]);
+
+    assert!(
+        !ty_effectively_needs_drop_for_heap(table, closure_rcfree_only, &heap, &committed_rcfree),
+        "closure capturing only rcfree Rc<T> and primitives needs no drop"
+    );
+    assert!(
+        ty_effectively_needs_drop_for_heap(table, closure_rcfree_only, &heap, &empty_rcfree),
+        "closure capturing non-rcfree Rc<T> still needs drop"
+    );
+    assert!(
+        ty_effectively_needs_drop_for_heap(table, closure_with_droppable, &heap, &committed_rcfree),
+        "closure capturing a genuinely droppable type still needs drop"
+    );
+    assert!(
+        ty_effectively_needs_drop_for_heap(
+            table,
+            closure_empty_needs_drop,
+            &heap,
+            &committed_rcfree
+        ),
+        "closure claiming needs_drop with empty upvars must fail closed"
+    );
+
+    assert!(!super::containers::ty_effectively_needs_drop_with_rcfree(
+        table,
+        closure_rcfree_only,
+        false,
+        false,
+        &committed_rcfree,
+    ));
+    assert!(super::containers::ty_effectively_needs_drop_with_rcfree(
+        table,
+        closure_with_droppable,
+        false,
+        false,
+        &committed_rcfree,
+    ));
+}

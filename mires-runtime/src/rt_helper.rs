@@ -752,6 +752,7 @@ define_runtime_registry! {
         HostLocalWaker => ("host_local_waker", ALLOC_THROW, false, arity!(1)),
         HostTask => ("host_task", ALLOC_THROW, false, arity!(1)),
         Settled => ("settled", WRITE_ALLOC_THROW, false, arity!(2)),
+        CbFn => ("cb_fn", WRITE_ALLOC_THROW, false, arity!(1..=2)),
         CbMut => ("cb_mut", ALLOC_THROW, false, arity!(1)),
         CbOnce => ("cb_once", ALLOC_THROW, false, arity!(1..=2)),
         CbDisposable => ("cb_disposable", ALLOC_THROW, false, arity!(1..=2)),

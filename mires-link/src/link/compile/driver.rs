@@ -7839,12 +7839,24 @@ fn collect_const_tree_fn_items(
             }
             ConstTree::Aggregate(xs)
             | ConstTree::Variant { fields: xs, .. }
-            | ConstTree::Slice(xs) => {
+            | ConstTree::Slice(xs)
+            | ConstTree::ConstSlot { elements: xs, .. } => {
                 stack.extend(xs.iter());
             }
-            ConstTree::Reference(inner) => stack.push(inner),
-            ConstTree::Dyn { data, .. } => stack.push(data),
-            _ => {}
+            ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+                stack.push(inner);
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::Global {
+                target: GlobalReference::Static(_) | GlobalReference::Type(_),
+                ..
+            } => {}
         }
     }
 }
@@ -8776,16 +8788,80 @@ fn simplify_unread_two_way_searcher_new(
     }
 }
 
+struct FuncDefInfo<'a> {
+    defs: Vec<Option<&'a mires_jir_ssa::repr::Op>>,
+    mutated: Vec<bool>,
+}
+
+impl<'a> FuncDefInfo<'a> {
+    fn def(&self, v: mires_jir_ssa::repr::ValueId) -> Option<&'a mires_jir_ssa::repr::Op> {
+        self.defs.get(v.0 as usize).copied().flatten()
+    }
+
+    fn is_mutated(&self, v: mires_jir_ssa::repr::ValueId) -> bool {
+        self.mutated.get(v.0 as usize).copied().unwrap_or(true)
+    }
+}
+
+fn build_func_def_info(func: &Func) -> FuncDefInfo<'_> {
+    use mires_jir_ssa::repr::{OpKind, Root};
+    use mires_object::jir::semantic::DropGlue;
+
+    let mut defs = vec![None; func.values.len()];
+    let mut mutated = vec![false; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                if let Some(slot) = defs.get_mut(res.0 as usize) {
+                    *slot = Some(op);
+                }
+            }
+            match &op.kind {
+                OpKind::SetField { base: v, .. }
+                | OpKind::SetDiscriminant { base: v, .. }
+                | OpKind::BorrowView {
+                    root: Root::Value(v),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    ..
+                } => {
+                    if let Some(slot) = mutated.get_mut(v.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    if let Some(slot) = mutated.get_mut(v.0 as usize) {
+                        *slot = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    FuncDefInfo { defs, mutated }
+}
+
 fn func_const_scalar_u128(
     func: &Func,
-    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    info: &FuncDefInfo<'_>,
     mut v: mires_jir_ssa::repr::ValueId,
 ) -> Option<(u128, u8)> {
-    use mires_jir_ssa::repr::OpKind;
+    use mires_jir_ssa::repr::{Carrier, OpKind};
     use mires_object::jir::semantic::ConstTree;
-    let _ = func;
+
     for _ in 0..8 {
-        let op = def_map.get(&v)?;
+        // In-place writes (`SetField`/`SetDiscriminant`) or address-taking views invalidate
+        // treating an SSA value (or any `Copy`/`Move` source it aliases) as its initial scalar.
+        if info.is_mutated(v) || func.values[v].carrier != Carrier::Baseline {
+            return None;
+        }
+        let op = info.def(v)?;
         match &op.kind {
             OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
             OpKind::Const(ConstTree::Scalar { bits, bytes }) => return Some((*bits, *bytes)),
@@ -8793,20 +8869,6 @@ fn func_const_scalar_u128(
         }
     }
     None
-}
-
-fn build_func_def_map(
-    func: &Func,
-) -> BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op> {
-    let mut map = BTreeMap::new();
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            if let Some(res) = op.result {
-                map.insert(res, op);
-            }
-        }
-    }
-    map
 }
 
 fn is_formatter_struct_ty(interns: &crate::jir::Interns, ty: mires_object::jir::TypeId) -> bool {
@@ -8868,7 +8930,7 @@ fn is_verified_f64_display_fmt_body(
     if !arg0_ok || !arg1_ok {
         return false;
     }
-    let def_map = build_func_def_map(func);
+    let def_info = build_func_def_info(func);
     for block in &func.blocks {
         for op in block.all_ops() {
             if let OpKind::Call {
@@ -8882,9 +8944,9 @@ fn is_verified_f64_display_fmt_body(
                         e.is_core
                             && crate::lower::js::emit::names_lang_fn(&e.name, "mires_pad_float")
                     })
-                    && func_const_scalar_u128(func, &def_map, args[2]).map(|(b, _)| b) == Some(0)
-                    && func_const_scalar_u128(func, &def_map, args[3]).map(|(b, _)| b) == Some(1)
-                    && func_const_scalar_u128(func, &def_map, args[4]).map(|(b, _)| b) == Some(0)
+                    && func_const_scalar_u128(func, &def_info, args[2]).map(|(b, _)| b) == Some(0)
+                    && func_const_scalar_u128(func, &def_info, args[3]).map(|(b, _)| b) == Some(1)
+                    && func_const_scalar_u128(func, &def_info, args[4]).map(|(b, _)| b) == Some(0)
                 {
                     return true;
                 }
@@ -8897,7 +8959,7 @@ fn is_verified_f64_display_fmt_body(
 fn is_default_fmt_options_val(
     func: &Func,
     interns: &crate::jir::Interns,
-    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    info: &FuncDefInfo<'_>,
     mut v: mires_jir_ssa::repr::ValueId,
 ) -> bool {
     use mires_jir_ssa::repr::OpKind;
@@ -8907,7 +8969,10 @@ fn is_default_fmt_options_val(
 
     let types = &interns.types;
     for _ in 0..8 {
-        let Some(op) = def_map.get(&v) else {
+        if info.is_mutated(v) {
+            return false;
+        }
+        let Some(op) = info.def(v) else {
             return false;
         };
         match &op.kind {
@@ -8966,7 +9031,7 @@ fn is_default_fmt_options_val(
                     if types.is_zst(of.ty) {
                         continue;
                     }
-                    let Some((bits, _)) = func_const_scalar_u128(func, def_map, af) else {
+                    let Some((bits, _)) = func_const_scalar_u128(func, info, af) else {
                         return false;
                     };
                     match field_key_name(interns, of.key) {
@@ -9036,7 +9101,7 @@ fn is_empty_string_init_val(
     func: &Func,
     interns: &crate::jir::Interns,
     items: &ItemIndex,
-    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    def_info: &FuncDefInfo<'_>,
     v: mires_jir_ssa::repr::ValueId,
     depth: usize,
 ) -> bool {
@@ -9052,12 +9117,12 @@ fn is_empty_string_init_val(
     if types.is_zst(val_ty) {
         return true;
     }
-    let Some(op) = def_map.get(&v) else {
+    let Some(op) = def_info.def(v) else {
         return false;
     };
     match &op.kind {
         OpKind::Copy(inner) | OpKind::Move(inner) => {
-            is_empty_string_init_val(func, interns, items, def_map, *inner, depth + 1)
+            is_empty_string_init_val(func, interns, items, def_info, *inner, depth + 1)
         }
         OpKind::Call {
             callee, semantic, ..
@@ -9108,7 +9173,7 @@ fn is_empty_string_init_val(
             ..
         } => fields
             .iter()
-            .all(|&f| is_empty_string_init_val(func, interns, items, def_map, f, depth + 1)),
+            .all(|&f| is_empty_string_init_val(func, interns, items, def_info, f, depth + 1)),
         _ => false,
     }
 }
@@ -9155,7 +9220,7 @@ fn count_value_uses(func: &Func, target: mires_jir_ssa::repr::ValueId) -> usize 
 
 fn resolve_single_use_formatter_init(
     func: &Func,
-    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    def_info: &FuncDefInfo<'_>,
     fmt_ref: mires_jir_ssa::repr::ValueId,
 ) -> Option<(mires_jir_ssa::repr::ValueId, mires_jir_ssa::repr::ValueId)> {
     use mires_jir_ssa::repr::{OpKind, Root};
@@ -9166,7 +9231,7 @@ fn resolve_single_use_formatter_init(
         if count_value_uses(func, cur_fmt) != 1 {
             return None;
         }
-        let def = def_map.get(&cur_fmt)?;
+        let def = def_info.def(cur_fmt)?;
         match &def.kind {
             OpKind::Copy(inner)
             | OpKind::Move(inner)
@@ -9240,7 +9305,7 @@ fn resolve_dyn_write_string_target(
     func: &Func,
     interns: &crate::jir::Interns,
     items: &ItemIndex,
-    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    def_info: &FuncDefInfo<'_>,
     doms: &mires_jir_ssa::repr::Dominators,
     bb: mires_jir_ssa::repr::RBlockId,
     op_idx: Option<usize>,
@@ -9258,7 +9323,7 @@ fn resolve_dyn_write_string_target(
         if count_value_uses(func, cur_buf) != 1 {
             return None;
         }
-        let def = def_map.get(&cur_buf)?;
+        let def = def_info.def(cur_buf)?;
         match &def.kind {
             OpKind::Copy(inner)
             | OpKind::Move(inner)
@@ -9311,7 +9376,7 @@ fn resolve_dyn_write_string_target(
         if count_value_uses(func, sref) != 1 {
             return None;
         }
-        let sdef = def_map.get(&sref)?;
+        let sdef = def_info.def(sref)?;
         match &sdef.kind {
             OpKind::Copy(x)
             | OpKind::Move(x)
@@ -9340,7 +9405,7 @@ fn resolve_dyn_write_string_target(
             for (idx, prev) in block.plain_ops[..limit].iter().enumerate() {
                 match &prev.kind {
                     OpKind::CellStore { cell, v } if *cell == str_cell => {
-                        if is_empty_string_init_val(func, interns, items, def_map, *v, 0) {
+                        if is_empty_string_init_val(func, interns, items, def_info, *v, 0) {
                             init_store_idx = Some(idx);
                         } else {
                             init_store_idx = None;
@@ -9383,7 +9448,7 @@ fn resolve_dyn_write_string_target(
             Some(StrDest::Cell(str_cell))
         }
         Root::Value(str_val) => {
-            if !is_empty_string_init_val(func, interns, items, def_map, str_val, 0) {
+            if !is_empty_string_init_val(func, interns, items, def_info, str_val, 0) {
                 return None;
             }
             for (use_bb, use_block) in func.blocks.iter_enumerated() {
@@ -9448,7 +9513,7 @@ fn match_unpadded_f64_display_site(
     func: &Func,
     interns: &crate::jir::Interns,
     items: &ItemIndex,
-    def_map: &BTreeMap<mires_jir_ssa::repr::ValueId, &mires_jir_ssa::repr::Op>,
+    def_info: &FuncDefInfo<'_>,
     doms: &mires_jir_ssa::repr::Dominators,
     bb: mires_jir_ssa::repr::RBlockId,
     op_idx: Option<usize>,
@@ -9496,9 +9561,9 @@ fn match_unpadded_f64_display_site(
     };
 
     let (mut fmt_init_v, fmt_borrow_val) =
-        resolve_single_use_formatter_init(func, def_map, *fmt_ref)?;
+        resolve_single_use_formatter_init(func, def_info, *fmt_ref)?;
     let (fmt_ty, fmt_fields) = loop {
-        let def = def_map.get(&fmt_init_v)?;
+        let def = def_info.def(fmt_init_v)?;
         match &def.kind {
             OpKind::Copy(inner) | OpKind::Move(inner) => fmt_init_v = *inner,
             OpKind::Aggregate {
@@ -9534,14 +9599,14 @@ fn match_unpadded_f64_display_site(
             _ => return None,
         }
     }
-    if !is_default_fmt_options_val(func, interns, def_map, opt_v?) {
+    if !is_default_fmt_options_val(func, interns, def_info, opt_v?) {
         return None;
     }
     let str_dest = resolve_dyn_write_string_target(
         func,
         interns,
         items,
-        def_map,
+        def_info,
         doms,
         bb,
         op_idx,
@@ -9613,7 +9678,7 @@ fn lower_unpadded_f64_display_to_string(
         };
         let sites: Vec<UnpaddedF64DisplaySite> = {
             let f = vf.as_func();
-            let def_map = build_func_def_map(f);
+            let def_info = build_func_def_info(f);
             let mut doms_cache: Option<Dominators> = None;
             let mut found = Vec::new();
             for (bb, block) in f.blocks.iter_enumerated() {
@@ -9630,7 +9695,7 @@ fn lower_unpadded_f64_display_to_string(
                                 f,
                                 interns,
                                 items,
-                                &def_map,
+                                &def_info,
                                 doms,
                                 bb,
                                 Some(oi),
@@ -9652,7 +9717,7 @@ fn lower_unpadded_f64_display_to_string(
                         if f64_display_items.contains(item) {
                             let doms = doms_cache.get_or_insert_with(|| Dominators::of(f));
                             if let Some(site) = match_unpadded_f64_display_site(
-                                f, interns, items, &def_map, doms, bb, None, inv_op, args,
+                                f, interns, items, &def_info, doms, bb, None, inv_op, args,
                             ) {
                                 found.push(site);
                             }
@@ -9823,7 +9888,14 @@ fn apply_uniform_const_scalar_params_to_func(
     use mires_object::jir::semantic::ConstTree;
     use mires_object::jir::types::TypeKind;
 
+    if !slots
+        .iter()
+        .any(|slot| matches!(slot, UniformArgConst::Same(..)))
+    {
+        return;
+    }
     let types = &interns.types;
+    let callee_info = build_func_def_info(vf.as_func());
     let mut to_replace: Vec<(ValueId, u128, u8)> = Vec::new();
     for (idx, &slot) in slots.iter().enumerate() {
         let UniformArgConst::Same(bits, bytes) = slot else {
@@ -9832,6 +9904,10 @@ fn apply_uniform_const_scalar_params_to_func(
         let Some(&param_v) = vf.params().get(idx) else {
             continue;
         };
+        // Never substitute an in-place mutated or address-taken parameter with an immutable `Const`.
+        if callee_info.is_mutated(param_v) {
+            continue;
+        }
         let pdef = vf.values[param_v];
         if pdef.carrier != Carrier::Baseline {
             continue;
@@ -10022,6 +10098,17 @@ fn propagate_uniform_const_scalar_params(
         return;
     }
 
+    let exclude_link_name = |excluded: &mut BTreeSet<ItemId>, s: Option<&str>| {
+        if let Some(s) = s {
+            if let Some(&target_id) = name_to_item.get(s) {
+                excluded.insert(target_id);
+            }
+            if let Some(Ok(target_vf)) = funcs.get(s) {
+                excluded.insert(target_vf.item);
+            }
+        }
+    };
+
     for (caller_name, res) in funcs.iter() {
         if !live.contains(caller_name) {
             continue;
@@ -10032,7 +10119,7 @@ fn propagate_uniform_const_scalar_params(
         let Some(interns) = table.get(caller_name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        let def_map = build_func_def_map(vf.as_func());
+        let def_info = build_func_def_info(vf.as_func());
         for block in &vf.blocks {
             for op in block.all_ops() {
                 match &op.kind {
@@ -10065,14 +10152,16 @@ fn propagate_uniform_const_scalar_params(
                         args,
                         ..
                     } => {
-                        if excluded.contains(item) {
-                            continue;
-                        }
                         let Some(names) = item_to_names.get(item) else {
+                            exclude_link_name(&mut excluded, interns.str(*link_name));
                             continue;
                         };
                         if interns.str(*link_name) != Some(names[0].as_str()) {
                             excluded.insert(*item);
+                            exclude_link_name(&mut excluded, interns.str(*link_name));
+                            continue;
+                        }
+                        if excluded.contains(item) {
                             continue;
                         }
                         let Some(slots) = param_const.get_mut(item) else {
@@ -10086,7 +10175,7 @@ fn propagate_uniform_const_scalar_params(
                             if matches!(slot, UniformArgConst::Varied) {
                                 continue;
                             }
-                            match func_const_scalar_u128(vf.as_func(), &def_map, arg) {
+                            match func_const_scalar_u128(vf.as_func(), &def_info, arg) {
                                 Some((bits, bytes)) => match *slot {
                                     UniformArgConst::Unseen => {
                                         *slot = UniformArgConst::Same(bits, bytes);
@@ -17362,6 +17451,479 @@ mod phase_state_tests {
                 )
             })),
             "mixed false/true callers must NOT fold the param"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum TransparentScalarMutCase {
+        UnmutatedCopy,
+        MutatedCopy,
+        MutatedSourceBeforeCopy,
+        CalleeMutatesParam,
+    }
+
+    fn make_transparent_options_interns() -> (
+        mires_object::jir::interns::Interns,
+        mires_object::jir::types::TypeId,
+        mires_object::jir::types::TypeId,
+    ) {
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            TransparentField, TypeDescriptor, TypeId, TypeKind,
+        };
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let options_ty = TypeId(2);
+        let u32_int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: u32_int,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let options_name = interns.intern_str("Options");
+        let field0 = FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: u32_ty,
+            offset: 0,
+        };
+        interns.types.insert(TypeDescriptor {
+            id: options_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 90,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: options_name,
+                    fields: vec![field0.clone()],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: u32_int,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: u32_ty,
+                }),
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field0],
+            },
+        });
+        (interns, u32_ty, options_ty)
+    }
+
+    fn build_transparent_options_callee(
+        interns: &mires_object::jir::interns::Interns,
+        callee_item: mires_object::jir::semantic::ItemId,
+        u32_ty: mires_object::jir::types::TypeId,
+        options_ty: mires_object::jir::types::TypeId,
+        case: TransparentScalarMutCase,
+    ) -> mires_jir_ssa::repr::VerifiedFunc<mires_jir_ssa::repr::AbiRewritten> {
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, PreAbi, RTerm, SwitchCase};
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, ConstTree, Signature};
+
+        const O: OriginId = OriginId(0);
+        let mut b_cal = FuncBuilder::new(
+            callee_item,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![options_ty],
+                result: u32_ty,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let param_opts = b_cal.param(options_ty, O);
+        if matches!(case, TransparentScalarMutCase::CalleeMutatesParam) {
+            let two = b_cal.op(
+                e,
+                OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            b_cal.effect(
+                e,
+                OpKind::SetField {
+                    base: param_opts,
+                    variant: None,
+                    field: 0,
+                    v: two,
+                },
+                O,
+            );
+            let bits = b_cal.op(
+                e,
+                OpKind::Field {
+                    base: param_opts,
+                    variant: None,
+                    field: 0,
+                },
+                u32_ty,
+                O,
+            );
+            b_cal.terminate(e, RTerm::Return(Some(bits)));
+        } else {
+            let bits = b_cal.op(
+                e,
+                OpKind::Field {
+                    base: param_opts,
+                    variant: None,
+                    field: 0,
+                },
+                u32_ty,
+                O,
+            );
+            let b_zero = b_cal.block();
+            let b_other = b_cal.block();
+            b_cal.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: bits,
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::bare(0, b_zero)],
+                    default: BlockTarget::bare(b_other),
+                },
+            );
+            let c11 = b_cal.op(
+                b_zero,
+                OpKind::Const(ConstTree::Scalar { bits: 11, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            b_cal.terminate(b_zero, RTerm::Return(Some(c11)));
+            let c99 = b_cal.op(
+                b_other,
+                OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+                u32_ty,
+                O,
+            );
+            b_cal.terminate(b_other, RTerm::Return(Some(c99)));
+        }
+        b_cal
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("callee verifies")
+            .into_abi_rewritten_unchanged()
+    }
+
+    fn run_transparent_scalar_param_case(
+        case: TransparentScalarMutCase,
+    ) -> mires_jir_ssa::repr::VerifiedFunc<mires_jir_ssa::repr::AbiRewritten> {
+        use crate::item::ItemKind;
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::opts::Opts;
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RCallee, RTerm};
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        const O: OriginId = OriginId(0);
+        let (mut interns, u32_ty, options_ty) = make_transparent_options_interns();
+        let callee_sym = interns.intern_str("consume_options");
+        let callee_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 91,
+            },
+            instantiation: 0,
+        };
+        let caller_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 92,
+            },
+            instantiation: 0,
+        };
+        let f_cal =
+            build_transparent_options_callee(&interns, callee_item, u32_ty, options_ty, case);
+
+        let mut b_c = FuncBuilder::new(
+            caller_item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: u32_ty,
+            },
+        );
+        let ec = FuncBuilder::ENTRY;
+        let mk_call = |b: &mut FuncBuilder, arg| {
+            b.op(
+                ec,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_item,
+                        link_name: callee_sym,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![arg],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                u32_ty,
+                O,
+            )
+        };
+        let c0 = b_c.op(
+            ec,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            options_ty,
+            O,
+        );
+        let ret = match case {
+            TransparentScalarMutCase::UnmutatedCopy => {
+                let _r0 = mk_call(&mut b_c, c0);
+                let copy = b_c.op(ec, OpKind::Copy(c0), options_ty, O);
+                mk_call(&mut b_c, copy)
+            }
+            TransparentScalarMutCase::MutatedCopy => {
+                let _r0 = mk_call(&mut b_c, c0);
+                let copy = b_c.op(ec, OpKind::Copy(c0), options_ty, O);
+                let two = b_c.op(
+                    ec,
+                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    u32_ty,
+                    O,
+                );
+                b_c.effect(
+                    ec,
+                    OpKind::SetField {
+                        base: copy,
+                        variant: None,
+                        field: 0,
+                        v: two,
+                    },
+                    O,
+                );
+                mk_call(&mut b_c, copy)
+            }
+            TransparentScalarMutCase::MutatedSourceBeforeCopy => {
+                let two = b_c.op(
+                    ec,
+                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    u32_ty,
+                    O,
+                );
+                b_c.effect(
+                    ec,
+                    OpKind::SetField {
+                        base: c0,
+                        variant: None,
+                        field: 0,
+                        v: two,
+                    },
+                    O,
+                );
+                let copy = b_c.op(ec, OpKind::Copy(c0), options_ty, O);
+                mk_call(&mut b_c, copy)
+            }
+            TransparentScalarMutCase::CalleeMutatesParam => mk_call(&mut b_c, c0),
+        };
+        b_c.terminate(ec, RTerm::Return(Some(ret)));
+        let f_c = b_c
+            .finish()
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("caller verifies")
+            .into_abi_rewritten_unchanged();
+
+        let shared_interns = Arc::new(interns);
+        let mk_item = |name: &str| {
+            let mut it = super::make_generated_link_item(
+                JsName::new(name.to_owned()),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                name,
+            );
+            it.crate_name = "app".to_owned();
+            it.jir = crate::item::LinkJir::from_summary_with_interns(
+                ItemSummary::synthetic_available(JsName::from(name), None),
+                Arc::clone(&shared_interns),
+            );
+            it
+        };
+        let n_cal = JsName::new("consume_options".to_owned());
+        let n_c = JsName::new("caller".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(n_cal.clone(), mk_item("consume_options"));
+        table.insert(n_c.clone(), mk_item("caller"));
+        let live = BTreeSet::from([n_cal.clone(), n_c.clone()]);
+        let mut funcs = BTreeMap::from([(n_cal.clone(), Ok(f_cal)), (n_c, Ok(f_c))]);
+        let mut items = ItemIndex::new();
+        items.insert(
+            callee_item,
+            ItemEntry {
+                name: n_cal.as_str().to_owned(),
+                params: Some(1),
+                result: Some(u32_ty),
+                arguments: vec![options_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let repr = ReprOutcome::default();
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..Opts::default()
+        };
+        let fat_region = super::InstalledFatRegion::Disabled;
+        let _ = super::optimize_whole_program_post_dce(
+            &table,
+            &live,
+            &mut funcs,
+            &items,
+            &repr,
+            &fat_region,
+            false,
+            &opts,
+            &|_| false,
+        );
+        funcs
+            .remove(&n_cal)
+            .expect("callee present")
+            .expect("callee ok")
+    }
+
+    #[test]
+    fn post_dce_does_not_fold_transparent_scalar_param_when_caller_mutates_copy() {
+        use mires_jir_ssa::repr::OpKind;
+        use mires_object::jir::semantic::ConstTree;
+
+        // Positive control: unmutated `Const(0)` + `Copy(c0)` folds `param_opts`.
+        let folded = run_transparent_scalar_param_case(TransparentScalarMutCase::UnmutatedCopy);
+        assert_eq!(
+            super::count_value_uses(folded.as_func(), folded.params()[0]),
+            0,
+            "unmutated transparent scalar copies must fold callee parameter"
+        );
+
+        // Negative: `copy = Copy(c0); SetField(copy, 0, 2); Call(copy)` must NOT fold to 0.
+        let kept = run_transparent_scalar_param_case(TransparentScalarMutCase::MutatedCopy);
+        assert_eq!(
+            super::count_value_uses(kept.as_func(), kept.params()[0]),
+            1,
+            "mutated copy of transparent scalar const must NOT fold callee parameter"
+        );
+        assert!(
+            !kept.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 })
+                )
+            })),
+            "callee must NOT receive injected Const(0) when caller mutates copy via SetField"
+        );
+        assert!(
+            kept.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+                )
+            })),
+            "non-zero branch must be preserved when caller mutates copy"
+        );
+    }
+
+    #[test]
+    fn post_dce_does_not_fold_transparent_scalar_param_when_source_mutated_before_copy() {
+        use mires_jir_ssa::repr::OpKind;
+        use mires_object::jir::semantic::ConstTree;
+
+        let kept =
+            run_transparent_scalar_param_case(TransparentScalarMutCase::MutatedSourceBeforeCopy);
+        assert_eq!(
+            super::count_value_uses(kept.as_func(), kept.params()[0]),
+            1,
+            "copy from a source mutated via SetField must NOT fold callee parameter"
+        );
+        assert!(
+            !kept.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 })
+                )
+            })),
+            "callee must NOT receive injected Const(0) when source was mutated before Copy"
+        );
+        assert!(
+            kept.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+                )
+            })),
+            "non-zero branch must be preserved when source was mutated before Copy"
+        );
+    }
+
+    #[test]
+    fn post_dce_does_not_fold_transparent_scalar_param_when_callee_mutates_param() {
+        use mires_jir_ssa::repr::OpKind;
+        use mires_object::jir::semantic::ConstTree;
+
+        let kept = run_transparent_scalar_param_case(TransparentScalarMutCase::CalleeMutatesParam);
+        let param_v = kept.params()[0];
+        assert_eq!(
+            super::count_value_uses(kept.as_func(), param_v),
+            2,
+            "callee parameter mutated via SetField must NOT be replaced with Const"
+        );
+        assert!(
+            !kept.blocks.iter().any(|b| b.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 })
+                )
+            })),
+            "callee must NOT receive injected Const(0) when it mutates its own param"
+        );
+        assert!(
+            kept.blocks
+                .iter()
+                .any(|b| b.plain_ops.iter().any(|op| {
+                    matches!(op.kind, OpKind::SetField { base, .. } if base == param_v)
+                })),
+            "SetField in callee must still target the original param"
         );
     }
 }

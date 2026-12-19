@@ -7324,3 +7324,365 @@ fn dominating_int_tag_value_and_switch_value_fold() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit test constructs type table and exercises both directions of mem::replace snapshot safety"
+)]
+fn dominating_discriminant_does_not_fold_pre_clobber_mem_replace_snapshots() {
+    use crate::jir::types::{
+        EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, PointerForm, VariantDescriptor,
+        WireEnumRepr,
+    };
+
+    const U32_T: TypeId = TypeId(60);
+    const DISCR_I32: TypeId = TypeId(61);
+    const ENUM_TY: TypeId = TypeId(62);
+    const REF_ENUM: TypeId = TypeId(63);
+
+    let mut tbl = TypeTable::new();
+    let mk_js = |id: TypeId, is_indirect: bool| JsFacts {
+        int: None,
+        is_indirect,
+        needs_clone: is_indirect,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let mut u32_js = mk_js(U32_T, false);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_T,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+    let mut discr_js = mk_js(DISCR_I32, false);
+    discr_js.int = Some(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: DISCR_I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: discr_js,
+    });
+    let mut enum_js = mk_js(ENUM_TY, true);
+    enum_js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+    tbl.insert(TypeDescriptor {
+        id: ENUM_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 10_600,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(2),
+                        logical_discr: 0,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }],
+                    },
+                    VariantDescriptor {
+                        name: StrId(3),
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }],
+                    },
+                ],
+                tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: Default::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: enum_js,
+    });
+    let mut ref_js = mk_js(REF_ENUM, false);
+    ref_js.pointer_form = Some(PointerForm::Slot);
+    tbl.insert(TypeDescriptor {
+        id: REF_ENUM,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ENUM_TY,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: ref_js,
+    });
+
+    // Direction A (`mem::replace` / `rstar::SmallHeap::spill`):
+    //   old = Deref(p);
+    //   StoreThrough(p, Enum::V1(7));
+    //   new_val = Deref(p);
+    //   switch Discriminant(new_val) { 0 => 11, default (1) => switch Discriminant(old) { 0 => 22, default => 33 } }
+    // `old` was loaded BEFORE `StoreThrough`, so `Discriminant(old)` MUST NOT fold to 1 (arm 22 must survive!).
+    let mut b_a = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 10_601,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![REF_ENUM],
+            result: U32_T,
+            abi: AbiSignature {
+                parameters: 1,
+                ..Default::default()
+            },
+        },
+    );
+    let e_a = RBlockId(0);
+    let p_a = b_a.param(REF_ENUM, NO_ORIGIN);
+    let old_a = b_a.op(e_a, OpKind::Deref(p_a), ENUM_TY, NO_ORIGIN);
+    let c7 = b_a.op(
+        e_a,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    let v1 = b_a.op(
+        e_a,
+        OpKind::Aggregate {
+            ty: ENUM_TY,
+            variant: 1,
+            active_field: None,
+            fields: vec![c7],
+        },
+        ENUM_TY,
+        NO_ORIGIN,
+    );
+    let reborrow_a = b_a.op(
+        e_a,
+        OpKind::BorrowView {
+            root: Root::Value(p_a),
+            path: vec![Proj::Deref],
+            mutable: true,
+        },
+        REF_ENUM,
+        NO_ORIGIN,
+    );
+    b_a.effect(
+        e_a,
+        OpKind::StoreThrough {
+            ptr: reborrow_a,
+            v: v1,
+        },
+        NO_ORIGIN,
+    );
+    let new_a = b_a.op(e_a, OpKind::Deref(p_a), ENUM_TY, NO_ORIGIN);
+    let d_new = b_a.op(e_a, OpKind::Discriminant(new_a), DISCR_I32, NO_ORIGIN);
+    let a_arm0 = b_a.block();
+    let a_arm1 = b_a.block();
+    let a_old0 = b_a.block();
+    let a_old1 = b_a.block();
+    b_a.terminate(
+        e_a,
+        RTerm::Switch {
+            scrut: d_new,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, a_arm0)],
+            default: BlockTarget::bare(a_arm1),
+        },
+    );
+    let r11 = b_a.op(
+        a_arm0,
+        OpKind::Const(ConstTree::Scalar { bits: 11, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b_a.terminate(a_arm0, RTerm::Return(Some(r11)));
+    let d_old = b_a.op(a_arm1, OpKind::Discriminant(old_a), DISCR_I32, NO_ORIGIN);
+    b_a.terminate(
+        a_arm1,
+        RTerm::Switch {
+            scrut: d_old,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, a_old0)],
+            default: BlockTarget::bare(a_old1),
+        },
+    );
+    let r22 = b_a.op(
+        a_old0,
+        OpKind::Const(ConstTree::Scalar { bits: 22, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b_a.terminate(a_old0, RTerm::Return(Some(r22)));
+    let r33 = b_a.op(
+        a_old1,
+        OpKind::Const(ConstTree::Scalar { bits: 33, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b_a.terminate(a_old1, RTerm::Return(Some(r33)));
+
+    let mut func_a = b_a.finish();
+    func_a.verify(&tbl).expect("func_a pre-dce verifies");
+    let _ = run(&mut func_a, &tbl);
+    func_a.verify(&tbl).expect("func_a post-dce verifies");
+    assert!(
+        func_a.blocks.iter().any(|blk| blk.plain_ops.iter().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar { bits: 22, bytes: 4 })
+            )
+        })),
+        "pre-clobber mem::replace snapshot `old` must NOT have its discriminant folded to post-store variant"
+    );
+
+    // Direction B (symmetric):
+    //   old = Deref(p);
+    //   StoreThrough(p, Enum::V1(7));
+    //   switch Discriminant(old) { 0 => { fresh = Deref(p); switch Discriminant(fresh) { 0 => 44, default => 55 } }, default => 66 }
+    // `StoreThrough` occurred between `Deref(p)` (`old`) and `Discriminant(old)`, so `Discriminant(fresh)`
+    // MUST NOT fold to 0 (arm 55 must survive!).
+    let mut b_b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 10_602,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![REF_ENUM],
+            result: U32_T,
+            abi: AbiSignature {
+                parameters: 1,
+                ..Default::default()
+            },
+        },
+    );
+    let e_b = RBlockId(0);
+    let p_b = b_b.param(REF_ENUM, NO_ORIGIN);
+    let old_b = b_b.op(e_b, OpKind::Deref(p_b), ENUM_TY, NO_ORIGIN);
+    let c7_b = b_b.op(
+        e_b,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    let v1_b = b_b.op(
+        e_b,
+        OpKind::Aggregate {
+            ty: ENUM_TY,
+            variant: 1,
+            active_field: None,
+            fields: vec![c7_b],
+        },
+        ENUM_TY,
+        NO_ORIGIN,
+    );
+    let reborrow_b = b_b.op(
+        e_b,
+        OpKind::BorrowView {
+            root: Root::Value(p_b),
+            path: vec![Proj::Deref],
+            mutable: true,
+        },
+        REF_ENUM,
+        NO_ORIGIN,
+    );
+    b_b.effect(
+        e_b,
+        OpKind::StoreThrough {
+            ptr: reborrow_b,
+            v: v1_b,
+        },
+        NO_ORIGIN,
+    );
+    let d_old_b = b_b.op(e_b, OpKind::Discriminant(old_b), DISCR_I32, NO_ORIGIN);
+    let b_arm0 = b_b.block();
+    let b_arm1 = b_b.block();
+    let b_fresh0 = b_b.block();
+    let b_fresh1 = b_b.block();
+    b_b.terminate(
+        e_b,
+        RTerm::Switch {
+            scrut: d_old_b,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, b_arm0)],
+            default: BlockTarget::bare(b_arm1),
+        },
+    );
+    let fresh_b = b_b.op(b_arm0, OpKind::Deref(p_b), ENUM_TY, NO_ORIGIN);
+    let d_fresh = b_b.op(b_arm0, OpKind::Discriminant(fresh_b), DISCR_I32, NO_ORIGIN);
+    b_b.terminate(
+        b_arm0,
+        RTerm::Switch {
+            scrut: d_fresh,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, b_fresh0)],
+            default: BlockTarget::bare(b_fresh1),
+        },
+    );
+    let r44 = b_b.op(
+        b_fresh0,
+        OpKind::Const(ConstTree::Scalar { bits: 44, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b_b.terminate(b_fresh0, RTerm::Return(Some(r44)));
+    let r55 = b_b.op(
+        b_fresh1,
+        OpKind::Const(ConstTree::Scalar { bits: 55, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b_b.terminate(b_fresh1, RTerm::Return(Some(r55)));
+    let r66 = b_b.op(
+        b_arm1,
+        OpKind::Const(ConstTree::Scalar { bits: 66, bytes: 4 }),
+        U32_T,
+        NO_ORIGIN,
+    );
+    b_b.terminate(b_arm1, RTerm::Return(Some(r66)));
+
+    let mut func_b = b_b.finish();
+    func_b.verify(&tbl).expect("func_b pre-dce verifies");
+    let _ = run(&mut func_b, &tbl);
+    func_b.verify(&tbl).expect("func_b post-dce verifies");
+    assert!(
+        func_b
+            .blocks
+            .iter()
+            .any(|blk| blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(ConstTree::Scalar { bits: 55, bytes: 4 })
+                )
+            })),
+        "post-clobber fresh Deref must NOT fold to stale pre-clobber outer switch discriminant"
+    );
+}

@@ -31,7 +31,7 @@
 //! * a marker's **sibling helper instances** — `poll_once::<F>`/`poll_result::<F>` for the async
 //!   markers — off `HostPayload::helper`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, RCallee, ValueId};
@@ -39,7 +39,7 @@ use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
-use mires_object::jir::semantic::{DefinitionId, HostPayload, ItemId, TypeId};
+use mires_object::jir::semantic::{DefinitionId, HostPayload, ItemId, StandardOperation, TypeId};
 use mires_object::jir::types::{PointerForm, TypeKind, TypeTable};
 
 use crate::block::{self, Block};
@@ -318,9 +318,18 @@ fn host_marker(
         | HostIntrinsic::Callback1
         | HostIntrinsic::Callback2
         | HostIntrinsic::Callback3
-        | HostIntrinsic::Callback4
-        | HostIntrinsic::CallbackMut
-        | HostIntrinsic::Task => {
+        | HostIntrinsic::Callback4 => {
+            let [closure] = args else {
+                return wrong("takes one closure");
+            };
+            let (setup, arrow, drop) = closure_thunk_and_drop_for_op(cx, Some(op), *closure, true)?;
+            let value = match drop {
+                Some(drop_fn) => super::shim_call(ShimHelper::CbFn, vec![arrow, drop_fn]),
+                None => arrow,
+            };
+            return Ok(super::ptr::sequenced(setup, value));
+        }
+        HostIntrinsic::CallbackMut | HostIntrinsic::Task => {
             let [closure] = args else {
                 return wrong("takes one closure");
             };
@@ -330,7 +339,7 @@ fn host_marker(
                     jsast::rt_call(ShimHelper::CbMut.js_name(), vec![arrow])
                 }
                 HostIntrinsic::Task => jsast::rt_call(ShimHelper::HostTask.js_name(), vec![arrow]),
-                _ => arrow,
+                _ => unreachable!(),
             };
             return Ok(super::ptr::sequenced(setup, value));
         }
@@ -1008,24 +1017,119 @@ fn closure_item(
     ))
 }
 
-/// The drop glue of a value a host marker takes ownership of, or `None` when the glue is empty.
-fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
-    let peeled = cx.table.peeled(ty);
+/// Collects `Rc<T>` / `Arc<T>` types committed to `rcfree` from `cx.rc_cell_ops` + `cx.items`.
+fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
+    let mut out = BTreeSet::new();
+    let Some(rc_cell_ops) = cx.rc_cell_ops else {
+        return out;
+    };
+    for entry in cx.items.values() {
+        let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
+            continue;
+        };
+        if inline.rc_payload.is_none() {
+            continue;
+        }
+        let rc_ty = match inline.op {
+            StandardOperation::RcNew
+            | StandardOperation::RcClone
+            | StandardOperation::RcFromVec
+            | StandardOperation::RcFromSliceCopy
+            | StandardOperation::RcFromBox
+            | StandardOperation::RcFromStr
+            | StandardOperation::RcFromString => entry.result,
+            StandardOperation::RcDeref
+            | StandardOperation::RcDrop
+            | StandardOperation::RcSameAlloc => entry
+                .arguments
+                .first()
+                .and_then(|&arg| value::pointee_of(cx.table, arg)),
+            _ => None,
+        };
+        if let Some(ty) = rc_ty {
+            out.insert(ty);
+        }
+    }
+    out
+}
+
+/// Whether dropping a value of `ty` can execute any observable drop effect under the active
+/// `HeapPlan` and committed `rcfree` types.
+pub(super) fn needs_observable_drop(cx: &JsCx<'_>, ty: TypeId) -> bool {
     if !cx
         .table
-        .get(peeled)
-        .is_some_and(|descriptor| descriptor.layout.needs_drop())
+        .get(ty)
+        .is_some_and(|desc| desc.layout.needs_drop())
     {
+        return false;
+    }
+    let heap = cx.heap();
+    let no_vec_heap;
+    let effective_heap = if heap.non_rc_raw_alloc_reachable && heap.native_vec_enabled {
+        no_vec_heap = crate::analysis::heap::HeapPlan {
+            native_vec_enabled: false,
+            ..heap.clone()
+        };
+        &no_vec_heap
+    } else {
+        heap
+    };
+    let empty = BTreeSet::new();
+    if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+        cx.table,
+        ty,
+        effective_heap,
+        &empty,
+    ) {
+        return false;
+    }
+    if cx.rc_cell_ops.is_none() {
+        return true;
+    }
+    let committed_rcfree = committed_rcfree_types(cx);
+    if committed_rcfree.is_empty() {
+        return true;
+    }
+    crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+        cx.table,
+        ty,
+        effective_heap,
+        &committed_rcfree,
+    )
+}
+
+/// Whether `glue` is already proven to be a no-op drop function by active link-time plans.
+pub(super) fn is_known_noop_drop_glue(cx: &JsCx<'_>, glue: &str) -> bool {
+    if cx.soa.is_some_and(|soa| {
+        !soa.is_empty() && soa.is_noop_drop_fn(&mires_object::item::JsName::new(glue.to_owned()))
+    }) {
+        return true;
+    }
+    cx.rc_cell_ops.is_some_and(|ops| {
+        ops.get(glue).is_some_and(|inline| {
+            inline.rc_payload.is_some() && inline.op == StandardOperation::RcDrop
+        })
+    })
+}
+
+/// The drop glue of a value a host marker takes ownership of, or `None` when the glue is empty
+/// or has no observable drop effect under the active heap / `rcfree` plans.
+fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
+    if !needs_observable_drop(cx, ty) {
         return Ok(None);
     }
-    match cx.drop_glue.get(&peeled) {
-        Some(glue) => Ok(Some(glue.clone())),
-        None => Err(decline(
+    let peeled = cx.table.peeled(ty);
+    let Some(glue) = cx.drop_glue.get(&ty).or_else(|| cx.drop_glue.get(&peeled)) else {
+        return Err(decline(
             OpClass::Host,
             "a value a host marker takes ownership of needs dropping, and this program has no \
              drop glue item for its type",
-        )),
+        ));
+    };
+    if is_known_noop_drop_glue(cx, glue) {
+        return Ok(None);
     }
+    Ok(Some(glue.clone()))
 }
 
 /// The one-shot drop callback of a closure a host marker takes ownership of, or `None` when its
@@ -2733,11 +2837,28 @@ mod tests {
             true,
             false,
         ));
+        const DROP_GUARD: TypeId = TypeId(13);
+        let mut drop_guard = type_desc(
+            DROP_GUARD,
+            TypeKind::Adt {
+                def: def(13),
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            true,
+            true,
+        );
+        drop_guard.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(drop_guard);
         interns.intern_type(type_desc(
             CL_DROP,
             TypeKind::Closure {
                 def: def(12),
-                upvars: vec![JS_VAL],
+                upvars: vec![DROP_GUARD],
                 fn_pointer_shim: None,
             },
             true,
@@ -2757,6 +2878,24 @@ mod tests {
         drop_glue.insert(CL_DROP, "drop_cl".to_owned());
 
         let cases = [
+            (
+                "mires.host.callback1",
+                CL_NO_DROP,
+                false,
+                "($a0) => cl_no_drop(cl, $a0)",
+            ),
+            (
+                "mires.host.callback1",
+                CL_DROP,
+                false,
+                "__rt.cb_fn(($a0) => cl_drop(cl, $a0), () => drop_cl(cl))",
+            ),
+            (
+                "mires.host.callback1",
+                CL_DROP,
+                true,
+                "__rt.cb_fn((($c) => ($a0) => cl_drop($c, $a0))(cl), (($c) => () => drop_cl($c))(cl))",
+            ),
             (
                 "mires.host.callbackonce",
                 CL_NO_DROP,
@@ -5286,6 +5425,220 @@ console.log("FAST_AST_MARKERS_OK");
         assert_eq!(
             jsast::expr_to_string(&lower_call(&mut cx, &ops[5]).unwrap()),
             r#"$t5 = f.TAG === "None" ? undefined : __rt.bstr_out(f._0), ping($t5)"#
+        );
+    }
+
+    #[test]
+    fn callback_fn_elides_cb_fn_when_captured_drop_is_noop_under_heap_and_rcfree() {
+        const JS_VAL: TypeId = TypeId(90);
+        const NATIVE_STR: TypeId = TypeId(91);
+        const RC_U32: TypeId = TypeId(92);
+        const CL_CAP: TypeId = TypeId(93);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            false,
+            false,
+        ));
+        let mut nstr_desc = type_desc(
+            NATIVE_STR,
+            TypeKind::Adt {
+                def: def(91),
+                args: Vec::new(),
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: mires_object::jir::types::AdtMeta {
+                    candidate: mires_object::jir::types::RepresentationCandidate::String,
+                    ..mires_object::jir::types::AdtMeta::default()
+                },
+            },
+            true,
+            true,
+        );
+        nstr_desc.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(nstr_desc);
+
+        let mut rc_desc = type_desc(
+            RC_U32,
+            TypeKind::Adt {
+                def: def(92),
+                args: vec![JS_VAL],
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            true,
+            true,
+        );
+        rc_desc.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(rc_desc);
+
+        interns.intern_type(type_desc(
+            CL_CAP,
+            TypeKind::Closure {
+                def: def(93),
+                upvars: vec![NATIVE_STR, RC_U32],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item(93),
+            closure_entry("cl_cap", 2, vec![CL_CAP, JS_VAL], JS_VAL),
+        );
+        items.insert(
+            item(94),
+            ItemEntry {
+                name: "rc_u32_new".to_owned(),
+                params: Some(1),
+                result: Some(RC_U32),
+                arguments: vec![JS_VAL],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::RcNew),
+            },
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(CL_CAP, "drop_cl_cap".to_owned());
+
+        let mut rc_ops = BTreeMap::new();
+        rc_ops.insert(
+            mires_object::item::JsName::new("rc_u32_new".to_owned()),
+            crate::plan::rc_cell::RcCellInlineOp {
+                op: StandardOperation::RcNew,
+                payload_indirect: false,
+                payload_zst: false,
+                rc_payload: Some(crate::plan::rc_cell::RcPayloadKind::Sized {
+                    indirect: false,
+                    zst: false,
+                }),
+                rc_direct: false,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+
+        let section = interns.intern_str("mires.host.callback1");
+        let link = interns.intern_str("marker_fn");
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![CL_CAP],
+            result: JS_VAL,
+        };
+        let mut b = FuncBuilder::new(item(190), sig);
+        let p_cl = b.param(CL_CAP, NO_ORIGIN);
+        let _ = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(191),
+                    link_name: link,
+                },
+                args: vec![p_cl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(191),
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let op = func.blocks[FuncBuilder::ENTRY]
+            .all_ops()
+            .next()
+            .expect("callback1 call op");
+        let mut plan = Plan::default();
+        plan.names.insert(p_cl, "cl".to_owned());
+        let summary = empty_summary();
+        let opts = Opts::default();
+
+        // 1. Without native string / rcfree: emits `__rt.cb_fn` with drop glue.
+        let mut cx_base = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                ..ProgramPlans::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_base, op).unwrap()),
+            "__rt.cb_fn(($a0) => cl_cap(cl, $a0), () => drop_cl_cap(cl))"
+        );
+
+        // 2. With native string only (Rc NOT in rcfree): still keeps `__rt.cb_fn`.
+        let native_heap = crate::analysis::heap::HeapPlan {
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            non_rc_raw_alloc_reachable: false,
+            ..crate::analysis::heap::HeapPlan::default()
+        };
+        let mut cx_str_only = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                heap: Some(&native_heap),
+                ..ProgramPlans::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_str_only, op).unwrap()),
+            "__rt.cb_fn(($a0) => cl_cap(cl, $a0), () => drop_cl_cap(cl))"
+        );
+
+        // 3. With native string + committed rcfree Rc: elides `__rt.cb_fn` to bare arrow.
+        let mut cx_noop = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                heap: Some(&native_heap),
+                rc_cell_ops: Some(&rc_ops),
+                ..ProgramPlans::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_noop, op).unwrap()),
+            "($a0) => cl_cap(cl, $a0)"
         );
     }
 }

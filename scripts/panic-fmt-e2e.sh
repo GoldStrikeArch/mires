@@ -124,9 +124,9 @@ import { pathToFileURL } from "node:url";
 
 for (const file of process.argv.slice(1)) {
   const mod = await import(pathToFileURL(file).href);
-  assert.equal(mod.opt_unwrap(42), 42);
-  assert.throws(() => mod.opt_unwrap(null), /called `Option::unwrap\(\)` on a `None` value/);
-  assert.throws(() => mod.opt_unwrap(undefined), /called `Option::unwrap\(\)` on a `None` value/);
+  assert.equal(mod.optUnwrap(42), 42);
+  assert.throws(() => mod.optUnwrap(null), /called `Option::unwrap\(\)` on a `None` value/);
+  assert.throws(() => mod.optUnwrap(undefined), /called `Option::unwrap\(\)` on a `None` value/);
 }
 ' "$opt_size_min_mjs" "$opt_speed_min_mjs"
 
@@ -184,12 +184,12 @@ import { pathToFileURL } from "node:url";
 
 const [minFile, fullFile] = process.argv.slice(1);
 const minMod = await import(pathToFileURL(minFile).href);
-assert.equal(minMod.res_unwrap(true), 42);
-assert.throws(() => minMod.res_unwrap(false), /Result unwrap/);
+assert.equal(minMod.resUnwrap(true), 42);
+assert.throws(() => minMod.resUnwrap(false), /Result unwrap/);
 
 const fullMod = await import(pathToFileURL(fullFile).href);
-assert.equal(fullMod.res_unwrap(true), 42);
-assert.throws(() => fullMod.res_unwrap(false), /boom/);
+assert.equal(fullMod.resUnwrap(true), 42);
+assert.throws(() => fullMod.resUnwrap(false), /boom/);
 ' "$res_speed_min_mjs" "$res_speed_full_mjs"
 
 echo "==> [3/4] Full 5-export crate across release-speed (minimal), release-speed --panic-fmt full, and dev (full)"
@@ -263,26 +263,26 @@ const [minFile, fullRelFile, devFile] = process.argv.slice(1);
 
 const minMod = await import(pathToFileURL(minFile).href);
 assert.equal(minMod.add(3, 4), 7);
-assert.equal(minMod.opt_unwrap(9), 9);
-assert.throws(() => minMod.opt_unwrap(null), /called .*Option::unwrap.*None/);
-assert.equal(minMod.res_unwrap(true), 42);
-assert.throws(() => minMod.res_unwrap(false), /Result unwrap/);
-assert.equal(minMod.slice_get([10, 20], 1), 20);
-assert.throws(() => minMod.slice_get([1, 2], 5), /index out of bounds/);
-assert.equal(minMod.dyn_panic(5), 5);
-assert.throws(() => minMod.dyn_panic(-7), /panicked/);
+assert.equal(minMod.optUnwrap(9), 9);
+assert.throws(() => minMod.optUnwrap(null), /called .*Option::unwrap.*None/);
+assert.equal(minMod.resUnwrap(true), 42);
+assert.throws(() => minMod.resUnwrap(false), /Result unwrap/);
+assert.equal(minMod.sliceGet([10, 20], 1), 20);
+assert.throws(() => minMod.sliceGet([1, 2], 5), /index out of bounds/);
+assert.equal(minMod.dynPanic(5), 5);
+assert.throws(() => minMod.dynPanic(-7), /panicked/);
 
 for (const fullFile of [fullRelFile, devFile]) {
   const mod = await import(pathToFileURL(fullFile).href);
   assert.equal(mod.add(3, 4), 7);
-  assert.equal(mod.opt_unwrap(9), 9);
-  assert.throws(() => mod.opt_unwrap(null), /called .*Option::unwrap.*None/);
-  assert.equal(mod.res_unwrap(true), 42);
-  assert.throws(() => mod.res_unwrap(false), /boom/);
-  assert.equal(mod.slice_get([10, 20], 1), 20);
-  assert.throws(() => mod.slice_get([1, 2], 5), /index out of bounds/);
-  assert.equal(mod.dyn_panic(5), 5);
-  assert.throws(() => mod.dyn_panic(-7), /negative: -7/);
+  assert.equal(mod.optUnwrap(9), 9);
+  assert.throws(() => mod.optUnwrap(null), /called .*Option::unwrap.*None/);
+  assert.equal(mod.resUnwrap(true), 42);
+  assert.throws(() => mod.resUnwrap(false), /boom/);
+  assert.equal(mod.sliceGet([10, 20], 1), 20);
+  assert.throws(() => mod.sliceGet([1, 2], 5), /index out of bounds/);
+  assert.equal(mod.dynPanic(5), 5);
+  assert.throws(() => mod.dynPanic(-7), /negative: -7/);
 }
 ' "$full_rel_min_mjs" "$full_rel_full_mjs" "$full_dev_mjs"
 

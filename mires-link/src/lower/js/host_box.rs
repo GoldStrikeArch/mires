@@ -231,33 +231,11 @@ fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 }
 
 /// Builds the optional `($v) => drop_glue(ref_of_v)` callback for `mires.host.boxnew`, returning
-/// `Ok(None)` when `val_ty` has no observable drop effect (including native `String` / `Vec` and
-/// plain structs/enums with no-op drop under the active `HeapPlan`).
+/// `Ok(None)` when `val_ty` has no observable drop effect (including native `String` / `Vec`,
+/// committed `rcfree` `Rc`/`Arc`, and plain structs/enums/closures with no-op drop under the
+/// active `HeapPlan` / `rcfree` plans).
 fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
-    if !cx
-        .table
-        .get(val_ty)
-        .is_some_and(|desc| desc.layout.needs_drop())
-    {
-        return Ok(None);
-    }
-    let heap = cx.heap();
-    let needs_drop = if heap.non_rc_raw_alloc_reachable {
-        crate::analysis::heap::ty_effectively_needs_drop(
-            cx.table,
-            val_ty,
-            heap.native_string_enabled,
-            false,
-        )
-    } else {
-        crate::analysis::heap::ty_effectively_needs_drop_for_heap(
-            cx.table,
-            val_ty,
-            heap,
-            &std::collections::BTreeSet::new(),
-        )
-    };
-    if !needs_drop {
+    if !super::host::needs_observable_drop(cx, val_ty) {
         return Ok(None);
     }
     let peeled = cx.table.peeled(val_ty);
@@ -272,6 +250,9 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
              for its type",
         ));
     };
+    if super::host::is_known_noop_drop_glue(cx, glue) {
+        return Ok(None);
+    }
     if cx.table.is_zst(val_ty) {
         return Ok(Some(jsast::arrow(
             Vec::new(),
@@ -2215,6 +2196,152 @@ console.log("RAW_TO_FROM_JS_OK");
             output.status.success(),
             "box_replace Node check failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn boxnew_elides_drop_callback_for_committed_rcfree_types() {
+        use std::collections::BTreeMap;
+
+        use mires_object::item::JsName;
+        use mires_object::jir::semantic::StandardOperation;
+
+        const RC_U32: TypeId = TypeId(95);
+
+        let mut interns = build_interns();
+        let mut rc_desc = base_desc(
+            RC_U32,
+            TypeKind::Adt {
+                def: def(195),
+                args: vec![I32],
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: mires_object::jir::types::AdtMeta::default(),
+            },
+            true,
+            true,
+            false,
+        );
+        rc_desc.layout.drop = mires_object::jir::types::DropKind::Own;
+        interns.intern_type(rc_desc);
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item(195),
+            ItemEntry {
+                name: "rc_u32_new".to_owned(),
+                params: Some(1),
+                result: Some(RC_U32),
+                arguments: vec![I32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::RcNew),
+            },
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(RC_U32, "drop_rc_u32".to_owned());
+
+        let mut rc_ops = BTreeMap::new();
+        rc_ops.insert(
+            JsName::new("rc_u32_new".to_owned()),
+            crate::plan::rc_cell::RcCellInlineOp {
+                op: StandardOperation::RcNew,
+                payload_indirect: false,
+                payload_zst: false,
+                rc_payload: Some(crate::plan::rc_cell::RcPayloadKind::Sized {
+                    indirect: false,
+                    zst: false,
+                }),
+                rc_direct: false,
+                guard_direct: false,
+                lock_ok_repr: None,
+            },
+        );
+
+        let section = interns.intern_str("mires.host.boxnew");
+        let link_name = interns.intern_str("host_boxnew");
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![RC_U32],
+            result: HANDLE,
+        };
+        let mut b = FuncBuilder::new(item(1), sig);
+        let mut plan = Plan::default();
+        let v = b.param(RC_U32, NO_ORIGIN);
+        plan.names.insert(v, "rc".to_owned());
+        let _call = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: crate::jir::repr::RCallee::Direct {
+                    item: item(2),
+                    link_name,
+                },
+                args: vec![v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: def(2),
+                    helpers: Vec::new(),
+                }),
+            },
+            HANDLE,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let op = func.blocks[RBlockId(0)]
+            .all_ops()
+            .next()
+            .expect("boxnew call op");
+        let summary = empty_summary();
+        let opts = Opts::default();
+
+        // Without rcfree, retains drop callback.
+        let mut cx_plain = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                ..ProgramPlans::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_plain, op).unwrap()),
+            "__rt.box_new(rc, ($v) => drop_rc_u32($v))"
+        );
+
+        // With committed rcfree, elides drop callback.
+        let mut cx_rcfree = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                rc_cell_ops: Some(&rc_ops),
+                ..ProgramPlans::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(&lower_call(&mut cx_rcfree, op).unwrap()),
+            "__rt.box_new(rc)"
         );
     }
 }

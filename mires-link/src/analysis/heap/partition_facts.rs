@@ -2580,8 +2580,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
         if is_string_drop_glue(Some(item)) {
             flags |= FLAG_IS_STRING_DROP_GLUE;
         }
-        let global_vec_drop = is_global_vec_drop_glue(Some(item));
-        if global_vec_drop {
+        if is_global_vec_drop_glue(Some(item)) {
             flags |= FLAG_IS_GLOBAL_VEC_DROP_GLUE;
         }
         if is_raw_vec_drop_glue(Some(item)) {
@@ -2653,14 +2652,12 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
             if let Some(rc_tys) = rc_alloc_slice_item_tys(Some(item)) {
                 item_rc_slice_tys.insert(cur_item_idx, rc_tys);
             }
-            if !global_vec_drop {
-                let mut vtypes = BTreeSet::new();
-                let mut vall = false;
-                collect_vec_internals_uses(func, ty_table, interns, &mut vtypes, &mut vall);
-                if vall || !vtypes.is_empty() {
-                    flags |= FLAG_USES_VEC_INTERNALS;
-                    vec_int_types.insert(cur_item_idx, (vtypes.into_iter().collect(), vall));
-                }
+            let mut vtypes = BTreeSet::new();
+            let mut vall = false;
+            collect_vec_internals_uses(func, ty_table, interns, &mut vtypes, &mut vall);
+            if vall || !vtypes.is_empty() {
+                flags |= FLAG_USES_VEC_INTERNALS;
+                vec_int_types.insert(cur_item_idx, (vtypes.into_iter().collect(), vall));
             }
             let mut unowned_vecs = BTreeSet::new();
             collect_unowned_vec_consumers(item, func, ty_table, interns, &mut unowned_vecs);

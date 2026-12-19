@@ -2315,10 +2315,27 @@ impl<'a> JsCx<'a> {
         match &expr {
             Expr::Num(_) | Expr::Bool(_) => return expr,
             Expr::Ident(name) => {
-                if self.is_immutable_formal_ident(name) {
-                    return expr;
-                }
-                if all_same_block && !self.is_cell_ident(name) {
+                // An identifier written by an `EdgeCopy` (e.g. a loop-header PHI incremented on a
+                // backedge) MUST be snapshotted even when all direct uses live in the same block:
+                // `fuse::read_set` stops at the non-inline `BorrowView` and can emit `i = i + 1`
+                // before an inlined edge copy that transitively reads this scalarized SoA ref.
+                let base = name
+                    .strip_suffix("$buf")
+                    .or_else(|| name.strip_suffix("$off"))
+                    .or_else(|| name.strip_suffix("$len"))
+                    .unwrap_or(name);
+                let name_defs = self
+                    .plan
+                    .names
+                    .values()
+                    .filter(|n| n.as_str() == base)
+                    .count();
+                if !self.is_cell_ident(name)
+                    && !self.is_cell_ident(base)
+                    && !self.is_edge_copy_dst_ident(name)
+                    && ((self.is_formal_param_name(name) && name_defs <= 1)
+                        || (all_same_block && name_defs == 1))
+                {
                     return expr;
                 }
             }
@@ -2333,11 +2350,7 @@ impl<'a> JsCx<'a> {
         self.plan.cell_names.values().any(|n| n == name)
     }
 
-    fn is_immutable_formal_ident(&self, name: &str) -> bool {
-        if !self.is_formal_param_name(name) || self.is_cell_ident(name) {
-            return false;
-        }
-        // Check no edge copy writes to this formal parameter (e.g. a coalesced loop phi).
+    fn is_edge_copy_dst_ident(&self, name: &str) -> bool {
         for copies in self.plan.copies.values() {
             for copy in copies {
                 if let crate::lower::plan::CopyOperand::Value(v) = copy.dst {
@@ -2351,13 +2364,13 @@ impl<'a> JsCx<'a> {
                                 && (name == format!("{dst_name}$buf")
                                     || name == format!("{dst_name}$off")))
                         {
-                            return false;
+                            return true;
                         }
                     }
                 }
             }
         }
-        true
+        false
     }
 }
 
@@ -3087,5 +3100,130 @@ mod tests {
             String::from_utf8_lossy(&output.stderr),
             program
         );
+    }
+
+    #[test]
+    fn pin_soa_component_pins_edge_copy_loop_phi_even_in_same_block() {
+        use crate::jir::repr::{Carrier, Func, RBlock, RBlockId, RTerm, ValueDef, ValueId};
+        use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use crate::jir::types::{
+            IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind,
+        };
+        use crate::jir::{Interns, OriginId};
+        use crate::jsast;
+        use crate::lower::plan::{CopyOperand, EdgeCopy, EdgeKey, Plan};
+        use mires_object::index_vec::IndexVec;
+
+        let mut interns = Interns::default();
+        let u32_ty = TypeId(0);
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 9,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![u32_ty],
+                result: u32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..Default::default()
+                },
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: u32_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: u32_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: u32_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: Vec::new(),
+                term: RTerm::Return(Some(ValueId(0))),
+            }]),
+        };
+        let mut plan = Plan::default();
+        plan.names.insert(ValueId(0), "a_formal".to_owned());
+        plan.names.insert(ValueId(1), "i_phi".to_owned());
+        plan.names.insert(ValueId(2), "local_idx".to_owned());
+        plan.copies.insert(
+            EdgeKey::new(RBlockId(0), 0),
+            vec![EdgeCopy {
+                dst: CopyOperand::Value(ValueId(1)),
+                src: CopyOperand::Value(ValueId(2)),
+            }],
+        );
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::new("soa_pin_test".to_owned()),
+            None,
+        );
+        let mut cx = super::JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        // 1. Immutable formal param stays unpinned.
+        let mut s_formal = Vec::new();
+        let e_formal = cx.pin_soa_component(jsast::id("a_formal"), true, &mut s_formal);
+        assert!(s_formal.is_empty());
+        assert_eq!(jsast::expr_to_string(&e_formal), "a_formal");
+
+        // 2. Single-def non-PHI local in same block stays unpinned.
+        let mut s_local = Vec::new();
+        let e_local = cx.pin_soa_component(jsast::id("local_idx"), true, &mut s_local);
+        assert!(s_local.is_empty());
+        assert_eq!(jsast::expr_to_string(&e_local), "local_idx");
+
+        // 3. Loop PHI written by an EdgeCopy MUST be pinned to a fresh temp even when
+        //    `all_same_block == true` (otherwise backedge `i_phi = i_phi + 1` clobbers it!).
+        let mut s_phi = Vec::new();
+        let e_phi = cx.pin_soa_component(jsast::id("i_phi"), true, &mut s_phi);
+        assert_eq!(s_phi.len(), 1, "edge-copy dst PHI must be snapshotted");
+        assert_ne!(jsast::expr_to_string(&e_phi), "i_phi");
     }
 }

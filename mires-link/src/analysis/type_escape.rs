@@ -23,7 +23,9 @@ use mires_object::jir::semantic::{
     Body, BodySemantic, Callee, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
     Terminator, TypeId,
 };
-use mires_object::jir::types::{NominalAbi, PinnedBoundary, TypeDescriptor, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    BoundaryKind, NominalAbi, PinnedBoundary, TypeDescriptor, TypeKind, TypeTable,
+};
 use mires_object::object::ItemKind;
 
 use crate::analysis::heap::is_unsafe_cell_descriptor;
@@ -223,6 +225,10 @@ impl TypeEscapeFlags {
         Self::EXPORTED.0 | Self::HOST_BOUNDARY.0 | Self::STATIC_INIT.0 | Self::UNLOWERED_REF.0,
     );
 
+    /// Mask of JS-boundary escape flags (`EXPORTED | HOST_BOUNDARY`) that do NOT cross an opaque
+    /// `BoundaryKind::HostBox` handle wrapper into its inner `T` payload.
+    pub(crate) const HOST_BOX_OPAQUE_MASK: Self = Self(Self::EXPORTED.0 | Self::HOST_BOUNDARY.0);
+
     #[inline]
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
@@ -241,6 +247,11 @@ impl TypeEscapeFlags {
     #[inline]
     pub(crate) const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn difference(self, mask: Self) -> Self {
+        Self(self.0 & !mask.0)
     }
 
     #[inline]
@@ -376,7 +387,7 @@ impl TypeEscapeAudit {
 
     /// Core worklist closure propagator: stamps `flags` onto every [`TypeId`] reachable from
     /// `roots` under [`ChildTypeMode::Full`], skipping nodes whose `closure_done` already covers
-    /// every bit of `flags`.
+    /// every bit of `flags` and respecting [`child_escape_flags`] across opaque `HostBox<T>`.
     pub(crate) fn mark_closure_with<'a>(
         &mut self,
         roots: impl IntoIterator<Item = TypeId>,
@@ -387,24 +398,33 @@ impl TypeEscapeAudit {
         if flags.is_empty() {
             return;
         }
-        let mut stack: Vec<TypeId> = roots.into_iter().collect();
-        while let Some(ty) = stack.pop() {
-            let done = self.closure_done.entry(ty).or_default();
-            if done.contains(flags) {
+        let mut stack: Vec<(TypeId, TypeEscapeFlags)> =
+            roots.into_iter().map(|ty| (ty, flags)).collect();
+        while let Some((ty, cur_flags)) = stack.pop() {
+            if cur_flags.is_empty() {
                 continue;
             }
-            done.insert(flags);
-            self.flags.entry(ty).or_default().insert(flags);
+            let done = self.closure_done.entry(ty).or_default();
+            let new_flags = cur_flags.difference(*done);
+            if new_flags.is_empty() {
+                continue;
+            }
+            done.insert(new_flags);
+            self.flags.entry(ty).or_default().insert(new_flags);
             let Some(desc) = lookup(ty) else {
                 continue;
             };
+            let child_flags = child_escape_flags(desc, new_flags);
+            if child_flags.is_empty() {
+                continue;
+            }
             for_each_child_type(desc, interns, ChildTypeMode::Full, |child| {
                 if !self
                     .closure_done
                     .get(&child)
-                    .is_some_and(|d| d.contains(flags))
+                    .is_some_and(|d| d.contains(child_flags))
                 {
-                    stack.push(child);
+                    stack.push((child, child_flags));
                 }
             });
         }
@@ -569,6 +589,19 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
     }
 
     PostSsaBoundaryAudit::Complete(audit)
+}
+
+/// Filters closure-propagated `flags` across `desc`: `BoundaryKind::HostBox` (`mires::HostBox<T>`)
+/// exposes only its opaque JS handle wrapper across exports/host calls, never `T`'s fields or
+/// `.TAG`, so `EXPORTED` / `HOST_BOUNDARY` do not transitively taint `T` through `HostBox<T>`
+/// (while `UNLOWERED_REF`, `STATIC_INIT`, `TRANSMUTED`, `MUTATED`, etc. still propagate into `T`).
+#[inline]
+pub(crate) fn child_escape_flags(desc: &TypeDescriptor, flags: TypeEscapeFlags) -> TypeEscapeFlags {
+    if desc.boundary_kind() == BoundaryKind::HostBox {
+        flags.difference(TypeEscapeFlags::HOST_BOX_OPAQUE_MASK)
+    } else {
+        flags
+    }
 }
 
 /// Intrinsic descriptor-level escape flags (`REPR_C`, `HOST_BOUNDARY`, `UNSAFE_CELL`).
@@ -1307,5 +1340,63 @@ mod tests {
         assert!(!guard.insert(TypeId(1)));
         assert!(!guard.insert(TypeId(9)));
         assert!(guard.insert(TypeId(10)));
+    }
+
+    #[test]
+    fn host_box_blocks_exported_and_host_boundary_but_propagates_unlowered_ref() {
+        let mut interns = Interns::new();
+        let s_inner = interns.intern_str("Inner");
+        let s_handle = interns.intern_str("HostHandle");
+        let s_phantom = interns.intern_str("PhantomData");
+        let s_box = interns.intern_str("HostBox");
+
+        let t_u32 = TypeId(1);
+        let t_inner = TypeId(2);
+        let t_handle = TypeId(3);
+        let t_phantom = TypeId(4);
+        let t_box = TypeId(5);
+
+        let d_inner = struct_desc(t_inner, s_inner, Vec::new(), vec![t_u32]);
+        let mut d_handle = struct_desc(t_handle, s_handle, Vec::new(), vec![t_u32]);
+        d_handle.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
+        let d_phantom = struct_desc(t_phantom, s_phantom, vec![t_inner], Vec::new());
+        let mut d_box = struct_desc(t_box, s_box, vec![t_inner], vec![t_handle, t_phantom]);
+        d_box.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
+        d_box.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostBox;
+        d_box.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: t_handle,
+        });
+        d_box.js.peeled = t_handle;
+
+        let global = BTreeMap::from([
+            (t_u32, u32_desc(t_u32)),
+            (t_inner, d_inner),
+            (t_handle, d_handle),
+            (t_phantom, d_phantom),
+            (t_box, d_box),
+        ]);
+
+        let mut audit = TypeEscapeAudit::default();
+        audit.mark_closure_global(
+            t_box,
+            TypeEscapeFlags::EXPORTED | TypeEscapeFlags::HOST_BOUNDARY,
+            &global,
+        );
+        assert!(audit.has(t_box, TypeEscapeFlags::EXPORTED));
+        assert!(audit.has(t_box, TypeEscapeFlags::HOST_BOUNDARY));
+        assert!(
+            !audit.intersects(
+                t_inner,
+                TypeEscapeFlags::EXPORTED | TypeEscapeFlags::HOST_BOUNDARY
+            ),
+            "HostBox<T> must not transitively taint T with EXPORTED/HOST_BOUNDARY"
+        );
+
+        audit.mark_closure_global(t_box, TypeEscapeFlags::UNLOWERED_REF, &global);
+        assert!(
+            audit.has(t_inner, TypeEscapeFlags::UNLOWERED_REF),
+            "UNLOWERED_REF must still propagate through HostBox<T> into T"
+        );
     }
 }

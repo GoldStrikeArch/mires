@@ -6124,9 +6124,10 @@ fn is_alloc_u8_container_ptr_cast(
     (is_u8(ea) && !is_iter(eb)) || (is_u8(eb) && !is_iter(ea))
 }
 
-/// Host callback / task / try markers only capture a Rust closure environment behind an opaque JS
-/// arrow invoking the audited Rust body and drop glue; JS never inspects or marshals captured
-/// fields.
+/// Host callback / task / try / `HostBox` markers only capture a Rust closure environment or boxed
+/// value behind an opaque JS wrapper invoking the audited Rust body and drop glue; JS never
+/// inspects or marshals captured or boxed fields. (`rawtojs` / `rawfromjs` pass raw Rust values
+/// directly as `JsValue` and MUST remain excluded.)
 fn is_opaque_closure_host_payload(interns: &Interns, payload: &HostPayload) -> bool {
     matches!(
         payload,
@@ -6147,6 +6148,13 @@ fn is_opaque_closure_host_payload(interns: &Interns, payload: &HostPayload) -> b
                         | "mires.host.callbackscopedonce"
                         | "mires.host.task"
                         | "mires.host.try"
+                        | "mires.host.boxnew"
+                        | "mires.host.boxref"
+                        | "mires.host.boxmut"
+                        | "mires.host.boxval"
+                        | "mires.host.boxtake"
+                        | "mires.host.boxdrop"
+                        | "mires.host.boxalive"
                 )
             )
     )

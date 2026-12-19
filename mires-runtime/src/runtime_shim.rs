@@ -1160,6 +1160,15 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         }
         assert_no_leaks("slice_sort_ind", &["slice_sort_val", "slice_sort_str"]);
         assert_no_leaks("slice_sort_str", &["slice_sort_val", "slice_sort_ind"]);
+
+        // 7) `cb_fn` only depends on `_drop_fr` and never leaks unrelated heap/codec helpers.
+        let cb_fn = assert_no_leaks("cb_fn", BSTR_CODECS);
+        assert_no_leaks("cb_fn", BYTE_VIEW_HELPERS);
+        assert_no_leaks("cb_fn", GENERAL_HEAP_HELPERS);
+        assert_eq!(
+            cb_fn,
+            BTreeSet::from(["cb_fn".to_owned(), "_drop_fr".to_owned()])
+        );
     }
 
     fn has_non_abort_throw(source: &str) -> bool {

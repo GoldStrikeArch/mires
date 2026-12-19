@@ -405,14 +405,7 @@ macro_rules! impl_into_js_callback {
             R: HostReturn,
         {
             fn into_js_callback(self) -> JsValue {
-                if core::mem::needs_drop::<Self>() {
-                    let boxed = crate::HostBox::new(self);
-                    $cb(move |$($arg),*| {
-                        boxed.with_ref_fn(|f| f($($arg.read()),*).into_js_value())
-                    })
-                } else {
-                    $cb(move |$($arg),*| self($($arg.read()),*).into_js_value())
-                }
+                $cb(move |$($arg),*| self($($arg.read()),*).into_js_value())
             }
 
             fn into_js_disposable_callback(self) -> JsValue {
@@ -1627,9 +1620,9 @@ macro_rules! host_callback_marker {
         where
             F: Fn($($arg_ty),*) -> JsValue,
         {
-            let result = f($($dummy),*);
-            core::mem::forget(f);
-            result
+            // Intentionally drop `f` (do NOT `mem::forget`) so rustc monomorphizes `DropGlue(F)`
+            // for `__rt.cb_fn` cleanup callbacks.
+            f($($dummy),*)
         }
     };
 }

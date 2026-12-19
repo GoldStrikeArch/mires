@@ -1847,6 +1847,118 @@ where
         }
     }
 
+    /// Handles representation-opaque `HostBox<T>` markers (`boxnew`, `boxref`, `boxmut`,
+    /// `boxval`, `boxtake`, `boxdrop`, `boxalive`). Returns `Some(true)` if proven repr-opaque,
+    /// `Some(false)` if a fail-closed check failed, or `None` for non-`HostBox` intrinsics.
+    /// (`rawtojs` / `rawfromjs` pass raw Rust values directly as `JsValue` and MUST remain
+    /// excluded.)
+    fn handle_host_box_marker(
+        &mut self,
+        intrinsic: HostIntrinsic,
+        call: &Call,
+        local: &TypeTable,
+        interns: &'a Interns,
+    ) -> Option<bool> {
+        match intrinsic {
+            HostIntrinsic::BoxNew if matches!(call.arguments.len(), 1 | 2) => {
+                let val_ty = call.arguments[0].ty;
+                let (val_peeled, complete) = peel_local_complete(val_ty, local);
+                if !complete {
+                    return Some(false);
+                }
+                let Some(val_desc) = local.get(val_ty).or_else(|| local.get(val_peeled)) else {
+                    return Some(false);
+                };
+                let peeled_needs_drop =
+                    local.get(val_peeled).is_some_and(|d| d.layout.needs_drop());
+                if val_desc.layout.needs_drop() || peeled_needs_drop {
+                    let Some(glue_name) = self
+                        .drop_glue_by_ty
+                        .get(&val_ty)
+                        .or_else(|| self.drop_glue_by_ty.get(&val_peeled))
+                        .map(Borrow::borrow)
+                    else {
+                        return Some(false);
+                    };
+                    if !self.is_offered(glue_name) {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            HostIntrinsic::BoxRef | HostIntrinsic::BoxMut if call.arguments.len() == 2 => {
+                let f_ty = call.arguments[1].ty;
+                let (peeled, complete) = peel_local_complete(f_ty, local);
+                if !complete {
+                    return Some(false);
+                }
+                let Some(desc) = local.get(peeled) else {
+                    return Some(false);
+                };
+                let ok = match &desc.kind {
+                    TypeKind::Closure { .. } => {
+                        match self.lookup_offered_closure(f_ty, local, false) {
+                            LocalClosureLookup::Resolved(_, _) => true,
+                            LocalClosureLookup::Deferred(h) => {
+                                let mut fallback_types: Vec<TypeId> =
+                                    call.arguments.iter().map(|a| a.ty).collect();
+                                fallback_types.push(call.destination.ty);
+                                self.deferred_opaque_markers.insert(
+                                    DeferredOpaqueMarker::ModuleInitClosure {
+                                        closure_name_hash: Some(h),
+                                        fallback_types,
+                                        fallback_helper_hashes: self
+                                            .collect_host_helper_hashes(call),
+                                    },
+                                );
+                                true
+                            }
+                            LocalClosureLookup::Rejected => false,
+                        }
+                    }
+                    TypeKind::FnDef { def, instance, .. } => {
+                        let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                            definition: *def,
+                            instantiation: peeled.0,
+                        });
+                        let target_name = self.item_name_by_id(&item_id).or_else(|| {
+                            let TypeKind::FnDef {
+                                instance: Some(direct),
+                                ..
+                            } = &desc.kind
+                            else {
+                                return None;
+                            };
+                            interns.str(direct.link_name)
+                        });
+                        target_name.is_some_and(|name| self.is_offered(name))
+                    }
+                    _ => false,
+                };
+                Some(ok)
+            }
+            HostIntrinsic::BoxVal if call.arguments.len() == 1 => {
+                if let Callee::Direct(target) = &call.callee {
+                    let target_name = self
+                        .item_name_by_id(&target.item)
+                        .or_else(|| interns.str(target.link_name));
+                    if target_name
+                        .is_some_and(|name| self.table.contains_key(name) && !self.is_offered(name))
+                    {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive
+                if call.arguments.len() == 1 =>
+            {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     fn handle_opaque_host_marker(
         &mut self,
         intrinsic: HostIntrinsic,
@@ -1930,6 +2042,9 @@ where
             self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
             return true;
         }
+        if let Some(handled) = self.handle_host_box_marker(intrinsic, call, local, interns) {
+            return handled;
+        }
 
         // 1a. Scoped two-closure markers.
         if matches!(
@@ -1965,6 +2080,11 @@ where
             let check_drop = matches!(
                 intrinsic,
                 HostIntrinsic::Try
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4
                     | HostIntrinsic::CallbackOnce
                     | HostIntrinsic::CallbackDisposable
             );
@@ -3792,18 +3912,25 @@ fn propagate_closure_seeds_dense(
             *done |= new_bits;
             audit.flags[idx as usize] |= new_bits;
             let desc = graph.desc(idx);
-            for_each_child_type(desc, None, ChildTypeMode::Full, |child| {
-                if let Some(c_idx) = graph.idx_of(child) {
-                    if (new_bits & !audit.closure_done[c_idx as usize]) != 0 {
-                        stack.push((c_idx, new_bits));
+            let child_bits = if desc.boundary_kind() == BoundaryKind::HostBox {
+                new_bits & !(BIT_EXPORTED | BIT_HOST_BOUNDARY)
+            } else {
+                new_bits
+            };
+            if child_bits != 0 {
+                for_each_child_type(desc, None, ChildTypeMode::Full, |child| {
+                    if let Some(c_idx) = graph.idx_of(child) {
+                        if (child_bits & !audit.closure_done[c_idx as usize]) != 0 {
+                            stack.push((c_idx, child_bits));
+                        }
+                    } else {
+                        let prev = audit.extra_closure_done.get(&child).copied().unwrap_or(0);
+                        if (child_bits & !prev) != 0 {
+                            extra_stack.push((child, child_bits));
+                        }
                     }
-                } else {
-                    let prev = audit.extra_closure_done.get(&child).copied().unwrap_or(0);
-                    if (new_bits & !prev) != 0 {
-                        extra_stack.push((child, new_bits));
-                    }
-                }
-            });
+                });
+            }
             if has_sig_edges {
                 if let Some(sig_children) = fn_sig_edges.dense.get(&idx) {
                     for &child in sig_children {
@@ -9102,5 +9229,425 @@ mod tests {
             );
             assert_eq!(subset_table[name].jir.body(), whole_table[name].jir.body());
         }
+    }
+
+    #[test]
+    fn host_box_markers_and_callback_drop_preserve_int_tag_and_fail_closed() {
+        use mires_object::jir::semantic::DropGlueLoop;
+        use mires_object::jir::types::DropKind;
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_js = TypeId(3);
+        let t_handle = TypeId(4);
+        let t_box_enum = TypeId(10);
+        let t_cap_enum = TypeId(11);
+        let t_exp_enum = TypeId(12);
+        let t_unoff_box_enum = TypeId(13);
+        let t_cb_ok_enum = TypeId(14);
+        let t_cb_bad_enum = TypeId(15);
+        let t_raw_enum = TypeId(16);
+        let t_hostbox_box = TypeId(20);
+        let t_hostbox_exp = TypeId(21);
+        let t_hostbox_unoff = TypeId(22);
+        let t_phantom_exp = TypeId(23);
+        let t_ref_box_enum = TypeId(24);
+        let t_cl_boxref = TypeId(30);
+        let t_cl_cb_ok = TypeId(31);
+        let t_cl_cb_bad = TypeId(32);
+
+        let mut interns = Interns::new();
+        let s_v0 = interns.intern_str("Alpha");
+        let s_v1 = interns.intern_str("Beta");
+        let s_f0 = interns.intern_str("_0");
+        let s_handle = interns.intern_str("HostHandle");
+        let s_phantom = interns.intern_str("PhantomData");
+        let s_hostbox = interns.intern_str("HostBox");
+        let s_boxnew = interns.intern_str("mires.host.boxnew");
+        let s_boxref = interns.intern_str("mires.host.boxref");
+        let s_cb1 = interns.intern_str("mires.host.callback1");
+        let s_rawtojs = interns.intern_str("mires.host.rawtojs");
+
+        let d_js = int_desc(t_js, false, IntWidth::W32);
+
+        let mut d_handle = struct_desc(
+            t_handle,
+            900,
+            s_handle,
+            Vec::new(),
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: t_u32,
+                offset: 0,
+            }],
+            4,
+            AdtMeta {
+                boundary: PinnedBoundary::Host,
+                ..AdtMeta::default()
+            },
+        );
+        d_handle.js.is_indirect = false;
+
+        let mk_hostbox = |id: TypeId, def_hash: u64, inner: TypeId, phantom: Option<TypeId>| {
+            let mut fields = vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: t_handle,
+                offset: 0,
+            }];
+            if let Some(p) = phantom {
+                fields.push(FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: p,
+                    offset: 4,
+                });
+            }
+            let mut d = struct_desc(
+                id,
+                def_hash,
+                s_hostbox,
+                vec![inner],
+                fields,
+                4,
+                AdtMeta {
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: BoundaryKind::HostBox,
+                    ..AdtMeta::default()
+                },
+            );
+            d.js.transparent = Some(TransparentField {
+                field: 0,
+                ty: t_handle,
+            });
+            d.js.peeled = t_handle;
+            d
+        };
+
+        let mk_closure = |id: TypeId, def_hash: u64, upvars: Vec<TypeId>, needs_drop: bool| {
+            let mut layout = LayoutFacts::sized(8, NonZeroU64::new(4).unwrap());
+            if needs_drop {
+                layout.drop = DropKind::Structural;
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: def_hash,
+                    },
+                    upvars,
+                    fn_pointer_shim: None,
+                },
+                layout,
+                js: base_js(id, true),
+            }
+        };
+
+        let mut d_unoff_box_enum =
+            two_payload_enum_desc(t_unoff_box_enum, 913, s_v0, s_v1, s_f0, t_u32);
+        d_unoff_box_enum.layout.drop = DropKind::Own;
+
+        let d_phantom_exp = struct_desc(
+            t_phantom_exp,
+            923,
+            s_phantom,
+            vec![t_exp_enum],
+            Vec::new(),
+            0,
+            AdtMeta::default(),
+        );
+
+        for d in [
+            unit_desc(t_unit),
+            int_desc(t_u32, false, IntWidth::W32),
+            d_js,
+            d_handle,
+            two_payload_enum_desc(t_box_enum, 910, s_v0, s_v1, s_f0, t_u32),
+            two_payload_enum_desc(t_cap_enum, 911, s_v0, s_v1, s_f0, t_u32),
+            two_payload_enum_desc(t_exp_enum, 912, s_v0, s_v1, s_f0, t_u32),
+            d_unoff_box_enum,
+            two_payload_enum_desc(t_cb_ok_enum, 914, s_v0, s_v1, s_f0, t_u32),
+            two_payload_enum_desc(t_cb_bad_enum, 915, s_v0, s_v1, s_f0, t_u32),
+            two_payload_enum_desc(t_raw_enum, 916, s_v0, s_v1, s_f0, t_u32),
+            d_phantom_exp,
+            mk_hostbox(t_hostbox_box, 920, t_box_enum, None),
+            mk_hostbox(t_hostbox_exp, 921, t_exp_enum, Some(t_phantom_exp)),
+            mk_hostbox(t_hostbox_unoff, 922, t_unoff_box_enum, None),
+            ref_desc(t_ref_box_enum, t_box_enum, false, PointerForm::Thin),
+            mk_closure(t_cl_boxref, 930, vec![t_cap_enum], false),
+            mk_closure(t_cl_cb_ok, 931, vec![t_cb_ok_enum], true),
+            mk_closure(t_cl_cb_bad, 932, vec![t_cb_bad_enum], true),
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+
+        let mk_marker = |idx: u32, section: StrId, args: Vec<TypeId>, dest: TypeId| BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                callee: Callee::Direct(DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 990 + u64::from(idx),
+                        },
+                        instantiation: u128::from(idx),
+                    },
+                    link_name: section,
+                }),
+                arguments: args
+                    .into_iter()
+                    .map(|ty| Operand {
+                        ty,
+                        kind: OperandKind::Move(Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty,
+                        }),
+                    })
+                    .collect(),
+                destination: Place {
+                    local: LocalId(0),
+                    projection: Vec::new(),
+                    ty: dest,
+                },
+                target: Some(BlockId(idx + 1)),
+                unwind: mires_object::jir::semantic::Unwind::Continue,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 990 + u64::from(idx),
+                    },
+                    helpers: Vec::new(),
+                }),
+                track_caller: mires_object::jir::origin::CallerLocation::None,
+            }),
+        };
+
+        let mk_inst_fn = |name: &str,
+                          def_hash: u64,
+                          inst: u128,
+                          args: Vec<TypeId>,
+                          result: TypeId,
+                          semantic: BodySemantic| {
+            let mut item = make_fn_item(
+                name,
+                def_hash,
+                shared.clone(),
+                args,
+                result,
+                vec![Local {
+                    role: LocalRole::Return,
+                    ty: result,
+                }],
+                vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }],
+                false,
+            );
+            let id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: def_hash,
+                },
+                instantiation: inst,
+            };
+            if let Some(summary) = item.jir.summary_mut() {
+                summary.key.item = Some(id);
+            }
+            let body = item.jir.body_mut().unwrap().as_fn_mut().unwrap();
+            body.item = id;
+            body.semantic = semantic;
+            item
+        };
+
+        let caller = make_fn_item(
+            "caller_hostbox",
+            950,
+            shared.clone(),
+            Vec::new(),
+            t_unit,
+            vec![Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            }],
+            vec![
+                mk_marker(0, s_boxnew, vec![t_box_enum], t_hostbox_box),
+                mk_marker(1, s_boxref, vec![t_hostbox_box, t_cl_boxref], t_u32),
+                mk_marker(2, s_boxnew, vec![t_unoff_box_enum], t_hostbox_unoff),
+                mk_marker(3, s_cb1, vec![t_cl_cb_ok], t_js),
+                mk_marker(4, s_cb1, vec![t_cl_cb_bad], t_js),
+                mk_marker(5, s_rawtojs, vec![t_raw_enum], t_js),
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+            false,
+        );
+        let exported_box_fn = make_fn_item(
+            "exported_hostbox",
+            951,
+            shared.clone(),
+            vec![t_hostbox_exp],
+            t_hostbox_exp,
+            vec![Local {
+                role: LocalRole::Return,
+                ty: t_hostbox_exp,
+            }],
+            vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+            true,
+        );
+
+        let all_items = [
+            ("caller_hostbox", caller),
+            ("exported_hostbox", exported_box_fn),
+            (
+                "cl_boxref_fn",
+                mk_inst_fn(
+                    "cl_boxref_fn",
+                    930,
+                    t_cl_boxref.0,
+                    vec![t_cl_boxref, t_ref_box_enum],
+                    t_u32,
+                    BodySemantic::Ordinary,
+                ),
+            ),
+            (
+                "cl_cb_ok_fn",
+                mk_inst_fn(
+                    "cl_cb_ok_fn",
+                    931,
+                    t_cl_cb_ok.0,
+                    vec![t_cl_cb_ok, t_js],
+                    t_js,
+                    BodySemantic::Ordinary,
+                ),
+            ),
+            (
+                "drop_cb_ok",
+                mk_inst_fn(
+                    "drop_cb_ok",
+                    941,
+                    t_cl_cb_ok.0,
+                    vec![t_cl_cb_ok],
+                    t_unit,
+                    BodySemantic::DropGlue {
+                        ty: t_cl_cb_ok,
+                        loop_bound: DropGlueLoop::General,
+                    },
+                ),
+            ),
+            (
+                "cl_cb_bad_fn",
+                mk_inst_fn(
+                    "cl_cb_bad_fn",
+                    932,
+                    t_cl_cb_bad.0,
+                    vec![t_cl_cb_bad, t_js],
+                    t_js,
+                    BodySemantic::Ordinary,
+                ),
+            ),
+            (
+                "drop_cb_bad",
+                mk_inst_fn(
+                    "drop_cb_bad",
+                    942,
+                    t_cl_cb_bad.0,
+                    vec![t_cl_cb_bad],
+                    t_unit,
+                    BodySemantic::DropGlue {
+                        ty: t_cl_cb_bad,
+                        loop_bound: DropGlueLoop::General,
+                    },
+                ),
+            ),
+            (
+                "drop_unoff_box",
+                mk_inst_fn(
+                    "drop_unoff_box",
+                    943,
+                    t_unoff_box_enum.0,
+                    vec![t_unoff_box_enum],
+                    t_unit,
+                    BodySemantic::DropGlue {
+                        ty: t_unoff_box_enum,
+                        loop_bound: DropGlueLoop::General,
+                    },
+                ),
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut reachable = Vec::new();
+        for (name, item) in all_items {
+            let js_name = JsName::new(name.to_owned());
+            if !matches!(name, "drop_cb_bad" | "drop_unoff_box") {
+                reachable.push(js_name.clone());
+            }
+            table.insert(js_name, item);
+        }
+        let offered = reachable.clone();
+        let offered_set: BTreeSet<&str> = offered.iter().map(JsName::as_str).collect();
+        let opts = speed_opts();
+
+        let whole_plan = specialize_table(
+            &mut table.clone(),
+            &reachable,
+            &offered,
+            &BTreeSet::new(),
+            &opts,
+        );
+        let ids = build_items_by_id(&table);
+        let dg = build_drop_glue_by_ty(&table);
+        let facts = scan_partition_repr_facts(&table, &reachable, &offered_set, &ids, &dg, &opts);
+        let rt = PartitionReprFacts::from_wire_bytes(&facts.to_wire_bytes()).unwrap();
+        let (part_plan, _) = solve_repr_plans_from_partition_facts(&[&rt], &BTreeSet::new(), &opts);
+
+        assert_eq!(part_plan, whole_plan);
+
+        let int_tag = Some(&SpecializedEnumRepr::IntTag { fieldless: false });
+        assert_eq!(
+            part_plan.decisions.get(&t_box_enum),
+            int_tag,
+            "HostBox::new boxed enum must retain IntTag"
+        );
+        assert_eq!(
+            part_plan.decisions.get(&t_cap_enum),
+            int_tag,
+            "HostBox::with_ref_fn closure-captured enum must retain IntTag"
+        );
+        assert_eq!(
+            part_plan.decisions.get(&t_exp_enum),
+            int_tag,
+            "exported HostBox<T> must not transitively taint T with EXPORTED/HOST_BOUNDARY"
+        );
+        assert_eq!(
+            part_plan.decisions.get(&t_cb_ok_enum),
+            int_tag,
+            "Callback1 closure with offered drop glue must keep captured enum IntTag"
+        );
+        assert!(
+            !part_plan.decisions.contains_key(&t_unoff_box_enum),
+            "HostBox::new with unoffered drop glue must fail closed and pin T"
+        );
+        assert!(
+            !part_plan.decisions.contains_key(&t_cb_bad_enum),
+            "Callback1 with unoffered drop glue must fail closed and pin captured enum"
+        );
+        assert!(
+            !part_plan.decisions.contains_key(&t_raw_enum),
+            "mires.host.rawtojs must NOT be treated as repr-opaque and must pin its argument"
+        );
     }
 }
