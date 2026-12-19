@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint-and-docs
@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check all
@@ -61,7 +61,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -74,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-build
@@ -104,7 +104,7 @@ jobs:
           fi
           tar -cf compiler-bundle.tar "${paths[@]}"
       - name: Upload compiler bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: compiler-bundle-${{ github.run_id }}
           path: compiler-bundle.tar
@@ -118,15 +118,15 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-core-tests
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -158,15 +158,15 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-abort-es2018
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -190,15 +190,15 @@ jobs:
     env:
       MIRES_WITNESS_CHECK: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-workspace-tests
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -219,8 +219,8 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -228,7 +228,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-metamorphic-fuzz
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -252,7 +252,7 @@ jobs:
         run: bash scripts/fuzz/run.sh --fast-smoke --engine bun -j 4
       - name: Upload failure logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-fuzz-failures-${{ github.run_id }}
           path: |
@@ -270,15 +270,15 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-oracles
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -312,15 +312,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: shipped-config-smoke
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -348,15 +348,15 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-e2e
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle
@@ -390,8 +390,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -399,7 +399,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: compiler-e2e-dx
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: compiler-bundle-${{ github.run_id }}
       - name: Extract compiler bundle

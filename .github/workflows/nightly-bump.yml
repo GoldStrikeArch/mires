@@ -46,9 +46,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           # Every suite runs its compiled JavaScript under node. No lockfile is
           # involved, so there is nothing to cache.

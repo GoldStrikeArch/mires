@@ -38,9 +38,9 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -82,7 +82,7 @@ jobs:
 
       - name: Upload oracle scorecard and JSON receipt
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mires-oracle-${{ inputs.tier || 'full' }}
           path: |
@@ -99,9 +99,9 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -161,7 +161,7 @@ jobs:
 
       - name: Upload JS-FFI and upstream crates scorecards and JSON receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mires-upstream-and-ffi-oracle-${{ inputs.tier || 'full' }}
           path: |
@@ -180,9 +180,9 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -239,7 +239,7 @@ jobs:
 
       - name: Upload scorecards and JSON receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mires-adversarial-ui-apps-oracle-${{ inputs.tier || 'full' }}
           path: |
@@ -260,9 +260,9 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -356,7 +356,7 @@ jobs:
 
       - name: Upload WASI-32 and conformance scorecards and JSON receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mires-wasi32-and-conformance-oracle-${{ inputs.tier || 'full' }}
           path: |
@@ -383,9 +383,9 @@ jobs:
       MIRES_WITNESS_CHECK: "1"
       MIRES_WITNESS_STRICT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -425,7 +425,7 @@ jobs:
 
       - name: Upload Crater report, refusal histogram, and logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mires-crater-sweep-${{ inputs.crater_tier || 'fast' }}
           path: build/oracle/crater/
