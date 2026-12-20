@@ -728,14 +728,15 @@ impl TestTypes {
     }
 
     fn shared_ref(&mut self, pointee: TypeId, form: PointerForm) -> TypeId {
+        self.reference(pointee, form, false)
+    }
+
+    fn reference(&mut self, pointee: TypeId, form: PointerForm, mutable: bool) -> TypeId {
         let id = self.id();
         self.insert(TypeDescriptor {
             id,
             name: None,
-            kind: TypeKind::Reference {
-                pointee,
-                mutable: false,
-            },
+            kind: TypeKind::Reference { pointee, mutable },
             layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
@@ -2082,6 +2083,12 @@ fn map_entries_and_hashmap_marshaling_in_node() {
     let host_hm_str = tt.mires_js_hash_map(str_ty, str_ty, u32_ty);
     let host_hm_i32 = tt.mires_js_hash_map(i32_ty, i32_ty, u32_ty);
     let _opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let optional_map = tt.option(hm_str_u32_tag, EnumRepr::Tag { fieldless: false });
+    let missing = |ty| super::missing_entry_carrier(&tt.interns.types, &tt.interns, ty);
+    assert_eq!(missing(hm_str_u32_tag), Some("HashMap"));
+    assert_eq!(missing(optional_map), Some("HashMap"));
+    assert_eq!(missing(entries_str_i32), None);
+    assert_eq!(missing(host_hm_str), None);
 
     let native_heap = HeapPlan {
         typed_heap_enabled: true,
@@ -6267,6 +6274,164 @@ fn export_vec_u8_uint8array_json_codec_array_char_tuple_struct_and_field_error_p
         "#
     );
     run_node_script(&script);
+}
+
+#[test]
+fn mutable_export_arguments_are_rejected_after_alias_resolution() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let i32_ty = tt.int(true, 32);
+    let shared = tt.shared_ref(i32_ty, PointerForm::Slot);
+    let exclusive = tt.reference(i32_ty, PointerForm::Slot, true);
+    let nested = tt.plain_struct("Inputs", &[("output", exclusive)]);
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let check = |ty| {
+        find_unsupported_nested_collection(
+            &cx,
+            &Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ty],
+                result: unit,
+            },
+        )
+    };
+    assert_eq!(check(shared), None);
+    for ty in [exclusive, nested] {
+        let reason = check(ty).expect("mutable input must fail closed");
+        assert!(reason.contains("take an owned value"), "{reason}");
+    }
+    let ret_reason = find_unsupported_nested_collection(
+        &cx,
+        &Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![],
+            result: exclusive,
+        },
+    )
+    .expect("mutable return must fail closed");
+    assert!(ret_reason.contains("return an owned value"), "{ret_reason}");
+
+    // `check_marshal_input_ty` (used by `marshal_from_js` / React props) must also reject
+    // nested std collections and `&mut T`, not just top-level aliased collections.
+    let u8_ty = tt.int(false, 8);
+    let u32_ty = tt.int(false, 32);
+    let hm_ty = tt.std_hash_map(i32_ty, i32_ty, u8_ty, u32_ty, u32_ty, unit);
+    let vec_hm = tt.vec(hm_ty, u32_ty, unit);
+    let cx2 = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let nested_map_err =
+        super::check_marshal_input_ty(&cx2, vec_hm).expect("nested Vec<HashMap> prop must fail");
+    assert!(nested_map_err.contains("HashMap"), "{nested_map_err}");
+    let mut_ref_err =
+        super::check_marshal_input_ty(&cx2, exclusive).expect("&mut T prop must fail");
+    assert!(mut_ref_err.contains("take an owned value"), "{mut_ref_err}");
+
+    // Nested unsupported types INSIDE directly-named maps (`JsMapEntries` / `JsBTreeMapEntries`
+    // / `HostHashMap`) must also be rejected recursively rather than stopping at the outer wrapper.
+    let bt_ty = tt.id();
+    let bt_def = tt.def();
+    let bt_name = tt.interns.intern_str("BTreeMap");
+    tt.insert(TypeDescriptor {
+        id: bt_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: bt_def,
+            args: vec![i32_ty, i32_ty],
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: bt_name,
+                fields: vec![],
+            },
+            meta: mires_object::jir::types::AdtMeta {
+                boundary_kind: BoundaryKind::BTreeMap,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: bt_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: vec![],
+        },
+    });
+    let nested_in_hm = tt.map_entries("JsMapEntries", i32_ty, hm_ty, u32_ty, unit);
+    let mut_in_hm = tt.map_entries("JsMapEntries", i32_ty, exclusive, u32_ty, unit);
+    let nested_out_bt = tt.map_entries("JsBTreeMapEntries", i32_ty, bt_ty, u32_ty, unit);
+    let mut_in_host_hm = tt.mires_js_hash_map(i32_ty, exclusive, u32_ty);
+    let vec_bt = tt.vec(bt_ty, u32_ty, unit);
+    let res_mut = tt.result(exclusive, i32_ty);
+    let ref_bt = tt.shared_ref(bt_ty, PointerForm::Thin);
+    let ref_hm = tt.shared_ref(hm_ty, PointerForm::Thin);
+    let cx3 = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let in_hm_err = super::check_marshal_input_ty(&cx3, nested_in_hm)
+        .expect("HashMap<K, HashMap<...>> input must fail");
+    assert!(in_hm_err.contains("HashMap"), "{in_hm_err}");
+    let mut_hm_err =
+        super::check_marshal_input_ty(&cx3, mut_in_hm).expect("HashMap<K, &mut T> input must fail");
+    assert!(mut_hm_err.contains("take an owned value"), "{mut_hm_err}");
+    let host_hm_mut_err = super::check_marshal_input_ty(&cx3, mut_in_host_hm)
+        .expect("mires::collections::HashMap<K, &mut T> input must fail");
+    assert!(
+        host_hm_mut_err.contains("take an owned value"),
+        "{host_hm_mut_err}"
+    );
+    let out_bt_err = find_unsupported_nested_collection(
+        &cx3,
+        &Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![],
+            result: nested_out_bt,
+        },
+    )
+    .expect("BTreeMap<K, BTreeMap<...>> return must fail");
+    assert!(out_bt_err.contains("BTreeMap"), "{out_bt_err}");
+
+    // Async export return validation (`check_export_out_ty`) and `marshal_to_js` output validation
+    // (`check_marshal_output_ty`) must enforce the same `&mut T` and nested-collection rules.
+    let async_mut_err =
+        super::check_export_out_ty(&cx3, exclusive).expect("async fn -> &mut T must fail");
+    assert!(
+        async_mut_err.contains("return an owned value"),
+        "{async_mut_err}"
+    );
+    let async_res_mut_err =
+        super::check_export_out_ty(&cx3, res_mut).expect("async fn -> Result<&mut T, E> must fail");
+    assert!(
+        async_res_mut_err.contains("return an owned value"),
+        "{async_res_mut_err}"
+    );
+    let async_vec_bt_err =
+        super::check_export_out_ty(&cx3, vec_bt).expect("async fn -> Vec<BTreeMap<...>> must fail");
+    assert!(async_vec_bt_err.contains("BTreeMap"), "{async_vec_bt_err}");
+    let marshal_bt_err =
+        super::check_marshal_output_ty(&cx3, ref_bt).expect("marshal_to_js(&BTreeMap) must fail");
+    assert!(marshal_bt_err.contains("BTreeMap"), "{marshal_bt_err}");
+    assert_eq!(super::check_marshal_output_ty(&cx3, ref_hm), None);
 }
 
 #[test]

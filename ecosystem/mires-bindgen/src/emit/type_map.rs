@@ -11,8 +11,8 @@ use super::ident::{sanitize_snake_ident, sanitize_type_ident};
 use super::index::IndexedProgram;
 use super::render::EmitSink;
 use super::rust_type::{
-    map_mires_react_event_handler, map_mires_react_type, map_mires_web_type, MiresBuiltin,
-    RustPrimitive, RustType, TypePos,
+    is_react_namespace_ident, map_mires_react_event_handler, map_mires_react_type,
+    map_mires_web_type, MiresBuiltin, RustPrimitive, RustType, TypePos,
 };
 use super::scope::{ScopeId, SymbolShape};
 use super::ts_ops::{
@@ -52,6 +52,17 @@ impl<'a> TypeMapCtx<'a> {
             ..self
         })
     }
+}
+
+fn unresolved_reference(reference: &TsTypeRef, sink: Option<&mut EmitSink>) -> RustType {
+    if let Some(sink) = sink {
+        sink.degraded_types += 1;
+        sink.warnings.push(format!(
+            "unresolved type `{}` degraded to `JsValue`",
+            reference.path.join(".")
+        ));
+    }
+    RustType::js_value()
 }
 
 impl IndexedProgram {
@@ -395,21 +406,18 @@ impl IndexedProgram {
             // If every non-nullish arm lowers to the exact same Rust type (common when merging
             // overloaded component signatures or redundant TS unions like `T | T | undefined`),
             // preserve that concrete type instead of degrading to `JsValue`.
-            let mut first: Option<RustType> = None;
-            let mut all_same = true;
-            for arm in &non_null {
-                let mapped = self.map_type_ctx(arm, pos, ctx, None);
-                match &first {
-                    None => first = Some(mapped),
-                    Some(prev) if *prev == mapped => {}
-                    Some(_) => {
-                        all_same = false;
-                        break;
-                    }
+            let first = self.map_type_ctx(non_null[0], pos, ctx, None);
+            if non_null[1..]
+                .iter()
+                .all(|arm| self.map_type_ctx(arm, pos, ctx, None) == first)
+            {
+                // Probes must not retain discarded arms. Record dependencies and diagnostics
+                // for the selected type once, including when --include prunes helpers.
+                if sink.is_some() {
+                    self.map_type_ctx(non_null[0], pos, ctx, sink)
+                } else {
+                    first
                 }
-            }
-            if all_same {
-                first.unwrap_or_else(RustType::js_value)
             } else {
                 if let Some(sink) = sink {
                     sink.degraded_types += 1;
@@ -609,11 +617,6 @@ impl IndexedProgram {
                         return mapped;
                     }
                 }
-                if matches!(pos, TypePos::Field | TypePos::ReactProp) {
-                    if let Some(inlined) = sym.shape.inline_for_field() {
-                        return inlined.clone();
-                    }
-                }
                 // Inside `impl Foo<T>`, a self-reference matching `Foo` (with matching arity or
                 // empty type args when non-generic) maps ergonomically to `Self`.
                 if ctx.self_name == Some(sym.rust_name.as_str())
@@ -632,6 +635,11 @@ impl IndexedProgram {
                         _ => None,
                     };
                     sink.referenced_types.insert((owner_scope, name.clone()));
+                }
+                if matches!(pos, TypePos::Field | TypePos::ReactProp) {
+                    if let Some(inlined) = sym.shape.inline_for_field() {
+                        return inlined.clone();
+                    }
                 }
                 return self.build_symbol_ref(
                     &sym.rust_name,
@@ -661,7 +669,7 @@ impl IndexedProgram {
                 }
             }
 
-            return RustType::js_value();
+            return unresolved_reference(type_ref, sink);
         }
 
         // Namespace-qualified type reference like `Chart.ChartOptions` or `A.B.Config`.
@@ -693,11 +701,6 @@ impl IndexedProgram {
                     }
                     return Self::map_string_union_enum_ref(is_nullable, pos);
                 }
-                if matches!(pos, TypePos::Field | TypePos::ReactProp) {
-                    if let Some(inlined) = sym.shape.inline_for_field() {
-                        return inlined.clone();
-                    }
-                }
                 if let Some(sink) = sink.as_deref_mut() {
                     sink.referenced_types
                         .insert((Some(ns_key.clone()), item_key));
@@ -708,6 +711,11 @@ impl IndexedProgram {
                     .cloned()
                     .unwrap_or_else(|| sanitize_snake_ident(&ns_key.replace('.', "_")));
                 let qualified = format!("{mod_name}::{}", sym.rust_name);
+                if matches!(pos, TypePos::Field | TypePos::ReactProp) {
+                    if let Some(inlined) = sym.shape.inline_for_field() {
+                        return inlined.clone();
+                    }
+                }
                 return self.build_symbol_ref(
                     &qualified,
                     &sym.shape,
@@ -727,7 +735,7 @@ impl IndexedProgram {
             }
         }
 
-        RustType::js_value()
+        unresolved_reference(type_ref, sink)
     }
 
     pub(super) fn map_react_type_ref(
@@ -736,6 +744,20 @@ impl IndexedProgram {
         type_args: &[TsType],
         pos: TypePos,
     ) -> Option<RustType> {
+        // A React state setter accepts either a value or an updater function.
+        let react_type = |path: &[String], name: &str| match path {
+            [leaf] => leaf == name,
+            [ns, leaf] => leaf == name && is_react_namespace_ident(ns, &self.react_namespaces),
+            _ => false,
+        };
+        if react_type(path, "Dispatch")
+            && matches!(type_args, [TsType::Reference(action)] if react_type(&action.path, "SetStateAction"))
+        {
+            return Some(RustType::JsFn {
+                args: vec![RustType::js_value()],
+                ret: Box::new(RustType::Unit),
+            });
+        }
         if let Some(event_ty) = map_mires_react_event_handler(path, &self.react_namespaces) {
             let ev = RustType::Named {
                 path: event_ty.to_owned(),

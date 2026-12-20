@@ -38,9 +38,7 @@ pub(crate) use chunks::is_chunked;
 pub(crate) use emit::is_namer_name;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
 
-#[cfg(test)]
-use chunks::write_chunks;
-use chunks::{reach_primary_entry, write_chunks_with_reported, LinkTarget, ResolvedLinkConfig};
+use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig};
 use classes::ExportWireName;
 #[cfg(test)]
 use dedup_items::dedup;
@@ -48,9 +46,9 @@ use dedup_items::dedup_with_source_ranks;
 #[cfg(test)]
 use emit::print_units_with_opts;
 use emit::{
-    build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks,
-    print_units_with_box_sym_mode, select_box_sym_mode_with_prescan, shim_import,
-    stub_missing_checked, stub_missing_checked_with_live, PrintedUnit, Unit,
+    build_deployment_manifest, finalize_deployment_manifest, insert_weak_fallbacks, print_units,
+    select_box_sym_mode_with_prescan, shim_import, stub_missing_checked,
+    stub_missing_checked_with_live, PrintedUnit, Unit,
 };
 use facades::{byte_string_facades, js_export_facades};
 use statics::{InitializedItem, Placed};
@@ -836,7 +834,6 @@ struct FinalizedProgram<'a> {
     lane_run: compile::LaneRun,
     layout: Vec<FinalizedStep>,
     stubs: Vec<LinkItem>,
-    primary_reported_zombies: BTreeSet<JsName>,
     precomputed_box_sym: Option<crate::runtime_emit::BoxSymMode>,
     pruned_dropped_items: usize,
     pruned_dropped_bytes: usize,
@@ -1480,44 +1477,10 @@ impl<'a> LoweredProgram<'a> {
             self.lane_run.retain_reachable(&self.reachable);
         }
         report_wasm_bindgen_imports(dcx, &self.table, &self.reachable, &self.parent_idx);
-        let mut primary_reported_zombies = BTreeSet::new();
-        let (stubs, layout) = if let Some(split) = self.config.target.as_split() {
-            // In split mode, the primary entry module holds ONLY unchunked entry points and their
-            // dependencies so chunk-only exports and exclusive external imports (e.g.
-            // `react-dom/server` in an `ssr` chunk) never leak into the primary entry.
-            let (primary_reachable, primary_parent_idx) =
-                reach_primary_entry(&self.table, &self.config.opts, &split);
-            if primary_reachable.iter().any(|name| {
-                self.table
-                    .get(name)
-                    .is_some_and(|item| !item.zombies.is_empty())
-            }) {
-                let parents = materialize_parents(&primary_reachable, &primary_parent_idx);
-                report_zombies(
-                    dcx,
-                    &self.table,
-                    &primary_reachable,
-                    &parents,
-                    None,
-                    &mut primary_reported_zombies,
-                );
-            }
-            let stubs = crate::profile::time("link.finalize.stubs", || {
-                stub_missing_checked(dcx, &self.table, &primary_reachable)
-            });
-            let placed = crate::profile::time("link.finalize.layout", || {
-                layout(&self.table, &primary_reachable)
-            });
-            let layout = crate::profile::time("link.finalize.statics", || {
-                statics::initialize_all(dcx, placed)
-                    .into_iter()
-                    .map(|step| match step {
-                        InitializedItem::Single(item) => FinalizedStep::Item(item.name.clone()),
-                        InitializedItem::Cycle(items) => FinalizedStep::Cycle(items),
-                    })
-                    .collect()
-            });
-            (stubs, layout)
+        let (stubs, layout) = if self.config.is_split() {
+            // The partition owns all split layouts, including the primary module. An item
+            // reachable from the primary may actually need to be initialized in shared.
+            (Vec::new(), Vec::new())
         } else {
             // When a large fraction of `table` is reachable (typical on whole-program builds), scan
             // the already-sorted `BTreeMap` once to obtain sorted live `&LinkItem`s, zombie presence,
@@ -1600,7 +1563,6 @@ impl<'a> LoweredProgram<'a> {
             lane_run: self.lane_run,
             layout,
             stubs,
-            primary_reported_zombies,
             precomputed_box_sym,
             pruned_dropped_items: self.pruned_dropped_items,
             pruned_dropped_bytes: self.pruned_dropped_bytes,
@@ -1993,55 +1955,52 @@ impl FinalizedProgram<'_> {
             let _prof = crate::profile::scope("link.strip_jir");
             strip_table_jir_bodies(&mut self.table, &mut self.layout);
         }
-        let precomputed_box_sym = self.precomputed_box_sym;
-        let unit = Unit {
-            label: label.to_owned(),
-            dest: self.config.target.unit_dest(),
-            items: self.ordered_items(),
-            exports: BTreeSet::new(),
-            test_main: unit_test_main,
-        };
-        let wide_byte_views = self.lane_run.wide_byte_views();
-        let world2_mode = self.lane_run.world2_mode();
-        let mut printed = crate::profile::time("link.print", || {
-            print_units_with_box_sym_mode(
-                dcx,
-                &self.config.opts,
-                sources,
-                std::slice::from_ref(&unit),
-                wide_byte_views,
-                world2_mode,
-                precomputed_box_sym,
-            )
-        });
-        let mut deployment = crate::profile::time("link.manifest", || {
-            build_deployment_manifest(
-                &self.config.opts,
-                &unit,
-                &mut printed,
-                label,
-                self.config.output(),
-                self.config.is_split(),
-                self.lane_run.react_report(),
-            )
-        });
-
-        drop(unit);
-
-        write_reports_and_sidecars(dcx, label, &self, printed.first());
-
-        if let Some(split) = self.config.target.as_split() {
-            write_chunks_with_reported(
+        let (printed, deployment) = if let Some(split) = self.config.target.as_split() {
+            let Some(output) = write_chunks(
                 dcx,
                 &self.config.opts,
                 sources,
                 &self.table,
                 &split,
-                &mut deployment,
-                wide_byte_views,
-                &mut self.primary_reported_zombies,
-            );
-        }
+                label,
+                &self.lane_run,
+            ) else {
+                return String::new();
+            };
+            output
+        } else {
+            let unit = Unit {
+                label: label.to_owned(),
+                dest: self.config.target.unit_dest(),
+                items: self.ordered_items(),
+                exports: BTreeSet::new(),
+                test_main: unit_test_main,
+            };
+            let mut printed = crate::profile::time("link.print", || {
+                print_units(
+                    dcx,
+                    &self.config.opts,
+                    sources,
+                    std::slice::from_ref(&unit),
+                    self.lane_run.wide_byte_views(),
+                    self.lane_run.world2_mode(),
+                    emit::InlineRuntime::Local(self.precomputed_box_sym),
+                )
+            });
+            let deployment = crate::profile::time("link.manifest", || {
+                build_deployment_manifest(
+                    &self.config.opts,
+                    &unit,
+                    &mut printed,
+                    label,
+                    self.config.output(),
+                    false,
+                    self.lane_run.react_report(),
+                )
+            });
+            (printed.pop().expect("one primary unit"), deployment)
+        };
+        write_reports_and_sidecars(dcx, label, &self, Some(&printed));
 
         if let Some(path) = self.config.output().filter(|_| dcx.errors() == 0) {
             crate::profile::time("link.manifest", || {
@@ -2049,10 +2008,8 @@ impl FinalizedProgram<'_> {
             });
         }
 
-        let text = printed
-            .pop()
-            .map(|program| program.text)
-            .unwrap_or_default();
+        let mut printed = printed;
+        let text = std::mem::take(&mut printed.text);
         {
             let _prof = crate::profile::scope("link.cleanup");
             if should_skip_cli_exit_cleanup(dcx) {
@@ -2461,7 +2418,7 @@ fn reach_from_indexed(
             // The intersection: an identifier that names no item is a local, a JS builtin or a
             // property, and none of those keep anything alive. A namer-shaped name (its `$h` hash
             // infix) that no item defines is a call the monomorphization collector proved
-            // unreachable and therefore never produced; `stub_missing` gives it a body that
+            // unreachable and therefore never produced; `stub_missing_checked` gives it a body that
             // throws. Recording misses in `visited` avoids probing `table` repeatedly for
             // ubiquitous JS globals like `Math` or `Object`.
             if !visited.insert(referenced.as_str()) {
@@ -2887,9 +2844,9 @@ pub(crate) struct TestJirFnSpec<'a> {
 mod tests {
     use std::path::PathBuf;
 
-    use mires_jsast::artifact::{ArtifactManifest, EntryKind, ARTIFACT_SCHEMA};
+    use mires_jsast::artifact::EntryKind;
 
-    use crate::item::{ItemMap, Linkage, CLEANUP_LOWERING_REQUIRED, FORMAT_VERSION};
+    use crate::item::{ItemMap, Linkage, CLEANUP_LOWERING_REQUIRED};
     use crate::jir::conflict::ConflictRelation;
     use crate::opts::DiscoverChunks;
 
@@ -4446,25 +4403,16 @@ assert.strictEqual(get_drops(), 2);
             ]
         );
         let split = cfg.target.as_split().expect("expected split target");
-        let mut deployment = ArtifactManifest {
-            schema: ARTIFACT_SCHEMA,
-            object_format: FORMAT_VERSION,
-            jir_schema: crate::jir::JIR_SCHEMA,
-            semantic_policy: "faithful".to_owned(),
-            syntax_ceiling: "latest".to_owned(),
-            entries: BTreeMap::new(),
-            artifacts: BTreeMap::new(),
-            react: None,
-        };
-        write_chunks(
+        let (_, deployment) = write_chunks(
             &dcx,
             &cfg.opts,
             &BTreeMap::new(),
             &table,
             &split,
-            &mut deployment,
-            false,
-        );
+            "app",
+            &compile::LaneRun::default(),
+        )
+        .expect("split program");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(deployment.entries["counter"].kind, EntryKind::Entry);
         assert_eq!(deployment.entries["bg"].kind, EntryKind::Entry);
@@ -4533,25 +4481,16 @@ assert.strictEqual(get_drops(), 2);
         assert_eq!(dcx.errors(), 0);
         assert_eq!(cfg.opts.chunks().len(), 2);
         let split = cfg.target.as_split().expect("expected split target");
-        let mut mjs_deployment = ArtifactManifest {
-            schema: ARTIFACT_SCHEMA,
-            object_format: FORMAT_VERSION,
-            jir_schema: crate::jir::JIR_SCHEMA,
-            semantic_policy: "faithful".to_owned(),
-            syntax_ceiling: "latest".to_owned(),
-            entries: BTreeMap::new(),
-            artifacts: BTreeMap::new(),
-            react: None,
-        };
-        write_chunks(
+        let (_, mjs_deployment) = write_chunks(
             &dcx,
             &cfg.opts,
             &BTreeMap::new(),
             &multi_table,
             &split,
-            &mut mjs_deployment,
-            false,
-        );
+            "app",
+            &compile::LaneRun::default(),
+        )
+        .expect("split program");
         assert_eq!(dcx.errors(), 0);
         assert!(mjs_dir.join("counter.mjs").exists());
         assert!(mjs_dir.join("counter.d.mts").exists());
@@ -5322,6 +5261,195 @@ assert.strictEqual(get_drops(), 2);
     }
 
     #[test]
+    fn split_chunks_share_only_the_required_inline_runtime_members() {
+        use mires_jsast::artifact::{manifest_path, ValidatedManifest};
+
+        let dir = std::env::temp_dir().join(format!("mires-split-runtime-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("app.mjs");
+        let mut clock = duplicate(
+            "clock",
+            "function clock() { return __rt.js_now_ms(); }\n",
+            Some(1),
+            Some(1),
+        );
+        clock.linkage = Linkage::exported(clock.name.clone());
+        let mut call = duplicate(
+            "call",
+            "function call() { return __rt.js_catch_unwind(clock); }\n",
+            Some(2),
+            Some(2),
+        );
+        call.refs.insert(clock.name.clone());
+        call.linkage = Linkage::exported(call.name.clone()).with_chunk("worker".to_owned());
+        let mut idle = duplicate("idle", "function idle() {}\n", Some(3), Some(3));
+        idle.linkage = Linkage::exported(idle.name.clone()).with_chunk("idle".to_owned());
+        let opts = Opts {
+            module: EsmConfig {
+                chunk_ext: crate::opts::ChunkExt::Mjs,
+                ..EsmConfig::default()
+            },
+            runtime: RuntimeDelivery::Inline,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let main = resolve(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            vec![clock, call, idle],
+            "app",
+            Some(&out),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(!main.contains("__rt"), "{main}");
+        let validated = ValidatedManifest::read(&manifest_path(&out)).unwrap();
+        let manifest = validated.manifest();
+        let runtime = &manifest.entries["shared.runtime"];
+        assert_eq!(runtime.kind, EntryKind::Shared);
+        let mut members = BTreeSet::new();
+        let specifier = format!("./{}", runtime.program);
+        for name in ["shared.mjs", "worker.mjs"] {
+            let program = &manifest.artifacts[name];
+            assert!(program.runtime.is_none());
+            assert_eq!(program.imports[&specifier].as_ref(), Some(&runtime.program));
+            let js = fs::read_to_string(dir.join(name)).unwrap();
+            crate::plan::cost::runtime_members_into(&js, &mut members);
+        }
+        assert!(members.contains("js_catch_unwind") && members.contains("js_now_ms"));
+        assert_eq!(manifest.artifacts[&runtime.program].exports, members);
+        assert!(manifest.artifacts["idle.mjs"].imports.is_empty());
+        // Dev mode installs DevTools formatters privately inside shared.runtime without
+        // exporting `_install_devtools_formatters` or pulling the runtime into `idle.mjs`.
+        let dev_dir =
+            std::env::temp_dir().join(format!("mires-split-runtime-dev-{}", std::process::id()));
+        fs::create_dir_all(&dev_dir).unwrap();
+        let dev_out = dev_dir.join("app.mjs");
+        let dev_opts = Opts {
+            profile: Some(crate::opts::Profile::Dev),
+            ..opts
+        };
+        let mut dev_clock = duplicate(
+            "clock",
+            "function clock() { return __rt.js_now_ms(); }\n",
+            Some(1),
+            Some(1),
+        );
+        dev_clock.linkage = Linkage::exported(dev_clock.name.clone());
+        let mut dev_idle = duplicate("idle", "function idle() {}\n", Some(3), Some(3));
+        dev_idle.linkage = Linkage::exported(dev_idle.name.clone()).with_chunk("idle".to_owned());
+        let mut dev_worker = duplicate(
+            "worker_fn",
+            "function worker_fn() { return __rt.alloc(4); }\n",
+            Some(4),
+            Some(4),
+        );
+        dev_worker.linkage =
+            Linkage::exported(dev_worker.name.clone()).with_chunk("worker".to_owned());
+        let dev_dcx = Sink::new();
+        let _dev_main = resolve(
+            &dev_dcx,
+            &dev_opts,
+            &BTreeMap::new(),
+            vec![dev_clock, dev_worker, dev_idle],
+            "app",
+            Some(&dev_out),
+            None,
+        );
+        assert_eq!(dev_dcx.errors(), 0);
+        let dev_validated = ValidatedManifest::read(&manifest_path(&dev_out)).unwrap();
+        let dev_manifest = dev_validated.manifest();
+        // Even with zero shared Rust items (no shared.mjs), primary and worker still share
+        // `shared.runtime.mjs` so runtime allocation tables stay unified!
+        assert!(!dev_manifest.artifacts.contains_key("shared.mjs"));
+        let dev_rt = &dev_manifest.entries["shared.runtime"];
+        let dev_rt_exports = &dev_manifest.artifacts[&dev_rt.program].exports;
+        assert!(dev_rt_exports.contains("alloc") && dev_rt_exports.contains("js_now_ms"));
+        assert!(!dev_rt_exports.contains("_install_devtools_formatters"));
+        assert!(dev_manifest.artifacts["idle.mjs"].imports.is_empty());
+        let dev_rt_js = fs::read_to_string(dev_dir.join(&dev_rt.program)).unwrap();
+        assert!(dev_rt_js.contains("devtoolsFormatters"));
+        assert!(!dev_rt_js.contains("as _install_devtools_formatters"));
+        fs::remove_dir_all(&dev_dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shared_chunk_does_not_emit_public_class_default_or_dts_for_primary_exports() {
+        use mires_marker_abi::export::{try_encode_class_export, ClassExportOp};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mires-split-shared-internal-only-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("app.mjs");
+        let ctor_name = try_encode_class_export("Counter", ClassExportOp::Ctor).unwrap();
+        let drop_name = try_encode_class_export("Counter", ClassExportOp::Drop).unwrap();
+        let inc_name = try_encode_class_export("Counter", ClassExportOp::Method("inc")).unwrap();
+        let mut ctor = duplicate(
+            &ctor_name,
+            &format!("function {ctor_name}() {{ return {{ v: 0 }}; }}\n"),
+            Some(1),
+            Some(1),
+        );
+        ctor.linkage = Linkage::exported(ctor.name.clone());
+        let mut drop_fn = duplicate(
+            &drop_name,
+            &format!("function {drop_name}(self) {{}}\n"),
+            Some(2),
+            Some(2),
+        );
+        drop_fn.linkage = Linkage::exported(drop_fn.name.clone());
+        let mut inc = duplicate(
+            &inc_name,
+            &format!("function {inc_name}(self) {{ self.v += 1; return self.v; }}\n"),
+            Some(3),
+            Some(3),
+        );
+        inc.linkage = Linkage::exported(inc.name.clone());
+        let mut ssr = duplicate(
+            "render_ssr",
+            &format!("function render_ssr() {{ return {ctor_name}(); }}\n"),
+            Some(4),
+            Some(4),
+        );
+        ssr.refs.insert(ctor.name.clone());
+        ssr.linkage = Linkage::exported(ssr.name.clone()).with_chunk("ssr".to_owned());
+        let opts = Opts {
+            module: EsmConfig {
+                chunk_ext: crate::opts::ChunkExt::Mjs,
+                ..EsmConfig::default()
+            },
+            dts: true,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let main = resolve(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            vec![ctor, drop_fn, inc, ssr],
+            "app",
+            Some(&out),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        // Primary synthesizes the complete `Counter` class; shared.mjs keeps internal bindings
+        // only and must NOT synthesize a partial class or emit `shared.d.mts`.
+        assert!(main.contains("class Counter"), "{main}");
+        assert!(main.contains("inc("), "{main}");
+        let shared = fs::read_to_string(dir.join("shared.mjs")).unwrap();
+        assert!(!shared.contains("class Counter"), "{shared}");
+        assert!(!dir.join("shared.d.mts").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn split_chunks_do_not_leak_chunk_exports_or_exclusive_imports_into_primary_entry() {
         let dir = std::env::temp_dir().join(format!(
             "mires-link-no-chunk-leak-{}-{}",
@@ -5428,6 +5556,13 @@ assert.strictEqual(get_drops(), 2);
         assert!(ssr_chunk.contains("render_ssr"), "{ssr_chunk}");
         assert!(ssr_chunk.contains("react-dom/server"), "{ssr_chunk}");
         assert!(!ssr_chunk.contains("client_app"), "{ssr_chunk}");
+        for module in [&primary_attr, &ssr_chunk] {
+            assert!(module.contains("\"./shared.mjs\""), "{module}");
+            assert!(!module.contains("function shared_helper("), "{module}");
+        }
+        let shared = fs::read_to_string(dir.join("attr").join("shared.mjs")).expect("shared.mjs");
+        assert!(shared.contains("function shared_helper("), "{shared}");
+        assert!(!shared.contains("react-dom/server"), "{shared}");
 
         // 2. Explicit `js-chunk=ssr:render_ssr` alongside unchunked `client_app`.
         let out_cli = dir.join("cli").join("index.mjs");
@@ -5479,7 +5614,49 @@ assert.strictEqual(get_drops(), 2);
         assert!(!primary_all.contains("render_ssr"), "{primary_all}");
         assert!(!primary_all.contains("react-dom/server"), "{primary_all}");
 
-        let _ = fs::remove_dir_all(&dir);
+        // Cargo publishes the primary under a different filename. A primary export called
+        // from a chunk must remain public without any imports from that transient path.
+        let mut items = make_items(true);
+        let helper = items
+            .iter_mut()
+            .find(|i| i.name.as_str() == "shared_helper")
+            .unwrap();
+        helper.linkage = Linkage::exported(helper.name.clone());
+        helper.dts = Some(mires_jsast::dts::Dts {
+            params: vec![],
+            ret: "number".to_owned(),
+            types: BTreeMap::new(),
+            type_imports: BTreeSet::new(),
+            rust: String::new(),
+            throws: None,
+            docs: vec![],
+        });
+        let out = dir.join("raw-name.mjs");
+        let opts = Opts {
+            dts: true,
+            ..attr_opts
+        };
+        let main = resolve(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            items,
+            "app",
+            Some(&out),
+            None,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(
+            main.contains("export { client_app, shared_helper }"),
+            "{main}"
+        );
+        assert!(!main.contains("function shared_helper("), "{main}");
+        let dts = fs::read_to_string(dir.join("raw-name.d.mts")).unwrap();
+        assert!(dts.contains("function shared_helper(): number"), "{dts}");
+        let ssr = fs::read_to_string(dir.join("ssr.mjs")).unwrap();
+        assert!(ssr.contains("\"./shared.mjs\""), "{ssr}");
+        assert!(!ssr.contains("raw-name"), "{ssr}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

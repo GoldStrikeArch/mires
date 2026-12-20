@@ -87,79 +87,57 @@ pub(crate) struct DoctorBuildArtifacts {
 
 /// Build a crate with declarations enabled and return emitted `.d.mts` paths for `cargo mires types`.
 pub(crate) fn build_artifacts_for_types(opts: &BuildCliOptions) -> Result<TypesBuildArtifacts> {
-    let ctx = metadata::load_package_context(opts)?;
-    let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
-        mires_root_override: opts.mires_root.as_deref(),
-        profile: ctx.config.profile,
-        panic: ctx.config.panic,
-        panic_fmt: ctx.config.panic_fmt,
-        rust_opt_level: None,
-        clean: false,
-        verbose: opts.verbose,
-    })?;
+    let mut ctx = metadata::load_package_context(opts)?;
+    ctx.config.out_dir = ctx
+        .target_directory
+        .join("mires-types")
+        .join(&ctx.package.name);
+    let published = compile_and_publish(opts, &ctx)?;
+    let mut chunks = published.manifest.map(|m| m.chunks).unwrap_or_default();
+    let mut dts = published.dts;
 
-    let emit_args = build_emit_args(&ctx.config);
-    let link_args = build_link_args(&ctx);
-
-    let record_file = TempFileGuard::new(temp_record_path(&ctx.package.name));
-    let artifact_path = run_cargo_rustc(
-        opts,
-        &ctx,
-        &toolchain,
-        &emit_args,
-        &link_args,
-        record_file.path(),
-    )?;
-
-    let recorded_raw = fs::read_to_string(record_file.path())
-        .ok()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| !p.as_os_str().is_empty());
-    drop(record_file);
-
-    let published = publish_artifacts(&ctx, &toolchain, &artifact_path, recorded_raw.as_deref())?;
-    let chunks = published.manifest.map(|m| m.chunks).unwrap_or_default();
+    // An explicit declaration destination can be a staged npm package. Copy only
+    // declarations, preserving the entry/chunk layout and all existing JS.
+    if let Some(out) = &opts.out_dir {
+        for path in dts
+            .iter_mut()
+            .chain(chunks.iter_mut().filter_map(|c| c.dts.as_mut()))
+        {
+            let rel = path
+                .strip_prefix(&ctx.config.out_dir)
+                .map_err(|err| MiresError::Build(err.to_string()))?;
+            let dest = out.join(rel);
+            if let Some(dir) = dest.parent() {
+                fs::create_dir_all(dir)
+                    .map_err(|err| io_err(format!("failed to create `{}`", dir.display()), err))?;
+            }
+            if !same_existing_file(path, &dest) {
+                fs::copy(&*path, &dest).map_err(|err| {
+                    io_err(
+                        format!("failed to copy declarations to `{}`", dest.display()),
+                        err,
+                    )
+                })?;
+            }
+            *path = dest;
+        }
+    }
 
     Ok(TypesBuildArtifacts {
         manifest_dir: ctx.package.manifest_dir,
-        dts: published.dts,
+        dts,
         chunks,
     })
 }
 
 /// Build a crate and return emitted JS + `.d.mts` paths for `cargo mires doctor --project`.
 pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<DoctorBuildArtifacts> {
-    let ctx = metadata::load_package_context(opts)?;
-    let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
-        mires_root_override: opts.mires_root.as_deref(),
-        profile: ctx.config.profile,
-        panic: ctx.config.panic,
-        panic_fmt: ctx.config.panic_fmt,
-        rust_opt_level: None,
-        clean: false,
-        verbose: opts.verbose,
-    })?;
-
-    let emit_args = build_emit_args(&ctx.config);
-    let link_args = build_link_args(&ctx);
-
-    let record_file = TempFileGuard::new(temp_record_path(&ctx.package.name));
-    let artifact_path = run_cargo_rustc(
-        opts,
-        &ctx,
-        &toolchain,
-        &emit_args,
-        &link_args,
-        record_file.path(),
-    )?;
-
-    let recorded_raw = fs::read_to_string(record_file.path())
-        .ok()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| !p.as_os_str().is_empty());
-    drop(record_file);
-
-    let published = publish_artifacts(&ctx, &toolchain, &artifact_path, recorded_raw.as_deref())?;
+    let mut ctx = metadata::load_package_context(opts)?;
+    ctx.config.out_dir = ctx
+        .target_directory
+        .join("mires-doctor")
+        .join(&ctx.package.name);
+    let published = compile_and_publish(opts, &ctx)?;
     let (chunk_programs, external_imports) = match published.manifest {
         Some(m) => (
             m.chunks.into_iter().map(|c| c.path).collect(),
@@ -178,10 +156,7 @@ pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<Docto
     })
 }
 
-/// Run `cargo mires build`: ensure sysroot, invoke `cargo rustc`, publish artifacts.
-pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
-    let started = Instant::now();
-    let ctx = metadata::load_package_context(opts)?;
+fn compile_and_publish(opts: &BuildCliOptions, ctx: &PackageContext) -> Result<PublishedArtifacts> {
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
         profile: ctx.config.profile,
@@ -193,12 +168,12 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     })?;
 
     let emit_args = build_emit_args(&ctx.config);
-    let link_args = build_link_args(&ctx);
+    let link_args = build_link_args(ctx);
 
     let record_file = TempFileGuard::new(temp_record_path(&ctx.package.name));
     let artifact_path = run_cargo_rustc(
         opts,
-        &ctx,
+        ctx,
         &toolchain,
         &emit_args,
         &link_args,
@@ -211,7 +186,14 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty());
     drop(record_file);
 
-    let published = publish_artifacts(&ctx, &toolchain, &artifact_path, recorded_raw.as_deref())?;
+    publish_artifacts(ctx, &toolchain, &artifact_path, recorded_raw.as_deref())
+}
+
+/// Run `cargo mires build`: ensure sysroot, invoke `cargo rustc`, publish artifacts.
+pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
+    let started = Instant::now();
+    let ctx = metadata::load_package_context(opts)?;
+    let published = compile_and_publish(opts, &ctx)?;
     let elapsed_secs = started.elapsed().as_secs_f64();
 
     match ctx.config.message_format {

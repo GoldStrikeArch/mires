@@ -31,6 +31,9 @@ use classify::{
 use helpers::MarshalEmitter;
 
 pub(crate) use classify::find_unsupported_nested_collection;
+#[cfg(test)]
+use classify::missing_entry_carrier;
+pub(super) use classify::{check_export_out_ty, check_marshal_input_ty, check_marshal_output_ty};
 pub use helpers::{FinalizedMarshalPool, MarshalRecorder};
 
 #[inline]

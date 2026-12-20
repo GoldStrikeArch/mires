@@ -2154,6 +2154,19 @@ mod mock_ui;
 use mires::prelude::*;
 use mires_react::prelude::*;
 use mock_ui::{ButtonVariant, DefaultChip, Dialog, DialogTrigger, MuiButton};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[component(export)]
+pub fn ScoreBoard(
+    scores: HashMap<String, i32>,
+    ranked: BTreeMap<u32, i32>,
+    bonus: Option<HashSet<i32>>,
+    #[prop(default)] extra: BTreeSet<i32>,
+) -> Element {
+    let total = scores.values().sum::<i32>() + ranked.values().sum::<i32>()
+        + bonus.unwrap_or_default().iter().sum::<i32>() + extra.iter().sum::<i32>();
+    rsx! { <p data-testid="score-board">{format!("total={total}")}</p> }
+}
 
 #[js_export(rename_all = "camelCase")]
 pub struct OneShotPayload {
@@ -2572,6 +2585,10 @@ for (const [label, report] of [["dev", devRep], ["release", relRep]]) {
   assert.ok(!dts.includes("ext$"), `${label}: leaked ext$`);
   assert.ok(dts.includes('import type * as React from "react";'), `${label}: missing React import type`);
   assert.ok(dts.includes("export type ProfileCardProps ="), `${label}: missing ProfileCardProps`);
+  assert.ok(dts.includes("scores: Record<string, number>"), `${label}: missing string map`);
+  assert.ok(dts.includes("ranked: Map<number, number>"), `${label}: missing numeric map`);
+  assert.ok(dts.includes("bonus?: Set<number>"), `${label}: missing optional set`);
+  assert.ok(dts.includes("extra?: Set<number>"), `${label}: missing defaulted set`);
   assert.ok(dts.includes("onSelect: (arg0: string) => void"), `${label}: missing camelCase onSelect Callback`);
   assert.ok(dts.includes("onClose?: () => void"), `${label}: missing optional 0-arg onClose Callback`);
   assert.ok(dts.includes("export declare function ProfileCard(props: ProfileCardProps): React.ReactElement;"), `${label}: missing ProfileCard fn`);
@@ -2611,6 +2628,12 @@ for (const [label, report] of [["dev", devRep], ["release", relRep]]) {
   // Non-Clone exported prop struct + export_default component!
   root1.render(jsx(mod.OneShotBadge, { payload: { label: "Token", value: 7 } }));
   assert.equal(textContent(byTestId(host1, "oneshot-badge")), "Token:7");
+  const scores = { a: 1, b: 2 };
+  const ranked = new Map([[7, 4]]);
+  root1.render(jsx(mod.ScoreBoard, { scores, ranked, bonus: new Set([8]), extra: new Set([16]) }));
+  assert.equal(textContent(byTestId(host1, "score-board")), "total=31");
+  root1.render(jsx(mod.ScoreBoard, { scores, ranked }));
+  assert.equal(textContent(byTestId(host1, "score-board")), "total=7");
   root1.render(jsx(mod.default, { heading: "DefaultExportWorks" }));
   assert.equal(textContent(byTestId(host1, "default-panel")), "DefaultExportWorks");
   root1.unmount();

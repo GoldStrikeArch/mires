@@ -7,7 +7,7 @@ use syn::{
     spanned::Spanned, FnArg, GenericArgument, Ident, ItemFn, Pat, PathArguments, ReturnType, Type,
 };
 
-use crate::attr_common::{rt_support_path, strip_raw_ident, unwrap_type_group};
+use crate::attr_common::{rt_support_path, strip_raw_ident, unwrap_type_group, unwrap_type_parens};
 
 use super::attrs::{validate_js_export_ident, FnExportKind, FnExportNaming, FnExportSpec};
 use super::class::substitute_self_type;
@@ -35,12 +35,34 @@ pub(super) enum ParamMode {
     Async,
 }
 
-/// Matches top-level `HashMap<K, V>` or `BTreeMap<K, V>` by last path segment and 2 type args.
+/// Returns `true` when `path` is either an unqualified collection name (`HashMap`, `BTreeMap`,
+/// `HashSet`, `BTreeSet`) or a standard-library `std`/`alloc` path (including std-only
+/// submodules like `hash_map`/`btree_map`, and `collections::BTree*`), excluding host-backed
+/// `mires::collections::*` / `collections::Hash*` and third-party collections.
+fn is_std_collection_path(path: &syn::Path) -> bool {
+    if path.segments.len() <= 1 {
+        return true;
+    }
+    let first = path.segments[0].ident.to_string();
+    let last = path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    match first.as_str() {
+        "std" | "alloc" | "hash_map" | "hash_set" | "btree_map" | "btree_set" => true,
+        "collections" => matches!(last.as_str(), "BTreeMap" | "BTreeSet"),
+        _ => false,
+    }
+}
+
+/// Matches top-level `HashMap<K, V>` or `BTreeMap<K, V>` (unqualified or `std`/`alloc` path)
+/// with default type arguments (2 type args), leaving `mires::collections::HashMap` untouched.
 pub(super) fn classify_map_param(ty: &Type) -> Option<(MapKind, &Type, &Type)> {
-    let Type::Path(type_path) = unwrap_type_group(ty) else {
+    let Type::Path(type_path) = unwrap_type_parens(ty) else {
         return None;
     };
-    if type_path.qself.is_some() {
+    if type_path.qself.is_some() || !is_std_collection_path(&type_path.path) {
         return None;
     }
     let last = type_path.path.segments.last()?;
@@ -64,12 +86,13 @@ pub(super) fn classify_map_param(ty: &Type) -> Option<(MapKind, &Type, &Type)> {
     Some((kind, key_ty, val_ty))
 }
 
-/// Matches top-level `HashSet<T>` or `BTreeSet<T>` by last path segment and 1 type arg.
+/// Matches top-level `HashSet<T>` or `BTreeSet<T>` (unqualified or `std`/`alloc` path)
+/// with default type arguments (1 type arg), leaving `mires::collections::HashSet` untouched.
 pub(super) fn classify_set_param(ty: &Type) -> Option<(SetKind, &Type)> {
-    let Type::Path(type_path) = unwrap_type_group(ty) else {
+    let Type::Path(type_path) = unwrap_type_parens(ty) else {
         return None;
     };
-    if type_path.qself.is_some() {
+    if type_path.qself.is_some() || !is_std_collection_path(&type_path.path) {
         return None;
     }
     let last = type_path.path.segments.last()?;
@@ -88,6 +111,47 @@ pub(super) fn classify_set_param(ty: &Type) -> Option<(SetKind, &Type)> {
         return None;
     };
     Some((kind, elem_ty))
+}
+
+fn collection_carrier(ty: &Type, rt: &TokenStream) -> Option<TokenStream> {
+    if let Some((kind, key, value)) = classify_map_param(ty) {
+        return Some(match kind {
+            MapKind::HashMap => quote! { #rt::JsMapEntries<#key, #value> },
+            MapKind::BTreeMap => quote! { #rt::JsBTreeMapEntries<#key, #value> },
+        });
+    }
+    let (kind, elem) = classify_set_param(ty)?;
+    Some(match kind {
+        SetKind::HashSet => quote! { #rt::JsSetEntries<#elem> },
+        SetKind::BTreeSet => quote! { #rt::JsBTreeSetEntries<#elem> },
+    })
+}
+
+/// Frameworks decoding fields individually need the same carriers as exported arguments.
+/// Keep the declared field type for TypeScript and native callers. Only the decoder sees
+/// the entry vector, and Rust builds the collection with its normal hash or ordering rules.
+pub(crate) fn decode_export_input(input: syn::parse::ParseStream<'_>) -> syn::Result<TokenStream> {
+    let rt: syn::Path = input.parse()?;
+    input.parse::<syn::Token![;]>()?;
+    let ty: Type = input.parse()?;
+    input.parse::<syn::Token![;]>()?;
+    let decode: syn::Path = input.parse()?;
+    input.parse::<syn::Token![;]>()?;
+    let args: TokenStream = input.parse()?;
+    let optional = crate::attr_common::extract_option_inner(&ty);
+    let inner = optional.unwrap_or(&ty);
+    let Some(carrier) = collection_carrier(inner, &quote!(#rt)) else {
+        return Ok(quote! { #decode::<#ty>(#args) });
+    };
+    let collect = quote! { <#inner as ::core::iter::FromIterator<_>>::from_iter };
+    Ok(if optional.is_some() {
+        quote! {
+            #decode::<::core::option::Option<#carrier>>(#args)
+                .map(|__mires_entries| #collect(__mires_entries.0))
+        }
+    } else {
+        quote! { #collect(#decode::<#carrier>(#args).0) }
+    })
 }
 
 /// Outer container around a rewritten `BTreeMap` / `BTreeSet` export return type.
@@ -148,7 +212,7 @@ pub(super) fn prepare_wrapper_return(
     rt: &TokenStream,
     mode: ParamMode,
     self_ty_sub: Option<&Type>,
-) -> PreparedReturn {
+) -> syn::Result<PreparedReturn> {
     let raw_ty: Type = match output {
         ReturnType::Default => syn::parse_quote!(()),
         ReturnType::Type(_, ty) => match self_ty_sub {
@@ -168,7 +232,16 @@ pub(super) fn prepare_wrapper_return(
         }
     };
     if mode == ParamMode::Raw {
-        return identity(raw_ty);
+        return Ok(identity(raw_ty));
+    }
+    if let Type::Reference(reference) = unwrap_type_parens(&raw_ty) {
+        if reference.mutability.is_some() {
+            return Err(syn::Error::new_spanned(
+                reference,
+                "`#[js_export]` cannot return a mutable reference (`&mut T`); return an owned \
+                 value or expose a `#[js_export]` class method instead",
+            ));
+        }
     }
     let wrapped = |mapped_ty: Type, wrap: ReturnWrap| PreparedReturn {
         wrapper_output: syn::parse_quote!(-> #mapped_ty),
@@ -176,18 +249,18 @@ pub(super) fn prepare_wrapper_return(
         wrap,
     };
     if let Some((MapKind::BTreeMap, k, v)) = classify_map_param(&raw_ty) {
-        return wrapped(
+        return Ok(wrapped(
             syn::parse_quote!(#rt::JsBTreeMapEntries<#k, #v>),
             ReturnWrap::BTreeMap(WrapContainer::Direct),
-        );
+        ));
     }
     if let Some((SetKind::BTreeSet, elem)) = classify_set_param(&raw_ty) {
-        return wrapped(
+        return Ok(wrapped(
             syn::parse_quote!(#rt::JsBTreeSetEntries<#elem>),
             ReturnWrap::BTreeSet(WrapContainer::Direct),
-        );
+        ));
     }
-    if let Type::Path(type_path) = unwrap_type_group(&raw_ty) {
+    if let Type::Path(type_path) = unwrap_type_parens(&raw_ty) {
         if type_path.qself.is_none() {
             if let Some(last) = type_path.path.segments.last() {
                 if let PathArguments::AngleBracketed(args) = &last.arguments {
@@ -195,20 +268,20 @@ pub(super) fn prepare_wrapper_return(
                     if seg == "Option" && args.args.len() == 1 {
                         if let Some(GenericArgument::Type(inner)) = args.args.first() {
                             if let Some((MapKind::BTreeMap, k, v)) = classify_map_param(inner) {
-                                return wrapped(
+                                return Ok(wrapped(
                                     syn::parse_quote!(
                                         ::core::option::Option<#rt::JsBTreeMapEntries<#k, #v>>
                                     ),
                                     ReturnWrap::BTreeMap(WrapContainer::Option),
-                                );
+                                ));
                             }
                             if let Some((SetKind::BTreeSet, elem)) = classify_set_param(inner) {
-                                return wrapped(
+                                return Ok(wrapped(
                                     syn::parse_quote!(
                                         ::core::option::Option<#rt::JsBTreeSetEntries<#elem>>
                                     ),
                                     ReturnWrap::BTreeSet(WrapContainer::Option),
-                                );
+                                ));
                             }
                         }
                     } else if seg == "Result" && args.args.len() == 2 {
@@ -219,20 +292,20 @@ pub(super) fn prepare_wrapper_return(
                         ) = (iter.next(), iter.next())
                         {
                             if let Some((MapKind::BTreeMap, k, v)) = classify_map_param(ok_ty) {
-                                return wrapped(
+                                return Ok(wrapped(
                                     syn::parse_quote!(
                                         ::core::result::Result<#rt::JsBTreeMapEntries<#k, #v>, #err_ty>
                                     ),
                                     ReturnWrap::BTreeMap(WrapContainer::Result),
-                                );
+                                ));
                             }
                             if let Some((SetKind::BTreeSet, elem)) = classify_set_param(ok_ty) {
-                                return wrapped(
+                                return Ok(wrapped(
                                     syn::parse_quote!(
                                         ::core::result::Result<#rt::JsBTreeSetEntries<#elem>, #err_ty>
                                     ),
                                     ReturnWrap::BTreeSet(WrapContainer::Result),
-                                );
+                                ));
                             }
                         }
                     }
@@ -240,7 +313,7 @@ pub(super) fn prepare_wrapper_return(
             }
         }
     }
-    identity(raw_ty)
+    Ok(identity(raw_ty))
 }
 
 /// Classification of a non-`'static` immutable reference parameter on a `#[js_export] async fn`
@@ -317,23 +390,28 @@ pub(super) fn prepare_wrapper_params<'a>(
         };
 
         if mode != ParamMode::Raw {
-            if let Some((kind, key_ty, val_ty)) = classify_map_param(&param_ty) {
-                let carrier = match kind {
-                    MapKind::HashMap => quote! { #rt::JsMapEntries<#key_ty, #val_ty> },
-                    MapKind::BTreeMap => quote! { #rt::JsBTreeMapEntries<#key_ty, #val_ty> },
-                };
+            if let Type::Reference(reference) = unwrap_type_parens(&param_ty) {
+                if reference.mutability.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &pat_type.ty,
+                        "`#[js_export]` cannot marshal a mutable reference (`&mut T`) parameter; \
+                         take an owned value and return the updated value instead",
+                    ));
+                }
+            }
+            if let Some(carrier) = collection_carrier(&param_ty, rt) {
                 wrapper_params.push(quote! { #param_ident: #carrier });
                 call_args.push(quote! { ::core::iter::FromIterator::from_iter(#param_ident.0) });
                 continue;
             }
-            if let Some((kind, elem_ty)) = classify_set_param(&param_ty) {
-                let carrier = match kind {
-                    SetKind::HashSet => quote! { #rt::JsSetEntries<#elem_ty> },
-                    SetKind::BTreeSet => quote! { #rt::JsBTreeSetEntries<#elem_ty> },
-                };
-                wrapper_params.push(quote! { #param_ident: #carrier });
-                call_args.push(quote! { ::core::iter::FromIterator::from_iter(#param_ident.0) });
-                continue;
+            if let Some(inner) = crate::attr_common::extract_option_inner(&param_ty) {
+                if let Some(carrier) = collection_carrier(inner, rt) {
+                    wrapper_params.push(quote! { #param_ident: ::core::option::Option<#carrier> });
+                    call_args.push(quote! {
+                        #param_ident.map(|__mires_entries| ::core::iter::FromIterator::from_iter(__mires_entries.0))
+                    });
+                    continue;
+                }
             }
         }
         if mode == ParamMode::Async {
@@ -426,7 +504,7 @@ pub(super) fn expand_export_fn(spec: FnExportSpec, function: ItemFn) -> syn::Res
             let prepared =
                 prepare_wrapper_params(function.sig.inputs.iter(), &rt, ParamMode::Async, None)?;
             let prepared_ret =
-                prepare_wrapper_return(&function.sig.output, &rt, ParamMode::Async, None);
+                prepare_wrapper_return(&function.sig.output, &rt, ParamMode::Async, None)?;
             let fn_ident = &function.sig.ident;
             let ret_ty = &prepared_ret.wrapper_ret_ty;
             let wrapper_params = &prepared.wrapper_params;
@@ -471,7 +549,7 @@ pub(super) fn expand_export_fn(spec: FnExportSpec, function: ItemFn) -> syn::Res
             reject_non_lifetime_generics(&function.sig.generics, "functions")?;
             let mode = if raw { ParamMode::Raw } else { ParamMode::Sync };
             let prepared = prepare_wrapper_params(function.sig.inputs.iter(), &rt, mode, None)?;
-            let prepared_ret = prepare_wrapper_return(&function.sig.output, &rt, mode, None);
+            let prepared_ret = prepare_wrapper_return(&function.sig.output, &rt, mode, None)?;
             let fn_ident = &function.sig.ident;
             let generics = &function.sig.generics;
             let where_clause = &function.sig.generics.where_clause;

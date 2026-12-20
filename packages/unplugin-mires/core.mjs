@@ -1697,10 +1697,8 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     }
     const deadline = Date.now() + maxWaitMs;
     while (daemonChild && !daemonExited && daemonSockPath && Date.now() < deadline) {
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, intervalMs);
-        timer.unref?.();
-      });
+      // In a one-shot build this may be the only handle keeping Node alive until Cargo starts.
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
       if (daemonSockPath && fs.existsSync(daemonSockPath)) {
         return true;
       }

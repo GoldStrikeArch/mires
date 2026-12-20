@@ -69,7 +69,25 @@ pub fn word_count(text: &str) -> usize {
 }
 ```
 
-Run `cargo mires doctor --project`, then test and build as above. Import `wordCount` from the generated module and run your JavaScript tests against it.
+Run `cargo mires doctor --project`, then test and build as above. In a Cargo workspace, pass the member directory to `cargo mires add crates/text-utils` and select the package with `-p text-utils` for builds, tests and project checks.
+
+## Import ESM or ship an npm package
+
+For a crate named `text-utils`, run `cargo mires build --release --dts`. Keep the output directory together so any chunks and local imports resolve. Node, browsers and bundlers can load the module directly. TypeScript reads the adjacent `.d.mts` declarations.
+
+```js
+import { wordCount } from "./target/mires/text_utils.mjs";
+console.log(wordCount("Hello from Rust"));
+```
+
+To share the library with another project, build and pack it in the Rust project.
+
+```sh
+cargo mires build --release --npm
+npm pack ./target/mires
+```
+
+Install the resulting tarball in the JavaScript app with `npm install /path/to/text-utils-0.1.0.tgz` and change the import to `import { wordCount } from "text-utils"`. The consuming project needs neither Cargo nor a Mires plugin. The same workflow works for exported React components. Install the package's peer dependencies in the app and set `use-client = true` under `[package.metadata.mires]` for a Next.js client entry.
 
 The [starter library](cargo-mires/src/scaffold.rs) shows how to return a struct, throw an error from `Result` and call a JavaScript callback. See the [interface contract](CONTRACT.md) for value conversions and error handling and the [Markdown library](examples/npm-markdown/src/lib.rs) for a working package.
 
@@ -92,9 +110,15 @@ cargo mires add --react --vite
 npm install
 ```
 
-Mark a Rust component with `#[component(export)]`. Run `cargo mires types` to generate declarations and import the component from `virtual:mires` in TSX. The [Vite template](cargo-mires/src/scaffold.rs) shows how props and children cross the boundary, including how `on_select` becomes `onSelect`.
+Mark a Rust component with `#[component(export)]` and import it with `import { HelloCard } from "virtual:mires"` in TSX. The [Vite template](cargo-mires/src/scaffold.rs) shows how props and children cross the boundary, including how `on_select` becomes `onSelect`. For custom build scripts run `cargo mires types` before `tsc` on clean checkouts. Use `--nextjs` in place of `--vite` for Next.js.
 
-To call JavaScript from Rust, generate bindings from a package's TypeScript declarations with `cargo mires bindgen`. For example, after installing `@radix-ui/react-dialog`, run `cargo mires bindgen @radix-ui/react-dialog --react -o src/dialog.rs`. The [npm interop example](examples/react-npm-interop/) uses generated components inside `rsx!`. See the [Vite app](examples/vite-react-app/) for hooks and rendering, and [unplugin-mires](packages/unplugin-mires/README.md) for other bundlers.
+To use npm components inside Rust, install the package and generate only the bindings you use. With TypeScript 7, install `npm install -D @typescript/typescript6` alongside it for the compiler API. Use `--ts-resolve` to require that API or `--no-ts-resolve` for the Rust parser.
+
+```sh
+cargo mires bindgen @radix-ui/react-dialog --react --include Root,Trigger,Content -o src/dialog.rs
+```
+
+Declare `mod dialog;` in `src/lib.rs`. Repeat the command with `--check` to detect drift and run `cargo mires check` to compile the bindings. Use `--strict` to reject warnings and type degradations. The [npm interop example](examples/react-npm-interop/) uses generated components inside `rsx!`. See the [Vite app](examples/vite-react-app/) for hooks and [unplugin-mires](packages/unplugin-mires/README.md) for other bundlers.
 
 ## Share Rust between a server and browser
 

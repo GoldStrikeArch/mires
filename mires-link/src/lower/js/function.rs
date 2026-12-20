@@ -370,6 +370,16 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredOut
             "BodySemantic::JsExportOut function must take one argument",
         ));
     };
+    let default_heap = crate::analysis::heap::HeapPlan::default();
+    let boundary_check = super::export_boundary::BoundaryCx {
+        table: input.table,
+        interns: input.interns,
+        heap: input.heap.unwrap_or(&default_heap),
+        str_repr: input.str_repr,
+    };
+    if let Some(reason) = super::export_boundary::check_export_out_ty(&boundary_check, value_ty) {
+        return Err(decline(OpClass::Host, reason));
+    }
     lower_boundary_helper(input, |boundary, param| {
         super::export_boundary::lower_export_out_body(boundary, param, value_ty)
     })
@@ -386,6 +396,17 @@ fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
             "BodySemantic::JsMarshalToJs function must take one argument",
         ));
     };
+    let default_heap = crate::analysis::heap::HeapPlan::default();
+    let boundary_check = super::export_boundary::BoundaryCx {
+        table: input.table,
+        interns: input.interns,
+        heap: input.heap.unwrap_or(&default_heap),
+        str_repr: input.str_repr,
+    };
+    if let Some(reason) = super::export_boundary::check_marshal_output_ty(&boundary_check, value_ty)
+    {
+        return Err(decline(OpClass::Host, reason));
+    }
     lower_boundary_helper(input, |boundary, param| {
         super::export_boundary::lower_marshal_to_js_body(boundary, param, value_ty)
     })
@@ -403,6 +424,16 @@ fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lower
         ));
     }
     let ret_ty = func.sig.result;
+    let default_heap = crate::analysis::heap::HeapPlan::default();
+    let boundary_check = super::export_boundary::BoundaryCx {
+        table: input.table,
+        interns: input.interns,
+        heap: input.heap.unwrap_or(&default_heap),
+        str_repr: input.str_repr,
+    };
+    if let Some(reason) = super::export_boundary::check_marshal_input_ty(&boundary_check, ret_ty) {
+        return Err(decline(OpClass::Host, reason));
+    }
     lower_boundary_helper(input, |boundary, param| {
         super::export_boundary::lower_marshal_from_js_body_with_checks(
             boundary,

@@ -835,6 +835,20 @@ test("transformIndexHtml injects React Fast Refresh preamble once and coexists w
     '<html><head><script type="module">window.$RefreshReg$ = () => {}</script></head><body></body></html>';
   assert.equal(plugin.transformIndexHtml(withPluginReact), withPluginReact);
 
+  // When `@vitejs/plugin-react` is in `config.plugins`, `miresVitePlugin` (`enforce: "pre"`)
+  // defers preamble injection so the page does not receive a duplicate `/@react-refresh` preamble.
+  const withExternalRefresh = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  withExternalRefresh.configResolved({
+    command: "serve",
+    root: fx.root,
+    plugins: [{ name: "vite-plugin-mires" }, { name: "vite:react-refresh" }],
+  });
+  await withExternalRefresh.buildStart.call({});
+  assert.equal(withExternalRefresh.transformIndexHtml(baseHtml), baseHtml);
+
   // `reactRefresh: true` in serve mode works even before `buildStart` and respects custom `refreshRuntimeId`.
   const customRuntimePlugin = miresPlugin({
     crateDir: fx.root,
@@ -1052,6 +1066,8 @@ test("resolves crate-local copied JS assets in out_dir without Fast Refresh wrap
   assert.equal(buildCount, 1);
   assert.ok(addedWatchPaths.includes(srcHelperPath), "tracked crate-local JS source should be watched");
 
+  // Vite's built-in resolver would otherwise pick outHelperPath before our hook runs.
+  assert.equal(plugin.enforce, "pre");
   // Resolves crate-local source files directly against `crateDir/src` (so their own relative
   // imports and TSX/CSS transforms work), falling back to `out_dir` for emitted/copied assets.
   assert.equal(await plugin.resolveId("./helper.js", fx.entryPath), srcHelperPath);

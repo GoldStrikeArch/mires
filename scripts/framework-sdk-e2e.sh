@@ -7,6 +7,7 @@
 #   - `#[js_export(rename_all = "camelCase")]` & `#[js_export(rename = "...")]` on structs & enums
 #   - Attribute-discovered chunks (`#[js_export(chunk = "...")]`), multi-root
 #     chunked ES6 classes, per-chunk `.mjs` + `.d.mts`, and `--npm` subpath `"exports"`
+#   - Static and thread-local identity across imports with external and inline runtimes
 #   - `#[js_export(rename_all = "camelCase")]`, `#[js_export(skip)]`, safe `async` class methods
 #   - Rust `///` doc comments -> `.d.mts` JSDoc, short TS type names, `[Symbol.dispose]` compat
 #   - `cargo-mires build --message-format=json --cfg ...`
@@ -153,6 +154,40 @@ cat >"$ws/islands/src/lib.rs" <<'EOF'
 use fw_dom::{CounterProps, DomNode, ReactiveOwner, UiAction};
 use mires::prelude::*;
 use shared::{format_badge, BadgeData};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+// The atomic is reachable from three entries. Only the primary and counter use the log.
+static VALUE: AtomicU32 = AtomicU32::new(0);
+thread_local! { static LOG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) }; }
+
+#[js_export]
+pub fn record(value: u32) {
+    VALUE.store(value, Ordering::Relaxed);
+    LOG.with(|log| log.borrow_mut().push(value));
+}
+
+#[js_export]
+pub fn snapshot() -> (u32, usize) {
+    (VALUE.load(Ordering::Relaxed), LOG.with(|log| log.borrow().len()))
+}
+
+#[js_export(chunk = "counter")]
+pub fn replace(value: u32) -> (u32, usize) {
+    let previous = VALUE.swap(value, Ordering::Relaxed);
+    let len = LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        let len = log.len();
+        log.push(value);
+        len
+    });
+    (previous, len)
+}
+
+#[js_export(chunk = "search")]
+pub fn latest() -> u32 {
+    VALUE.load(Ordering::Relaxed)
+}
 
 /// Mounts the counter island and formats a badge using shared logic.
 #[js_export(chunk = "counter", rename_all = "camelCase")]
@@ -475,7 +510,13 @@ const shimText = fs.readFileSync(islandsBuild.runtime_file, "utf8");
 assert.ok(!shimText.includes("// The subset of runtime/shim.js"), "release external shim.mjs should be minified");
 
 // Execute auto-discovered island chunks directly in Node ESM!
+const primaryMod = await import(islandsBuild.program);
+primaryMod.record(17);
 const counterMod = await import(counterChunk.path);
+assert.deepEqual(counterMod.replace(33), [17, 1]);
+assert.deepEqual(primaryMod.snapshot(), [33, 2]);
+assert.equal("replace" in primaryMod, false);
+assert.equal("record" in counterMod, false);
 const fakeEl = { tagName: "DIV" };
 const [returnedEl, counterText] = counterMod.mountCounter(fakeEl, { label: "clicks", count: 4 });
 assert.strictEqual(returnedEl, fakeEl, "#[js_opaque] DomNode must pass through by JS identity");
@@ -502,6 +543,9 @@ assert.deepEqual(nextAction, { TAG: "SetValue", newValue: "hello!", key: "title"
 
 const searchChunk = islandsBuild.chunks.find((c) => c.name === "search");
 const searchMod = await import(searchChunk.path);
+assert.equal(searchMod.latest(), 33);
+primaryMod.record(45);
+assert.equal(searchMod.latest(), 45);
 const fakeOwner = { id: 7 };
 const [returnedOwner, searchText] = searchMod.mountSearch(fakeOwner, "rust", 12);
 assert.strictEqual(returnedOwner, fakeOwner, "#[js_opaque] ReactiveOwner must pass through by JS identity");
@@ -584,6 +628,45 @@ assert.ok(!storeDts.includes("rustOnlySecret") && !storeDts.includes("rust_only_
 assert.ok(storeDts.includes("Increments the store counter"), "method JSDoc missing:\n" + storeDts);
 
 console.log("FRAMEWORK_SDK_E2E_NODE_OK");
+EOF
+
+echo "==> Checking split dev output with the inline runtime and chunk-first imports"
+inline_json=$("$cargo_mires" build \
+	--manifest-path "$ws/Cargo.toml" \
+	-p islands \
+	--profile dev \
+	--runtime inline \
+	--npm \
+	--cfg web_client \
+	--message-format json \
+	--out-dir "$tmp/islands-inline" \
+	--target-dir "$tmp/mires-target")
+
+INLINE_JSON="$inline_json" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+const build = JSON.parse(process.env.INLINE_JSON);
+const pkg = JSON.parse(fs.readFileSync(build.package_json, "utf8"));
+for (const chunk of build.chunks.filter(c => c.kind === "shared")) {
+  assert.equal(pkg.exports["./" + chunk.name], undefined, "private chunk leaked to npm exports");
+}
+const load = name => import(build.chunks.find(c => c.name === name).path);
+const runtime = build.manifest.entries["shared.runtime"].program;
+assert.deepEqual(Object.keys(await load("shared.runtime")), build.manifest.artifacts[runtime].exports);
+const counter = await load("counter");
+assert.deepEqual(counter.replace(1), [0, 0]);
+const search = await load("search");
+assert.equal(search.latest(), 1);
+const primary = await import(build.program);
+// Grow the same Vec through both modules, exercising the runtime's allocation tables.
+for (let i = 2; i <= 64; i += 2) {
+  primary.record(i);
+  assert.deepEqual(counter.replace(i + 1), [i, i]);
+}
+assert.deepEqual(primary.snapshot(), [65, 65]);
+assert.equal(search.latest(), 65);
+assert.equal(counter.mountCounter({}, { label: "count", count: 1 })[1], "client:[count:2]");
 EOF
 
 if [ -n "$tsc_bin" ]; then

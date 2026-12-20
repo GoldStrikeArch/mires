@@ -1621,12 +1621,114 @@ fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr
     Ok(arr)
 }
 
+/// `js_bindings!` calls receive host values directly without running export marshaling
+/// (except `&str`, which `boundary_value` converts into the internal string carrier).
+/// Walk stored fields iteratively, stopping at host handle types (`JsValue`, `JsString`,
+/// `JsFn`, `HostBox`, `#[js_interface]`, etc.) so type arguments on handles are not misread
+/// as stored Rust layouts.
+fn owned_import_layout(table: &TypeTable, ty: TypeId) -> Option<&'static str> {
+    use std::collections::BTreeSet;
+
+    use mires_object::jir::types::{AdtKind, BoundaryKind, RepresentationCandidate};
+
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        let Some(desc) = table.get(cur) else {
+            continue;
+        };
+        match desc.boundary_kind() {
+            BoundaryKind::HostAny
+            | BoundaryKind::Opaque
+            | BoundaryKind::HostBox
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::JsString
+            | BoundaryKind::JsObject
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback => continue,
+            BoundaryKind::HostHashMap => return Some("mires::collections::HashMap"),
+            BoundaryKind::HostHashSet => return Some("mires::collections::HashSet"),
+            BoundaryKind::String => return Some("String"),
+            BoundaryKind::Vec => return Some("Vec<T>"),
+            BoundaryKind::Box => return Some("Box<T>"),
+            BoundaryKind::StdHashMap => return Some("std::collections::HashMap"),
+            BoundaryKind::StdHashSet => return Some("std::collections::HashSet"),
+            BoundaryKind::BTreeMap => return Some("BTreeMap"),
+            BoundaryKind::BTreeSet => return Some("BTreeSet"),
+            BoundaryKind::None
+            | BoundaryKind::Option
+            | BoundaryKind::Result
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries => {}
+        }
+        match desc.candidate() {
+            RepresentationCandidate::Rc => return Some("Rc<T>"),
+            RepresentationCandidate::Arc => return Some("Arc<T>"),
+            RepresentationCandidate::RefCell => return Some("RefCell<T>"),
+            RepresentationCandidate::Mutex => return Some("Mutex<T>"),
+            RepresentationCandidate::RwLock => return Some("RwLock<T>"),
+            _ => {}
+        }
+        match &desc.kind {
+            TypeKind::Reference { mutable: true, .. } => return Some("&mut T"),
+            TypeKind::Reference {
+                mutable: false,
+                pointee,
+            } => {
+                let is_str = matches!(
+                    table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Str)
+                );
+                if !is_str {
+                    return Some("&T");
+                }
+            }
+            TypeKind::RawPointer { .. } => return Some("raw-pointer layout"),
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. } => stack.push(*element),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    stack.extend(fields.iter().map(|f| f.ty));
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants {
+                        stack.extend(variant.fields.iter().map(|f| f.ty));
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Lowers a call to a `#[js_extern]` declaration.
 fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| decline(OpClass::Host, "a `#[js_extern]` descriptor is not UTF-8"))?;
     let descriptor =
         Descriptor::decode(text).map_err(|why| decline(OpClass::Host, why.to_string()))?;
+
+    if let Some(result) = op.result {
+        if let Some(layout) = owned_import_layout(cx.table, cx.ty_of(result)?) {
+            return Ok(cx.zombie(format!(
+                "`js_bindings!` import `{}` cannot return a Rust-owned `{layout}` directly or \
+                 inside another value; use `JsString` or return `JsValue` and decode with \
+                 `FromJs` or `marshal_from_js`",
+                descriptor.name,
+            )));
+        }
+    }
 
     let required = descriptor.required_arguments();
     if args.len() < required {
@@ -3559,6 +3661,128 @@ mod tests {
         );
         cx_once.cache_expr(getter_v, jsast::call(jsast::id("getSlice"), Vec::new()));
         jsast::expr_to_string(&lower_call(&mut cx_once, op_once).unwrap())
+    }
+
+    #[test]
+    fn raw_import_results_reject_stored_owned_values_but_not_handle_type_arguments() {
+        use mires_object::jir::types::{AdtKind, AdtMeta, BoundaryKind};
+
+        let (mut interns, ids) = variadic_interns();
+        let opts = Opts::default();
+        let owned = TypeId(60);
+        let record = TypeId(61);
+        let handle = TypeId(62);
+        let named = interns.intern_str("String");
+        for (id, boundary_kind, args) in [
+            (owned, BoundaryKind::String, vec![]),
+            (handle, BoundaryKind::Opaque, vec![owned]),
+        ] {
+            interns.intern_type(type_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(id.0 as u64),
+                    args,
+                    kind: AdtKind::Struct {
+                        name: named,
+                        fields: vec![],
+                    },
+                    meta: AdtMeta {
+                        boundary_kind,
+                        ..AdtMeta::default()
+                    },
+                },
+                false,
+                id == owned,
+            ));
+        }
+        interns.intern_type(type_desc(
+            record,
+            TypeKind::Tuple(vec![ids.js_val, owned]),
+            true,
+            true,
+        ));
+        let mut_ref = TypeId(63);
+        let rc_ty = TypeId(65);
+        interns.intern_type(type_desc(
+            mut_ref,
+            TypeKind::Reference {
+                pointee: ids.js_val,
+                mutable: true,
+            },
+            false,
+            false,
+        ));
+        let rc_name = interns.intern_str("Rc");
+        interns.intern_type(type_desc(
+            rc_ty,
+            TypeKind::Adt {
+                def: def(65),
+                args: vec![ids.js_val],
+                kind: AdtKind::Struct {
+                    name: rc_name,
+                    fields: vec![],
+                },
+                meta: AdtMeta {
+                    candidate: mires_object::jir::types::RepresentationCandidate::Rc,
+                    ..AdtMeta::default()
+                },
+            },
+            false,
+            true,
+        ));
+        let host_hm = TypeId(66);
+        let host_hs = TypeId(67);
+        for (id, boundary_kind, label) in [
+            (host_hm, BoundaryKind::HostHashMap, "HashMap"),
+            (host_hs, BoundaryKind::HostHashSet, "HashSet"),
+        ] {
+            let sym = interns.intern_str(label);
+            interns.intern_type(type_desc(
+                id,
+                TypeKind::Adt {
+                    def: def(id.0 as u64),
+                    args: vec![ids.js_val],
+                    kind: AdtKind::Struct {
+                        name: sym,
+                        fields: vec![],
+                    },
+                    meta: AdtMeta {
+                        boundary_kind,
+                        ..AdtMeta::default()
+                    },
+                },
+                false,
+                false,
+            ));
+        }
+        for (ty, expected) in [
+            (owned, Some("Rust-owned `String`")),
+            (record, Some("Rust-owned `String`")),
+            (mut_ref, Some("`&mut T`")),
+            (ids.ref_slice_js_val, Some("`&T`")),
+            (rc_ty, Some("`Rc<T>`")),
+            (host_hm, Some("`mires::collections::HashMap`")),
+            (host_hs, Some("`mires::collections::HashSet`")),
+            (handle, None),
+            (ids.ref_str, None),
+        ] {
+            let lowered = lower_extern_case(
+                &mut interns,
+                "3.c-.-.0,4.load",
+                &[],
+                ty,
+                ExternCaseOpts::plain(&opts),
+            )
+            .unwrap();
+            match expected {
+                None if ty == handle => assert_eq!(lowered, "load()"),
+                None => assert!(lowered.contains("load()"), "{lowered}"),
+                Some(needle) => {
+                    assert!(lowered.contains(needle), "{lowered}");
+                    assert!(lowered.contains("FromJs"), "{lowered}");
+                }
+            }
+        }
     }
 
     #[test]

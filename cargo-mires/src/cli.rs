@@ -2368,7 +2368,7 @@ Options:
   -o, --out <PATH>            Output path for the ambient shim (default: `src/mires-env.d.ts` or `mires-env.d.ts`)
       --no-shim               Emit only `.d.mts` files in `--out-dir` without writing `mires-env.d.ts`
       --virtual-id <ID>       Virtual module specifier (default: `virtual:mires`)
-      --out-dir <DIR>         Output directory for compiled artifacts (default: `<target_dir>/mires`)
+      --out-dir <DIR>         Declaration directory (default: `<target_dir>/mires-types/<package>`)
       --target-dir <DIR>      Override Cargo target directory
       --mires-root <DIR>      Path to a local Mires checkout or installed toolchain bundle
       --release               Build with release optimizations
@@ -2464,7 +2464,7 @@ Options:
       --use-mires-web         Map standard DOM/Web types (`HTMLElement`, `Document`, ...) to `mires_web::*`
       --react                 Emit `mires_react::extern_components!` and `mires_react::*` types for React `.d.ts`
       --ts-resolve / --no-ts-resolve
-                              Enable or disable TypeScript compiler type-resolution assistance
+                              Require or skip the TypeScript compiler API (default: auto, TypeScript 7 needs @typescript/typescript6)
       --no-follow             Do not follow relative `import` / `export ... from` across `.d.ts` files
       --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
       --strict                Fail if warnings, 0 declarations, or `JsValue` degradations occur

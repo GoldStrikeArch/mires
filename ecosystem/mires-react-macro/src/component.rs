@@ -1185,6 +1185,17 @@ fn build_export_prop_plan<'a>(
         PropDefault::Expr(expr) => quote! { (#expr) },
     });
 
+    let decode = |field_ty: &TokenStream| {
+        quote! {
+            ::mires_react::__private::mires::__export::__decode_export_input!(
+                ::mires_react::__private::mires::__export;
+                #field_ty;
+                ::mires_react::__private::export_decode_prop_named;
+                #raw_ident, #display_name, #js_key,
+            )
+        }
+    };
+
     let wrap_opt = |base: TokenStream, def: &Option<TokenStream>| match def {
         Some(def) => quote! {
             match #base {
@@ -1219,13 +1230,7 @@ fn build_export_prop_plan<'a>(
                     (quote! { #ty }, None)
                 }
             };
-        let raw_decode = quote! {
-            ::mires_react::__private::export_decode_prop_named::<#field_ty>(
-                #raw_ident,
-                #display_name,
-                #js_key,
-            )
-        };
+        let raw_decode = decode(&field_ty);
         let (base_fwd, base_decode) = match map_fn {
             Some(cb) => (
                 quote! { __mires_props.#id.map(#cb) },
@@ -1274,13 +1279,7 @@ fn build_export_prop_plan<'a>(
                 (quote! { ::core::option::Option<#ty> }, None)
             }
         };
-        let raw_decode = quote! {
-            ::mires_react::__private::export_decode_prop_named::<#field_ty>(
-                #raw_ident,
-                #display_name,
-                #js_key,
-            )
-        };
+        let raw_decode = decode(&field_ty);
         let (base_fwd, base_decode) = match map_fn {
             Some(cb) => (
                 quote! { __mires_props.#id.map(#cb) },
@@ -1315,13 +1314,7 @@ fn build_export_prop_plan<'a>(
             (quote! { #ty }, None)
         }
     };
-    let raw_decode = quote! {
-        ::mires_react::__private::export_decode_prop_named::<#field_ty>(
-            #raw_ident,
-            #display_name,
-            #js_key,
-        )
-    };
+    let raw_decode = decode(&field_ty);
     let (fwd_expr, decode_expr) = match wrap_fn {
         Some(cb) => (
             quote! { #cb(__mires_props.#id) },
@@ -4538,19 +4531,19 @@ mod tests {
         );
         assert!(
             out.contains(
-                r#"export_decode_prop_named :: < String > (__mires_raw_user_name , "GreetingCard" , "userName" ,)"#
+                r#"String ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_user_name , "GreetingCard" , "userName" ,"#
             ),
             "must pass component and camelCase JS prop name to export_decode_prop_named:\n{out}"
         );
         assert!(
             out.contains(
-                r#"export_decode_prop_named :: < :: core :: option :: Option < u32 > > (__mires_raw_retry_count , "GreetingCard" , "retryCount" ,)"#
+                r#":: core :: option :: Option < u32 > ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_retry_count , "GreetingCard" , "retryCount" ,"#
             ),
             "default prop decode must carry component and camelCase JS prop name:\n{out}"
         );
         assert!(
             out.contains(
-                r#"export_decode_prop_named :: < Option < String > > (__mires_raw_subtitle , "GreetingCard" , "subtitle" ,)"#
+                r#"Option < String > ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_subtitle , "GreetingCard" , "subtitle" ,"#
             ),
             "optional prop decode must carry component and JS prop name:\n{out}"
         );
@@ -4567,7 +4560,7 @@ mod tests {
         );
         assert!(
             snake.contains(
-                r#"export_decode_prop_named :: < Option < String > > (__mires_raw_user_name , "ProfileCard" , "user_name" ,)"#
+                r#"Option < String > ; :: mires_react :: __private :: export_decode_prop_named ; __mires_raw_user_name , "ProfileCard" , "user_name" ,"#
             ),
             "rename_props = none must preserve snake_case prop name in error context:\n{snake}"
         );

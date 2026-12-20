@@ -145,15 +145,22 @@ lib_dir="$tmp/demo-lib"
 cp "$root/Cargo.lock" "$lib_dir/Cargo.lock"
 "${cargo_host[@]}" test --manifest-path "$lib_dir/Cargo.toml" --target-dir "$target_dir"
 "$cargo_mires" test --manifest-path "$lib_dir/Cargo.toml" --target-dir "$target_dir" --mires-root "$root"
-"$cargo_mires" build --manifest-path "$lib_dir/Cargo.toml" --release --npm --out-dir "$lib_dir/target/mires" --target-dir "$target_dir" --mires-root "$root"
+"$cargo_mires" build --manifest-path "$lib_dir/Cargo.toml" --release --npm --target-dir "$target_dir" --mires-root "$root"
 
-LIB_DIR="$lib_dir" node --input-type=module <<'EOF'
+# Both commands compile a dev build. Neither may change the staged package.
+cp -R "$target_dir/mires" "$tmp/staged"
+CARGO_TARGET_DIR="$target_dir" "$cargo_mires" doctor --project --manifest-path "$lib_dir/Cargo.toml" --mires-root "$root"
+diff -r "$tmp/staged" "$target_dir/mires"
+"$cargo_mires" types --manifest-path "$lib_dir/Cargo.toml" --target-dir "$target_dir" --mires-root "$root"
+diff -r "$tmp/staged" "$target_dir/mires"
+
+TARGET_DIR="$target_dir" node --input-type=module <<'EOF'
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const outDir = path.join(process.env.LIB_DIR, "target", "mires");
+const outDir = path.join(process.env.TARGET_DIR, "mires");
 const mod = await import(pathToFileURL(path.join(outDir, "demo_lib.mjs")).href);
 const greeting = mod.greet("Mires");
 assert.equal(greeting.message, "Hello, Mires!");
@@ -169,8 +176,8 @@ assert.equal(pkg.name, "demo-lib");
 assert.ok(fs.existsSync(path.join(outDir, "demo_lib.d.mts")));
 EOF
 
-mkdir -p "$lib_dir/ts-check"
-cat >"$lib_dir/ts-check/tsconfig.json" <<'EOF'
+mkdir -p "$tmp/ts-check"
+cat >"$tmp/ts-check/tsconfig.json" <<'EOF'
 {
   "compilerOptions": {
     "target": "ES2022",
@@ -182,7 +189,7 @@ cat >"$lib_dir/ts-check/tsconfig.json" <<'EOF'
   "include": ["check.mts"]
 }
 EOF
-cat >"$lib_dir/ts-check/check.mts" <<'EOF'
+cat >"$tmp/ts-check/check.mts" <<'EOF'
 import { greet, type Greeting } from "../target/mires/demo_lib.mjs";
 const g: Greeting = greet("Mires");
 const msg: string = g.message;
@@ -190,7 +197,7 @@ const len: number = g.length;
 void msg;
 void len;
 EOF
-"$tsc_bin" -p "$lib_dir/ts-check/tsconfig.json"
+"$tsc_bin" -p "$tmp/ts-check/tsconfig.json"
 echo "SCAFFOLD_LIB_OK"
 
 echo "==> [scaffold-e2e] 2/5: vite-react template"

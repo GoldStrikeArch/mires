@@ -621,6 +621,41 @@ test("withMires shares one build session across Next.js client/server and getMir
   }
 });
 
+test("withMires adds Turbopack to existing Next configs without replacing user aliases or rebuilding", () => {
+  const tmp = makeTempWorkspace();
+  const previous = process.env.TURBOPACK;
+  try {
+    process.env.TURBOPACK = "1";
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const turbo = {
+      root: tmp.dir,
+      resolveAlias: { custom: "./src/custom.ts" },
+      rules: { "*.svg": { loaders: ["@svgr/webpack"] } },
+    };
+    let builds = 0;
+    const options = {
+      projectRoot: tmp.dir,
+      execBuildSync() {
+        builds += 1;
+        return fx.report;
+      },
+    };
+    const { turbopack } = withMires({ turbopack: turbo }, options);
+    assert.equal(turbopack.root, tmp.dir);
+    assert.equal(turbopack.resolveAlias.custom, turbo.resolveAlias.custom);
+    assert.deepEqual(turbopack.rules["*.svg"], turbo.rules["*.svg"]);
+    assert.ok(turbopack.rules["*.mires-entry.mjs"]);
+    assert.ok(turbopack.resolveAlias["virtual:mires/counter"]);
+    assert.equal(turbo.resolveAlias["virtual:mires"], undefined);
+    assert.equal(withMires({ turbopack }, options).turbopack, turbopack);
+    assert.equal(builds, 1);
+  } finally {
+    if (previous === undefined) delete process.env.TURBOPACK;
+    else process.env.TURBOPACK = previous;
+    tmp.cleanup();
+  }
+});
+
 test("miresBunPlugin hooks work and bundle/preload in real Bun runtime when available", async () => {
   const tmp = makeTempWorkspace();
   try {
@@ -1130,21 +1165,22 @@ test("getMiresTurbopackConfig and turbopack-loader.cjs avoid startup double-buil
     assert.ok(startupArgs.includes("--features"));
     assert.ok(startupArgs.includes("--lib"));
 
-    // Both virtual:mires and virtual:mires/<chunk> point to `.mires-entry` sentinels!
-    assert.match(turboCfg.resolveAlias["virtual:mires"], /\.mires-entry$/);
-    assert.match(turboCfg.resolveAlias["virtual:mires/counter"], /\.mires-entry$/);
-    assert.match(turboCfg.resolveAlias["virtual:mires/ssr"], /\.mires-entry$/);
+    // The loader returns ESM that can import ./shim.mjs and other sibling artifacts.
+    for (const id of ["virtual:mires", "virtual:mires/counter", "virtual:mires/ssr"]) {
+      const entry = path.resolve(tmp.dir, turboCfg.resolveAlias[id]);
+      assert.ok(entry.endsWith(".mires-entry.mjs"));
+      assert.equal(path.dirname(entry), fx.outDir);
+    }
+    assert.equal(turboCfg.rules["*.mires-entry.mjs"].as, undefined);
 
-    const ruleLoader = turboCfg.rules["*.mires-entry"].loaders[0];
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
     assert.equal(ruleLoader.options.package, "my-app");
     assert.equal(ruleLoader.options.emitDts, false);
     assert.deepEqual(ruleLoader.options.cfgs, ["web_client"]);
     assert.equal(ruleLoader.options.runtime, "external");
     assert.equal(ruleLoader.options.boundaryChecks, true);
     assert.equal(ruleLoader.options.lib, true);
-    // Because tmp.dir is outside packages/unplugin-mires (matching `--mires-path`), a local proxy
-    // loader must be written inside `<projectRoot>/.next/mires/` and referenced relatively.
-    assert.equal(ruleLoader.loader, "./.next/mires/turbopack-loader.cjs");
+    assert.ok(!fs.existsSync(path.join(tmp.dir, ".next")), "Next owns its output directory");
 
     const turboLoaderPath = path.isAbsolute(ruleLoader.loader)
       ? ruleLoader.loader
@@ -1206,9 +1242,126 @@ test("getMiresTurbopackConfig and turbopack-loader.cjs avoid startup double-buil
       dts: false,
       cargoMiresBin: [process.execPath, mockBin],
     });
-    const legacyOpts = legacyCfg.rules["*.mires-entry"].loaders[0].options;
+    const legacyOpts = legacyCfg.rules["*.mires-entry.mjs"].loaders[0].options;
     assert.equal(legacyOpts.package, "legacy-pkg");
     assert.equal(legacyOpts.emitDts, false);
+
+    // Monorepo fallback: when `report.program` lives outside `projectRoot`, `entry.mires-entry.mjs`
+    // sits in `<projectRoot>/target/mires-turbopack/` and relative sibling imports (`./shared.mjs`,
+    // `./shared.runtime.mjs`, `./demo.parts/cgu_0.mjs`) must be rewritten while preserving:
+    //   1. transitive `"use client"` detection on `rawCode` against `targetPath`
+    //   2. dynamic `import("./" + name)` concatenation untouched.
+    const appRoot = path.join(tmp.dir, "apps", "web");
+    fs.mkdirSync(appRoot, { recursive: true });
+    const partsDir = path.join(fx.outDir, "demo.parts");
+    fs.mkdirSync(partsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(partsDir, "cgu_0.mjs"),
+      'import { useState } from "react";\nexport function useDemo() { return useState(0); }\n',
+      "utf8"
+    );
+    fs.writeFileSync(
+      fx.report.program,
+      [
+        'import * as __rt from "./shared.runtime.mjs";',
+        'import { helper } from "./shared.mjs";',
+        'import { useDemo } from "./demo.parts/cgu_0.mjs";',
+        'export function run(name) { return [helper(__rt), useDemo(), import("./" + name)]; }',
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    const monoCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: appRoot,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const monoAlias = monoCfg.resolveAlias["virtual:mires"];
+    assert.ok(monoAlias.startsWith("./target/mires-turbopack/"), monoAlias);
+    const monoSentinelPath = path.resolve(appRoot, monoAlias);
+    const monoOpts = monoCfg.rules["*.mires-entry.mjs"].loaders[0].options;
+    let monoResult = null;
+    turboLoader.call(
+      {
+        resourcePath: monoSentinelPath,
+        getOptions: () => monoOpts,
+        addDependency() {},
+        addContextDependency() {},
+        callback(err, code) {
+          monoResult = { err, code };
+        },
+      },
+      fs.readFileSync(monoSentinelPath, "utf8")
+    );
+    assert.equal(monoResult.err, null);
+    assert.ok(
+      monoResult.code.startsWith('"use client";\n'),
+      `expected transitive .parts/ React import to prepend "use client":\n${monoResult.code}`
+    );
+    const relOutDir = path
+      .relative(path.dirname(monoSentinelPath), fx.outDir)
+      .split(path.sep)
+      .join("/");
+    assert.ok(
+      monoResult.code.includes(`from "${relOutDir}/shared.runtime.mjs"`),
+      monoResult.code
+    );
+    assert.ok(
+      monoResult.code.includes(`from "${relOutDir}/shared.mjs"`),
+      monoResult.code
+    );
+    assert.ok(
+      monoResult.code.includes(`from "${relOutDir}/demo.parts/cgu_0.mjs"`),
+      monoResult.code
+    );
+    assert.ok(
+      monoResult.code.includes('import("./" + name)'),
+      `concatenated dynamic import prefix must not be rewritten:\n${monoResult.code}`
+    );
+
+    // Composing multiple `withMires` calls with distinct `virtualId`s must keep non-overlapping
+    // Turbopack loader rules so the second crate does not overwrite the first crate's options.
+    const prevTurbo = process.env.TURBOPACK;
+    process.env.TURBOPACK = "1";
+    try {
+      const billingDir = path.join(tmp.dir, "crates", "billing");
+      fs.mkdirSync(billingDir, { recursive: true });
+      const composed = withMires(
+        withMires(
+          {},
+          {
+            crateDir: tmp.dir,
+            projectRoot: tmp.dir,
+            cargoMiresBin: [process.execPath, mockBin],
+          }
+        ),
+        {
+          crateDir: billingDir,
+          projectRoot: tmp.dir,
+          virtualId: "virtual:mires-billing",
+          cargoMiresBin: [process.execPath, mockBin],
+        }
+      );
+      const rules = composed.turbopack.rules;
+      assert.ok(rules["*.mires-entry.mjs"], "default virtual:mires rule must be preserved");
+      assert.ok(
+        rules["*.mires-entry-mires-billing.mjs"],
+        "custom virtualId must register a disjoint Turbopack rule glob"
+      );
+      assert.equal(rules["*.mires-entry.mjs"].loaders[0].options.crateDir, tmp.dir);
+      assert.equal(
+        rules["*.mires-entry-mires-billing.mjs"].loaders[0].options.crateDir,
+        billingDir
+      );
+      assert.ok(
+        composed.turbopack.resolveAlias["virtual:mires-billing"].endsWith(
+          ".mires-entry-mires-billing.mjs"
+        )
+      );
+    } finally {
+      if (prevTurbo === undefined) delete process.env.TURBOPACK;
+      else process.env.TURBOPACK = prevTurbo;
+    }
   } finally {
     tmp.cleanup();
   }
@@ -1225,16 +1378,15 @@ test("getMiresTurbopackConfig proxies loader inside projectRoot when unplugin-mi
       "utf8"
     );
 
-    // 1. External unplugin-mires (outside projectRoot, e.g. `--mires-path`): writes CJS proxy
-    //    inside `<projectRoot>/.next/mires/turbopack-loader.cjs` and returns a project-relative path.
+    // Turbopack needs a project-local proxy for an external loader.
     const externalCfg = getMiresTurbopackConfig({
       crateDir: tmp.dir,
       projectRoot: tmp.dir,
       cargoMiresBin: [process.execPath, mockBin],
     });
-    const externalRule = externalCfg.rules["*.mires-entry"].loaders[0];
-    assert.equal(externalRule.loader, "./.next/mires/turbopack-loader.cjs");
-    const proxyPath = path.join(tmp.dir, ".next", "mires", "turbopack-loader.cjs");
+    const externalRule = externalCfg.rules["*.mires-entry.mjs"].loaders[0];
+    assert.equal(externalRule.loader, "./target/mires-turbopack/turbopack-loader.cjs");
+    const proxyPath = path.resolve(tmp.dir, externalRule.loader);
     assert.ok(fs.existsSync(proxyPath), "expected local Turbopack proxy loader to be written");
     const proxySrc = fs.readFileSync(proxyPath, "utf8");
     const realLoaderPath = path.join(__dirname, "turbopack-loader.cjs");
@@ -1263,13 +1415,13 @@ test("getMiresTurbopackConfig proxies loader inside projectRoot when unplugin-mi
       projectRoot: insideRoot,
       cargoMiresBin: [process.execPath, insideMockBin],
     });
-    const insideRule = insideCfg.rules["*.mires-entry"].loaders[0];
+    const insideRule = insideCfg.rules["*.mires-entry.mjs"].loaders[0];
     assert.equal(
       fs.realpathSync(insideRule.loader),
       fs.realpathSync(path.join(pkgDir, "turbopack-loader.cjs"))
     );
     assert.ok(
-      !fs.existsSync(path.join(insideRoot, ".next", "mires", "turbopack-loader.cjs")),
+      !fs.existsSync(path.resolve(insideRoot, externalRule.loader)),
       "must not write a proxy loader when turbopack-loader.cjs is already inside projectRoot"
     );
   } finally {
@@ -1554,33 +1706,31 @@ test("resolveMiresLinkBinary discovers mires-link via toolchain path, MIRES_HOME
         "utf8"
       );
 
-      const prevLinkBin = process.env.MIRES_LINK_BIN;
-      const prevDaemonSock = process.env.MIRES_DAEMON_SOCK;
-      process.env.MIRES_LINK_BIN = fakeDaemonBin;
-      delete process.env.MIRES_DAEMON_SOCK;
-      try {
+      // The test runner keeps its own handles open. A fresh process must reach build()
+      // even when the socket poll is the only thing keeping its event loop alive.
+      const coreUrl = new URL("./core.mjs", import.meta.url);
+      const script = `
+        import { createMiresBuildSession } from ${JSON.stringify(coreUrl)};
         const session = createMiresBuildSession({
-          crateDir: tmp.dir,
-          projectRoot: tmp.dir,
-          cargoMiresBin: [process.execPath, mockBuildBin],
+          crateDir: process.cwd(),
+          projectRoot: process.cwd(),
+          cargoMiresBin: [process.execPath, ${JSON.stringify(mockBuildBin)}],
         });
-        const sockPath = session.startDevDaemon();
-        assert.ok(sockPath, "expected daemon to start");
-        assert.ok(!fs.existsSync(sockPath), "socket should not exist instantaneously before 40ms delay");
-
-        // First build must wait up to 500ms for the socket to appear instead of racing!
+        const socket = session.startDevDaemon();
         await session.build();
-        const passedSock = fs.readFileSync(seenSockFile, "utf8");
-        assert.equal(passedSock, sockPath, "first build should receive MIRES_DAEMON_SOCK after bounded poll");
-
         session.stopDevDaemon();
-        assert.ok(!fs.existsSync(sockPath), "stopDevDaemon should remove socket file");
-      } finally {
-        if (prevLinkBin === undefined) delete process.env.MIRES_LINK_BIN;
-        else process.env.MIRES_LINK_BIN = prevLinkBin;
-        if (prevDaemonSock === undefined) delete process.env.MIRES_DAEMON_SOCK;
-        else process.env.MIRES_DAEMON_SOCK = prevDaemonSock;
-      }
+        process.stdout.write(socket);
+      `;
+      const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+        cwd: tmp.dir,
+        env: { ...process.env, MIRES_LINK_BIN: fakeDaemonBin, MIRES_DAEMON_SOCK: "" },
+        encoding: "utf8",
+        timeout: 10000,
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.ok(run.stdout, "one-shot build must complete before Node exits");
+      assert.equal(fs.readFileSync(seenSockFile, "utf8"), run.stdout);
+      assert.ok(!fs.existsSync(run.stdout), "stopDevDaemon should remove socket file");
     }
   } finally {
     tmp.cleanup();

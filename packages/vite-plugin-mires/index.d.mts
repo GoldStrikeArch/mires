@@ -330,6 +330,7 @@ export interface MiresPluginContext {
  */
 export interface MiresVitePlugin {
   readonly name: "vite-plugin-mires";
+  readonly enforce: "pre";
   config(userConfig?: MiresViteUserConfig): MiresViteConfigPatch | undefined;
   configResolved(config: MiresViteResolvedConfig): void;
   transformIndexHtml(html: string): string;

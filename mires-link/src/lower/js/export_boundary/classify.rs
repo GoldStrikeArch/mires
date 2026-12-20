@@ -1672,6 +1672,62 @@ impl RawVecLayout {
     }
 }
 
+/// A type alias can hide a collection from the procedural macro. Passing this value through
+/// unchanged would expose a JS object to Rust code expecting a hash table or B-tree.
+pub(crate) fn missing_entry_carrier(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<&'static str> {
+    let input = option_info(table, interns, ty).map_or(ty, |opt| opt.inner_ty);
+    match table.get(input)?.boundary_kind() {
+        BoundaryKind::StdHashMap => Some("HashMap"),
+        BoundaryKind::StdHashSet => Some("HashSet"),
+        BoundaryKind::BTreeMap => Some("BTreeMap"),
+        BoundaryKind::BTreeSet => Some("BTreeSet"),
+        _ => None,
+    }
+}
+
+/// Validates an incoming JS->Rust value passed to `marshal_from_js` (such as a React prop),
+/// catching both aliased top-level std collections that bypassed the proc-macro entry-vector
+/// rewrite and nested/unsupported types (`HashMap`/`BTreeMap`/`&mut T`/raw pointers/etc.).
+pub(crate) fn check_marshal_input_ty(cx: &BoundaryCx<'_>, ty: TypeId) -> Option<String> {
+    if let Some(collection) = missing_entry_carrier(cx.table, cx.interns, ty) {
+        return Some(format!(
+            "cannot decode a JS value directly into `{collection}`; spell out the collection \
+             type on a component prop or decode an entry vector and collect it in Rust"
+        ));
+    }
+    let mut visited = BTreeSet::new();
+    check_nested_collection_ty(cx, ty, Dir::JsToRust, &mut visited)
+}
+
+/// Validates an outgoing Rust->JS value passed to `BodySemantic::JsExportOut` (`#[js_export]
+/// async fn` and async class method returns), matching the return checks performed on sync
+/// `#[js_export]` signatures.
+pub(crate) fn check_export_out_ty(cx: &BoundaryCx<'_>, value_ty: TypeId) -> Option<String> {
+    let mut visited = BTreeSet::new();
+    match classify_return(cx, value_ty) {
+        ReturnPlan::Result(res) => {
+            check_nested_collection_ty(cx, res.ok_ty, Dir::RustToJs, &mut visited)
+                .or_else(|| check_nested_collection_ty(cx, res.err_ty, Dir::RustToJs, &mut visited))
+        }
+        ReturnPlan::Zst => None,
+        ReturnPlan::Value(ret_ty) => {
+            check_nested_collection_ty(cx, ret_ty, Dir::RustToJs, &mut visited)
+        }
+    }
+}
+
+/// Validates an outgoing Rust->JS value passed to `BodySemantic::JsMarshalToJs`
+/// (`mires::marshal_to_js` / `mires::marshal_to_json`), rejecting unsupported boundary types
+/// (`&mut T`, `BTreeMap`/`BTreeSet`, raw pointers, `Rc`/`RefCell`, etc.) before lowering.
+pub(crate) fn check_marshal_output_ty(cx: &BoundaryCx<'_>, value_ty: TypeId) -> Option<String> {
+    let mut visited = BTreeSet::new();
+    check_nested_collection_ty(cx, value_ty, Dir::RustToJs, &mut visited)
+}
+
 /// Inspects a `#[js_export]` signature for nested `BTreeMap`/`BTreeSet` or incoming nested
 /// `std::collections::HashMap`/`HashSet` types that cannot be marshaled in place and would
 /// otherwise silently leak internal Rust collection layouts across the JS boundary.
@@ -1910,15 +1966,42 @@ fn check_nested_collection_ty(
             | BoundaryKind::JsFn
             | BoundaryKind::DisposableCallback
             | BoundaryKind::JsCallback
-            | BoundaryKind::String
-            | BoundaryKind::JsMapEntries
-            | BoundaryKind::JsBTreeMapEntries
-            | BoundaryKind::JsSetEntries
-            | BoundaryKind::JsBTreeSetEntries
-            | BoundaryKind::HostHashMap
-            | BoundaryKind::HostHashSet,
+            | BoundaryKind::String,
             _,
         ) => return None,
+        (BoundaryKind::JsMapEntries | BoundaryKind::JsBTreeMapEntries, _) => {
+            if let Some(info) = map_entries_info(cx.table, ty) {
+                return check_nested_collection_ty(cx, info.key_ty, dir, visited)
+                    .or_else(|| check_nested_collection_ty(cx, info.val_ty, dir, visited));
+            }
+            if let Some((_, args)) = struct_adt_args(cx.table, ty, 2) {
+                return check_nested_collection_ty(cx, args[0], dir, visited)
+                    .or_else(|| check_nested_collection_ty(cx, args[1], dir, visited));
+            }
+            return None;
+        }
+        (BoundaryKind::JsSetEntries | BoundaryKind::JsBTreeSetEntries, _) => {
+            if let Some(info) = set_entries_info(cx.table, ty) {
+                return check_nested_collection_ty(cx, info.elem_ty, dir, visited);
+            }
+            if let Some((_, args)) = struct_adt_args(cx.table, ty, 1) {
+                return check_nested_collection_ty(cx, args[0], dir, visited);
+            }
+            return None;
+        }
+        (BoundaryKind::HostHashMap, _) => {
+            if let Some(info) = mires_js_hashmap_info(cx.table, ty) {
+                return check_nested_collection_ty(cx, info.key_ty, dir, visited)
+                    .or_else(|| check_nested_collection_ty(cx, info.val_ty, dir, visited));
+            }
+            return None;
+        }
+        (BoundaryKind::HostHashSet, _) => {
+            if let Some(info) = mires_js_hashset_info(cx.table, ty) {
+                return check_nested_collection_ty(cx, info.elem_ty, dir, visited);
+            }
+            return None;
+        }
         (BoundaryKind::StdHashMap, Dir::RustToJs) => {
             if let Some(info) = std_hashmap_info(cx.table, cx.interns, ty) {
                 return check_nested_collection_ty(cx, info.key_ty, dir, visited)
@@ -1972,6 +2055,20 @@ fn check_nested_collection_ty(
         }
         TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
             return check_nested_collection_ty(cx, *element, dir, visited);
+        }
+        TypeKind::Reference { mutable: true, .. } => {
+            return Some(match dir {
+                Dir::JsToRust => {
+                    "cannot marshal a mutable reference (`&mut T`) parameter across a `#[js_export]` \
+                     boundary; take an owned value and return the updated value instead"
+                        .to_owned()
+                }
+                Dir::RustToJs => {
+                    "cannot marshal a mutable reference (`&mut T`) return value across a \
+                     `#[js_export]` boundary; return an owned value or expose a class method instead"
+                        .to_owned()
+                }
+            });
         }
         TypeKind::Reference { pointee, .. } => {
             return check_nested_collection_ty(cx, *pointee, dir, visited);

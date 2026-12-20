@@ -16,6 +16,7 @@ mod tests;
 
 use attrs::RawExportAttr;
 use class::expand_export_impl;
+pub(crate) use func::decode_export_input;
 use func::expand_export_fn;
 use schema::{expand_export_enum, expand_export_struct};
 

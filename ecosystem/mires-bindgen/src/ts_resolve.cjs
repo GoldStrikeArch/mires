@@ -17,37 +17,32 @@ if (!fs.existsSync(entryPath)) {
 }
 
 function loadTypeScript(targetPath) {
-  const anchors = [];
-  let dir = path.dirname(targetPath);
-  while (true) {
-    anchors.push(path.join(dir, "package.json"));
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
+  // Node already walks ancestor node_modules directories for each anchor.
+  for (const anchor of [targetPath, path.join(process.cwd(), "package.json")]) {
+    const load = Module.createRequire(anchor);
+    for (const pkg of ["typescript", "@typescript/typescript6"]) {
+      try {
+        const api = load(pkg);
+        if (api && typeof api.createProgram === "function" && api.ScriptTarget) return api;
+      } catch (error) {
+        if (
+          ![
+            "MODULE_NOT_FOUND",
+            "ERR_REQUIRE_ESM",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+          ].includes(error && error.code)
+        ) {
+          throw error;
+        }
+      }
+    }
   }
-  let cwdDir = process.cwd();
-  while (true) {
-    anchors.push(path.join(cwdDir, "package.json"));
-    const parent = path.dirname(cwdDir);
-    if (parent === cwdDir) break;
-    cwdDir = parent;
-  }
-  for (const anchor of anchors) {
-    try {
-      return Module.createRequire(anchor)("typescript");
-    } catch {}
-  }
-  try {
-    return require("typescript");
-  } catch {
-    return null;
-  }
+  console.error("TypeScript compiler API unavailable. For TypeScript 7, install @typescript/typescript6 as a dev dependency.");
+  process.exit(2);
 }
 
 const ts = loadTypeScript(entryPath);
-if (!ts) {
-  process.exit(2);
-}
 
 const compilerOptions = {
   target: ts.ScriptTarget.ESNext,
@@ -86,13 +81,15 @@ if (sourceFile.resolvedModules && typeof sourceFile.resolvedModules.forEach === 
   }
 }
 const semanticDiags = program.getSemanticDiagnostics(sourceFile);
-if (semanticDiags.some((d) => d.code === 2307 || d.code === 2503)) {
+const unresolved = semanticDiags.find((d) => d.code === 2307 || d.code === 2503);
+if (unresolved) {
+  console.error(ts.flattenDiagnosticMessageText(unresolved.messageText, "\n"));
   process.exit(2);
 }
 
 const moduleSym = checker.getSymbolAtLocation(sourceFile);
 if (!moduleSym) {
-  // Ambient / script `.d.ts` (e.g. `declare module "..."` / globals): defer to pure-Rust parser.
+  console.error("Ambient declarations require the Rust resolver.");
   process.exit(2);
 }
 
@@ -354,8 +351,8 @@ function isReactTypeFile(fileName) {
 }
 
 function isStdLibFile(fileName) {
-  const norm = fileName.replace(/\\/g, "/");
-  return norm.includes("/typescript/lib/lib.");
+  const file = program.getSourceFile(fileName);
+  return file && program.isSourceFileDefaultLibrary(file);
 }
 
 function isErrorType(t) {
@@ -662,6 +659,17 @@ function registerExportedNominalSymbol(exportName, sym) {
   }
 }
 
+// Keep public names (including re-exports and extends clauses) when a selected
+// signature uses a type from another export. Emit each dependency at most once.
+function useExportedType(target) {
+  const name = exportedNominalTypeMap.get(target);
+  if (include.size && name && !emittedNames.has(name) && !queuedSymbols.has(target)) {
+    queuedSymbols.add(target);
+    supportQueue.push({ name, sym: target });
+  }
+  return name;
+}
+
 function enqueueSupportSymbol(sym, renderedText) {
   if (!sym || supportCount >= MAX_SUPPORT_TYPES) return;
   const target = derefAlias(sym);
@@ -670,7 +678,6 @@ function enqueueSupportSymbol(sym, renderedText) {
   if (!isValidIdent(name) || BUILTIN_GLOBAL_TYPES.has(name) || REACT_TYPE_NAMES.has(name)) {
     return;
   }
-  if (exportedNominalTypeMap.has(target)) return;
   if (renderedText !== undefined) {
     let used =
       isIdentUsedInText(renderedText, name) || isIdentUsedInText(renderedText, sym.getName());
@@ -687,6 +694,7 @@ function enqueueSupportSymbol(sym, renderedText) {
     }
     if (!used) return;
   }
+  if (useExportedType(target)) return;
   const decls = target.getDeclarations() || [];
   if (decls.length === 0) return;
   if (decls.every((d) => isStdLibFile(d.getSourceFile().fileName) || isReactTypeFile(d.getSourceFile().fileName))) {
@@ -701,20 +709,20 @@ function enqueueSupportSymbol(sym, renderedText) {
 function collectReferencedSymbols(t, renderedText, depth, seenTypes) {
   if (!t || depth > 5 || seenTypes.has(t)) return;
   seenTypes.add(t);
-  if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) {
-    for (const sub of t.types || []) {
-      collectReferencedSymbols(sub, renderedText, depth + 1, seenTypes);
-    }
-    return;
-  }
   const aliasSym = t.aliasSymbol;
   if (aliasSym) {
     enqueueSupportSymbol(aliasSym, renderedText);
     for (const arg of t.aliasTypeArguments || []) {
       collectReferencedSymbols(arg, renderedText, depth + 1, seenTypes);
     }
+  }
+  if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) {
+    for (const sub of t.types || []) {
+      collectReferencedSymbols(sub, renderedText, depth + 1, seenTypes);
+    }
     return;
   }
+  if (aliasSym) return;
   const sym = t.getSymbol();
   if (sym) {
     const decls = sym.getDeclarations() || [];
@@ -795,7 +803,7 @@ function tryPreserveNominalTypeNode(typeNode, resolvedType, enclosingNode) {
     const sym = checker.getSymbolAtLocation(typeNode.typeName);
     const target = derefAlias(sym);
     if (!target) return null;
-    const exportedName = exportedNominalTypeMap.get(target);
+    const exportedName = useExportedType(target);
     if (!exportedName) return null;
     if (typeNode.typeArguments && typeNode.typeArguments.length > 0) {
       const renderedArgs = typeNode.typeArguments.map((argNode) => {
@@ -861,7 +869,7 @@ function typeToCleanString(t, enclosingNode, opts = {}) {
   // Preserve exported nominal aliases & named string-literal unions by name instead of expanding inline.
   if (!opts.inTypeAlias && t.aliasSymbol && isValidIdent(t.aliasSymbol.getName())) {
     const aliasTarget = derefAlias(t.aliasSymbol);
-    const exportedName = aliasTarget && exportedNominalTypeMap.get(aliasTarget);
+    const exportedName = aliasTarget && useExportedType(aliasTarget);
     if (exportedName && (!t.aliasTypeArguments || t.aliasTypeArguments.length === 0)) {
       return exportedName;
     }
@@ -953,7 +961,18 @@ function emitPropsTypeInline(propsType, enclosingNode) {
     const isOpt = Boolean(prop.flags & ts.SymbolFlags.Optional);
     const decl = (prop.getDeclarations() || [])[0];
     const propType = checker.getTypeOfSymbolAtLocation(prop, decl || enclosingNode || sourceFile);
-    if (isErrorType(propType)) continue;
+    if (isErrorType(propType)) {
+      const typeText =
+        decl?.type &&
+        decl.type.pos >= 0 &&
+        typeof decl.getSourceFile === "function" &&
+        decl.getSourceFile()
+          ? decl.type.getText()
+          : "unknown type";
+      console.error(`Could not resolve React prop ${propName} (${typeText}).`);
+      sawBrokenExport = true;
+      continue;
+    }
     const tyStr = typeToCleanString(propType, decl || enclosingNode);
     ownLines.push(`${formatPropName(propName)}${isOpt ? "?" : ""}: ${tyStr}`);
   }
@@ -1055,7 +1074,7 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
       for (const expr of hc.types) {
         const baseType = checker.getTypeAtLocation(expr);
         const baseSym = baseType && baseType.getSymbol ? derefAlias(baseType.getSymbol()) : null;
-        const baseName = baseSym && exportedNominalTypeMap.get(baseSym);
+        const baseName = baseSym && useExportedType(baseSym);
         if (!baseName || baseName === name) continue;
         preservedBases.push(typeToCleanString(baseType, expr));
         for (const bp of checker.getPropertiesOfType(baseType)) {
@@ -1477,27 +1496,62 @@ if (sourceFile.referencedFiles && sourceFile.referencedFiles.length > 0) {
   }
 }
 
-for (const exp of rawExports) {
-  registerExportedNominalSymbol(exp.getName(), exp);
-}
-for (const exp of referencedExports) {
+// Resolve the selected surface first. The support queue below retains referenced
+// types without expanding unrelated exports or reporting their diagnostics.
+const include = new Set(process.argv.slice(4));
+const exportsToResolve = [...rawExports, ...referencedExports];
+const deferredNamespaces = [];
+const selected = exportsToResolve.filter((exp) => {
+  if (!include.size || include.has(exp.getName())) return true;
+  const target = derefAlias(exp);
+  if (target?.flags & (ts.SymbolFlags.NamespaceModule | ts.SymbolFlags.ValueModule)) {
+    deferredNamespaces.push(exp);
+    return false;
+  }
+  if (exp.getName() !== "default") return false;
+  return include.has(target?.getName()) || target?.getDeclarations()?.some((d) =>
+    d.name && ts.isIdentifier(d.name) && include.has(d.name.text)
+  );
+});
+for (const exp of exportsToResolve) {
   registerExportedNominalSymbol(exp.getName(), exp);
 }
 
 const bodyChunks = [];
-for (const exp of rawExports) {
-  emitSymbol(bodyChunks, exp.getName(), exp, true, "");
-}
-for (const exp of referencedExports) {
+for (const exp of selected) {
   emitSymbol(bodyChunks, exp.getName(), exp, true, "");
 }
 
-// Drain queued supporting types referenced from sibling files / node_modules.
+// Drain queued supporting types referenced from sibling files / node_modules, and pull in
+// any unrequested namespaces only when actually referenced (e.g. `API.Row`) so unrelated
+// broken namespaces do not fail `--include`.
 const supportChunks = [];
-while (supportQueue.length > 0) {
-  const next = supportQueue.shift();
-  if (!emittedNames.has(next.name)) {
-    emitSymbol(supportChunks, next.name, next.sym, false, "");
+const drainSupportQueue = () => {
+  while (supportQueue.length > 0) {
+    const next = supportQueue.shift();
+    if (!emittedNames.has(next.name)) {
+      emitSymbol(supportChunks, next.name, next.sym, false, "");
+    }
+  }
+};
+drainSupportQueue();
+if (deferredNamespaces.length > 0) {
+  const emittedNamespaces = new Set();
+  let addedNamespace = true;
+  while (addedNamespace) {
+    addedNamespace = false;
+    const emittedText = bodyChunks.join("") + supportChunks.join("");
+    for (const nsExp of deferredNamespaces) {
+      const nsName = nsExp.getName();
+      if (emittedNamespaces.has(nsName) || emittedNames.has(nsName)) continue;
+      const escaped = nsName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\b${escaped}\\b`).test(emittedText)) {
+        emittedNamespaces.add(nsName);
+        emitSymbol(bodyChunks, nsName, nsExp, true, "");
+        drainSupportQueue();
+        addedNamespace = true;
+      }
+    }
   }
 }
 

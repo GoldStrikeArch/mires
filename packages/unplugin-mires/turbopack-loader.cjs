@@ -85,10 +85,10 @@ function hasLeadingDirective(code, directive) {
   return trimmed.startsWith(`"${directive}"`) || trimmed.startsWith(`'${directive}'`);
 }
 
-function extractModuleImportSpecifiers(code) {
-  const specifiers = new Set();
+function scanModuleImportSpecifiers(code) {
+  const occurrences = [];
   if (typeof code !== "string" || code.length === 0) {
-    return specifiers;
+    return occurrences;
   }
   const len = code.length;
   let i = 0;
@@ -123,6 +123,7 @@ function extractModuleImportSpecifiers(code) {
   };
 
   const readStringLiteral = () => {
+    const start = i;
     const quote = code[i];
     if (quote !== '"' && quote !== "'") {
       return null;
@@ -141,7 +142,7 @@ function extractModuleImportSpecifiers(code) {
       }
       if (ch === quote) {
         i += 1;
-        return out;
+        return { value: out, start, end: i };
       }
       if (ch === "\n" || ch === "\r") {
         break;
@@ -168,8 +169,8 @@ function extractModuleImportSpecifiers(code) {
     );
   };
 
-  const skipTemplate = () => {
-    i += 1;
+  const templateBraceStack = [];
+  const scanTemplateTail = () => {
     while (i < len) {
       const ch = code[i];
       if (ch === "\\") {
@@ -182,22 +183,9 @@ function extractModuleImportSpecifiers(code) {
       }
       if (ch === "$" && i + 1 < len && code[i + 1] === "{") {
         i += 2;
-        let nested = 1;
-        while (i < len && nested > 0) {
-          const nc = code[i];
-          if (nc === '"' || nc === "'") {
-            readStringLiteral();
-            continue;
-          }
-          if (nc === "`") {
-            skipTemplate();
-            continue;
-          }
-          if (nc === "{") nested += 1;
-          else if (nc === "}") nested -= 1;
-          i += 1;
-        }
-        continue;
+        templateBraceStack.push(braceDepth);
+        braceDepth += 1;
+        return;
       }
       i += 1;
     }
@@ -216,8 +204,9 @@ function extractModuleImportSpecifiers(code) {
       continue;
     }
     if (ch === "`") {
-      skipTemplate();
-      prevNonTriviaChar = "`";
+      i += 1;
+      scanTemplateTail();
+      prevNonTriviaChar = templateBraceStack.length > 0 ? "{" : "`";
       continue;
     }
     if (ch === "{") {
@@ -229,6 +218,15 @@ function extractModuleImportSpecifiers(code) {
     if (ch === "}") {
       braceDepth = Math.max(0, braceDepth - 1);
       i += 1;
+      if (
+        templateBraceStack.length > 0 &&
+        braceDepth === templateBraceStack[templateBraceStack.length - 1]
+      ) {
+        templateBraceStack.pop();
+        scanTemplateTail();
+        prevNonTriviaChar = templateBraceStack.length > 0 ? "{" : "`";
+        continue;
+      }
       prevNonTriviaChar = ch;
       continue;
     }
@@ -264,6 +262,43 @@ function extractModuleImportSpecifiers(code) {
         i += 1;
       }
       const word = code.slice(start, i);
+      if (word === "import" && prevNonTriviaChar !== ".") {
+        skipTrivia();
+        if (i < len && code[i] === "(") {
+          i += 1;
+          parenDepth += 1;
+          skipTrivia();
+          if (i < len && (code[i] === '"' || code[i] === "'")) {
+            const lit = readStringLiteral();
+            skipTrivia();
+            if (lit && lit.value && i < len && (code[i] === ")" || code[i] === ",")) {
+              occurrences.push({ ...lit, dynamic: true });
+            }
+            prevNonTriviaChar = '"';
+            continue;
+          }
+          prevNonTriviaChar = "(";
+          continue;
+        }
+        if (
+          braceDepth === 0 &&
+          parenDepth === 0 &&
+          bracketDepth === 0 &&
+          i < len &&
+          (code[i] === '"' || code[i] === "'")
+        ) {
+          const lit = readStringLiteral();
+          if (lit && lit.value) {
+            occurrences.push({ ...lit, dynamic: false });
+          }
+          prevNonTriviaChar = '"';
+          continue;
+        }
+        if (i < len && code[i] === ".") {
+          prevNonTriviaChar = "a";
+          continue;
+        }
+      }
       if (
         braceDepth === 0 &&
         parenDepth === 0 &&
@@ -272,16 +307,6 @@ function extractModuleImportSpecifiers(code) {
         (word === "import" || word === "export")
       ) {
         skipTrivia();
-        if (word === "import" && i < len && (code[i] === '"' || code[i] === "'")) {
-          const spec = readStringLiteral();
-          if (spec) specifiers.add(spec);
-          prevNonTriviaChar = '"';
-          continue;
-        }
-        if (word === "import" && i < len && (code[i] === "(" || code[i] === ".")) {
-          prevNonTriviaChar = "a";
-          continue;
-        }
         let stmtBraces = 0;
         let seenFrom = false;
         while (i < len) {
@@ -306,8 +331,8 @@ function extractModuleImportSpecifiers(code) {
           }
           if (sc === '"' || sc === "'") {
             const lit = readStringLiteral();
-            if (seenFrom && stmtBraces === 0 && lit) {
-              specifiers.add(lit);
+            if (seenFrom && stmtBraces === 0 && lit && lit.value) {
+              occurrences.push({ ...lit, dynamic: false });
               prevNonTriviaChar = '"';
               break;
             }
@@ -355,7 +380,50 @@ function extractModuleImportSpecifiers(code) {
     i += 1;
   }
 
+  return occurrences;
+}
+
+function extractModuleImportSpecifiers(code) {
+  const specifiers = new Set();
+  for (const occ of scanModuleImportSpecifiers(code)) {
+    if (!occ.dynamic) {
+      specifiers.add(occ.value);
+    }
+  }
   return specifiers;
+}
+
+function rewriteRelativeModuleSpecifiers(code, sourceDir, targetDir) {
+  const absSourceDir = path.resolve(sourceDir);
+  const absTargetDir = path.resolve(targetDir);
+  if (absSourceDir === absTargetDir) {
+    return code;
+  }
+  const occurrences = scanModuleImportSpecifiers(code).filter(
+    (occ) => occ.value.startsWith("./") || occ.value.startsWith("../")
+  );
+  if (occurrences.length === 0) {
+    return code;
+  }
+  let out = "";
+  let cursor = 0;
+  for (const occ of occurrences) {
+    const resolved = path.resolve(absTargetDir, occ.value);
+    let rel = path.relative(absSourceDir, resolved).split(path.sep).join("/");
+    if (
+      !rel.startsWith(".") &&
+      !rel.startsWith("/") &&
+      !path.isAbsolute(rel) &&
+      !/^[A-Za-z]:\//.test(rel)
+    ) {
+      rel = `./${rel}`;
+    }
+    out += code.slice(cursor, occ.start);
+    out += JSON.stringify(rel);
+    cursor = occ.end;
+  }
+  out += code.slice(cursor);
+  return out;
 }
 
 function collectSpecifiersTransitive(code, modulePath, visited = new Set()) {
@@ -759,7 +827,7 @@ function saveCachedReport(configKey, cacheFile, report) {
 }
 
 /**
- * Webpack / Next.js Turbopack loader for `.mires-entry` sentinel files.
+ * Webpack / Next.js Turbopack loader for `.mires-entry.mjs` sentinel files.
  *
  * Reuses fresh build cache output written by `getMiresTurbopackConfig` (avoiding startup
  * double-builds and duplicate multi-chunk rebuilds), recompiles via `cargo-mires build
@@ -874,11 +942,14 @@ module.exports = function miresTurbopackLoader(source) {
 
   const { targetPath, sourceMapPath } = resolveTargetFromReport(report, chunkName);
   const rawCode = fs.readFileSync(targetPath, "utf8");
-  let code = rawCode;
+  let code =
+    typeof this.resourcePath === "string" && this.resourcePath.length > 0
+      ? rewriteRelativeModuleSpecifiers(rawCode, path.dirname(this.resourcePath), path.dirname(targetPath))
+      : rawCode;
   let map = null;
 
   if (opts.sourceMap === false) {
-    code = stripSourceMappingUrl(rawCode);
+    code = stripSourceMappingUrl(code);
   } else if (sourceMapPath && isExistingFile(sourceMapPath)) {
     const rawMap = fs.readFileSync(sourceMapPath, "utf8");
     try {
@@ -890,10 +961,10 @@ module.exports = function miresTurbopackLoader(source) {
         }`
       );
     }
-    code = stripSourceMappingUrl(rawCode);
+    code = stripSourceMappingUrl(code);
   }
 
-  if (shouldPrependUseClient(code, useClient, targetPath)) {
+  if (shouldPrependUseClient(rawCode, useClient, targetPath)) {
     code = `"use client";\n${code}`;
     if (map && typeof map.mappings === "string") {
       map = { ...map, mappings: `;${map.mappings}` };

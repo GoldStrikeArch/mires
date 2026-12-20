@@ -1679,6 +1679,7 @@ impl<'a> EmitContext<'a> {
             }
 
             let rust_param = allocate_unique_field_ident(name, &mut used_prop_idents);
+            let before = self.sink.warnings.len();
             let mut mapped_ty = self
                 .program
                 .map_type(
@@ -1690,6 +1691,9 @@ impl<'a> EmitContext<'a> {
                     Some(&mut self.sink),
                 )
                 .non_unit_or_js_value();
+            for warning in &mut self.sink.warnings[before..] {
+                *warning = format!("`{js_path}.{name}`: {warning}");
+            }
             // Only attach an `Allowed values:` doc comment when the prop did not already resolve to
             // a named Rust string-literal enum (which documents its variants directly).
             let mapped_is_string = matches!(mapped_ty, RustType::OwnedString)

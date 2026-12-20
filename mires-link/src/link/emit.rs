@@ -29,8 +29,11 @@ use super::SHIM_NAMESPACE;
 pub(super) enum UnitDest {
     /// Emitted directly to stdout (no path to anchor `.map`/`.d.ts` sidecars or manifest binding).
     Stdout,
-    /// Written to a file on disk (sidecars and artifact metadata are anchored to this path).
+    /// Entry unit written to a file on disk (emits public exports, classes, and `.d.ts` sidecars).
     File(PathBuf),
+    /// Shared internal chunk written to a file on disk: emits only cross-chunk `unit.exports`
+    /// bindings, never public `#[js_export]` clauses, synthesized classes, or public `.d.ts` files.
+    SharedFile(PathBuf),
 }
 
 impl UnitDest {
@@ -39,6 +42,17 @@ impl UnitDest {
             Some(path) => Self::File(path.to_path_buf()),
             None => Self::Stdout,
         }
+    }
+
+    pub(super) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Stdout => None,
+            Self::File(path) | Self::SharedFile(path) => Some(path.as_path()),
+        }
+    }
+
+    pub(super) const fn emits_public_exports(&self) -> bool {
+        !matches!(self, Self::SharedFile(_))
     }
 }
 
@@ -307,6 +321,90 @@ pub(super) fn finalize_deployment_manifest(
     }
 }
 
+#[cfg(test)]
+pub(super) fn print_units_with_opts(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    units: &[Unit<'_>],
+    wide_byte_views: bool,
+) -> Vec<PrintedUnit> {
+    print_units(
+        dcx,
+        opts,
+        sources,
+        units,
+        wide_byte_views,
+        crate::analysis::heap::World2Mode::Off,
+        InlineRuntime::Local(None),
+    )
+}
+
+/// A local prelude can specialize box symbols. Modules exchanging pointers or allocations
+/// need the same symbols and heap tables, even with the runtime bundled into the output.
+pub(super) enum InlineRuntime<'a> {
+    Local(Option<BoxSymMode>),
+    Shared(&'a mut SharedRuntime),
+}
+
+pub(super) struct SharedRuntime {
+    import: LinkItem,
+    direct: BTreeSet<String>,
+    options: RuntimeBundleOptions,
+}
+
+impl SharedRuntime {
+    pub(super) fn new(opts: &Opts, program: &str) -> Self {
+        Self {
+            import: shim_import(opts, &format!("./{program}")),
+            direct: BTreeSet::new(),
+            options: RuntimeBundleOptions {
+                minify: opts.minify.is_enabled(),
+                elide_window_slots: true,
+                elide_signed_byte_views: true,
+                include_devtools_formatters: should_include_devtools_formatters(opts),
+                ..RuntimeBundleOptions::default()
+            },
+        }
+    }
+
+    fn collect(
+        &mut self,
+        dcx: &Sink,
+        members: BTreeSet<String>,
+        items: &[&LinkItem],
+        tails: &[&str],
+    ) -> Option<String> {
+        // Even a unit without helper calls may construct a value used in another unit.
+        self.options.elide_window_slots &= !unit_may_construct_window_slots(items, tails, &members);
+        self.options.elide_signed_byte_views &=
+            !unit_may_use_signed_byte_views(items, tails, &members);
+        self.direct.extend(inline_members(dcx, members, false)?);
+        Some(self.import.js.clone())
+    }
+
+    pub(super) fn finish(self, dcx: &Sink) -> Option<(String, Artifact)> {
+        if self.direct.is_empty() {
+            return None;
+        }
+        match crate::runtime_emit::emit_minimal_shim_with_options(
+            &self.direct,
+            RuntimeFormat::SharedModule,
+            self.options,
+        ) {
+            Ok(js) => {
+                let mut program = Artifact::new(ArtifactKind::Program, js.as_bytes());
+                program.exports = self.direct;
+                Some((js, program))
+            }
+            Err(err) => {
+                dcx.err(format!("mires: {err}"));
+                None
+            }
+        }
+    }
+}
+
 /// Prints each unit, sharing one item rename across all of them.
 ///
 /// The rename is shared because a name that crosses a file boundary is spelled in two places: the
@@ -316,32 +414,14 @@ pub(super) fn finalize_deployment_manifest(
 ///
 /// A single unit is the ordinary case, and then the corpus is that one program, so an unsplit
 /// program is renamed exactly as it was before chunks existed.
-pub(super) fn print_units_with_opts(
-    dcx: &Sink,
-    opts: &Opts,
-    sources: &BTreeMap<String, String>,
-    units: &[Unit<'_>],
-    wide_byte_views: bool,
-) -> Vec<PrintedUnit> {
-    print_units_with_box_sym_mode(
-        dcx,
-        opts,
-        sources,
-        units,
-        wide_byte_views,
-        crate::analysis::heap::World2Mode::Off,
-        None,
-    )
-}
-
-pub(super) fn print_units_with_box_sym_mode(
+pub(super) fn print_units(
     dcx: &Sink,
     opts: &Opts,
     sources: &BTreeMap<String, String>,
     units: &[Unit<'_>],
     wide_byte_views: bool,
     world2_mode: crate::analysis::heap::World2Mode,
-    precomputed_box_sym: Option<BoxSymMode>,
+    mut runtime: InlineRuntime<'_>,
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
@@ -413,40 +493,50 @@ pub(super) fn print_units_with_box_sym_mode(
         let prologue_str = prologue(&unit.label);
         // Synthesize ES6 wrapper classes for `#[js_export] impl ClassName` groups after all items
         // (preserving `starts` source-map offsets) and before the export clause.
-        let mut classes_js = synthesize_classes(opts, unit, &renames);
+        let mut classes_js = if unit.dest.emits_public_exports() {
+            synthesize_classes(opts, unit, &renames)
+        } else {
+            String::new()
+        };
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
         let exports_js = export_clause(dcx, opts, unit, &renames);
         let test_main_js = test_main_export(unit);
 
         let mut unit_members = item_members;
-        for snippet in [
+        let tails = [
             wide_bv_js.as_str(),
             classes_js.as_str(),
             exports_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
-        ] {
+        ];
+        for snippet in tails {
             crate::plan::cost::runtime_members_into(snippet, &mut unit_members);
         }
 
         let (inline_prelude, non_inline_members) = if opts.runtime_mode() == RuntimeMode::Inline {
-            let box_sym_mode =
-                precomputed_box_sym.unwrap_or_else(|| select_box_sym_mode(opts, units.len(), unit));
-            let mut tails = InlineRuntimeTails {
-                wide_bv_js: &mut wide_bv_js,
-                classes_js: &mut classes_js,
-                exports_js: &exports_js,
-                test_main_js: test_main_js.as_deref(),
+            let prelude = match &mut runtime {
+                InlineRuntime::Shared(shared) => {
+                    shared.collect(dcx, unit_members, &prepared.as_refs(), &tails)
+                }
+                InlineRuntime::Local(precomputed) => {
+                    let mut tails = InlineRuntimeTails {
+                        wide_bv_js: &mut wide_bv_js,
+                        classes_js: &mut classes_js,
+                        exports_js: &exports_js,
+                        test_main_js: test_main_js.as_deref(),
+                    };
+                    prepare_inline_runtime(
+                        dcx,
+                        opts,
+                        precomputed.unwrap_or_else(|| select_box_sym_mode(opts, units.len(), unit)),
+                        units.len() == 1 && unit.exports.is_empty(),
+                        unit_members,
+                        &mut prepared,
+                        &mut tails,
+                    )
+                }
             };
-            let prelude = prepare_inline_runtime(
-                dcx,
-                opts,
-                box_sym_mode,
-                units.len() == 1 && unit.exports.is_empty(),
-                unit_members,
-                &mut prepared,
-                &mut tails,
-            );
             (prelude, None)
         } else {
             crate::plan::cost::runtime_members_into(&prologue_str, &mut unit_members);
@@ -455,7 +545,7 @@ pub(super) fn print_units_with_box_sym_mode(
         };
 
         let renamed_refs = prepared.as_refs();
-        let need_source_map = opts.source_map && matches!(unit.dest, UnitDest::File(_));
+        let need_source_map = opts.source_map && unit.dest.path().is_some();
         let fragments = UnitFragments {
             inline_prelude: inline_prelude.as_deref(),
             prologue: &prologue_str,
@@ -475,7 +565,7 @@ pub(super) fn print_units_with_box_sym_mode(
             exports_js.as_str(),
             test_main_js.as_deref().unwrap_or(""),
         ];
-        let (item_bytes, artifacts) = finalize_unit_outputs(
+        let (item_bytes, mut artifacts) = finalize_unit_outputs(
             dcx,
             opts,
             sources,
@@ -490,6 +580,16 @@ pub(super) fn print_units_with_box_sym_mode(
                 synthesized_test_main: test_main_js.is_some(),
             },
         );
+        if let (InlineRuntime::Shared(shared), Some(_)) = (&runtime, inline_prelude) {
+            for artifact in artifacts
+                .values_mut()
+                .filter(|a| a.kind == ArtifactKind::Program)
+            {
+                artifact
+                    .imports
+                    .insert(shared.import.debug_path.clone(), None);
+            }
+        }
         let item_total: usize = if opts.optimization_report.is_some() {
             item_bytes.values().sum()
         } else {
@@ -983,16 +1083,11 @@ const fn should_include_devtools_formatters(opts: &Opts) -> bool {
     matches!(opts.profile, Some(crate::opts::Profile::Dev)) && !opts.is_optimized()
 }
 
-fn prepare_inline_runtime(
+fn inline_members(
     dcx: &Sink,
-    opts: &Opts,
-    box_sym_mode: BoxSymMode,
-    whole_program: bool,
     members: BTreeSet<String>,
-    prepared: &mut PreparedItems<'_>,
-    tails: &mut InlineRuntimeTails<'_>,
-) -> Option<String> {
-    let include_devtools_formatters = should_include_devtools_formatters(opts);
+    include_devtools_formatters: bool,
+) -> Option<BTreeSet<String>> {
     if members.is_empty() && !include_devtools_formatters {
         return None;
     }
@@ -1020,6 +1115,20 @@ fn prepare_inline_runtime(
         return None;
     }
 
+    Some(direct)
+}
+
+fn prepare_inline_runtime(
+    dcx: &Sink,
+    opts: &Opts,
+    box_sym_mode: BoxSymMode,
+    whole_program: bool,
+    members: BTreeSet<String>,
+    prepared: &mut PreparedItems<'_>,
+    tails: &mut InlineRuntimeTails<'_>,
+) -> Option<String> {
+    let include_devtools_formatters = should_include_devtools_formatters(opts);
+    let direct = inline_members(dcx, members, include_devtools_formatters)?;
     let extra_tails = [
         tails.wide_bv_js.as_str(),
         tails.classes_js.as_str(),
@@ -1877,7 +1986,7 @@ fn build_program_metadata(
         } else {
             item_ids.push(root_identity(item));
         }
-        if item.linkage.is_exported() {
+        if unit.dest.emits_public_exports() && item.linkage.is_exported() {
             match ExportWireName::parse(export_name_of(item)) {
                 ExportWireName::Class {
                     is_default: true, ..
@@ -2048,7 +2157,8 @@ fn finalize_unit_outputs(
     mut ctx: FinalizeUnitContext<'_>,
 ) -> (BTreeMap<JsName, usize>, BTreeMap<String, Artifact>) {
     let want_item_bytes = opts.optimization_report.is_some();
-    let UnitDest::File(path) = &unit.dest else {
+    let emit_dts = opts.dts && unit.dest.emits_public_exports();
+    let Some(path) = unit.dest.path() else {
         let item_bytes = if want_item_bytes {
             build_item_bytes(renamed_refs)
         } else {
@@ -2070,7 +2180,7 @@ fn finalize_unit_outputs(
                     program_file
                         .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())))
                 });
-                let dts_handle = opts.dts.then(|| {
+                let dts_handle = emit_dts.then(|| {
                     scope.spawn(|| write_and_hash_declarations(prepare_declarations(path, unit)))
                 });
                 let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
@@ -2090,9 +2200,8 @@ fn finalize_unit_outputs(
             } else {
                 BTreeMap::new()
             };
-            let dts_outcome = opts
-                .dts
-                .then(|| write_and_hash_declarations(prepare_declarations(path, unit)));
+            let dts_outcome =
+                emit_dts.then(|| write_and_hash_declarations(prepare_declarations(path, unit)));
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
             let program_entry = program_file
                 .map(|file| (file, Artifact::new(ArtifactKind::Program, text.as_bytes())));
@@ -2123,7 +2232,7 @@ fn finalize_unit_outputs(
                 BTreeMap::new()
             };
             let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-            let dts_prep = opts.dts.then(|| prepare_declarations(path, unit));
+            let dts_prep = emit_dts.then(|| prepare_declarations(path, unit));
             let map_bytes = sm_handle.join().expect("source map worker panicked");
             (map_bytes, item_bytes, meta, dts_prep)
         })
@@ -2136,7 +2245,7 @@ fn finalize_unit_outputs(
             BTreeMap::new()
         };
         let meta = build_program_metadata(opts, unit, renamed_refs, &ctx);
-        let dts_prep = opts.dts.then(|| prepare_declarations(path, unit));
+        let dts_prep = emit_dts.then(|| prepare_declarations(path, unit));
         (map_bytes, item_bytes, meta, dts_prep)
     };
 
@@ -2419,48 +2528,50 @@ fn export_clause(
     let mut default_export: Option<DefaultExport<'_>> = None;
     let mut reported_conflicts: BTreeSet<(bool, &str)> = BTreeSet::new();
 
-    for item in &unit.items {
-        if !item.linkage.is_exported() {
-            continue;
-        }
-        match ExportWireName::parse(export_name_of(item)) {
-            ExportWireName::Class {
-                name,
-                is_default: true,
-                ..
-            } => {
-                record_default_export(
-                    dcx,
-                    &unit.label,
-                    &mut default_export,
-                    &mut reported_conflicts,
-                    DefaultExport::Class(name),
-                );
+    if unit.dest.emits_public_exports() {
+        for item in &unit.items {
+            if !item.linkage.is_exported() {
+                continue;
             }
-            ExportWireName::Class {
-                name,
-                is_default: false,
-                ..
-            } => {
-                names.insert(name);
-            }
-            ExportWireName::DefaultItem(local_name) => {
-                let exported = item.name.as_str();
-                let local_ident = renames.get(exported).map_or(exported, String::as_str);
-                record_default_export(
-                    dcx,
-                    &unit.label,
-                    &mut default_export,
-                    &mut reported_conflicts,
-                    DefaultExport::Item {
-                        local_ident,
-                        local_name,
-                    },
-                );
-            }
-            ExportWireName::Plain(_) => {
-                let exported = item.name.as_str();
-                names.insert(renames.get(exported).map_or(exported, String::as_str));
+            match ExportWireName::parse(export_name_of(item)) {
+                ExportWireName::Class {
+                    name,
+                    is_default: true,
+                    ..
+                } => {
+                    record_default_export(
+                        dcx,
+                        &unit.label,
+                        &mut default_export,
+                        &mut reported_conflicts,
+                        DefaultExport::Class(name),
+                    );
+                }
+                ExportWireName::Class {
+                    name,
+                    is_default: false,
+                    ..
+                } => {
+                    names.insert(name);
+                }
+                ExportWireName::DefaultItem(local_name) => {
+                    let exported = item.name.as_str();
+                    let local_ident = renames.get(exported).map_or(exported, String::as_str);
+                    record_default_export(
+                        dcx,
+                        &unit.label,
+                        &mut default_export,
+                        &mut reported_conflicts,
+                        DefaultExport::Item {
+                            local_ident,
+                            local_name,
+                        },
+                    );
+                }
+                ExportWireName::Plain(_) => {
+                    let exported = item.name.as_str();
+                    names.insert(renames.get(exported).map_or(exported, String::as_str));
+                }
             }
         }
     }
@@ -2624,7 +2735,6 @@ fn scan_items_for_missing_stubs<'a>(
     table: &BTreeMap<JsName, LinkItem>,
     items: &[&'a LinkItem],
     live_in_table: &HashSet<&str>,
-    check_wbg: bool,
 ) -> (Vec<&'a str>, Vec<&'a JsName>) {
     let mut checked: HashSet<&'a str> = HashSet::new();
     let mut wbg_found: Vec<&'a str> = Vec::new();
@@ -2635,7 +2745,7 @@ fn scan_items_for_missing_stubs<'a>(
             if live_in_table.contains(name_str) || !checked.insert(name_str) {
                 continue;
             }
-            let is_wbg = check_wbg && is_wasm_bindgen_symbol(name_str);
+            let is_wbg = is_wasm_bindgen_symbol(name_str);
             // The namer's 16-hex `$h` suffix is what makes an identifier certainly an item's
             // name rather than a local, a property or a JavaScript builtin. See `naming.rs`.
             let is_namer = !is_wbg && is_namer_name(name_str);
@@ -2659,9 +2769,8 @@ fn collect_missing_stubs_from_live(
     table: &BTreeMap<JsName, LinkItem>,
     live_items: &[&LinkItem],
     live_in_table: &HashSet<&str>,
-    mut wbg_missing: Option<&mut BTreeSet<String>>,
+    wbg_missing: &mut BTreeSet<String>,
 ) -> Vec<LinkItem> {
-    let check_wbg = wbg_missing.is_some();
     let workers = crate::par::num_threads();
     let mut missing_names: BTreeSet<&JsName> = BTreeSet::new();
     if live_items.len() > 256 && workers > 1 {
@@ -2669,20 +2778,16 @@ fn collect_missing_stubs_from_live(
         let chunk_size = live_items.len().div_ceil(n_chunks).max(1);
         let chunks: Vec<&[&LinkItem]> = live_items.chunks(chunk_size).collect();
         let partials = crate::par::map(&chunks, |chunk| {
-            scan_items_for_missing_stubs(table, chunk, live_in_table, check_wbg)
+            scan_items_for_missing_stubs(table, chunk, live_in_table)
         });
         for (wbg_found, missing_found) in partials {
-            if let Some(wbg) = wbg_missing.as_deref_mut() {
-                wbg.extend(wbg_found.into_iter().map(str::to_owned));
-            }
+            wbg_missing.extend(wbg_found.into_iter().map(str::to_owned));
             missing_names.extend(missing_found);
         }
     } else {
         let (wbg_found, missing_found) =
-            scan_items_for_missing_stubs(table, live_items, live_in_table, check_wbg);
-        if let Some(wbg) = wbg_missing {
-            wbg.extend(wbg_found.into_iter().map(str::to_owned));
-        }
+            scan_items_for_missing_stubs(table, live_items, live_in_table);
+        wbg_missing.extend(wbg_found.into_iter().map(str::to_owned));
         missing_names.extend(missing_found);
     }
 
@@ -2715,10 +2820,11 @@ fn collect_missing_stubs_from_live(
         .collect()
 }
 
-fn collect_missing_stubs(
+/// Resolve missing references and report unsupported wasm-bindgen imports in any unit.
+pub(crate) fn stub_missing_checked(
+    dcx: &Sink,
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
-    wbg_missing: Option<&mut BTreeSet<String>>,
 ) -> Vec<LinkItem> {
     let mut live_items: Vec<&LinkItem> = Vec::with_capacity(reachable.len());
     let mut live_in_table: HashSet<&str> = HashSet::with_capacity(reachable.len());
@@ -2728,27 +2834,7 @@ fn collect_missing_stubs(
             live_in_table.insert(item.name.as_str());
         }
     }
-    collect_missing_stubs_from_live(table, &live_items, &live_in_table, wbg_missing)
-}
-
-pub(crate) fn stub_missing(
-    table: &BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-) -> Vec<LinkItem> {
-    collect_missing_stubs(table, reachable, None)
-}
-
-/// Like [`stub_missing`], but reports an actionable link error instead of emitting a silent
-/// runtime stub whenever any unresolved reference matches [`is_wasm_bindgen_symbol`].
-pub(crate) fn stub_missing_checked(
-    dcx: &Sink,
-    table: &BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-) -> Vec<LinkItem> {
-    let mut wbg_missing: BTreeSet<String> = BTreeSet::new();
-    let stubs = collect_missing_stubs(table, reachable, Some(&mut wbg_missing));
-    emit_wasm_bindgen_error(dcx, &wbg_missing);
-    stubs
+    stub_missing_checked_with_live(dcx, table, &live_items, &live_in_table)
 }
 
 /// Like [`stub_missing_checked`], reusing pre-resolved live items and membership set.
@@ -2759,8 +2845,7 @@ pub(super) fn stub_missing_checked_with_live(
     live_in_table: &HashSet<&str>,
 ) -> Vec<LinkItem> {
     let mut wbg_missing: BTreeSet<String> = BTreeSet::new();
-    let stubs =
-        collect_missing_stubs_from_live(table, live_items, live_in_table, Some(&mut wbg_missing));
+    let stubs = collect_missing_stubs_from_live(table, live_items, live_in_table, &mut wbg_missing);
     emit_wasm_bindgen_error(dcx, &wbg_missing);
     stubs
 }

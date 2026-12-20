@@ -152,8 +152,28 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
             err,
         )
     })?;
+    if has_toml_table(&old_cargo, &["workspace"]) && !has_toml_table(&old_cargo, &["package"]) {
+        let members = crate::metadata::workspace_member_dirs(&cargo_toml_path);
+        let paths = members
+            .iter()
+            .map(|m| format!("`{}`", root.join(m).display()))
+            .collect::<Vec<_>>();
+        let hint = match members.first() {
+            Some(first) => format!(
+                "For example, run `cargo mires add \"{}\"`. Members: {}",
+                root.join(first).display(),
+                paths.join(", ")
+            ),
+            None => "Pass the path to a member crate, for example `cargo mires add crates/client`."
+                .to_owned(),
+        };
+        return Err(MiresError::Config(format!(
+            "`Cargo.toml` is a virtual workspace root without `[package]`. {hint}"
+        )));
+    }
+
     let has_src_lib = root.join("src").join("lib.rs").is_file();
-    let (new_cargo, cargo_notes) = patch_cargo_toml(&old_cargo, &deps, opts.react, has_src_lib)?;
+    let (new_cargo, cargo_notes) = patch_cargo_toml(&old_cargo, &deps, opts.react, has_src_lib);
     if new_cargo != old_cargo {
         planned_writes.push(PlannedWrite {
             path: cargo_toml_path.clone(),
@@ -182,19 +202,14 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
     };
 
     if let Some(js_loc) = &js_location {
-        plan_package_json_update(
-            &js_loc.js_root,
-            &deps,
-            opts,
-            &mut actions,
-            &mut planned_writes,
-        )?;
+        let vite_react =
+            plan_package_json_update(js_loc, &deps, opts, &mut actions, &mut planned_writes)?;
         if opts.vite {
             plan_vite_config_update(
                 &js_loc.js_root,
                 &js_loc.crate_dir_posix,
                 &deps,
-                opts.react,
+                vite_react,
                 &mut actions,
                 &mut planned_writes,
             )?;
@@ -341,24 +356,7 @@ fn patch_cargo_toml(
     deps: &DependencySpecs,
     include_react: bool,
     has_src_lib: bool,
-) -> Result<(String, Vec<String>)> {
-    if has_toml_table(raw, &["workspace"]) && !has_toml_table(raw, &["package"]) {
-        let members = extract_workspace_members(raw);
-        let hint = if members.is_empty() {
-            "pass the crate directory (e.g. `cargo mires add crates/client`)".to_owned()
-        } else {
-            let formatted: Vec<String> = members.iter().map(|m| format!("`{m}`")).collect();
-            format!(
-                "pass a workspace member directory (e.g. `cargo mires add {}`; workspace members: {})",
-                members[0],
-                formatted.join(", ")
-            )
-        };
-        return Err(MiresError::Config(format!(
-            "`Cargo.toml` is a virtual workspace root without `[package]`; {hint}"
-        )));
-    }
-
+) -> (String, Vec<String>) {
     let mut content = raw.to_owned();
     let mut notes = Vec::new();
 
@@ -400,7 +398,7 @@ fn patch_cargo_toml(
         notes.push("added `[package.metadata.mires]`".to_owned());
     }
 
-    Ok((content, notes))
+    (content, notes)
 }
 
 fn ensure_lib_cdylib_crate_type(content: &str) -> Option<(String, String)> {
@@ -736,63 +734,6 @@ fn toml_has_dependency(content: &str, dep_name: &str) -> bool {
     false
 }
 
-fn extract_workspace_members(content: &str) -> Vec<String> {
-    let lines: Vec<&str> = content.lines().collect();
-    let Some((start, end)) = find_toml_table_range(&lines, &["workspace"]) else {
-        return Vec::new();
-    };
-    let mut collecting = false;
-    let mut buf = String::new();
-    for line in lines.iter().take(end).skip(start + 1) {
-        let stripped = strip_toml_comment(line).trim();
-        if !collecting {
-            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
-                if lhs == "members" {
-                    buf.push_str(rhs);
-                    if rhs.contains(']') {
-                        break;
-                    }
-                    collecting = true;
-                }
-            }
-        } else {
-            buf.push(' ');
-            buf.push_str(stripped);
-            if stripped.contains(']') {
-                break;
-            }
-        }
-    }
-    let Some(open) = buf.find('[') else {
-        return Vec::new();
-    };
-    let Some(close) = buf[open + 1..].find(']') else {
-        return Vec::new();
-    };
-    let inner = &buf[open + 1..open + 1 + close];
-    let mut members = Vec::new();
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            let s_start = i;
-            while i < bytes.len() && bytes[i] != q {
-                i += 1;
-            }
-            if i <= bytes.len() {
-                let item = inner[s_start..i].trim();
-                if !item.is_empty() {
-                    members.push(item.to_owned());
-                }
-            }
-        }
-        i += 1;
-    }
-    members
-}
-
 fn insert_into_toml_table(
     content: &str,
     expected_path: &[&str],
@@ -897,16 +838,30 @@ fn plan_gitignore_update(
     Ok(())
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ViteReact {
+    None,
+    Plugin,
+    Swc,
+    Router,
+}
+
 fn plan_package_json_update(
-    js_root: &Path,
+    location: &JsProjectLocation,
     deps: &DependencySpecs,
     opts: &AddCliOptions,
     actions: &mut Vec<AddAction>,
     planned_writes: &mut Vec<PlannedWrite>,
-) -> Result<()> {
+) -> Result<ViteReact> {
+    let js_root = &location.js_root;
+    let mut vite_react = if opts.react && opts.vite {
+        ViteReact::Plugin
+    } else {
+        ViteReact::None
+    };
     let pkg_json_path = js_root.join("package.json");
     if !pkg_json_path.is_file() {
-        return Ok(());
+        return Ok(vite_react);
     }
     let raw = fs::read_to_string(&pkg_json_path)
         .map_err(|err| io_err(format!("failed to read `{}`", pkg_json_path.display()), err))?;
@@ -930,6 +885,45 @@ fn plan_package_json_update(
             .any(|sec| map.get(sec).and_then(|d| d.get(name)).is_some())
     };
 
+    if opts.vite && find_existing_vite_config(js_root).is_none() {
+        if let Some(framework) = ["astro", "waku", "next"]
+            .into_iter()
+            .find(|name| has_dep_anywhere(obj, name))
+        {
+            let hint = if framework == "next" {
+                "use `--nextjs`"
+            } else {
+                "register `miresVitePlugin` in the framework config or import prebuilt ESM"
+            };
+            return Err(MiresError::Config(format!(
+                "`{framework}` manages its own Vite or bundler configuration. {hint} (no files were modified)"
+            )));
+        }
+    }
+    if vite_react == ViteReact::Plugin {
+        if has_dep_anywhere(obj, "@react-router/dev")
+            && find_existing_vite_config(js_root).is_some_and(|cfg| {
+                fs::read_to_string(cfg).is_ok_and(|raw| raw.contains("@react-router/dev/vite"))
+            })
+        {
+            vite_react = ViteReact::Router;
+        } else if has_dep_anywhere(obj, "@vitejs/plugin-react-swc")
+            && !has_dep_anywhere(obj, "@vitejs/plugin-react")
+        {
+            vite_react = ViteReact::Swc;
+        }
+    }
+    let vite_major = ["devDependencies", "dependencies", "peerDependencies"]
+        .into_iter()
+        .find_map(|section| {
+            obj.get(section)?
+                .get("vite")?
+                .as_str()
+                .and_then(|v| match v.trim() {
+                    "*" | "latest" => Some(8),
+                    _ => parse_semver_major(v),
+                })
+        });
     let has_unplugin = has_dep_anywhere(obj, "unplugin-mires");
     let has_react = has_dep_anywhere(obj, "react");
     let has_react_dom = has_dep_anywhere(obj, "react-dom");
@@ -978,7 +972,7 @@ fn plan_package_json_update(
     }
 
     let need_dev_section = !has_unplugin
-        || (opts.vite && opts.react && !has_vite_react)
+        || (vite_react == ViteReact::Plugin && !has_vite_react)
         || (opts.esbuild && !has_esbuild);
     if need_dev_section {
         let dev_deps = obj
@@ -992,10 +986,17 @@ fn plan_package_json_update(
                 );
                 notes.push("added `unplugin-mires`".to_owned());
             }
-            if opts.vite && opts.react && !has_vite_react {
+            if vite_react == ViteReact::Plugin && !has_vite_react {
                 dev_obj.insert(
                     "@vitejs/plugin-react".to_owned(),
-                    serde_json::Value::String("^4.3.0".to_owned()),
+                    serde_json::Value::String(
+                        match vite_major {
+                            Some(8..) => "^6.0.0",
+                            Some(7) => "^5.0.0",
+                            _ => "^4.3.0",
+                        }
+                        .to_owned(),
+                    ),
                 );
                 notes.push("added `@vitejs/plugin-react`".to_owned());
             }
@@ -1006,6 +1007,40 @@ fn plan_package_json_update(
                 );
                 notes.push("added `esbuild`".to_owned());
             }
+        }
+    }
+
+    if let Some(scripts) = obj
+        .get_mut("scripts")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for key in ["build", "typecheck", "type-check", "check"] {
+            if scripts
+                .get(&format!("pre{key}"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|pre| pre.contains("cargo mires types"))
+            {
+                continue;
+            }
+            let Some(serde_json::Value::String(command)) = scripts.get_mut(key) else {
+                continue;
+            };
+            if command.contains("cargo mires types") || !script_runs_typecheck_cli(command) {
+                continue;
+            }
+            let dir = &location.crate_dir_posix;
+            let manifest = if dir == "." {
+                String::new()
+            } else if dir
+                .chars()
+                .all(|c| c.is_alphanumeric() || "./_- ".contains(c))
+            {
+                format!(" --manifest-path \"{dir}/Cargo.toml\"")
+            } else {
+                return Err(MiresError::Config(format!("cannot safely quote `{dir}` in {key} script, add `cargo mires types` manually before tsc")));
+            };
+            command.insert_str(0, &format!("cargo mires types{manifest} && "));
+            notes.push(format!("generate Mires declarations before `{key}`"));
         }
     }
 
@@ -1030,7 +1065,35 @@ fn plan_package_json_update(
             summary: "already has Mires JS dependencies".to_owned(),
         });
     }
-    Ok(())
+    Ok(vite_react)
+}
+
+fn script_runs_typecheck_cli(command: &str) -> bool {
+    command.split("&&").any(|step| {
+        let mut tokens = step.split_whitespace();
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        if matches!(first, "tsc" | "tsgo") {
+            return true;
+        }
+        if matches!(first, "npx" | "pnpm" | "yarn" | "bunx") {
+            for tok in tokens {
+                if tok == "exec" || tok == "--" || tok.starts_with('-') {
+                    continue;
+                }
+                return matches!(tok, "tsc" | "tsgo");
+            }
+        } else if first == "npm" && tokens.next() == Some("exec") {
+            for tok in tokens {
+                if tok == "--" || tok.starts_with('-') {
+                    continue;
+                }
+                return matches!(tok, "tsc" | "tsgo");
+            }
+        }
+        false
+    })
 }
 
 fn parse_semver_major(spec: &str) -> Option<u32> {
@@ -1109,14 +1172,22 @@ fn plan_vite_config_update(
     js_root: &Path,
     crate_dir_posix: &str,
     deps: &DependencySpecs,
-    react: bool,
+    react: ViteReact,
     actions: &mut Vec<AddAction>,
     planned_writes: &mut Vec<PlannedWrite>,
 ) -> Result<()> {
     let existing_vite_cfg = find_existing_vite_config(js_root);
     let crate_dir_json = json_str(crate_dir_posix);
-    let extra_opts = deps.js_plugin_extra_options("      ");
-    let plugin_call = if react {
+    let mut extra_opts = deps.js_plugin_extra_options("      ");
+    if react == ViteReact::Router {
+        extra_opts.push_str("\n      refreshRuntimeId: \"virtual:react-router/hmr-runtime\",");
+    }
+    let react_import = match react {
+        ViteReact::Plugin => Some("import react from \"@vitejs/plugin-react\";"),
+        ViteReact::Swc => Some("import react from \"@vitejs/plugin-react-swc\";"),
+        ViteReact::None | ViteReact::Router => None,
+    };
+    let plugin_call = if react != ViteReact::None {
         format!("miresVitePlugin({{\n      crateDir: {crate_dir_json},\n      reactRefresh: \"auto\",{extra_opts}\n    }})")
     } else {
         format!("miresVitePlugin({{\n      crateDir: {crate_dir_json},{extra_opts}\n    }})")
@@ -1134,7 +1205,7 @@ fn plan_vite_config_update(
             }
             let has_mires_plugin =
                 raw.contains("unplugin-mires/vite") || raw.contains("vite-plugin-mires");
-            let needs_react_plugin = react
+            let needs_react_plugin = react_import.is_some()
                 && !raw.contains("@vitejs/plugin-react")
                 && !raw.contains("@vitejs/plugin-react-swc")
                 && !js_contains_code_token(&raw, "react(");
@@ -1149,8 +1220,8 @@ fn plan_vite_config_update(
                 let mut imports = Vec::new();
                 let mut entries = Vec::new();
                 let mut notes = Vec::new();
-                if needs_react_plugin {
-                    imports.push("import react from \"@vitejs/plugin-react\";");
+                if let Some(import) = react_import.filter(|_| needs_react_plugin) {
+                    imports.push(import);
                     entries.push("react()");
                     notes.push("registered `react()`");
                 }
@@ -1181,9 +1252,9 @@ fn plan_vite_config_update(
         }
         None => {
             let cfg_path = js_root.join("vite.config.ts");
-            let content = if react {
+            let content = if let Some(import) = react_import {
                 format!(
-                    "import {{ defineConfig }} from \"vite\";\nimport react from \"@vitejs/plugin-react\";\nimport {{ miresVitePlugin }} from \"unplugin-mires/vite\";\n\nexport default defineConfig({{\n  plugins: [\n    react(),\n    {plugin_call},\n  ],\n}});\n"
+                    "import {{ defineConfig }} from \"vite\";\n{import}\nimport {{ miresVitePlugin }} from \"unplugin-mires/vite\";\n\nexport default defineConfig({{\n  plugins: [\n    react(),\n    {plugin_call},\n  ],\n}});\n"
                 )
             } else {
                 format!(
@@ -1214,7 +1285,6 @@ fn plan_nextjs_config_update(
 ) -> Result<()> {
     let existing = find_existing_next_config(js_root);
     let crate_dir_json = json_str(crate_dir_posix);
-    let extra_opts = deps.js_plugin_extra_options("    ");
 
     match existing {
         Some(cfg_path) => {
@@ -1234,7 +1304,11 @@ fn plan_nextjs_config_update(
                     cfg_path.display()
                 )));
             }
-            if let Some(patched) = patch_nextjs_config(&raw, &crate_dir_json, &extra_opts) {
+            let typescript = matches!(
+                cfg_path.extension().and_then(|ext| ext.to_str()),
+                Some("ts" | "mts")
+            );
+            if let Some(patched) = patch_nextjs_config(&raw, crate_dir_posix, deps, typescript) {
                 planned_writes.push(PlannedWrite {
                     path: cfg_path.clone(),
                     content: patched,
@@ -1253,9 +1327,7 @@ fn plan_nextjs_config_update(
         }
         None => {
             let cfg_path = js_root.join("next.config.mjs");
-            let content = format!(
-                "import {{ withMires }} from \"unplugin-mires/next\";\n\nexport default withMires(\n  {{\n    reactStrictMode: true,\n  }},\n  {{\n    crateDir: {crate_dir_json},{extra_opts}\n  }}\n);\n"
-            );
+            let content = deps.nextjs_config(crate_dir_posix, "{ reactStrictMode: true }", false);
             planned_writes.push(PlannedWrite {
                 path: cfg_path.clone(),
                 content,
@@ -1461,29 +1533,22 @@ fn patch_vite_config(raw: &str, plugin_call: &str) -> Option<String> {
     )
 }
 
-fn patch_nextjs_config(raw: &str, crate_dir_json: &str, extra_opts: &str) -> Option<String> {
+fn patch_nextjs_config(
+    raw: &str,
+    crate_dir: &str,
+    deps: &DependencySpecs,
+    typescript: bool,
+) -> Option<String> {
     let (export_pos, expr_start) = find_export_default_span(raw)?;
     let tail = raw[expr_start..].trim();
     let expr = tail.strip_suffix(';').unwrap_or(tail).trim();
-    if expr.is_empty() {
+    if expr.is_empty() || js_contains_code_token(raw, "miresNextConfig") {
         return None;
     }
 
-    let mut rewritten = String::with_capacity(raw.len() + 160);
-    rewritten.push_str(&raw[..export_pos]);
-    rewritten.push_str("export default withMires(\n  ");
-    rewritten.push_str(expr);
-    rewritten.push_str(",\n  {\n    crateDir: ");
-    rewritten.push_str(crate_dir_json);
-    rewritten.push(',');
-    rewritten.push_str(extra_opts);
-    rewritten.push_str("\n  }\n);\n");
-
-    let (with_import, _) = insert_esm_imports(
-        &rewritten,
-        &["import { withMires } from \"unplugin-mires/next\";"],
-    );
-    Some(with_import)
+    let mut rewritten = raw[..export_pos].to_owned();
+    rewritten.push_str(&deps.nextjs_config(crate_dir, expr, typescript));
+    Some(rewritten)
 }
 
 /// Find `(export_start, default_end)` byte offsets of top-level `export default` outside comments
@@ -2583,6 +2648,54 @@ mod tests {
     }
 
     #[test]
+    fn respects_framework_owned_vite_configuration() {
+        let root = temp_dir("framework");
+        let manifest = "[package]\nname = \"ui\"\nversion = \"0.1.0\"\n";
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        let opts = AddCliOptions {
+            path: root.clone(),
+            react: true,
+            vite: true,
+            ..Default::default()
+        };
+        for framework in ["astro", "waku", "next"] {
+            fs::write(
+                root.join("package.json"),
+                format!(r#"{{"dependencies":{{"{framework}":"*"}}}}"#),
+            )
+            .unwrap();
+            assert!(add_to_project(&opts)
+                .unwrap_err()
+                .to_string()
+                .contains(framework));
+            assert_eq!(
+                fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+                manifest
+            );
+            assert!(!root.join("vite.config.ts").exists());
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"devDependencies":{"vite":"^8.0.0","@react-router/dev":"^8.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("vite.config.ts"),
+            r#"import { reactRouter } from "@react-router/dev/vite";
+export default { plugins: [reactRouter()] };"#,
+        )
+        .unwrap();
+        add_to_project(&opts).unwrap();
+        let config = fs::read_to_string(root.join("vite.config.ts")).unwrap();
+        assert!(config.contains("virtual:react-router/hmr-runtime"));
+        assert!(!config.contains("react()"));
+        assert!(!fs::read_to_string(root.join("package.json"))
+            .unwrap()
+            .contains("@vitejs/plugin-react"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn add_vite_fails_atomically_on_shorthand_or_computed_plugins() {
         for (tag, vite_cfg) in [
             (
@@ -2672,7 +2785,7 @@ export default defineConfig({
         fs::write(crate_dir.join("src").join("lib.rs"), "").unwrap();
         fs::write(
             js_root.join("package.json"),
-            "{\n  \"name\": \"web-app\",\n  \"devDependencies\": { \"vite\": \"^6.0.0\" }\n}\n",
+            r#"{"scripts":{"prebuild":"node prepare.js","build":"tsc -b && vite build"},"devDependencies":{"vite":"^8.0.0"}}"#,
         )
         .unwrap();
         fs::write(
@@ -2688,6 +2801,15 @@ export default defineConfig({
             ..AddCliOptions::default()
         })
         .unwrap();
+
+        let pkg: serde_json::Value =
+            serde_json::from_slice(&fs::read(js_root.join("package.json")).unwrap()).unwrap();
+        assert_eq!(pkg["devDependencies"]["@vitejs/plugin-react"], "^6.0.0");
+        assert_eq!(pkg["scripts"]["prebuild"], "node prepare.js");
+        assert_eq!(
+            pkg["scripts"]["build"],
+            r#"cargo mires types --manifest-path "./crates/ui/Cargo.toml" && tsc -b && vite build"#
+        );
 
         let vite_cfg = fs::read_to_string(js_root.join("vite.config.ts")).unwrap();
         assert!(
@@ -2731,7 +2853,7 @@ mires-web = "0.1"
 [lints]
 workspace = true
 "#;
-        let (patched, notes) = patch_cargo_toml(existing, &deps, true, true).unwrap();
+        let (patched, notes) = patch_cargo_toml(existing, &deps, true, true);
         assert!(
             patched.contains("crate-type = [\"cdylib\", \"rlib\"]"),
             "{patched}"
@@ -2746,12 +2868,102 @@ workspace = true
         // Must not add `[lints.rust]` when `[lints] workspace = true`.
         assert!(!patched.contains("[lints.rust]"), "{patched}");
 
-        let ws = "[workspace]\nresolver = \"2\"\nmembers = [\n  \"crates/client\",\n  \"crates/shared\",\n]\n";
-        let err = patch_cargo_toml(ws, &deps, false, false)
-            .expect_err("virtual workspace must fail helpfully")
-            .to_string();
-        assert!(err.contains("crates/client"), "{err}");
-        assert!(err.contains("crates/shared"), "{err}");
+        let root = temp_dir("virtual");
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "2"
+members = ["crates/*"]
+"#,
+        )
+        .unwrap();
+        for name in ["client", "shared"] {
+            let member = root.join("crates").join(name);
+            fs::create_dir_all(member.join("src")).unwrap();
+            fs::write(
+                member.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            fs::write(member.join("src").join("lib.rs"), "").unwrap();
+        }
+        let err = add_to_project(&AddCliOptions {
+            path: root.clone(),
+            ..Default::default()
+        })
+        .expect_err("virtual workspace must fail helpfully")
+        .to_string();
+        for name in ["client", "shared"] {
+            assert!(
+                err.contains(&root.join("crates").join(name).display().to_string()),
+                "{err}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nextjs_add_defers_plugin_loading_until_dev_or_build() {
+        let root = temp_dir("next-config");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        let opts = AddCliOptions {
+            path: root.clone(),
+            nextjs: true,
+            ..Default::default()
+        };
+        add_to_project(&opts).unwrap();
+        let generated = root.join("next.config.mjs");
+        let js = fs::read_to_string(&generated).unwrap();
+        assert!(js.contains("export default async function (phase)"));
+        fs::remove_file(generated).unwrap();
+
+        let config = root.join("next.config.ts");
+        let original = r#"const nextConfig = { turbopack: { resolveAlias: { existing: "./src/message.ts" } } };"#;
+        fs::write(&config, format!("{original}\nexport default nextConfig;")).unwrap();
+        add_to_project(&opts).unwrap();
+        let ts = fs::read_to_string(&config).unwrap();
+        assert!(ts.starts_with(original));
+        assert!(ts.contains("export default async function (phase: string)"));
+        for text in [&js, &ts] {
+            let guard = text
+                .find("if (!dev && phase !== PHASE_PRODUCTION_BUILD) return config;")
+                .unwrap();
+            let plugin = text.find(r#"await import("unplugin-mires/next")"#).unwrap();
+            assert!(plugin > guard);
+            assert!(!text.contains(r#"from "unplugin-mires/next""#));
+        }
+        add_to_project(&opts).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), ts);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typecheck_script_detection_covers_tsgo_and_package_runners() {
+        for cmd in [
+            "tsc --noEmit",
+            "tsgo --noEmit",
+            "npx tsc --noEmit",
+            "npx --no-install tsgo -b",
+            "pnpm exec tsc --noEmit",
+            "pnpm tsgo --noEmit",
+            "yarn tsc --noEmit",
+            "bunx tsgo --noEmit",
+            "npm exec -- tsc --noEmit",
+            "react-router typegen && tsgo && vite build",
+        ] {
+            assert!(script_runs_typecheck_cli(cmd), "expected match for `{cmd}`");
+        }
+        for cmd in ["vite build", "next build", "vitest run", "echo tsc"] {
+            assert!(
+                !script_runs_typecheck_cli(cmd),
+                "unexpected match for `{cmd}`"
+            );
+        }
     }
 
     #[test]
@@ -2800,15 +3012,10 @@ workspace = true
         })
         .unwrap();
         let next_cfg = fs::read_to_string(next_root.join("next.config.mjs")).unwrap();
-        assert!(
-            next_cfg.contains("import { withMires } from \"unplugin-mires/next\";"),
-            "{next_cfg}"
-        );
-        assert!(
-            next_cfg.contains("export default withMires(\n  nextConfig,"),
-            "{next_cfg}"
-        );
-        let _ = fs::remove_dir_all(&next_root);
+        assert!(next_cfg.contains("const miresNextConfig = nextConfig;"));
+        assert!(next_cfg.contains("export default async function (phase)"));
+        assert!(next_cfg.contains(r#"await import("unplugin-mires/next")"#));
+        fs::remove_dir_all(&next_root).unwrap();
 
         // esbuild creates build.mjs when missing and updates package.json.
         let esb_root = temp_dir("esbuild");

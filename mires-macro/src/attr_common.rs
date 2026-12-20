@@ -9,8 +9,8 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, Generics, Ident, LitStr, Path, PathArguments, Token, Type, TypePath, WhereClause,
-    WherePredicate,
+    Attribute, GenericArgument, Generics, Ident, LitStr, Path, PathArguments, Token, Type,
+    TypePath, WhereClause, WherePredicate,
 };
 
 /// Resolves the hidden `__export` runtime support module path.
@@ -38,6 +38,30 @@ pub(crate) fn unwrap_type_parens(mut ty: &Type) -> &Type {
         } else {
             return ty;
         }
+    }
+}
+
+/// If `ty` syntactically names `Option<Inner>` (with one type argument), returns `Some(Inner)`.
+pub(crate) fn extract_option_inner(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = unwrap_type_parens(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    if last.ident != "Option" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
     }
 }
 

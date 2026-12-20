@@ -126,6 +126,20 @@ fn sync_fn_with_hashmap_and_btreemap_emits_entry_carriers() {
 }
 
 #[test]
+fn mutable_export_parameters_require_an_owned_value() {
+    for sig in [
+        "pub fn increment(v: &mut i32) {}",
+        "pub async fn fill(v: (&mut [u8])) {}",
+        "impl Counter { pub fn append(&mut self, v: &mut Vec<u8>) {} }",
+    ] {
+        let err = expand_str("", sig).unwrap_err();
+        assert!(err.contains("take an owned value"), "{err}");
+    }
+    expand_str("raw", "pub fn increment(v: &mut i32) {}").unwrap();
+    expand_str("", "impl Counter { pub fn increment(&mut self) {} }").unwrap();
+}
+
+#[test]
 fn sync_fn_raw_or_three_arg_hashmap_skips_map_entry_carrier() {
     let raw = expand_str("raw", "pub fn take_raw(m: HashMap<String, i32>) {}").unwrap();
     assert!(!raw.contains("JsMapEntries"), "{raw}");
@@ -136,6 +150,64 @@ fn sync_fn_raw_or_three_arg_hashmap_skips_map_entry_carrier() {
     assert!(
         custom.contains("m : HashMap < String , i32 , MyHasher >"),
         "{custom}"
+    );
+
+    // Host-backed `mires::collections::HashMap` / `HashSet` (including via `use mires::collections;
+    // collections::HashMap`) must NOT be intercepted as `std` entry-vector carriers, whereas
+    // `collections::BTreeMap` and parenthesized `(HashMap<K, V>)` still map cleanly.
+    let host_map = expand_str(
+        "",
+        "pub fn take_host(m: mires::collections::HashMap<String, i32>, s: ::mires::collections::HashSet<String>, m2: collections::HashMap<String, i32>, s2: collections::HashSet<String>) {}",
+    )
+    .unwrap();
+    assert!(!host_map.contains("JsMapEntries"), "{host_map}");
+    assert!(!host_map.contains("JsSetEntries"), "{host_map}");
+
+    let parens_and_btree = expand_str(
+        "",
+        "pub fn take_parens(m: (HashMap<String, i32>), b: collections::BTreeMap<String, i32>) -> (BTreeSet<String>) { todo!() }",
+    )
+    .unwrap();
+    assert!(
+        parens_and_btree.contains("JsMapEntries < String , i32 >"),
+        "{parens_and_btree}"
+    );
+    assert!(
+        parens_and_btree.contains("JsBTreeMapEntries < String , i32 >"),
+        "{parens_and_btree}"
+    );
+    assert!(
+        parens_and_btree.contains("JsBTreeSetEntries < String >"),
+        "{parens_and_btree}"
+    );
+
+    // Top-level `&mut T` returns are rejected on marshaled sync and async exports, but allowed on `raw`.
+    let sync_mut_ret = expand_str("", "pub fn bad() -> &'static mut i32 { todo!() }").unwrap_err();
+    assert!(
+        sync_mut_ret.contains("cannot return a mutable reference"),
+        "{sync_mut_ret}"
+    );
+    let async_mut_ret = expand_str(
+        "",
+        "pub async fn bad_async() -> &'static mut i32 { todo!() }",
+    )
+    .unwrap_err();
+    assert!(
+        async_mut_ret.contains("cannot return a mutable reference"),
+        "{async_mut_ret}"
+    );
+    let raw_mut_ret = expand_str("raw", "pub fn raw_ok() -> &'static mut i32 { todo!() }").unwrap();
+    assert!(raw_mut_ret.contains("& 'static mut i32"), "{raw_mut_ret}");
+
+    // `Option<HashMap<K, V>>` on `#[js_export]` uses `Option<JsMapEntries<K, V>>`, matching React props.
+    let opt_map = expand_str(
+        "",
+        "pub fn take_opt(m: Option<std::collections::HashMap<String, i32>>) {}",
+    )
+    .unwrap();
+    assert!(
+        opt_map.contains("Option < :: mires :: __export :: JsMapEntries < String , i32 > >"),
+        "{opt_map}"
     );
 }
 

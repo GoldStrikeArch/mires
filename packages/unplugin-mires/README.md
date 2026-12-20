@@ -26,28 +26,24 @@ export default defineConfig({
 
 ### Next.js (`unplugin-mires/next`)
 
-Wraps Next.js Webpack builds (sharing one Mires build session across client/server builds) and also provides `getMiresTurbopackAliases` for Next.js 15+ Turbopack:
+Use `withMires` for Webpack and Turbopack. Next loads its config again at `next start`. Skip the plugin in that phase so the production server can run without Cargo or dev dependencies.
 
 ```js
 // next.config.mjs
-import { withMires } from "unplugin-mires/next";
+import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants.js";
 
-export default withMires(
-  { reactStrictMode: true },
-  { crateDir: "./rust" }
-);
+export default async function nextConfig(phase) {
+  const config = { reactStrictMode: true };
+  // Next 15 also validates the dev config during Turbopack production startup.
+  const dev = phase === PHASE_DEVELOPMENT_SERVER && process.env.NODE_ENV !== "production";
+  if (!dev && phase !== PHASE_PRODUCTION_BUILD) return config;
+
+  const { withMires } = await import("unplugin-mires/next");
+  return withMires(config, { crateDir: "./rust" });
+}
 ```
 
-```js
-// Turbopack alias helper (next.config.mjs)
-import { getMiresTurbopackAliases } from "unplugin-mires/next";
-
-export default {
-  turbopack: {
-    resolveAlias: getMiresTurbopackAliases({ crateDir: "./rust" }),
-  },
-};
-```
+Import the Rust exports from `virtual:mires`. If you set up Turbopack aliases manually, call `getMiresTurbopackAliases` inside the same phase guard. It runs the compiler synchronously.
 
 ### Webpack 5 (`unplugin-mires/webpack`)
 

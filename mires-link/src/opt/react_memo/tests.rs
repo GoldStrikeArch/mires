@@ -12046,10 +12046,23 @@ fn shared_analysis_classifies_anchors_hooks_stability_jsx_and_boxref_fields() {
         };
         let mut b = FuncBuilder::new(id, mk_sig(vec![], JS_VAL));
         let e = FuncBuilder::ENTRY;
+        // The element may be cached, but the wrapper calling useRef(element) must run.
+        let tag = b.op(e, OpKind::Const(ConstTree::Str(s_div)), str_ref_ty, O);
         let init = b.op(
             e,
-            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
-            U32,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: synthetic_def(14),
+                        instantiation: 0,
+                    },
+                    link_name: s_jsx,
+                },
+                args: vec![tag],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(jsx_bytes)),
+            },
+            JS_VAL,
             O,
         );
         let r = b.op(
@@ -12545,6 +12558,7 @@ fn shared_analysis_classifies_anchors_hooks_stability_jsx_and_boxref_fields() {
     );
     assert!(facts.produces_jsx.contains(&JsName::from("render_panel")));
     assert!(facts.produces_jsx.contains(&JsName::from("app_c0")));
+    assert!(facts.produces_jsx.contains(&JsName::from("use_ref_wrap")));
     assert!(!facts.produces_jsx.contains(&JsName::from("use_state_wrap")));
 
     assert_eq!(
@@ -12567,6 +12581,7 @@ fn shared_analysis_classifies_anchors_hooks_stability_jsx_and_boxref_fields() {
     assert!(!app_an.stable_values[v_state_box]);
     assert!(app_an.stable_values[v_setter]);
     assert!(app_an.stable_values[v_ref]);
+    assert!(!app_an.jsx_ops.contains(&app_an.du.defs[v_ref].unwrap()));
     assert!(app_an.stable_values[v_stable_cb]);
     assert!(!app_an.stable_values[v_panel_el]);
     let panel_def = app_an.du.defs[v_panel_el].expect("panel def");

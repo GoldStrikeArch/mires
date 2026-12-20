@@ -597,7 +597,7 @@ pub(super) fn build_class_method_wrapper(
     let wrapper_params = &prepared.wrapper_params;
     let call_args = &prepared.call_args;
     let prepared_ret =
-        prepare_wrapper_return(&method.sig.output, ctx.rt, param_mode, Some(ctx.self_ty));
+        prepare_wrapper_return(&method.sig.output, ctx.rt, param_mode, Some(ctx.self_ty))?;
     let sub_output = &prepared_ret.wrapper_output;
     let docs = doc_attrs(&method.attrs);
 

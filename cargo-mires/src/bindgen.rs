@@ -105,6 +105,11 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
         .and_then(|n| n.to_str())
         .map(str::to_owned);
 
+    if opts.ts_resolve == Some(true) && opts.no_follow {
+        return Err(MiresError::Cli(
+            "`--ts-resolve` requires following imports, remove `--no-follow`".to_owned(),
+        ));
+    }
     let output = generate_from_file(
         &entry.dts_path,
         &BindgenOptions {
@@ -120,6 +125,18 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
     )
     .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
 
+    if let Some(reason) = output.ts_fallback {
+        if opts.ts_resolve == Some(true) {
+            return Err(MiresError::Cli(format!(
+                "bindgen --ts-resolve failed for `{}`: {reason}",
+                opts.input
+            )));
+        }
+        eprintln!(
+            "note: using the Rust resolver for `{}`: {reason}",
+            opts.input
+        );
+    }
     for warning in &output.warnings {
         eprintln!("warning: {warning}");
     }

@@ -22,16 +22,20 @@ pub enum RuntimeFormat {
     Script,
     /// Lexical ES module exporting `$rt_<name> as <name>` with dead-feature elisions.
     EsmModule,
+    /// Private ES module exporting only helpers imported by the split program.
+    SharedModule,
     /// Lexical inline prelude ending with `const __rt = { ... };` for directly referenced members.
     InlinePrelude,
 }
 
-/// Lexical output variant for [`ShimMode::Lexical`], partitioning the three non-script layouts so
+/// Lexical output variant for [`ShimMode::Lexical`], partitioning the non-script layouts so
 /// rendering and minification dispatch exhaustively with zero unreachable branches.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LexicalFormat {
     /// Standalone ES module exporting `$rt_<name> as <name>`.
     EsmModule,
+    /// Shared ES module keeping transitive dependencies private.
+    SharedModule,
     /// Inline prelude terminating in `const __rt = { <direct>: $rt_<direct>, ... };`.
     InlineNamespace,
     /// Inline prelude exposing direct mangled lexical bindings with no `const __rt` object.
@@ -52,6 +56,7 @@ impl From<RuntimeFormat> for ShimMode {
         match format {
             RuntimeFormat::Script => Self::Script,
             RuntimeFormat::EsmModule => Self::Lexical(LexicalFormat::EsmModule),
+            RuntimeFormat::SharedModule => Self::Lexical(LexicalFormat::SharedModule),
             RuntimeFormat::InlinePrelude => Self::Lexical(LexicalFormat::InlineNamespace),
         }
     }
@@ -353,7 +358,10 @@ pub fn emit_standalone_shim(
     let emitted = match direct {
         None => bundle::emit_full_shim_from_with_options(
             index,
-            matches!(format, RuntimeFormat::EsmModule),
+            matches!(
+                format,
+                RuntimeFormat::EsmModule | RuntimeFormat::SharedModule
+            ),
             options,
         ),
         Some(members) => {

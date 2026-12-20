@@ -106,6 +106,7 @@ impl<'a> EmitContext<'a> {
 
         BindgenOutput {
             code,
+            ts_fallback: None,
             warnings,
             stats: self.stats.clone(),
         }

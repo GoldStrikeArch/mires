@@ -12,6 +12,8 @@ Use the generated `.d.mts` for a module's public names and types. This contract 
 - Floating-point operations preserve Rust precision, including rounding to `f32`. JS engines can canonicalize NaN payloads and signs. A Rust `char` crosses as one Unicode scalar, which may take two UTF-16 code units.
 - `Option<T>` accepts `null` or `undefined` for `None` and returns `undefined` for `None`. JSON codecs use `null`. This boundary mapping cannot distinguish all nested optional states.
 - A top-level `Result<T, E>` returns the converted success value or throws a JS `Error`. An existing `Error` keeps its identity. A structured error becomes the new error's `cause`. Async exports report failure by promise rejection.
+- Marshaled exports reject `&mut T` in parameters and return values; pass and return owned values instead, or expose a `#[js_export]` class method with an `&mut self` receiver.
+- Standard-library `HashMap` and `HashSet` can be returned anywhere (including nested in structs or collections). Standard-library `HashMap`, `BTreeMap`, `HashSet`, and `BTreeSet` (with default type arguments) also cross marshaled inputs (top-level export parameters and React props, including `Option<...>`) and `BTreeMap`/`BTreeSet` return values (including `Option<...>` / `Result<..., E>`) when named directly; use `mires::collections` or `Vec<(K, V)>` / `Vec<T>` for other nested maps and sets.
 - String keys such as `__proto__` must survive as own data properties without modifying the prototype. An inherited property must never supply a missing map entry.
 
 ### `str` & byte strings
@@ -62,6 +64,8 @@ Rust hash collections use Rust key equality. Host-backed [`mires::collections`](
 
 ### Declared JavaScript interfaces (`js_bindings!`)
 
+`js_bindings!` calls pass arguments with host-boundary conversions and return host values without export marshaling (except `&str`, which converts into the internal string representation). Return host-native primitives, `()`, nullable or fallible wrappers per descriptor, or host handle and `#[js_interface]` types; decode owned Rust values (`String`, `Vec<T>`, `Box<T>`, `BTreeMap<String, V>`, and `#[derive(FromJs)]` structs/enums) from `JsValue` with `FromJs`, or decode arbitrary marshaled values with `marshal_from_js`.
+
 Calls and constructors default to the global scope. Member operations normally take the receiver as the first argument. Module or global declarations can select a different root. A call preserves its receiver and argument count, including an explicit `undefined` for an absent optional value. A nullable binding evaluates the operation once and maps either `null` or `undefined` to `None`. A fallible binding captures a thrown value. The [binding descriptor](mires-marker-abi/src/descriptor.rs) defines the permitted combinations.
 
 ### Written JavaScript expressions (`js!{}`)
@@ -88,6 +92,6 @@ In either mode, [runtime aborts](runtime/shim/00_core.js) and recognized JS stac
 
 ## ES modules
 
-Minification preserves public exports and imported names. [Chunking](mires-link/src/link/chunks.rs) keeps entry-specific dependencies out of unrelated entries and gives shared definitions a single owner. Function declarations can participate in import cycles. A cycle that reads an uninitialized binding is a link error.
+Minification preserves public exports and imported names. [Chunking](mires-link/src/link/chunks.rs) keeps entry-specific dependencies out of unrelated entries and gives shared definitions a single owner. Entries produced by one split link share Rust statics, thread-local storage, and runtime allocation and pointer identity (independent compilations in the same realm keep separate statics and heaps). Function declarations can participate in import cycles. A cycle that reads an uninitialized binding is a link error.
 
 Mutually referential [statics](mires-link/src/link/statics.rs) need stable identities before their fields are populated. The linker refuses cycles that cannot be initialized safely, including cycles that would invoke a prototype setter. Unsupported operations recorded as deferred diagnostics fail the link when reachable from an entry. A final failure to lower a required item is a link error.

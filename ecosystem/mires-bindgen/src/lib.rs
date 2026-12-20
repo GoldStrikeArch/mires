@@ -71,6 +71,8 @@ impl Default for BindgenOptions {
 #[derive(Clone, Debug)]
 pub struct BindgenOutput {
     pub code: String,
+    /// Why automatic TypeScript resolution fell back to the Rust loader, if attempted.
+    pub ts_fallback: Option<String>,
     pub warnings: Vec<String>,
     pub stats: BindgenStats,
 }
@@ -184,26 +186,30 @@ pub fn generate_from_file(
         source,
     })?;
 
+    let mut ts_fallback = None;
     let resolved = if options.ts_resolve && options.follow_imports {
-        ts_resolve::resolve_with_tsc(path, options.use_mires_react)
-            .and_then(|flattened| ParsedDtsFile::parse_str(&flattened).ok())
-            .map(ParsedDtsFile::resolve_single)
+        match ts_resolve::resolve_with_tsc(path, options.use_mires_react, &options.include)
+            .and_then(|dts| ParsedDtsFile::parse_str(&dts).map_err(|err| err.to_string()))
+        {
+            Ok(file) => file.resolve_single(),
+            Err(reason) => {
+                ts_fallback = Some(reason);
+                ResolvedDtsProgram::load_file(path, true)?
+            }
+        }
     } else {
-        None
+        ResolvedDtsProgram::load_file(path, options.follow_imports)?
     };
 
-    let resolved = match resolved {
-        Some(program) => program,
-        None => ResolvedDtsProgram::load_file(path, options.follow_imports)?,
-    };
-
-    if options.source_name.is_some() {
-        Ok(resolved.index(options).emit())
+    let mut output = if options.source_name.is_some() {
+        resolved.index(options).emit()
     } else {
         let mut with_source = options.clone();
         with_source.source_name = Some(path.display().to_string());
-        Ok(resolved.index(&with_source).emit())
-    }
+        resolved.index(&with_source).emit()
+    };
+    output.ts_fallback = ts_fallback;
+    Ok(output)
 }
 
 /// Resolves a `.d.ts` file, package directory, or bare npm package specifier relative to the
@@ -467,6 +473,54 @@ mod tests {
             }
             Ok(Self)
         }
+    }
+
+    #[test]
+    fn include_retains_named_types_in_inlined_arrays_and_repeated_unions() {
+        let out = generate_from_dts(
+            "export interface Row { name: string }
+             export type Rows = Row[];
+             export interface Selection { index: number }
+             export interface Data { rows: Rows; selected: Selection | Selection }
+             export function read(): Data;",
+            &BindgenOptions {
+                include: vec!["read".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for expected in [
+            "pub struct Row {",
+            "pub struct Selection {",
+            "pub rows: JsArray<Row>",
+            "pub selected: Selection",
+        ] {
+            assert!(
+                out.code.contains(expected),
+                "missing {expected} in {}",
+                out.code
+            );
+        }
+    }
+
+    #[test]
+    fn reports_unresolved_react_prop_types_on_the_selected_surface() {
+        let out = generate_from_dts(
+            r#"import * as React from "react";
+               export declare const Action: React.FC<{ variant?: MissingUnion<"a" | "b"> }>;
+               export declare const Other: React.FC<{ hidden: MissingType }>;"#,
+            &BindgenOptions {
+                use_mires_react: true,
+                include: vec!["Action".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.stats.degraded_types, 1);
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| w.contains("Action.variant") && w.contains("MissingUnion")));
     }
 
     #[test]
@@ -3464,8 +3518,8 @@ mod tests {
 
         let entry = root.join("index.d.ts");
 
-        // 1. Direct `resolve_with_tsc` returns None cleanly for nonexistent paths.
-        assert!(ts_resolve::resolve_with_tsc(&root.join("missing.d.ts"), false).is_none());
+        // 1. Direct `resolve_with_tsc` returns an error for nonexistent paths.
+        assert!(ts_resolve::resolve_with_tsc(&root.join("missing.d.ts"), false, &[]).is_err());
 
         // 2. When `ts_resolve: true` and Node + TypeScript are installed, `tsc` expands `infer`,
         //    `import("./types").BaseConfig`, `Omit`/`Pick`/`Partial`/`Required`, and `node_modules`.
@@ -3481,7 +3535,83 @@ mod tests {
         .expect("bindgen with ts_resolve=true succeeds");
         assert_valid_generated_rust(&with_tsc.code);
 
-        if ts_resolve::resolve_with_tsc(&entry, false).is_some() {
+        if ts_resolve::resolve_with_tsc(&entry, false, &[]).is_ok() {
+            write_rel(
+                "selected.d.ts",
+                "export interface Row { name: string }
+                 export type Combo = Row & { size: number };
+                 export function read(): Combo;
+                 export function unused(): string;",
+            );
+            let selected = ts_resolve::resolve_with_tsc(
+                &root.join("selected.d.ts"),
+                false,
+                &["read".to_owned()],
+            )
+            .unwrap();
+            assert!(selected.contains("interface Combo"), "{selected}");
+            assert!(!selected.contains("unused"), "{selected}");
+
+            // `--include` must retain referenced namespaces (`GoodApi.Row`) while ignoring
+            // unrelated broken namespaces so a dead broken sibling does not fail selective bindgen.
+            std::fs::write(
+                root.join("ns_selected.d.ts"),
+                concat!(
+                    "export namespace GoodApi { export interface Row { id: number; } }\n",
+                    "export namespace BrokenUnused { export const bad: DefinitelyMissingType; }\n",
+                    "export function readRow(): GoodApi.Row;\n",
+                ),
+            )
+            .unwrap();
+            let ns_selected = ts_resolve::resolve_with_tsc(
+                &root.join("ns_selected.d.ts"),
+                false,
+                &["readRow".to_owned()],
+            )
+            .expect("unrelated broken namespace must not fail --include");
+            assert!(ns_selected.contains("namespace GoodApi"), "{ns_selected}");
+            assert!(!ns_selected.contains("BrokenUnused"), "{ns_selected}");
+
+            // Simulate a TypeScript 7 package whose `exports` map blocks CJS `require("typescript")`
+            // with `ERR_PACKAGE_PATH_NOT_EXPORTED` alongside `@typescript/typescript6`.
+            let ts7_dir = root.join("ts7-fallback");
+            let ts_pkg = ts7_dir.join("node_modules").join("typescript");
+            let ts6_pkg = ts7_dir
+                .join("node_modules")
+                .join("@typescript")
+                .join("typescript6");
+            std::fs::create_dir_all(&ts_pkg).unwrap();
+            std::fs::create_dir_all(&ts6_pkg).unwrap();
+            std::fs::write(
+                ts_pkg.join("package.json"),
+                r#"{"name":"typescript","version":"7.0.0","exports":{"./bin":"./bin.js"}}"#,
+            )
+            .unwrap();
+            let real_ts = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("node_modules")
+                .join("typescript")
+                .canonicalize()
+                .ok();
+            if let Some(real_ts) = real_ts {
+                let real_ts_lit = format!("{:?}", real_ts.to_string_lossy());
+                std::fs::write(
+                    ts6_pkg.join("package.json"),
+                    r#"{"name":"@typescript/typescript6","version":"6.0.0","main":"index.js"}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    ts6_pkg.join("index.js"),
+                    format!("module.exports = require({real_ts_lit});\n"),
+                )
+                .unwrap();
+                let ts7_entry = ts7_dir.join("api.d.ts");
+                std::fs::write(&ts7_entry, "export function ping(x: number): boolean;\n").unwrap();
+                let ts7_out = ts_resolve::resolve_with_tsc(&ts7_entry, false, &[])
+                    .expect("ERR_PACKAGE_PATH_NOT_EXPORTED on typescript must fall back to @typescript/typescript6");
+                assert!(ts7_out.contains("function ping("), "{ts7_out}");
+            }
             for expected in [
                 "pub struct PublicConfig {",
                 "pub endpoint: Option<JsString>,",
@@ -3782,7 +3912,7 @@ mod tests {
         );
 
         let entry = root.join("index.d.ts");
-        let flattened = ts_resolve::resolve_with_tsc(&entry, true)
+        let flattened = ts_resolve::resolve_with_tsc(&entry, true, &[])
             .expect("repo node_modules/typescript must resolve React 19 fixture");
 
         // `typeToCleanString` must preserve generic arguments on exotic/component wrappers.

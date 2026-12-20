@@ -21,6 +21,14 @@
 //! assert_eq!(greet_user("mires").unwrap(), "hello, mires!");
 //! assert_eq!(greet_user("").unwrap_err().message(), "name must not be empty");
 //! ```
+//!
+//! Marshaled parameters cannot write changes back through a mutable reference. Accept and
+//! return an owned value, or expose a method on a class with an `&mut self` receiver.
+//!
+//! ```compile_fail
+//! #[mires::js_export]
+//! pub fn increment(n: &mut i32) { *n += 1; }
+//! ```
 
 #![no_std]
 
@@ -251,6 +259,7 @@ macro_rules! js {
 pub mod __export {
     pub use alloc::string::String;
     pub use alloc::vec::Vec;
+    pub use mires_macro::__decode_export_input;
 
     pub use crate::callback::JsCallback;
     pub use crate::codec::{FromJs, IsNoneCheck, JsObject, ToJs};

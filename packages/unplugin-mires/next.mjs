@@ -15,6 +15,7 @@ const TURBOPACK_LOADER_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "turbopack-loader.cjs"
 );
+const TURBOPACK_ENTRY_SUFFIX = ".mires-entry.mjs";
 
 function normalizeNextMiresOptions(miresOptions = {}) {
   const normalized = { ...miresOptions };
@@ -122,12 +123,23 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
   });
   const { report } = session.buildSync();
 
-  const sentinelDir = path.join(projectRoot, ".next", "mires");
-  fs.mkdirSync(sentinelDir, { recursive: true });
-  const prefix =
-    virtualId === DEFAULT_VIRTUAL_ID ? "" : `${sanitizeSentinelSegment(virtualId)}-`;
+  // Next owns .next and can clear it or exclude it from module resolution. Keep loader
+  // entries beside the emitted modules so imports of sibling chunks and the shim still work.
+  const cacheDir = path.join(projectRoot, "target", "mires-turbopack");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const sentinelDir = isPathInsideDir(projectRoot, report.program)
+    ? path.dirname(report.program)
+    : cacheDir;
+  const customSegment =
+    virtualId === DEFAULT_VIRTUAL_ID ? "" : sanitizeSentinelSegment(virtualId);
+  const prefix = customSegment ? `${customSegment}-` : "";
+  const entrySuffix = customSegment
+    ? `.mires-entry-${customSegment}.mjs`
+    : TURBOPACK_ENTRY_SUFFIX;
 
-  const entrySentinel = path.join(sentinelDir, `${prefix}entry.mires-entry`);
+  // React Server Components re-import the transformed client entry by filename.
+  // Turbopack's `as` option gives it a synthetic suffix that cannot be resolved on disk.
+  const entrySentinel = path.join(sentinelDir, `${prefix}entry${entrySuffix}`);
   writeSentinelIfChanged(
     entrySentinel,
     `// mires-turbopack-sentinel:${JSON.stringify({ chunk: null })}\n`
@@ -148,7 +160,7 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
 
   for (const chunkName of chunkNames) {
     const safeChunk = sanitizeSentinelSegment(chunkName) || "chunk";
-    const chunkSentinel = path.join(sentinelDir, `${prefix}chunk-${safeChunk}.mires-entry`);
+    const chunkSentinel = path.join(sentinelDir, `${prefix}chunk-${safeChunk}${entrySuffix}`);
     writeSentinelIfChanged(
       chunkSentinel,
       `// mires-turbopack-sentinel:${JSON.stringify({ chunk: chunkName })}\n`
@@ -163,7 +175,7 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
     args: buildArgs,
   });
 
-  const cacheFile = path.join(sentinelDir, `${prefix}build-cache.json`);
+  const cacheFile = path.join(cacheDir, `${prefix}build-cache.json`);
   try {
     fs.writeFileSync(
       cacheFile,
@@ -218,7 +230,7 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
 
   let turbopackLoader = TURBOPACK_LOADER_PATH;
   if (!isPathInsideDir(projectRoot, TURBOPACK_LOADER_PATH)) {
-    const localLoaderPath = path.join(sentinelDir, "turbopack-loader.cjs");
+    const localLoaderPath = path.join(cacheDir, "turbopack-loader.cjs");
     writeSentinelIfChanged(
       localLoaderPath,
       `module.exports = require(${JSON.stringify(TURBOPACK_LOADER_PATH)});\n`
@@ -229,14 +241,13 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
   return {
     resolveAlias: aliases,
     rules: {
-      "*.mires-entry": {
+      [`*${entrySuffix}`]: {
         loaders: [
           {
             loader: turbopackLoader,
             options: loaderOptions,
           },
         ],
-        as: "*.js",
       },
     },
   };
@@ -244,8 +255,7 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
 
 /**
  * Wraps a Next.js config (`next.config.mjs` / `next.config.ts`) to compile a Mires Rust crate
- * automatically during `next dev` (`dev` profile) and `next build` (`release-speed` profile),
- * sharing one build session across client, server, and edge Webpack compilations.
+ * during `next dev` and `next build` with Turbopack or Webpack.
  */
 export function withMires(nextConfig = {}, miresOptions = {}) {
   const userWebpack = typeof nextConfig.webpack === "function" ? nextConfig.webpack : null;
@@ -254,6 +264,23 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
     useClient: "auto",
     ...normalizeNextMiresOptions(miresOptions),
   };
+
+  if (process.env.TURBOPACK) {
+    const turbo = nextConfig.turbopack ?? {};
+    const id = normalizeVirtualId(effectiveOptions.virtualId, "next-plugin-mires");
+    // Older scaffolds already installed their own aliases via getMiresTurbopackConfig.
+    if (!Object.hasOwn(turbo.resolveAlias ?? {}, id)) {
+      const generated = getMiresTurbopackConfig(effectiveOptions);
+      nextConfig = {
+        ...nextConfig,
+        turbopack: {
+          ...turbo,
+          resolveAlias: { ...generated.resolveAlias, ...turbo.resolveAlias },
+          rules: { ...generated.rules, ...turbo.rules },
+        },
+      };
+    }
+  }
 
   function getSharedSession(profile, projectRoot) {
     const key = `${profile}\0${projectRoot ?? ""}`;

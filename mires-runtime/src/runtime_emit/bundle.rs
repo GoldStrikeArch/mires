@@ -411,7 +411,11 @@ pub(super) fn emit_minimal_shim_from_with_options(
         index,
         &names,
         &needed,
-        &effective_direct,
+        if format == RuntimeFormat::SharedModule {
+            direct
+        } else {
+            &effective_direct
+        },
         mode,
         if prune_dead_branches {
             Some(&pruned_stmts)
@@ -430,7 +434,7 @@ fn finalize_shim(raw_source: String, mode: ShimMode, minify: bool) -> String {
     }
     let mangled = match mode {
         ShimMode::Script => raw_source,
-        ShimMode::Lexical(LexicalFormat::EsmModule) => {
+        ShimMode::Lexical(LexicalFormat::EsmModule | LexicalFormat::SharedModule) => {
             mangle_shim_js(&raw_source, MangleScope::Module)
         }
         ShimMode::Lexical(LexicalFormat::InlineNamespace | LexicalFormat::InlineDirect) => {
@@ -642,7 +646,10 @@ fn render_lexical_shim(
     let (body, has_err_helper) = dedup_err_prefix(&var_body);
 
     let mut output = Vec::new();
-    if format == LexicalFormat::EsmModule {
+    if matches!(
+        format,
+        LexicalFormat::EsmModule | LexicalFormat::SharedModule
+    ) {
         output.push(
             "// The subset of runtime/shim.js this program reaches. Generated; do not edit."
                 .to_owned(),
@@ -656,12 +663,13 @@ fn render_lexical_shim(
     }
 
     match format {
-        LexicalFormat::EsmModule => {
+        LexicalFormat::EsmModule | LexicalFormat::SharedModule => {
             if names.is_empty() {
                 output.push("export {};".to_owned());
             } else {
                 let exports: Vec<String> = names
                     .iter()
+                    .filter(|name| format == LexicalFormat::EsmModule || direct.contains(*name))
                     .map(|name| format!("  $rt_{name} as {name},"))
                     .collect();
                 output.push(format!("export {{\n{}\n}};", exports.join("\n")));

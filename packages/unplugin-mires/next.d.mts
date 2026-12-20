@@ -43,9 +43,9 @@ export interface MiresNextConfig {
 }
 
 /**
- * Wraps a Next.js configuration object to compile a Mires Rust crate with Webpack.
+ * Wraps a Next.js configuration object to compile a Mires Rust crate with Turbopack or Webpack.
  */
-export function withMires<T extends MiresNextConfig = MiresNextConfig>(
+export function withMires<T extends object = MiresNextConfig>(
   nextConfig?: T,
   miresOptions?: MiresNextBundlerOptions
 ): T & {
@@ -60,7 +60,7 @@ export function withMires<T extends MiresNextConfig = MiresNextConfig>(
  */
 export function createWithMires(
   miresOptions?: MiresNextBundlerOptions
-): <T extends MiresNextConfig = MiresNextConfig>(
+): <T extends object = MiresNextConfig>(
   nextConfig?: T
 ) => T & {
   webpack: (

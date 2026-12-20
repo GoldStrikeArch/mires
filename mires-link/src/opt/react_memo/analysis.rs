@@ -2108,8 +2108,8 @@ fn static_str_id_of(
     None
 }
 
-/// Returns `true` if `op` directly creates a React element or invokes a JSX-producing function
-/// (including via `HostIntrinsic::BoxRef` closures that produce JSX / `Vec<Element>`).
+/// JSX roots can bypass the ordinary call purity check. A helper can reach JSX through
+/// a callback (e.g. `useMemo`) while still needing to run its hooks on every render.
 pub(super) fn op_produces_jsx(
     op: &Op,
     func: &Func,
@@ -2126,19 +2126,21 @@ pub(super) fn op_produces_jsx(
     let OpKind::Call { callee, args, .. } = &op.kind else {
         return false;
     };
+    let jsx_without_hooks =
+        |name: &JsName| facts.produces_jsx.contains(name) && !facts.calls_react_hook.contains(name);
     if call_host_intrinsic(op, interns) == Some(HostIntrinsic::BoxRef) {
         if let Some(&clos) = args.get(1) {
             if let Some(cfn) =
                 super::common::resolve_closure_fn_name(func.values[clos].ty, interns, items)
             {
-                return facts.produces_jsx.contains(&cfn);
+                return jsx_without_hooks(&cfn);
             }
         }
         return false;
     }
     if let RCallee::Direct { link_name, .. } = callee {
         if let Some(cname) = interns.str(*link_name) {
-            return facts.produces_jsx.contains(&JsName::new(cname.to_owned()));
+            return jsx_without_hooks(&JsName::new(cname.to_owned()));
         }
     }
     false

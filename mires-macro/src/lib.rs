@@ -49,6 +49,10 @@ pub fn async_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Declares JavaScript bindings without an unsafe foreign block.
 ///
+/// Return host representations such as `JsString` or `JsValue`. To receive owned Rust
+/// strings, vectors or records, convert the handle explicitly with `String::from` or
+/// `FromJs::from_js` after calling the binding.
+///
 /// Supports optional block-level `module = "..";` and `crate = <path>;` headers, followed by any
 /// mix of:
 ///
@@ -136,6 +140,18 @@ pub fn derive_to_js(item: TokenStream) -> TokenStream {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
+}
+
+/// Applies the export parameter conversion to an individual framework input.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __decode_export_input(input: TokenStream) -> TokenStream {
+    use syn::parse::Parser;
+
+    export::decode_export_input
+        .parse(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Internal type-checked entry point invoked by `mires::js!`.

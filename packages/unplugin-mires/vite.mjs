@@ -256,6 +256,7 @@ export function miresPlugin(options = {}) {
   let isServe = false;
   let commandResolved = false;
   let refreshProvider = "external"; // "external" | "builtin" | "none"
+  let ownsRefreshPreamble = true;
   let warnedMissingRefreshProvider = false;
   let addedToWatcher = new Set();
   let devServer = null;
@@ -478,6 +479,8 @@ export function miresPlugin(options = {}) {
 
   return {
     name: "vite-plugin-mires",
+    // Resolve relative imports against the crate before Vite picks up copies in target/mires.
+    enforce: "pre",
 
     config(userConfig) {
       const viteRoot =
@@ -526,11 +529,16 @@ export function miresPlugin(options = {}) {
 
       if (!isServe || reactRefreshMode === false) {
         refreshProvider = "none";
+        ownsRefreshPreamble = false;
       } else if (!Array.isArray(config.plugins)) {
         // Minimal unit-test configs without `plugins` preserve default external-runtime behavior.
         refreshProvider = "external";
+        ownsRefreshPreamble = true;
       } else if (hasExternalReactRefreshPlugin(config.plugins)) {
         refreshProvider = "external";
+        // Defer preamble injection to `@vitejs/plugin-react` / SWC unless the caller requested a
+        // custom refresh runtime ID that the external plugin does not serve.
+        ownsRefreshPreamble = refreshRuntimeId !== DEFAULT_REFRESH_RUNTIME_ID;
       } else if (
         refreshRuntimeId === DEFAULT_REFRESH_RUNTIME_ID &&
         canResolveReactRefreshRuntime([
@@ -541,16 +549,19 @@ export function miresPlugin(options = {}) {
         ])
       ) {
         refreshProvider = "builtin";
+        ownsRefreshPreamble = true;
       } else if (refreshRuntimeId !== DEFAULT_REFRESH_RUNTIME_ID) {
         // Custom refresh runtime ID supplied explicitly by the user.
         refreshProvider = "external";
+        ownsRefreshPreamble = true;
       } else {
         refreshProvider = "none";
+        ownsRefreshPreamble = false;
       }
     },
 
     transformIndexHtml(html) {
-      if (!isReactRefreshActive()) {
+      if (!isReactRefreshActive() || !ownsRefreshPreamble) {
         return html;
       }
       if (typeof html !== "string" || html.includes("$RefreshReg$")) {

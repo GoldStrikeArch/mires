@@ -78,6 +78,31 @@ impl DependencySpecs {
         })
     }
 
+    pub(crate) fn nextjs_config(&self, crate_dir: &str, expr: &str, typescript: bool) -> String {
+        let phase = if typescript { "phase: string" } else { "phase" };
+        let crate_dir = json_escape_str(crate_dir);
+        let extra = self.js_plugin_extra_options("    ");
+        format!(
+            r#"const miresNextConfig = {expr};
+
+export default async function ({phase}) {{
+  const {{ PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD }} = await import("next/constants.js");
+  const config = typeof miresNextConfig === "function"
+    ? await Reflect.apply(miresNextConfig, undefined, arguments)
+    : miresNextConfig;
+  // Next 15 also validates the dev config during Turbopack production startup.
+  const dev = phase === PHASE_DEVELOPMENT_SERVER && process.env.NODE_ENV !== "production";
+  if (!dev && phase !== PHASE_PRODUCTION_BUILD) return config;
+
+  const {{ withMires }} = await import("unplugin-mires/next");
+  return withMires(config, {{
+    crateDir: {crate_dir},{extra}
+  }});
+}}
+"#
+        )
+    }
+
     pub(crate) fn js_plugin_extra_options(&self, indent: &str) -> String {
         let mut out = String::new();
         if let Some(root) = &self.mires_root_posix {
@@ -1277,27 +1302,9 @@ mod tests {
         ),
     );
 
-    let next_extra = deps.js_plugin_extra_options("  ");
     files.insert(
         rel_path(&["next.config.mjs"]),
-        format!(
-            r#"import {{ getMiresTurbopackConfig, withMires }} from "unplugin-mires/next";
-
-const miresOptions = {{
-  crateDir: ".",{next_extra}
-}};
-
-// Works with both Webpack (`npm run dev` / `npm run build`) and
-// Turbopack (`npm run dev:turbo` / `npm run build:turbo`).
-export default withMires(
-  {{
-    reactStrictMode: true,
-    ...(process.env.TURBOPACK ? {{ turbopack: getMiresTurbopackConfig(miresOptions) }} : {{}}),
-  }},
-  miresOptions
-);
-"#
-        ),
+        deps.nextjs_config(".", "{ reactStrictMode: true }", false),
     );
 
     files.insert(
@@ -1763,7 +1770,10 @@ mod tests {
 
             if template == ScaffoldTemplate::Nextjs {
                 let next_cfg = fs::read_to_string(dest.join("next.config.mjs")).unwrap();
-                assert!(next_cfg.contains("getMiresTurbopackConfig"));
+                assert!(next_cfg.contains("if (!dev && phase !== PHASE_PRODUCTION_BUILD)"));
+                assert!(next_cfg.contains("await import(\"unplugin-mires/next\")"));
+                assert!(next_cfg.contains("export default async function (phase)"));
+                assert!(next_cfg.contains(r#"crateDir: ".","#));
                 let next_pkg: serde_json::Value =
                     serde_json::from_str(&fs::read_to_string(dest.join("package.json")).unwrap())
                         .expect("Next.js package.json must be valid JSON");

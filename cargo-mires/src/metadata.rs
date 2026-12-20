@@ -396,23 +396,44 @@ pub fn load_bindgen_metadata(
     Ok((manifest_dir, mires_meta.bindgen))
 }
 
-/// Load validated `[package.metadata.mires]` for every workspace member (used by
-/// `cargo mires test --workspace` so member metadata such as `cfgs` / `panic-fmt` is respected).
-pub fn try_load_workspace_member_metadata(
-    manifest_path: Option<&Path>,
-) -> Result<Vec<(String, MiresMetadata)>> {
+fn workspace_metadata(manifest_path: Option<&Path>) -> Option<CargoMetadata> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version=1", "--no-deps"]);
     if let Some(path) = manifest_path {
         cmd.arg("--manifest-path").arg(path);
     }
-    let Ok(output) = cmd.output() else {
-        return Ok(Vec::new());
-    };
+    let output = cmd.output().ok()?;
     if !output.status.success() {
-        return Ok(Vec::new());
+        return None;
     }
-    let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&output.stdout) else {
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+pub fn workspace_member_dirs(manifest_path: &Path) -> Vec<PathBuf> {
+    let Some(meta) = workspace_metadata(Some(manifest_path)) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = meta
+        .packages
+        .iter()
+        .filter_map(|p| p.manifest_path.parent())
+        .map(|dir| {
+            dir.strip_prefix(&meta.workspace_root)
+                .unwrap_or(dir)
+                .to_path_buf()
+        })
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Load validated `[package.metadata.mires]` for every workspace member (used by
+/// `cargo mires test --workspace` so member metadata such as `cfgs` / `panic-fmt` is respected).
+pub fn try_load_workspace_member_metadata(
+    manifest_path: Option<&Path>,
+) -> Result<Vec<(String, MiresMetadata)>> {
+    let Some(meta) = workspace_metadata(manifest_path) else {
         return Ok(Vec::new());
     };
     let member_ids: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();

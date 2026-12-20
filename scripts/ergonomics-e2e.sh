@@ -252,4 +252,43 @@ EOF
 	echo "ERGONOMICS_E2E_TSC_OK"
 fi
 
+echo "==> Reject unsupported JavaScript boundary layouts after resolving aliases"
+expect_boundary_error() {
+	local diagnostic="$1"
+	cat >"$tmp/v3-crate/src/lib.rs"
+	for profile in dev release; do
+		if "$cargo_mires" build --profile "$profile" \
+			--manifest-path "$tmp/v3-crate/Cargo.toml" --target-dir "$tmp/v3-target" \
+			--out-dir "$tmp/rejected" >"$tmp/rejected.log" 2>&1; then
+			echo "expected $profile to reject: $diagnostic" >&2
+			exit 1
+		fi
+		if ! grep -Fq "$diagnostic" "$tmp/rejected.log"; then
+			cat "$tmp/rejected.log" >&2
+			exit 1
+		fi
+	done
+}
+
+expect_boundary_error 'cannot marshal a mutable reference' <<'EOF'
+type Output<'a> = &'a mut [u8];
+#[mires::js_export]
+pub fn fill(out: Output<'_>) { out.fill(42); }
+EOF
+
+expect_boundary_error 'Rust-owned `Vec<T>`' <<'EOF'
+type Names = Vec<String>;
+mires::js_bindings! { #[js(call = "names")] fn names() -> Names; }
+#[mires::js_export]
+pub fn count() -> usize { names().len() }
+EOF
+
+expect_boundary_error 'Rust-owned `String`' <<'EOF'
+#[repr(C)]
+struct Label { text: String }
+mires::js_bindings! { #[js(call = "label")] fn label() -> Label; }
+#[mires::js_export]
+pub fn text_len() -> usize { label().text.len() }
+EOF
+
 echo "=== ERGONOMICS E2E PASSED ==="

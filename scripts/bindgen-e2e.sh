@@ -177,6 +177,31 @@ if echo "$filtered" | grep -q "unused_helper"; then
 fi
 echo "BINDGEN_FILTER_OK"
 
+# A project can have the TypeScript 7 CLI and a separate compiler API. Requiring
+# that API must never silently substitute a different set of generated bindings.
+if [ -n "$tsc_bin" ]; then
+	mkdir -p "$tmp/ts/node_modules/typescript" "$tmp/ts/node_modules/@typescript"
+	echo 'exports.version = "7.0.0";' >"$tmp/ts/node_modules/typescript/index.js"
+	cat >"$tmp/ts/types.d.ts" <<'EOF'
+type FirstArg<T> = T extends (x: infer A) => unknown ? A : never;
+export type Input = FirstArg<(x: number) => void>;
+EOF
+	(
+		cd "$tmp/ts"
+		generate=("$cargo_mires" bindgen ./types.d.ts --module probe --ts-resolve -o bindings.rs)
+		if "${generate[@]}" 2>error.log; then
+			echo "expected missing compiler API to fail" >&2
+			exit 1
+		fi
+		grep -q '@typescript/typescript6' error.log
+		test ! -e bindings.rs
+		ln -s "$root/node_modules/typescript" node_modules/@typescript/typescript6
+		"${generate[@]}"
+		grep -q 'pub type Input = f64;' bindings.rs
+		"${generate[@]}" --check
+	)
+fi
+
 cat >"$app/Cargo.toml" <<EOF
 [package]
 name = "bindgen-app"

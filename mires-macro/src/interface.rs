@@ -15,11 +15,11 @@ use syn::{
 };
 
 use crate::attr_common::{
-    check_existing_clone_copy, check_existing_repr, emit_extends_impls, parse_extends_arg,
-    parse_rename_rule, parse_required_str, parse_ts_attr, push_extends_bases, reject_flag_value,
-    resolve_js_name, rt_support_path, set_once, strip_raw_ident, try_parse_crate_attr,
-    unwrap_type_parens, validate_and_set_ts, where_clause_with_predicate, ExtendsAttrSyntax,
-    ExtendsFromStyle, TsEmptyPolicy,
+    check_existing_clone_copy, check_existing_repr, emit_extends_impls, extract_option_inner,
+    parse_extends_arg, parse_rename_rule, parse_required_str, parse_ts_attr, push_extends_bases,
+    reject_flag_value, resolve_js_name, rt_support_path, set_once, strip_raw_ident,
+    try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts, where_clause_with_predicate,
+    ExtendsAttrSyntax, ExtendsFromStyle, TsEmptyPolicy,
 };
 use crate::is_js_ident;
 
@@ -568,30 +568,6 @@ fn parse_one_field(
         mutability,
         docs,
     })
-}
-
-/// If `ty` syntactically names `Option<Inner>` (with one type argument), returns `Some(Inner)`.
-fn extract_option_inner(ty: &Type) -> Option<&Type> {
-    let Type::Path(type_path) = unwrap_type_parens(ty) else {
-        return None;
-    };
-    if type_path.qself.is_some() {
-        return None;
-    }
-    let last = type_path.path.segments.last()?;
-    if last.ident != "Option" {
-        return None;
-    }
-    let PathArguments::AngleBracketed(args) = &last.arguments else {
-        return None;
-    };
-    if args.args.len() != 1 {
-        return None;
-    }
-    match args.args.first()? {
-        GenericArgument::Type(inner) => Some(inner),
-        _ => None,
-    }
 }
 
 /// If `ty` syntactically names `Result<Ok, Err>` (with two type arguments), returns `Some(Ok)`.
