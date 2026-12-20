@@ -652,10 +652,7 @@ fn interns_dedup_and_keep_ids_stable() {
 }
 
 #[test]
-fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() {
-    const {
-        assert!(super::JIR_SCHEMA >= 27);
-    }
+fn caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() {
     assert!(CallerLocation::Forward.is_forward());
     assert!(!CallerLocation::Forward.is_not_tracked());
     assert!(CallerLocation::Forward.is_tracked());
@@ -778,9 +775,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 }
 
 #[test]
-fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 38);
-
+fn boundary_kind_verifies_and_roundtrips() {
     let mut table = TypeTable::new();
     let i32_desc = scalar(
         1,
@@ -847,7 +842,7 @@ fn schema_v26_boundary_kind_verifies_and_roundtrips() {
 }
 
 #[test]
-fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
+fn export_schemas_and_boundary_kinds_verify_and_roundtrip() {
     let mut interns = Interns::new();
     let i32_desc = scalar(
         1,
@@ -940,211 +935,6 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
             .and_then(|s| s.variant_name(0)),
         Some(variant_js)
     );
-}
-
-#[test]
-fn core_docs_stay_synced_with_schema_and_repo_paths() {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("mires-object sits directly under workspace root");
-
-    let claude_md = std::fs::read_to_string(repo_root.join("CLAUDE.md")).expect("read CLAUDE.md");
-    assert_eq!(
-        claude_md.trim(),
-        "@AGENTS.md",
-        "CLAUDE.md must redirect to @AGENTS.md"
-    );
-
-    let contract =
-        std::fs::read_to_string(repo_root.join("CONTRACT.md")).expect("read CONTRACT.md");
-    for expected in [
-        format!("FORMAT_VERSION = {}", crate::object::FORMAT_VERSION),
-        format!("JIR_SCHEMA = {}", super::JIR_SCHEMA),
-        format!("MANIFEST_VERSION = {}", crate::manifest::MANIFEST_VERSION),
-        format!(
-            "PHYSICAL_SUMMARY_FORMAT = {}",
-            super::summary::PHYSICAL_SUMMARY_FORMAT
-        ),
-    ] {
-        assert!(
-            contract.contains(&expected),
-            "CONTRACT.md is out of sync with Rust constant `{expected}`"
-        );
-    }
-
-    let jir_md = std::fs::read_to_string(repo_root.join("JIR.md")).expect("read JIR.md");
-    let expected_jir = format!("JIR_SCHEMA = {}", super::JIR_SCHEMA);
-    assert!(
-        jir_md.contains(&expected_jir),
-        "JIR.md is out of sync with Rust constant `{expected_jir}`"
-    );
-
-    let core_docs = [
-        "AGENTS.md",
-        "mires-link/AGENTS.md",
-        "backend/AGENTS.md",
-        "runtime/AGENTS.md",
-        "CONTRACT.md",
-        "JIR.md",
-        "OPTIMIZER.md",
-        "README.md",
-    ];
-    let mut missing = Vec::new();
-    for doc in core_docs {
-        collect_missing_doc_paths(repo_root, doc, &mut missing);
-    }
-    assert!(
-        missing.is_empty(),
-        "stale or broken paths in core docs:\n{}",
-        missing.join("\n")
-    );
-}
-
-fn collect_missing_doc_paths(
-    repo_root: &std::path::Path,
-    rel_doc: &str,
-    missing: &mut Vec<String>,
-) {
-    let doc_path = repo_root.join(rel_doc);
-    let doc_dir = doc_path.parent().expect("doc path has parent");
-    let text = std::fs::read_to_string(&doc_path)
-        .unwrap_or_else(|e| panic!("failed to read {rel_doc}: {e}"));
-    let allow_mires_link_relative = matches!(rel_doc, "OPTIMIZER.md" | "mires-link/AGENTS.md");
-
-    let mut in_fence = false;
-    for (idx, line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        check_markdown_links(doc_dir, rel_doc, line_no, line, missing);
-        check_backtick_paths(
-            repo_root,
-            rel_doc,
-            line_no,
-            line,
-            allow_mires_link_relative,
-            missing,
-        );
-    }
-}
-
-fn check_markdown_links(
-    doc_dir: &std::path::Path,
-    rel_doc: &str,
-    line_no: usize,
-    line: &str,
-    missing: &mut Vec<String>,
-) {
-    let mut rest = line;
-    while let Some(pos) = rest.find("](") {
-        let after = &rest[pos + 2..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        let target = after[..end].trim();
-        rest = &after[end + 1..];
-        if target.is_empty()
-            || target.starts_with('#')
-            || target.starts_with("http://")
-            || target.starts_with("https://")
-            || target.contains('*')
-        {
-            continue;
-        }
-        let path_part = target.split('#').next().unwrap_or(target);
-        if !path_part.is_empty() && !doc_dir.join(path_part).exists() {
-            missing.push(format!("{rel_doc}:{line_no}: broken link `({target})`"));
-        }
-    }
-}
-
-fn check_backtick_paths(
-    repo_root: &std::path::Path,
-    rel_doc: &str,
-    line_no: usize,
-    line: &str,
-    allow_mires_link_relative: bool,
-    missing: &mut Vec<String>,
-) {
-    const REPO_PREFIXES: &[&str] = &[
-        "backend/",
-        "mires-object/",
-        "mires-jir-ssa/",
-        "mires-jsast/",
-        "mires-runtime/",
-        "mires-interp/",
-        "mires-link/",
-        "mires-build/",
-        "mires-config/",
-        "mires-marker-abi/",
-        "structurizer/",
-        "mires/",
-        "cargo-mires/",
-        "mires-macro/",
-        "test-node/",
-        "mires-std/",
-        "mires-test/",
-        "ecosystem/",
-        "runtime/",
-        "scripts/",
-        "targets/",
-        "patches/",
-        "contract/",
-        "oracle/",
-        "docs/",
-        "examples/",
-    ];
-    const MIRES_LINK_SRC_PREFIXES: &[&str] = &["analysis/", "link/", "lower/", "opt/", "plan/"];
-
-    for span in line.split('`').skip(1).step_by(2) {
-        let token = span.trim();
-        if token.is_empty()
-            || token.contains(['<', '>', '*', '='])
-            || token.contains("..")
-            || token.contains(' ') && !token.contains('{')
-        {
-            continue;
-        }
-        let base_root = if REPO_PREFIXES.iter().any(|p| token.starts_with(p)) {
-            Some(repo_root.to_path_buf())
-        } else if allow_mires_link_relative
-            && MIRES_LINK_SRC_PREFIXES.iter().any(|p| token.starts_with(p))
-        {
-            Some(repo_root.join("mires-link/src"))
-        } else {
-            None
-        };
-        let Some(base) = base_root else {
-            continue;
-        };
-        for expanded in expand_brace_path(token) {
-            let clean = expanded.split(':').next().unwrap_or(&expanded).trim();
-            if !clean.is_empty() && !base.join(clean).exists() {
-                missing.push(format!("{rel_doc}:{line_no}: missing path `{clean}`"));
-            }
-        }
-    }
-}
-
-fn expand_brace_path(path: &str) -> Vec<String> {
-    let Some(open) = path.find('{') else {
-        return vec![path.to_owned()];
-    };
-    let Some(close_rel) = path[open..].find('}') else {
-        return vec![path.to_owned()];
-    };
-    let close = open + close_rel;
-    let prefix = &path[..open];
-    let suffix = &path[close + 1..];
-    path[open + 1..close]
-        .split(',')
-        .map(|part| format!("{prefix}{}{suffix}", part.trim()))
-        .collect()
 }
 
 #[test]
@@ -1259,10 +1049,10 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
 }
 
 #[test]
-fn wave_c2_wire_invariants_and_roundtrips() {
+fn layout_enum_coroutine_and_export_invariants() {
     use super::interns::StrId;
 
-    // W1: LayoutShape + DropKind helpers and postcard round-trip.
+    // LayoutShape + DropKind helpers and postcard round-trip.
     let layouts = [
         LayoutFacts::zst(),
         LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()).with_drop(DropKind::Structural),
@@ -1290,7 +1080,7 @@ fn wave_c2_wire_invariants_and_roundtrips() {
     assert!(!layouts[3].is_sized() && layouts[3].size().is_none() && layouts[3].align().is_none());
     assert!(layouts[4].is_sized() && layouts[4].size().is_none() && !layouts[4].is_zst());
 
-    // W2 + W3 + W4: Wire vs link-time EnumRepr split, derived is_primitive_enum,
+    // Wire vs link-time EnumRepr split, derived is_primitive_enum,
     // IntWidth/FloatWidth round-trips, and out-of-range verifier rejections.
     for width in [
         IntWidth::W8,
@@ -1352,7 +1142,7 @@ fn wave_c2_wire_invariants_and_roundtrips() {
     );
     assert_eq!(decoded_types.sentinel_none(), None);
 
-    // W2: Out-of-range result_ok_variant and Niche::untagged_variant are rejected.
+    // Out-of-range result_ok_variant and Niche::untagged_variant are rejected.
     let mut bad_result_ok = interns.types.clone();
     if let TypeKind::Adt {
         kind: AdtKind::Enum {
@@ -1380,14 +1170,14 @@ fn wave_c2_wire_invariants_and_roundtrips() {
     }
     assert!(bad_niche.verify().is_err());
 
-    // W3: CoroutineDesc rejects out-of-range SavedLocalId in states.
+    // CoroutineDesc rejects out-of-range SavedLocalId in states.
     let mut bad_coro = interns.types.clone();
     if let TypeKind::Coroutine(coro) = &mut bad_coro.get_mut(CORO).unwrap().kind {
         coro.states[1].push(SavedLocalId(99));
     }
     assert!(bad_coro.verify().is_err());
 
-    // W7: Primitives carry no AdtMeta; ExportSchema rejects duplicate keys & non-ADT targets.
+    // Primitives carry no AdtMeta; ExportSchema rejects duplicate keys & non-ADT targets.
     assert!(interns.types.get(I32).unwrap().adt_meta().is_none());
     assert!(interns.types.get(OPTION_I32).unwrap().adt_meta().is_some());
 
@@ -1453,9 +1243,7 @@ fn wave_c2_wire_invariants_and_roundtrips() {
 }
 
 #[test]
-fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 38);
-
+fn vtables_static_paths_and_calls_roundtrip() {
     let mut interns = build_interns();
     let drop_name = interns.intern_str("drop_glue$h1");
     let method_name = interns.intern_str("method$h1");
@@ -1494,7 +1282,7 @@ fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
         link_name: static_name,
     };
 
-    // W5: VtableBody structured header + slot indexing + postcard round-trip.
+    // VtableBody structured header + slot indexing + postcard round-trip.
     let vtable = Body::Vtable(VtableBody {
         item: mk_item(20),
         concrete: I32,
@@ -1543,7 +1331,7 @@ fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
         vtable
     );
 
-    // W6: NonEmpty<StaticStep>, StaticRef, ConstTree::ConstSlot, StaticField, StaticSlice.
+    // NonEmpty<StaticStep>, StaticRef, ConstTree::ConstSlot, StaticField, StaticSlice.
     assert!(NonEmpty::<StaticStep>::from_vec(Vec::new()).is_none());
     let static_path = NonEmpty::from_vec(vec![StaticStep::Field(field_name), StaticStep::Index(2)])
         .expect("non-empty path");

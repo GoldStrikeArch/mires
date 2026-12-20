@@ -1,27 +1,6 @@
-//! `ast-dce` over JIR-R: constant switches, unreachable blocks, dead ops, trivial block params.
-//!
-//! Complements the SSA builder's `fold_runtime_checks` (which takes the decided edge of a
-//! `SwitchInt` on a `RuntimeCheck` constant, eliminating dead check branches) by tidying up after
-//! that fold and after partial escape analysis:
-//!
-//! 1. an integer comparison of two constants becomes a constant, an `Assert` whose constant
-//!    condition says it can never fire is deleted, and a `Switch` on a constant scrutinee becomes a
-//!    `Goto`;
-//! 2. a block that immediately switches on the discriminant of its own parameter has every incoming
-//!    edge whose argument's variant is statically known retargeted straight to the matching arm —
-//!    the variant-per-path mechanism that lets the escape analysis scalarize an enum built under a
-//!    condition and matched at the merge;
-//! 3. blocks the entry no longer reaches are deleted and the rest renumbered densely;
-//! 4. an op whose result is unused and whose [`crate::lower::fuse::Purity`] is `Const` or `Read`
-//!    is deleted — never an `Effect` op, so a `Call`, a `Drop`, a store and a live `Assert` all
-//!    stay, unless [`Options::pure_call`] vouches that a call's callee is pure;
-//! 5. a block parameter whose incoming edges all pass one value (the parameter itself aside, so a
-//!    loop-carried invariant counts) is replaced by that value; edges that pass the same constant
-//!    *value* through different `Const` ops count as one value, materialized at the block's head.
-//!
-//! The rules run in that order and the whole thing iterates to a fixpoint, at most four times. Rule
-//! 5 is what makes the escape analysis's optimistic per-field loop-header parameters affordable:
-//! it adds one per field of every live object and this deletes the ones nothing varies.
+//! Thread known enum variants past a discriminant switch at a merge so escape
+//! analysis can scalarize each path. Folding invariant loop parameters afterwards
+//! keeps speculative per-field parameters cheap.
 
 mod checked_arith;
 pub(crate) mod cleanup;
@@ -46,25 +25,13 @@ use super::cfg::Cfg;
 use super::copy_elide::FreshOwnedTypeCache;
 use super::witness::Witness;
 
-/// The fixpoint bound. A round that changes nothing stops earlier.
 const ROUNDS: usize = 4;
 
-/// What the pass may do beyond its always-on floor.
-///
-/// Rules 1 and 3 — the constant folds, the settled asserts, and unreachable-block removal — run
-/// unconditionally: they are the lane's reference-parity floor with the producer-baked baseline
-/// text, which folded the same comparisons before its references were taken; a lane item that
-/// kept them would reference panics the program no longer prepares. `MIRES_JIR_PASSES` maps
-/// `dce` to the deletions and the threading, and `constprop` to rule 5's constant-value merge.
 #[derive(Clone, Copy, Default)]
 pub struct Options<'a> {
-    /// Disables rule 5's constant-value merge (leaving `constprop` out of `MIRES_JIR_PASSES`).
     pub no_constant_params: bool,
-    /// Disables the threading and the deletions (leaving `dce` out of `MIRES_JIR_PASSES`).
     pub no_deletions: bool,
-    /// Whether an unused-result `Call` may be deleted: the oracle says its callee never writes
-    /// or observes anything (`Const`/`Read` purity from the effects summaries). `None` deletes
-    /// no call, which is the pre-summary behavior.
+    /// Even a discarded result can have effects. Require proof before deleting a call.
     pub pure_call: Option<&'a dyn Fn(&RCallee) -> bool>,
 }
 

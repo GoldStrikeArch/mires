@@ -1,16 +1,9 @@
-//! Origins: where each part of a body came from.
+//! [`OriginTable`] is diagnostic and positional. Statements use block-major order.
+//! Keep the table with its original body during deduplication, since equivalent
+//! bodies can have different block numbers or storage markers.
 //!
-//! Origins are **diagnostic**: they feed source maps, warnings, reports, and the debugger; they
-//! never influence lowering, and they take **no part in semantic equality or hashing**. Two bodies
-//! from two crates that describe one monomorphic item through different paths are equal bodies
-//! with two origin tables; the linker merges the tables and keeps one body. That is why the
-//! [`OriginTable`] is a separate value beside the [`super::semantic::Body`] (object section S5)
-//! and not a field of it.
-//!
-//! An origin table is positional: `statements[i]` is the origin of the `i`-th statement of the
-//! body in block-major order (block 0's statements, then block 1's, ...), `terminators[b]` the
-//! origin of block `b`'s terminator, `locals[l]` the origin of local `l`. `Body::verify_origins`
-//! checks the lengths.
+//! [`CallerLocation`] is observable by Rust. Its source facts participate in
+//! semantic identity even when diagnostic origins are omitted.
 
 use serde::{Deserialize, Serialize};
 

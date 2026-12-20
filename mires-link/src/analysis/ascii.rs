@@ -1,12 +1,5 @@
-//! Interprocedural ASCII provenance analysis over optimized JIR functions (`js-str=bytes`).
-//!
-//! Computes a sound 2-phase fixpoint (greatest fixpoint for value flow, intersected with a least
-//! fixpoint from constructive ASCII roots so ungrounded dead/diverging cycles cannot claim
-//! `KnownAscii`). Anything not constructively proven to hold pure ASCII (`b < 0x80` on every
-//! byte) stays `MaybeNonAscii`.
-//!
-//! Also locates the live, plain-ABI 4-parameter `core::str::slice_error_fail` item when present so
-//! outlined `StrIndex` (`__rt.bstr_sub*`) can bypass `core::str::traits::<impl Index>::index`.
+//! Cycles of calls can preserve ASCII without ever producing it. Require both a
+//! preserving flow and a known ASCII source before skipping UTF-8 conversion.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +19,6 @@ use crate::jir::{Interns, StrId};
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::native_types::ReprOutcome;
 
-/// Whole-program ASCII facts consumed while lowering JIR functions under `js-str=bytes`.
 #[derive(Clone, Debug, Default)]
 pub struct AsciiFacts {
     /// Per-function set of SSA `ValueId`s proven to contain only ASCII bytes (`&str` or

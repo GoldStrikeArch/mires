@@ -1,8 +1,5 @@
-//! Bundled `runtime/shim.js` index, helper dependency closure, and `__rt` member discovery.
-//!
-//! Owns the embedded `runtime/shim.js` source ([`SHIM`]), parses it once per process into
-//! [`ShimIndex`], and scans JavaScript programs via [`mires_object::jslex`] to discover direct
-//! and transitive runtime helper dependencies.
+//! Index the embedded [`SHIM`] once. Helper pricing and runtime extraction need
+//! the same statement boundaries and transitive dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,10 +61,6 @@ pub fn runtime_source_sha256() -> String {
     mires_jsast::artifact::sha256(SHIM.as_bytes())
 }
 
-/// Every `__rt` member's source bytes, by name: the price of a `Helper(member)` facility node.
-///
-/// Parsed from the bundled `runtime/shim.js` exactly as `scripts/minimal-shim.mjs` slices
-/// members, so the byte a helper is priced at is the byte `minimal-shim` ships.
 pub fn helper_bytes() -> BTreeMap<String, u64> {
     shim()
         .members
@@ -76,8 +69,6 @@ pub fn helper_bytes() -> BTreeMap<String, u64> {
         .collect()
 }
 
-/// The transitive runtime members reached by `direct`, using the same member statements and
-/// reference closure as `scripts/minimal-shim.mjs`.
 pub fn helper_closure(direct: &BTreeSet<String>) -> BTreeSet<String> {
     shim().closure(direct)
 }
@@ -125,9 +116,6 @@ impl ShimMemberId {
     }
 }
 
-/// One shim source's member statements, and each member's direct dependencies under
-/// `minimal-shim.mjs`'s closure rule. Neither depends on which members a program reaches, so a
-/// closure is a walk over this index rather than a re-parse.
 pub struct ShimIndex {
     /// Member names in original `runtime/shim.js` declaration order.
     pub order: Vec<String>,
@@ -159,7 +147,7 @@ impl ShimIndex {
                 (name.clone(), ShimMemberId(id))
             })
             .collect();
-        // Match minimal-shim's source groups: lexical helper declarations travel
+        // Lexical helper declarations travel
         // with the runtime member preceding them, even when another member calls them.
         let mut bindings = BTreeMap::new();
         for (name, source) in &members {
@@ -336,13 +324,8 @@ impl ShimIndex {
     }
 }
 
-/// Every member statement in any shim source, alongside original declaration order.
-/// Split out so the parser and closure are testable.
-///
-/// The shim's rigid shape (its own documented contract, relied on by `minimal-shim.mjs`): one
-/// opening `globalThis.__rt = { name: body, … };` literal, then one top-level
-/// `globalThis.__rt.name = …` assignment per member, each ending immediately before the next
-/// member's leading comments.
+// The initial object literal groups several members. Subsequent top-level
+// assignments each start a new member after any leading comments.
 fn shim_members_ordered(source: &str) -> (Vec<String>, BTreeMap<String, String>) {
     SHIM_MEMBERS_PARSES.fetch_add(1, Ordering::Relaxed);
     let lines: Vec<&str> = source.lines().collect();
@@ -359,7 +342,6 @@ fn shim_members_ordered(source: &str) -> (Vec<String>, BTreeMap<String, String>)
         .map(|offset| open + offset)
         .expect("the shim's opening object literal is closed");
 
-    // The literal's entries, spelled as the standalone assignment minimal-shim publishes them as.
     let mut entry: Option<(String, Vec<&str>)> = None;
     let flush = |entry: &mut Option<(String, Vec<&str>)>,
                  order: &mut Vec<String>,
@@ -422,7 +404,7 @@ fn shim_helper_closure(source: &str, direct: &BTreeSet<String>) -> BTreeSet<Stri
 }
 
 /// Every runtime member reference in JavaScript source, skipping strings, template literal text,
-/// comments, and regular expression literals. Mirrors `scripts/minimal-shim.mjs::referencedMembers`.
+/// comments, and regular expression literals.
 pub fn referenced_members(source: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     scan_js(source, |event| {
@@ -443,9 +425,6 @@ enum JsScanEvent<'a> {
 /// regular expression literals, emitting [`JsScanEvent::RtMember`] for every
 /// `(globalThis.)?__rt.<name>` reference and [`JsScanEvent::Ident`] for every standalone
 /// (non-property-access) identifier.
-///
-/// Mirrors `scripts/minimal-shim.mjs::scanJs` so linker manifests and shim extraction agree
-/// exactly on runtime member references and lexical helper dependencies.
 fn scan_js<'a>(source: &'a str, mut on_event: impl FnMut(JsScanEvent<'a>)) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RtState {
@@ -540,8 +519,6 @@ globalThis.__rt.caller = () => localHelper(7);\n";
         );
     }
 
-    /// The shim parser prices every member the runtime installs, the opening literal's entries
-    /// spelled exactly as `minimal-shim.mjs` publishes them.
     #[test]
     fn the_shim_members_are_priced() {
         let members = helper_bytes();
@@ -641,9 +618,6 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
         program
     }
 
-    /// The parsed-once shim answers exactly what a fresh parse per call did: for no member,
-    /// every member alone, members `minimal-shim.mjs` would be handed by real programs, names
-    /// the shim does not define, and every member at once.
     #[test]
     fn the_indexed_shim_matches_a_fresh_parse() {
         let members = shim_members(SHIM);

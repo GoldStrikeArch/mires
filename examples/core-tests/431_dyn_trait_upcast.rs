@@ -1,8 +1,5 @@
-//! Regression test for `CastKind::DynUpcast { slot }` (`JIR_SCHEMA = 25`):
-//! primary supertraits, non-primary supertraits, multi-level diamond upcasts, auto-trait upcasts,
-//! `Box<dyn Sub> -> Box<dyn Super>`, `Pin<Box<dyn Sub>> -> Pin<Box<dyn Super>>`,
-//! `Holder<Concrete> -> Holder<dyn Sub> -> Holder<dyn Super>` (`dyn`-tail structs for both
-//! indirect structs and direct primitives), and multi-field `CoerceUnsized` smart pointers.
+//! A trait-object upcast may need a different vtable for a non-primary supertrait.
+//! The correct method must still dispatch through nested pointers and unsized tails.
 
 #![no_std]
 #![no_main]
@@ -167,7 +164,10 @@ pub fn rust_entry() {
     print_i32(h_b.inner.b_val());
     print_i32(h_b.inner.base_id());
 
-    let h_prim = Holder { tag: 200, inner: 40i32 };
+    let h_prim = Holder {
+        tag: 200,
+        inner: 40i32,
+    };
     let hp_sub: &Holder<dyn Sub> = &h_prim;
     print_i32(hp_sub.tag);
     print_i32(hp_sub.inner.sub_val());
@@ -183,7 +183,10 @@ pub fn rust_entry() {
 
     // Multi-field non-transparent `CoerceUnsized` struct (`SmartRef<dyn Sub> -> SmartRef<dyn SuperB>`)
     let w2 = Widget { a: 8, b: 3 };
-    let sr_sub: SmartRef<'_, dyn Sub> = SmartRef { label: 77, ptr: &w2 };
+    let sr_sub: SmartRef<'_, dyn Sub> = SmartRef {
+        label: 77,
+        ptr: &w2,
+    };
     let sr_b = upcast_smart_ref_b(sr_sub);
     print_i32(sr_b.label);
     print_i32(sr_b.ptr.b_val());

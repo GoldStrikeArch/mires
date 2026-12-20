@@ -1,16 +1,6 @@
-//! Safe Rust `Hash` of primitive integer and `char` slices and vectors (MIRES-007).
-//!
-//! `core::hash::Hash::hash_slice` for `[u16]`, `[i16]`, `[u32]`, `[i32]`, `[u64]`, `[i64]`,
-//! `[u128]`, `[i128]`, `[usize]`, and `[isize]` reinterprets the typed slice as `&[u8]` via
-//! `slice::from_raw_parts(self.as_ptr().cast::<u8>(), mem::size_of_val(self))`. Without aliasing
-//! little-endian byte views over wider scalar storage, `slice_from_parts` drops the pointer scale
-//! and reads whole elements (or `undefined` past element length), silently corrupting hashes in
-//! JIR and throwing `Cannot convert undefined to a BigInt` in the baseline lane.
-//!
-//! This fixture checks every primitive slice type over `vec![]`, `Vec::new()` + `push`, stack
-//! arrays, non-zero subslices, empty vectors, `Box<[T]>`, `Rc<[T]>`, and a `Hash` + `Eq` lookup
-//! map/set keyed by `Vec<u16>` and `Vec<u32>`. Every hash is checked against the exact
-//! little-endian byte stream written to `Hasher::write`.
+//! Hashing wider integer slices can reinterpret their storage as a byte slice.
+//! The hasher must receive the little-endian bytes of the selected range,
+//! including when a subslice starts at a nonzero element offset.
 
 #![no_std]
 #![no_main]

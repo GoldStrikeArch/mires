@@ -1,22 +1,9 @@
-//! Zero-sized aggregates keep the storage they elide, and every element is still destroyed.
+//! Eliding storage for an array of zero-sized values must preserve its element
+//! count. Drop glue must still run each destructor exactly once. Indexing a
+//! nonexistent buffer during cleanup would throw before the drops complete.
 //!
-//! A zero-sized value is `undefined` (CONTRACT.md, "Value representation"), and so is an array of
-//! zero-sized elements: `[Z; 2000]` allocates nothing. Its elements are still there logically --
-//! the array type counts them, a slice's `len` counts them -- and Rust owes each one its
-//! destructor, exactly `len` times, in index order. Compiler drop glue walks the elements through
-//! `&raw mut (*slice)[i]`, and such an element has no storage to name (`JsPlace::Unit`): its value
-//! is `undefined` and its pointer is the slice's data pointer, rather than a read of `buf[off + i]`
-//! out of a buffer that does not exist, which was a `TypeError` in every case below.
-//!
-//! Covered: a local, a returned array, a by-value and a by-reference parameter, a `&mut [Z]`,
-//! `move` closures (`Fn` and `FnOnce`), `Vec<[Z; N]>`, `[[u8; 0]; N]`, zero-length arrays, partial
-//! moves out of an array (a pattern hole and a `rest @ ..`), whole-array and element replacement,
-//! and `[Z; 2000]`, whose output has to stay small (`.absent`, `.maxbytes`).
-//!
-//! `zst_host_throw` is the exceptional path: `scripts/cleanup-smoke.sh` makes its host call throw
-//! and checks that cleanup still drops every element exactly once. `rust_entry` runs it without the
-//! throw. Each case is a function of its own, so that no one body nests every call of the file
-//! under the per-call exception handling `js-cleanup=on` adds.
+//! With unwinding enabled, `scripts/cleanup-smoke.sh` checks the drop order
+//! and the identity of the exception leaving `zst_host_throw`.
 
 #![no_std]
 #![no_main]

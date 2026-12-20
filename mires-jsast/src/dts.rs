@@ -1,12 +1,5 @@
-//! `.d.ts` synthesis: wire representation and link-time `.d.ts` writer.
-//!
-//! Each exported entry point's signature is computed during codegen (where `TyCtxt` is, in
-//! `backend/src/dts.rs`) and serialized as a [`Dts`] inside the object file's S4 baseline
-//! section. The link step calls [`module_dts`] to assemble the finished `.d.ts` file: it is the
-//! only place that knows which items survived DCE and which output module they landed in.
-//!
-//! `js-dts=on` turns it on. It is NOT emit affecting: nothing about the JavaScript changes, so it
-//! does not have to agree with the sysroot's flags.
+//! [`module_dts`] assembles declarations after reachability and module assignment.
+//! The backend has already recorded the signatures in the object metadata.
 
 use std::collections::{BTreeMap, BTreeSet};
 

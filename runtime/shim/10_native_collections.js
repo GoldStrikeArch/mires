@@ -1,4 +1,3 @@
-// Phase 5 native `{ s, cap }` `String` helpers (`ReleaseSpeed` + `js-str=bytes`).
 globalThis.__rt._cap_overflow = () => {
   if (globalThis.__rt._unwind_panic !== null) {
     globalThis.__rt.js_panic_error("capacity overflow");
@@ -164,7 +163,6 @@ globalThis.__rt.nstr_repeat = (s, n) => {
   return { s: r, cap: r.length };
 };
 
-// Phase 5 fast core::str byte-string comparison & search helpers (js-str=bytes).
 // Every code unit is an unsigned UTF-8 byte (0..=255), so native JS lexicographic
 // comparison and String.prototype.{indexOf,lastIndexOf} are exact and zero-allocation.
 

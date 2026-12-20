@@ -1,25 +1,8 @@
-//! The lane-time call graph over phase A's [`Func`]s, and its strongly connected components.
+//! Key dependencies by link name. An instance and its by-value shim can share
+//! an item ID even though the two bodies have different effects.
 //!
-//! Nodes are the offered functions phase A built (`link/lane.rs`), identified by [`JsName`]:
-//! the link name is the one identity a body has exactly one of ([`ItemId`] is NOT unique --
-//! rustc emits `FnOnce::call_once` both as the instance and as its by-value shim, two bodies
-//! under one item), and a direct call names its target by `link_name`. An edge points from a
-//! caller to everything whose *body* the caller's effects depend on:
-//!
-//! * the callee of a plain direct call ([`RCallee::Direct`]), except a [`CallSemantic::Standard`]
-//!   call the semantic-operation registry covers, whose contract
-//!   ([`crate::lower::semantic_ops::SemanticOp::effect_mask`]) stands in for the body;
-//! * the drop glue a [`OpKind::Drop`] names directly;
-//! * every reified target of a fn-pointer signature the caller dispatches through
-//!   ([`RCallee::Indirect`]), where the program-wide reference scan ([`refs::scan_op`]) bounds that
-//!   signature's target set. An unbounded signature contributes no edge; the effects transfer
-//!   treats such a call as unknowable instead.
-//!
-//! The components come out of Tarjan's algorithm in reverse topological order (callees before
-//! callers), which is the order a bottom-up interprocedural fixpoint wants
-//! ([`crate::analysis::effects`]) and the order the inliner visits. Everything is deterministic:
-//! nodes and edge sets are `BTreeMap`/`BTreeSet`, members of one component are sorted by
-//! `ItemId`.
+//! Include drop glue and bounded indirect targets. For unbounded calls, the effects
+//! analysis must assume unknown behavior even when there is no graph edge.
 
 use std::collections::{BTreeMap, BTreeSet};
 

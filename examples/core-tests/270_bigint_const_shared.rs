@@ -1,6 +1,6 @@
 //! A 64-bit constant used by two functions and by static initializers, split across chunks.
 //!
-//! On `js-ecma-target=2018` there is no BigInt literal, and the JIR lane names each distinct 64-bit
+//! With `js-ecma-target=2018` there is no BigInt literal. The linker names each distinct 64-bit
 //! constant of a function by one module-level binding (`mires-link/src/lower/bigint.rs`) instead of
 //! printing a `BigInt("…")` call at every use. `GOLDEN` is used by `mix`, `fold` and `only_a`, so
 //! the binding must be one name across items; it is also in the initializers of `SEEDS` and

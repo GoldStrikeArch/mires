@@ -1,6 +1,3 @@
-//! Closed byte-string view (`js-str=bytes`) lowering for slices, thin pointers,
-//! derefs, indexing, subslices, and byte-view intrinsics.
-
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
@@ -231,7 +228,7 @@ impl<'a> JsCx<'a> {
             }
             super::super::ByteView::ThinPtr { .. } => Err(decline(
                 OpClass::Place,
-                "`js-str=bytes`: thin pointer cannot convert directly to &str".to_owned(),
+                "a thin pointer lacks the length required to form &str".to_owned(),
             )),
         }
     }

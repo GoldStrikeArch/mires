@@ -57,7 +57,6 @@ pub fn lower(
     lower_with_ascii(input, func, plan, region, None)
 }
 
-/// [`lower`] carrying whole-program ASCII provenance facts (`js-str=bytes`).
 pub fn lower_with_ascii(
     input: &LowerInput<'_>,
     func: &Func,
@@ -2424,11 +2423,9 @@ pub(crate) fn build_monomorphized_indirect_slice_sort(
     stmts
 }
 
-/// Returns `Some(false)` for bare `&str` or `Some(true)` for NativeString (`alloc::string::String`
-/// when `native_string_enabled`) under `js-str=bytes` (`!fat_str`), where every JS string code
-/// unit is an unsigned UTF-8 byte so direct `<` comparison is 100% spec-identical to Rust
-/// `Ord::lt`. Rejects `fat_str` and transparent newtypes over `&str`, `str`, or
-/// `String` (which may define custom `Ord`).
+/// JS comparison follows Rust ordering when each code unit holds one UTF-8 byte.
+/// Transparent wrappers may define their own `Ord`. A true result indicates
+/// an owned string whose payload must be extracted.
 fn str_slice_sort_kind(
     input: &LowerInput<'_>,
     desc: &mires_object::jir::types::TypeDescriptor,
@@ -2806,13 +2803,8 @@ fn finish(
         }
         verified_in_finish = true;
     }
-    // On the ES2018 target a BigInt constant is a call that parses its digits whenever it runs, so
-    // a function's final lowering names a module-level binding instead (`lower/bigint.rs`). Last,
-    // so the passes above see the constants the trials priced, and before the refs are taken, so
-    // the bindings are references like any other. When `OptimizerMode::On` is active, `lane.rs`
-    // runs `hoist_consts::run` (including `split_bigint_props`) first and invokes
-    // `lower::bigint::hoist` immediately afterwards so struct-field BigInt literals are split
-    // before remaining BigInt constants are hoisted into load-safe `$BI_*` bindings.
+    // Hoist ES2018 BigInt parsing before collecting references so module bindings
+    // stay reachable. Optimized builds defer this until after constant splitting.
     let mut hoisted = BTreeSet::new();
     if !input.opts.is_optimized() {
         if let Some(names) = bigints {
@@ -2863,8 +2855,7 @@ fn finish(
             refs,
             names,
             loc,
-            // The TypeScript signature needs the type walk `dts::signature(tcx, ..)` ran; the
-            // driver keeps the baseline's when this is `None`.
+            // Retain the TypeScript signature encoded by the backend.
             dts: None,
             zombies,
             js_alloc_origins,

@@ -1,12 +1,6 @@
-//! The native `Vec` carrier's contract, exercised end to end (Phase 4, D5).
-//!
-//! Everything the `{ buf, len, cap }` NativeVec carrier must preserve when the representation
-//! planner commits it: construction with and without an explicit capacity, Rust-visible length
-//! and capacity, minimal growth on `push`, `remove` shifting left while keeping the capacity,
-//! `extend` moving elements out of an owned source, `as_slice`/`as_mut_slice` borrows (including
-//! `swap` through the view), and `clear` keeping the allocation. The expected stdout is
-//! mode-independent: the baseline lane, the jir lane and every optimizer mode must print exactly
-//! this — the metamorphic gate the carrier rewrite is held to.
+//! Length and capacity must remain distinct after `remove` and `clear`.
+//! Reading swapped positions through the vector also catches a mutable slice
+//! that accidentally refers to a detached copy.
 
 #![no_std]
 #![no_main]

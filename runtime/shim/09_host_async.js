@@ -1,26 +1,6 @@
-// ---------------------------------------------------------------------------
-// Host collections
-// ---------------------------------------------------------------------------
-//
-// `mires_js::collections::{HashMap, HashSet}` are one host `Map` each, and
-// these are the whole of what they reach for. `hashbrown` cannot be compiled by
-// this backend -- it scans sixteen control bytes as one wide integer and holds
-// two element granularities in one allocation, and a heap block here is a
-// JavaScript array of one element type -- so the table is the engine's.
-//
-// A map value is NOT the Rust value: it is the `Option<V>` object holding it,
-// built on the Rust side. So nothing below knows what a Rust value looks like,
-// `map_get` of a present key is always an object, and `insert`/`remove` move the
-// old value out with `Option::replace`/`Option::take`. See CONTRACT.md, "Host
-// collections".
-//
-// A key is a JavaScript value the `Map` compares with SameValueZero: a number, a
-// BigInt, a boolean or a string. The backend refuses anything else at the call
-// site, so nothing here validates.
-
-// map_keys(m) -> `&[K]`: a snapshot of the keys, as a fat slice over a fresh
-// array. Fresh because it is a snapshot: the map may change afterwards and the
-// array must not notice.
+// mires::collections restricts keys through MapKey. Rust owns each Option<V>
+// entry so it can move out the old value on replacement or removal. Snapshot
+// the keys before iteration so later changes cannot mutate the returned slice.
 globalThis.__rt.map_keys = (m) => {
   const keys = Array.from(m.keys());
   return { $b: keys, $o: 0, $l: keys.length };
@@ -565,11 +545,8 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
   globalThis.__rt.sync_boxes(buf, off, len);
 };
 
-// slice_sort_str(buf, off, len, isNativeString): specialized spec-stable sort
-// for `&str` (`isNativeString == false`, byte-string code units) and NativeString
-// `{ s, cap }` (`isNativeString == true`) under `Ord::lt` (`js-str=bytes`,
-// `!fat_str`). Compares strings directly via `<` with zero indirect comparator
-// calls and zero slot wrapper allocations.
+// Byte strings store one UTF-8 byte per code unit, so lexicographic JS
+// comparison preserves Rust byte order even for non-ASCII text.
 globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
   if (len < 2) return;
   if (!isNativeString) {

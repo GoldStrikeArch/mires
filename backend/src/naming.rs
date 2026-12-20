@@ -1,35 +1,8 @@
-//! The one place that invents JavaScript identifiers.
-//!
-//! Every top level name the backend emits comes from a [`Namer`] method. Nothing else in the
-//! backend builds an identifier out of a `DefId`, an `Instance` or a symbol name, because the
-//! reachability pass in `link.rs` depends on a handful of invariants that only hold if names are
-//! produced in exactly one place:
-//!
-//! * an item name never starts with `$` — that namespace belongs to compiler temporaries (`$v`,
-//!   `$t0`, `$sel`), so a temporary can never be mistaken for a reference to an item;
-//! * an item name never matches `^_[0-9]` — that is the shape of a MIR local (`_0`, `_1`);
-//! * an item name is never `bb` — the trampoline's block variable;
-//! * an item name is always a plain JavaScript identifier, never a reserved word.
-//!
-//! `refs` sets are collected mechanically from the emitted AST, so an item name that could collide
-//! with a local would make a function look like it referenced something it does not.
-//!
-//! # Readable names
-//!
-//! The default ([`NameStyle::Readable`]) is a sanitized `def_path_str` plus `$h` and 16 hex digits
-//! of a hash of the item's crate-independent identity ([`Namer::hash_key`]). The hash is not a
-//! collision *repair* — it is unconditional, so a name depends on nothing but the item itself. A
-//! per-codegen-unit disambiguation table would make the same item come out differently depending on
-//! what else landed in its unit, which would break reproducible builds and cross-crate linking
-//! alike.
-//!
-//! `#[no_mangle]` and `#[export_name]` items keep their exact name: `scripts/run-esm.sh` imports
-//! `rust_entry()`, and the demo's button calls `counter_clicked(n)`. So do
-//! `#[rustc_std_internal_symbol]` items, whose symbol is the only spelling the crate that declares
-//! one and the crate that defines it can both arrive at — see [`Namer::has_fixed_name`].
-//!
-//! [`NameStyle::Mangled`] (`-Cllvm-args=js-names=mangled`) restores the spike's raw v0 symbols,
-//! which is useful for telling a naming bug apart from a lowering bug.
+//! Generate item names unconditionally from the item's stable identity (not a
+//! per-CGU collision table) so cross-crate builds agree on every symbol.
+//! Keep item names disjoint from compiler namespaces (`$` temporaries, `^_[0-9]`
+//! MIR locals, `bb` trampoline variable, and JS reserved words) so link-time
+//! identifier scans cannot mistake a local use for an item reference.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -95,22 +68,8 @@ impl<'tcx> Namer<'tcx> {
         JsName::new(readable_ident(&self.stem(def_id), &self.hash_key(instance)))
     }
 
-    /// The key a readable function name's hash is taken over: the instance's **stable hash**.
-    ///
-    /// Deliberately not `tcx.symbol_name`, and the difference is the whole point. rustc appends the
-    /// *instantiating crate* to the symbol of an instance it considers cross-crate, so that two
-    /// crates which both codegen `next_code_point::<slice::Iter<u8>>` do not collide at the linker.
-    /// Here that is exactly backwards: two crates codegenning one instantiation have to spell it
-    /// *identically*, or `link.rs` sees two different definitions of one item. Worse, whether the
-    /// suffix is there at all depends on the instantiation mode, so the crate the item is defined
-    /// in spells it one way and every other crate spells it another.
-    ///
-    /// A stable hash has neither problem. It is the identity rustc's own cross-crate machinery uses
-    /// -- a `DefId` hashes as its crate-independent `DefPathHash`, and a type hashes structurally
-    /// through those -- so it is the same number in every crate and in every compilation.
-    ///
-    /// It matters once a program has two dependencies that instantiate the same `#[inline]` item.
-    /// `core` and `alloc` are that pair.
+    // rustc's symbol can include the instantiating crate. The linker needs the
+    // same name when multiple crates instantiate a shared inline function.
     fn hash_key(&self, instance: Instance<'tcx>) -> String {
         let hash = self.tcx.with_stable_hashing_context(|mut hcx| {
             let mut hasher = StableHasher::new();

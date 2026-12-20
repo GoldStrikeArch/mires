@@ -1,9 +1,5 @@
-//! Closed byte-string view analysis (`js-str=bytes`) over JIR-R functions.
-//!
-//! Identifies connected components of immutable byte slices (`&[u8]`, `*const [u8]`, `*const str`)
-//! and thin byte pointers (`*const u8`, `&u8`, `*const ()`, `&[u8; N]`) rooted in `&str` /
-//! constant byte slices / specialized `ByteStrParam` parameters that never escape or mutate, so
-//! lowering can keep them directly on JS strings rather than materializing `Uint8Array` views.
+//! An immutable slice can stay on its backing string only if all derived
+//! pointers and subslices remain read-only and cannot escape.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,12 +77,6 @@ impl ThinPtrSource {
     }
 }
 
-/// Validated algebraic byte-string view descriptor (`js-str=bytes`).
-///
-/// Carries only the fields valid for each representation mode:
-/// - `FullSlice` / `VarSlice` carry an optional unique dominating [`ByteViewBase`].
-/// - `ThinPtr` always carries a guaranteed non-empty [`ThinPtrSource`], making
-///   `(ThinPtr, base_str: None, borrow_slice: None)` unrepresentable by construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ByteView {
     FullSlice { base: Option<ByteViewBase> },

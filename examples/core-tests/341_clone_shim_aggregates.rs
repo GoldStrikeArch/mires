@@ -1,17 +1,6 @@
-//! `Clone` of the aggregates rustc writes the clone itself for: a tuple or a closure whose fields
-//! are not all `Copy`.
-//!
-//! rustc builds that `clone` as a shim that clones each field straight into the return place,
-//! `_0.0 = <A as Clone>::clone(&(*_1).0); _0.1 = ..`, and never assigns `_0` whole. Here an
-//! aggregate is a JavaScript array or object, so that return place has to be given its container
-//! before the first field lands in it (`CONTRACT.md`, "Aggregates assembled in place"). Before
-//! that, every such clone threw `Cannot set properties of undefined`, and so did every
-//! `Vec<(String, _)>::clone`, which clones element by element.
-//!
-//! Every clone below is changed afterwards, and the original read back, so a clone that shared
-//! storage with its source would show. Derived clones of a struct and an enum, and the library
-//! clone of an array, are the shapes beside it that build their value whole; they are here so the
-//! class is pinned from both sides.
+//! Rustc can clone each field directly into the return place without ever
+//! assigning the tuple or closure as a whole. The first projected write needs
+//! storage, and later writes to the clone must leave its source untouched.
 
 #![no_std]
 #![no_main]

@@ -1,20 +1,6 @@
-//! A by-value copy that is written and never read again is a value of its own: the write lands in
-//! the copy, never in what the copy was taken from.
-//!
-//! A copy whose one use is the write is dead after it, and the fusion planner used to spell such a
-//! value at that use. The use is the write's target, so the write landed wherever the copy's
-//! expression pointed: the clone `{ x: s.x, y: s.y }` of a struct, through `jsast::member`'s fold
-//! of a literal's field to that field's initializer, became `s.x = 99` on the source element, and
-//! an aggregate built from two parameters became `n = 99`. Each case copies out of a source of its
-//! own (a static, a local array, a slice parameter, a constant slice, a struct field, an `Option`
-//! payload), writes the copy through a field, a nested field, a reference field, a tuple struct
-//! field, a `&mut` taken later, or inside a loop, and prints the source afterwards.
-//!
-//! The same rule covers a write through a shared view (`212_interior_mutable_copy_writes`) and the
-//! remaining sources and shapes (`213_copy_sources_and_variants`, `214_copy_writes_through_borrows`).
-//! Every case but `aggregate` is wrong on the base linker under `js-profile=release-balanced`, with
-//! and without `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on`. The expectations come from this file
-//! run natively at `-O0` and `-O3`.
+//! A write can be the final use of a by-value copy. Folding the write target
+//! through a field initializer can redirect it to the source. Reading the
+//! source after the write exposes the alias even though the copy is dead.
 
 #![no_std]
 #![no_main]

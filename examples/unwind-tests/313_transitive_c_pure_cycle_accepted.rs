@@ -1,9 +1,6 @@
-//! Positive control: mutually recursive pure `extern "C"` functions called across a live guard.
-//!
-//! `even` and `odd` form a cycle in the transitive call graph, with no host imports, function
-//! pointers, `dyn` dispatch, inline asm, or missing bodies. The cycle-safe transitive check accepts
-//! `guarded_pure_cycle` in both `-Cpanic=unwind` and `-Cpanic=abort`, and a subsequent
-//! `extern "C-unwind"` host throw runs `Guard::drop`, recording `[9, 1]`.
+//! The mutually recursive C functions have no throwing path. The transitive
+//! check must accept the cycle in both modes. The subsequent host call tests
+//! that the guard still runs on a throw in unwind mode.
 
 #![no_std]
 #![no_main]
@@ -40,8 +37,8 @@ pub extern "C" fn odd(n: u32) -> bool {
     }
 }
 
-/// Calls the mutually recursive pure `extern "C"` cycle while holding `Guard(1.0)`, then calls
-/// `host_note` (`9` on throw, `2` on normal) so `[9, 1]` verifies cleanup execution.
+/// The host throws on `9` after the cycle returns. The guard records `1`, so a throw
+/// produces `[9, 1]` in unwind mode and `[9]` in abort mode.
 #[unsafe(no_mangle)]
 pub fn guarded_pure_cycle(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

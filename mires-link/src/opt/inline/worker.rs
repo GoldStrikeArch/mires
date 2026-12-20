@@ -3669,11 +3669,8 @@ impl CallerWorker<'_, '_, '_> {
         {
             return Some(Criterion::SmallCallee);
         }
-        // Under `ReleaseSpeed` + `js-str=bytes`, inline leaf callees (up to the `#[inline(always)]`
-        // footprint) and acyclic `u8` byte-copying callees (up to `SPEED_STR_BYTE_COPY_FOOTPRINT`)
-        // at sites passing a `&str`-derived byte slice/pointer or aggregate carrying one, exposing
-        // `copy_nonoverlapping` to `ByteView` so `__rt.bstr_bytes(s)` collapses directly into
-        // `__rt.bstr_copy_to(s, ...)`. Cold literal `&[u8; N]` sites stay outlined.
+        // Inlining can expose the backing string to the copy and avoid
+        // materializing an intermediate byte array.
         if speed
             && self.config.allow_std_post_repr
             && !self.config.fat_str

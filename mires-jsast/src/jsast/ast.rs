@@ -686,8 +686,6 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     /// `import * as ns from "source";` or `import { a, b as c } from "source";`.
-    ///
-    /// Only ES module output has one; see the "Modules" section of CONTRACT.md.
     Import {
         specifiers: ImportSpecifiers,
         source: String,

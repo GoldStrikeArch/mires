@@ -1,10 +1,5 @@
-//! `String`, which has no representation of its own: it is a `Vec<u8>` and nothing else.
-//!
-//! That is the whole design (`CONTRACT.md`, "Allocation"). A `String`'s bytes live in a heap block
-//! of one byte elements, and the JavaScript string only appears when something derefs it to a
-//! `&str` -- which `core` does through `from_utf8_unchecked`, and this backend answers with
-//! `__rt.bytes_str`. So every operation below is a `Vec<u8>` operation with a decode at the end,
-//! and what is pinned is that the round trip is exact.
+//! The string `"aé中"` has six UTF-8 bytes and three scalar values. Counting
+//! both catches a length taken from a host string after conversion.
 
 #![no_std]
 #![no_main]

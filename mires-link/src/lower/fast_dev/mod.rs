@@ -1,9 +1,6 @@
-//! Direct JIR-S → JavaScript `dev` emitter (`!opts.is_optimized()`).
-//!
-//! Bypasses SSA construction, expression fusion, CFG structurization, `JsCx`, and `jsast` heap AST
-//! allocation for eligible unoptimized functions, streaming flat JavaScript text directly from
-//! [`FnBody`]. Any unsupported or subtle construct returns [`FastDevOutcome::Fallback`] so the full
-//! JIR-R pipeline handles it cleanly with zero silent miscompilations.
+//! Stream eligible unoptimized functions directly from JIR-S. Declining this shortcut
+//! hands the body to full JIR-R lowering. Witness replay and lane telemetry require
+//! that full path from the start.
 
 mod cfg;
 mod expr;

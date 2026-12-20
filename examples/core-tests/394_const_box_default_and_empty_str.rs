@@ -1,6 +1,6 @@
-//! Safe `Box::<[T]>::default()`, `Box::<str>::default()`, `Box::<[Z]>::from`, `Vec::<T>::new()`,
-//! and provenance-free empty `str` constants (`*const str`, `NonNull<str>`, `&str`, `Option`,
-//! `static`) across unwind, abort, inline+`-Oz`, and `js-str=bytes`.
+//! Empty boxed slices, vectors and string constants must retain length zero.
+//! A data pointer can be dangling when no storage is needed, but references
+//! still require non-null, aligned pointers even for zero-sized elements.
 
 #![no_std]
 #![no_main]

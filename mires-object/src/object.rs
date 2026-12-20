@@ -1,33 +1,10 @@
-//! The pure binary object file: format 38.
+//! Each codegen unit starts with [`MAGIC`], [`FORMAT_VERSION`], a length-prefixed
+//! [`Header`] and a length-prefixed table of [`SectionEntry`] records. Section offsets
+//! are absolute. Blob offsets are relative to the start of the containing section.
 //!
-//! An object is what one codegen unit becomes and what the link step reads back out of an rlib:
-//!
-//! ```text
-//! MIRES\0 · u16 format · u32 header len · postcard(Header)
-//! · u32 table len · postcard(Vec<SectionEntry>) · sections
-//! ```
-//!
-//! Every section is a byte range of the file (`SectionEntry.offset` is from byte 0) with a
-//! [`Hash128`] checksum the reader verifies before decoding anything out of it:
-//!
-//! | id | section | contents |
-//! | --- | --- | --- |
-//! | S1 | interns | `postcard(Packed { ulen, compress(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`, decoded lazily on first access. |
-//! | S2 | summaries | `postcard(Vec<ItemRecord>)`, uncompressed, decoded eagerly (summaries plus per-item metadata: zombies, debug path, TypeScript signature, allocator provider). |
-//! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently compressed `postcard(Body)` blobs; two items with one body share one blob. |
-//! | S4 | origins | Independently compressed `postcard(OriginTable)` blobs, one per item that has a body. |
-//! | S5 | sources | Independently compressed source text, retained for later source-map emission. |
-//!
-//! [`ItemSummary::body_blob`] addresses a blob in S3 and [`ItemSummary::origin_blob`] a blob in
-//! S4, both relative to their section's start. A reader inflates a body only when it asks for it,
-//! which is what makes "decode only the reachable bodies" a property of the reader rather than of
-//! the writer.
-//!
-//! [`FORMAT_VERSION`] is bumped whenever any of this changes shape; postcard is not
-//! self-describing, so an object written in another shape would parse into something else rather
-//! than fail. The header additionally pins the JIR schema, the rustc that produced the object, and
-//! its data layout, so that a mismatch is a diagnostic naming the rebuild that fixes it instead of
-//! a miscompilation.
+//! [`read`] checks the format, JIR schema and section checksums before exposing the
+//! item index. The linker can then follow dependencies without inflating dead bodies.
+//! See [`SectionId`] and [`Writer::finish`] for the layout.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1458,6 +1435,17 @@ mod tests {
             matches!(&err, ObjectError::Item { name, message } if name == "a" && message.contains("hashes to")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn incompatible_jir_schema_requires_a_rebuild() {
+        let found = JIR_SCHEMA.wrapping_add(1);
+        let mut header = test_header("stale");
+        header.jir_schema = found;
+        let bytes = Writer::new(header, Interns::default()).finish(&BTreeMap::new());
+        let err = read(&bytes).unwrap_err();
+        assert_eq!(err, ObjectError::Schema { found });
+        assert!(err.to_string().contains("cargo mires sysroot --clean"));
     }
 
     #[test]

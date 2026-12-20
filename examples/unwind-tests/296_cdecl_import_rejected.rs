@@ -1,10 +1,5 @@
-//! 290 with the import declared `extern "cdecl"`: an ABI other than "C" that cannot unwind.
-//!
-//! The unwind mode's rule is rustc's own (`fn_can_unwind`), not a list of ABI names, so the call
-//! loses its cleanup edge under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) exactly as 290's does, and
-//! the backend refuses it the same way, naming the ABI and `extern "C-unwind"`. Under the default
-//! `-Cpanic=abort` the program compiles, and `js-cleanup=on` keeps the drop on a host throw.
-//! `scripts/unwind-mode-test.sh` runs both.
+//! The `cdecl` ABI also prevents unwinding. The diagnostic must identify the
+//! actual ABI and suggest `extern "C-unwind"`.
 
 #![no_std]
 #![no_main]
@@ -22,7 +17,7 @@ impl Drop for Guard {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `1`.
+/// The harness can detect a dropped guard separately from a successful host call.
 #[unsafe(no_mangle)]
 pub fn guarded_import(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

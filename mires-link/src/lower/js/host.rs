@@ -1230,11 +1230,7 @@ fn future_driver(
     Ok(jsast::rt_call(helper_name, vec![future, poll, drop]))
 }
 
-/// Applies the representation rules a typed JavaScript result must satisfy before Rust sees it.
-///
-/// Under `js-str=bytes` every `str` the result reaches is host text becoming a Rust `str`:
-/// UTF-8 encoded into its byte string, wherever it sits in the value (`bstr::host_convert`), or
-/// the lowering declines with the reason when it cannot be rebuilt exactly.
+/// A host result can contain strings nested inside other values.
 fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     if crate::lower::bstr::reaches_str(cx.table, ty) {
         return crossing(cx, ty, value, crate::lower::bstr::Crossing::In);
@@ -1588,9 +1584,6 @@ fn classify_variadic_slice(cx: &JsCx<'_>, last_val: ValueId) -> Res<Option<TypeI
     Ok(Some(elem_ty))
 }
 
-/// Converts a captured `{ $b, $o, $l }` fat slice expression into a JS array (or TypedArray)
-/// ready for `...` spreading, converting `&str`-reaching elements under `js-str=bytes` or
-/// selective `fat_str`.
 fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr> {
     let arr = jsast::method_call(
         ptr::slot_buf(slice.clone()),
@@ -2492,8 +2485,6 @@ pub struct ItemEntry {
     /// `Location` counted when `caller_location` is set. `None` when the item records no ABI.
     pub params: Option<usize>,
     pub result: Option<TypeId>,
-    /// The Rust argument types of the body, when it has one: what a `js-str=bytes` closure thunk
-    /// checks the host's arguments against.
     pub arguments: Vec<TypeId>,
     pub caller_location: bool,
     /// The `DefinitionId` of `core::panic::Location` when this item directly calls the
@@ -3919,7 +3910,7 @@ class Foo {{
   assert.deepEqual(({js_computed}), ["receiver", 1, 2, 3]);
 }}
 
-// 5. &[&str] under js-str=bytes (non-ASCII UTF-8 byte strings decoded via __rt.bstr_out)
+// 5. &[&str] with non-ASCII UTF-8 byte strings
 {{
   let $t0;
   const tag = "d\xc3\xa9v";

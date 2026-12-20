@@ -1,13 +1,6 @@
-//! A written copy of a `#[repr(transparent)]` wrapper of a scalar is a value of its own.
-//!
-//! Such a wrapper *is* its field, so a copy of it is the very same JavaScript value, and the SSA
-//! builder lets both locals reach one SSA value. Writing the copy's field rewrote that shared value:
-//! after `let mut b = a; b.0 = 99;` the source `a` read 99 too, whether `a` was a parameter, a
-//! local, an element of a static, or an argument the callee was inlined around. Each case prints
-//! the source after writing the copy. Every case is wrong on the base linker under
-//! `js-profile=release-balanced`; with `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on`, `local`,
-//! `static element` and `loop` are. The expectations come from this file run natively at `-O0` and
-//! `-O3`.
+//! A transparent wrapper and its copy can initially share an SSA value.
+//! Writing the copy's scalar field needs a separate definition so that later
+//! reads of the original still see its previous value.
 
 #![no_std]
 #![no_main]

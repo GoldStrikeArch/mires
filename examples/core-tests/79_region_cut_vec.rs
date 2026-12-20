@@ -1,13 +1,6 @@
-//! The D2 region cut, end to end: an app `Vec` and an app `String` built, grown and read
-//! through producer-tagged standard calls (`CallSemantic::Standard`).
-//!
-//! Before Phase 5 the value graph must-equal-joined these values into the untagged alloc-crate
-//! bodies behind the tagged wrappers (`push_mut`, `RawVec` internals), whose raw views poisoned
-//! the whole region. With the cut, the caller's values carry the registry's slot requirements
-//! directly, the untagged internals form their own declining regions, and both app regions
-//! commit — the internals stop being referenced by the committed native op bodies and drop from
-//! the output. The expected stdout is mode-identical: baseline and jir, `off`, `report` and `on`
-//! must print exactly this.
+//! Raw pointer operations inside the standard library need not constrain
+//! a caller that observes only public collection operations. The vector
+//! and string here must retain their length and contents after mutation.
 
 #![no_std]
 #![no_main]

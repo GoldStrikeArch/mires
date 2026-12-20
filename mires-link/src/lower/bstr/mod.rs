@@ -116,8 +116,7 @@ impl HostStrExpr {
     }
 }
 
-/// Zero-cost carrier for a JavaScript expression holding a `js-str=bytes` Latin-1 UTF-8 byte
-/// string (code units `0..256`, `.length` = Rust UTF-8 byte length).
+/// One JS code unit per UTF-8 byte, so `.length` is the Rust byte length.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ByteStrExpr(Expr);
@@ -255,8 +254,6 @@ impl FatStrSliceExpr {
         HostStrExpr(rt_call(ShimHelper::FstrOut, vec![self.0]))
     }
 
-    /// Converts this fat UTF-8 slice into a `js-str=bytes` Latin-1 byte string:
-    /// `s.$l === 0 ? "" : __rt.bstr_of(s.$b, s.$o, s.$l)`.
     #[inline]
     pub(crate) fn into_byte_str(self) -> ByteStrExpr {
         let bstr = ByteStrExpr::from_slice_parts(self.buf(), self.off(), self.len());

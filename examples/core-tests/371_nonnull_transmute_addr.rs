@@ -1,15 +1,7 @@
-//! `transmute` of `NonNull<T>` (and pattern-wrapped pointers) to/from pointer-sized
-//! integers across both the JIR and baseline (v1) lowering lanes (MIRES-009).
-//!
-//! `NonNull<T>` unwraps to `ty::Pat(*const T, !null)`. In the baseline lane,
-//! `transmute_scalar` previously called `inner_from.builtin_deref(true)` without
-//! `value::peel_pattern`, causing `transmute::<NonNull<T>, usize>` (and wrappers or
-//! `Option<NonNull<T>>` transmuted to `usize`) to apply `>>> 0` directly to the
-//! `{ buf, off }` slot and silently return `0`.
-//!
-//! Includes a baseline-fallback function (`fallback_nn_to_usize`, triggered cleanly by a
-//! guarded `WideGlobalPointerConstant`) so default `js-lane=jir js-opt=on` builds also
-//! exercise the baseline lane directly.
+//! The non-null constraint can wrap a pointer in a pattern type. Recognize
+//! the underlying pointer before converting it to an integer. Coercing the
+//! JavaScript pointer object directly to an integer can silently produce zero,
+//! which collides with the niche for `None`.
 
 #![no_std]
 #![no_main]
@@ -142,8 +134,8 @@ fn arr_nn_to_usize(w: [NonNull<u8>; 1]) -> usize {
     unsafe { transmute(w) }
 }
 
-// Forces JIR encode decline (`WideGlobalPointerConstant`) so this function stays on the
-// baseline lane even in default `js-lane=jir js-opt=on` builds.
+// Keep the static slice pointer in a separate branch so it cannot supply the
+// address of the pointer passed to the other branch.
 #[inline(never)]
 fn fallback_nn_to_usize(p: NonNull<u8>, take_const: bool) -> usize {
     if take_const {
@@ -244,7 +236,7 @@ pub fn rust_entry() {
     print_bool(tup_nn_to_usize((p_u8,)) == a_u8);
     print_bool(arr_nn_to_usize([p_u8]) == a_u8);
 
-    // Baseline-fallback path under default JIR builds
+    // Keep both branches visible while exercising the argument-dependent address.
     let take_const = black_box(false);
     print_bool(fallback_nn_to_usize(p_u8, take_const) == a_u8);
     print_bool(fallback_nn_to_usize(ph_u8, take_const) == (ph_u8.as_ptr() as usize));

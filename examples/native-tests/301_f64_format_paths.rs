@@ -1,7 +1,5 @@
-//! The `f64` text call shapes the native route takes in a `js-cleanup=on` build, shared word for
-//! word by the JavaScript fixture (`301_f64_format_paths_js.rs`) and the Rust oracle
-//! (`f64_to_string_oracle.rs`) that `scripts/native-f64-differential.sh` compares them with.
-//! No piece holds a tab or a newline: the oracle writes one tab-separated line per value.
+//! Both sides of the `f64` differential test compile this module. Keep tabs and
+//! newlines out of its output because the oracle writes one TSV row per value.
 
 use alloc::string::{String, ToString};
 

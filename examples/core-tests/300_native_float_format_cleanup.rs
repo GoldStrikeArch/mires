@@ -1,12 +1,6 @@
-//! `f64` text at the two call shapes the idiomatic FingerprintJS port formats floats in:
-//! `format!` of a default template over host `&str` arguments and an `f64` (`api::print_debug`),
-//! and `f64::to_string` (`sources_dom::prepare_natural_fonts`), each sent to the host.
-//!
-//! Under `js-profile=release-balanced` (`js-cleanup=on`) both take the native `f64` route, which
-//! keeps `core`'s `flt2dec` out of the program; `scripts/native-f64-differential.sh` proves the
-//! route is taken and compares the same shapes against real Rust over its whole oracle. Every
-//! text here is Rust's `Display`: no exponent at `1e21` or `1e-7`, `inf`/`NaN`/`-0`, the shortest
-//! digits of an exact decimal midpoint, the subnormal and the largest finite extremes.
+//! Both `format!` and `to_string` must produce Rust's default `f64` spelling.
+//! JavaScript formatting can lose the sign of negative zero or use an exponent
+//! where Rust does not. See `scripts/native-f64-differential.sh` for more inputs.
 
 #![no_std]
 #![no_main]

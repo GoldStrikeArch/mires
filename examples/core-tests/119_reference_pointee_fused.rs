@@ -1,17 +1,7 @@
-//! A reference read out of a place, made into a raw pointer inside a small body the fusion planner
-//! spells as one expression, is the pointer it holds: the companion of
-//! `116_reference_field_fusion` for the bodies that fuse under the release profiles.
-//!
-//! With `js-cleanup=on` nearly every body has a cleanup edge and is kept out of fusion, which is
-//! why `116` cannot tell a broken fusion from a correct one there. A body with no call that can
-//! unwind has none: a `#[inline(never)]` accessor (`a.r as *const P`), a reference read through a
-//! reference (`*pp`), an element of an array of references, an `Option<&P>` match, a closure
-//! returning the reference it captured. Each is spelled inline and turned into a raw pointer, which
-//! must be the referent's box, never the slot of the field, element or capture the reference was
-//! read from. The real-storage cases beside them (`&mut o.inner.f`, `&mut o.arr[i]`, a field
-//! through nested `#[repr(transparent)]` wrappers, `&v[i]` of an aggregate) keep their slots. Every
-//! body also runs beside a live `Drop` guard, so its caller takes the cleanup path. Only relations
-//! Rust defines are printed: distinct live objects have distinct addresses.
+//! The small accessors avoid calls that can unwind so their reads can fuse.
+//! A reference loaded from a field or capture must keep its target address,
+//! while borrowing the field itself must preserve the field's storage.
+//! See also `116_reference_field_fusion.rs`.
 
 #![no_std]
 #![no_main]
@@ -209,9 +199,16 @@ plain_and_guarded!(leaves, leaves_guarded, 404, {
     print_bool(through2(&pp) == address(&h));
     let o = black_box(RO { n: 2, o: Some(&h2) });
     print_bool(ptr::eq(opt(&o), &h2));
-    let d = black_box(Deep { n: 3, inner: R { n: 4, r: &h2 } });
+    let d = black_box(Deep {
+        n: 3,
+        inner: R { n: 4, r: &h2 },
+    });
     print_bool(ptr::eq(nested(&d), &h2));
-    let mut out = black_box(Outer { inner: Inner { f: 1, g: 2 }, arr: [0, 1, 2, 3], next: &h });
+    let mut out = black_box(Outer {
+        inner: Inner { f: 1, g: 2 },
+        arr: [0, 1, 2, 3],
+        next: &h,
+    });
     print_bool(ptr::eq(next_of(&out), &h));
     print_bool(next_of(&out) as usize == address(&h));
     let pf = field_slot(&mut out);
@@ -256,7 +253,13 @@ plain_and_guarded!(closure_capture, closure_capture_guarded, 208, {
     print_bool(ptr::eq(call_with(|q| q.r as *const P, &a), &h));
     print_bool(call_with(|q| ptr::from_ref(q.r), &a) == g());
     let b = black_box(R { n: 5, r: &h2 });
-    let pick = move || if b.n == 5 { b.r as *const P } else { ptr::null() };
+    let pick = move || {
+        if b.n == 5 {
+            b.r as *const P
+        } else {
+            ptr::null()
+        }
+    };
     print_bool(ptr::eq(pick(), &h2));
     print_u32(a.n);
 });

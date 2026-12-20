@@ -1,15 +1,6 @@
-//! JIR-S: the semantic, MIR-shaped, representation-neutral body.
-//!
-//! The executable body carries stable semantic identities and no source paths, spans, or text:
-//! strings are [`StrId`]s into the crate-scope [`super::interns::Interns`], types are [`TypeId`]s
-//! into the crate-scope [`super::types::TypeTable`], and everything positional (source facts,
-//! local names, inline stacks) lives in the separate [`super::origin::OriginTable`]. Two crates
-//! that describe one monomorphic item through different paths therefore produce **equal** bodies,
-//! and `Body`'s derived `PartialEq`/`Eq` is semantic equality.
-//!
-//! Every enum is **append-only**: postcard serializes a variant by index, so a variant may be added
-//! at the end and never reordered, renamed in place, or removed. A change to a variant's payload is
-//! a schema bump ([`super::JIR_SCHEMA`]).
+//! JIR-S bodies use object-local intern IDs. Derived [`Eq`] compares the stored
+//! IDs. For comparisons across codegen units use [`super::summary::NormalizedBody`],
+//! which resolves interned values in their respective tables.
 
 use std::num::NonZeroU64;
 
@@ -539,8 +530,7 @@ pub enum StandardOperation {
     StrPartialCmp,
     /// `str::is_ascii`.
     StrIsAscii,
-    /// `<[u8]>::is_ascii`, the byte-slice method `str::is_ascii` is written with. It is a `str`
-    /// call-site identity for the one reason the others are: only `js-str=bytes` lowers it.
+    /// `str::is_ascii` delegates to the byte-slice method.
     SliceIsAscii,
     /// `Argument::new_lower_hex` for a proven integer type.
     FormatArgumentNewLowerHex,
@@ -558,9 +548,7 @@ pub enum StandardOperation {
     StrToLowercase,
     /// `alloc::str::to_uppercase` (`mires_str_to_uppercase`).
     StrToUppercase,
-    /// `core::str::iter::mires_str_byte_at` (`js-str=bytes` direct `charCodeAt` read).
     StrByteAt,
-    /// `core::str::iter::mires_str_slice_unchecked` (`js-str=bytes` direct `slice` subslice).
     StrSliceUnchecked,
     /// `Vec::push_mut(&mut self, value: T) -> &mut T`.
     VecPushMut,

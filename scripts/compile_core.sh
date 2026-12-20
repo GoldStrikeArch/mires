@@ -1,52 +1,13 @@
 #!/usr/bin/env bash
+# Compile a core fixture against the matching cargo-mires sysroot. JS_EXTRA_ARGS
+# goes to the backend. MIRES_RUST_MIR_INLINE controls rustc inlining in this crate.
 #
-# Compiles one `#![no_std]` Rust source file to JavaScript against the real
-# `core`, using the sysroot `cargo-mires sysroot` installed.
+# --extern names a direct dependency. Use --search for transitive dependencies.
+# Isolate host proc macros from host rlibs so rustc cannot select a host rlib
+# while resolving target crates. Give multiple lib.rs inputs distinct crate names.
 #
-#   scripts/compile_core.sh <src.rs> <out.js> [--extern NAME=PATH]... [--crate-type KIND] [--crate-name NAME] [--cfg NAME]... [--search DIR]...
-#
-# `--extern` puts another crate on the search path, which is what a client fixture
-# Extra rustc flags (for example `--extern` library paths) can be passed via `RUSTC_EXTRA_ARGS`.
-# backend into an rlib first. `--crate-type` overrides the default `cdylib`, so
-# that a dependency can be built as an `rlib` through the same command.
-# `--crate-name` overrides the name rustc derives from the file, which every
-# `src/lib.rs` derives as `lib`: two such crates in one program are otherwise
-# indistinguishable to rustc and refused.
-#
-# `--search` adds a library search directory. `--extern` names the crates THIS
-# source mentions; a crate those crates in turn depend on is found by filename on
-# the search path instead, so a dependency two deep needs one of these. A proc
-# macro is found the same way and must sit in a directory of its own: rustc loads
-# it for the HOST, and a directory holding host rlibs beside it offers those for
-# the target too and reports the wrong triple.
-#
-#   * `--sysroot` puts our own `core` on the search path, so the source is an
-#     ordinary `#![no_std]` crate;
-#   * `--crate-type cdylib` means rustc runs `CodegenBackend::link`, which is
-#     where whole-program dead code elimination and zombie reporting happen;
-#   * `--remap-path-prefix` makes the `#[track_caller]` locations `core` builds —
-#     which a `#[panic_handler]` can print — repository relative, so a test's
-#     expected output does not depend on where the checkout lives;
-#   * `MIRES_REMAP_ROOT`, when set, gives an additional source tree stable relative
-#     paths. Package builders use it for sources outside this compiler checkout.
-#
-# Everything reachable from a `#[no_mangle]` item in this crate is emitted;
-# everything else — which is nearly all of `core` — is dropped.
-#
-# $JS_EXTRA_ARGS is passed on to the backend as `-Cllvm-args`.
-#
-# $MIRES_RUST_MIR_INLINE=on adds `-Zinline-mir` to this crate. The sysroot is
-# always built with it, so this only adds the app-crate half: a `core` body
-# small enough for rustc's cost model lands inside the caller instead of behind
-# a call, which is what lets the backend's own passes see one body. It does not
-# take part in the sysroot cache key, because it changes nothing the sysroot
-# build does. It is off by default; turning it on changes the emitted JavaScript
-# in every optimizer mode, so it is a build setting rather than an optimizer
-# pass.
-#
-# $MIRES_PANIC=unwind (the default) compiles for targets/mires32-unwind.json with
-# `-Cpanic=unwind`; $MIRES_PANIC=abort selects wasm32-unknown-unknown with
-# `-Cpanic=abort`. Both resolve their matching cached sysroot via `cargo-mires sysroot`.
+# Remap source paths to keep observable track_caller locations independent of
+# the checkout. MIRES_REMAP_ROOT extends this to fixtures outside the repo.
 
 set -euo pipefail
 

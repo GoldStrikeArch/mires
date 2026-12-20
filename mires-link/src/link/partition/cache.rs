@@ -680,7 +680,6 @@ fn decode_envelope(bytes: &[u8], expected_magic: [u8; 8], expected_key: Hash128)
     Some(payload)
 }
 
-/// RAII cleanup guard for atomic cache staging files (`AGENTS.md` Pattern 3).
 struct TempFileGuard {
     path: Option<PathBuf>,
 }

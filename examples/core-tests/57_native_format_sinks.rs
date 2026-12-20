@@ -4,7 +4,7 @@
 //! its emission. `format_facade` passes a proven `Arguments` value to a user function: the call
 //! must not be rewritten as `alloc::fmt::format`. `format_write` and `format_write_twice` are
 //! `write!` sinks; two sites in one function must not collide on a shared helper binding.
-//! Every function must produce identical results in `off`, `report`, and `on`.
+//! Every function must produce identical text with or without optimization.
 
 #![no_std]
 #![no_main]
@@ -30,7 +30,11 @@ pub fn format_facade(x: u32) -> u32 {
 /// A unary `Arguments` consumer that is not `alloc::fmt::format`.
 #[inline(never)]
 fn tally(args: core::fmt::Arguments) -> u32 {
-    if args.as_str().is_some() { 1 } else { 2 }
+    if args.as_str().is_some() {
+        1
+    } else {
+        2
+    }
 }
 
 #[no_mangle]

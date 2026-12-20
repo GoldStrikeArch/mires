@@ -1,24 +1,6 @@
-//! Vtables: the `meta` half of a `&dyn Trait` fat pointer.
-//!
-//! A vtable is lowered by `mires-link` from its JIR-S [`Body::Vtable`] body into a module-level
-//! JavaScript **array**, one element per entry of `tcx.vtable_entries`, in exactly that order:
-//!
-//! ```js
-//! const vtable$Square$Shape$h... = [null, 4, 4, Square$area$h..., Shape$sides$h..., ...];
-//! //                                 ^drop ^size ^align ^ methods, in vtable order
-//! ```
-//!
-//! Keeping rustc's own slot numbering is what makes a virtual call a single index:
-//! `InstanceKind::Virtual(_, idx)` carries an **absolute** slot index — `first_method_vtable_slot`
-//! starts its running offset at `TyCtxt::COMMON_VTABLE_ENTRIES.len()`, so `idx` already counts the
-//! three header slots (drop glue or `null`, size in bytes, alignment). The same holds for the
-//! upcast slot `tcx.supertrait_vtable_slot` returns.
-//!
-//! Vtables are interned per `(ty, trait_ref)` through [`CguCx::intern`], so two coercions of the
-//! same type to the same trait share one item. Link-level outgoing `refs` (drop glue, methods, and
-//! supertrait vtables) are populated directly from the encoded JIR vtable's
-//! [`Body::link_dependencies`](mires_object::jir::semantic::Body::link_dependencies), matching
-//! `driver.rs::codegen_jir_fn`, with empty baseline JS (`JsItem::new_jir`).
+//! Preserve rustc's slot numbering. Both `InstanceKind::Virtual` and
+//! `supertrait_vtable_slot` give absolute indices that already include the common
+//! header. Counting it twice would dispatch to the wrong method or supertrait.
 
 use std::collections::BTreeSet;
 

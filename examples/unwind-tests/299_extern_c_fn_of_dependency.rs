@@ -1,10 +1,5 @@
-//! 293 across crates: the `extern "C" fn` is a dependency's (`deps/299_dep.rs`, passed as
-//! `--extern unwind_dep`), and its body is compiled in that crate, not here.
-//!
-//! Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) the call to `unwind_dep::middle` loses its cleanup
-//! edge as 293's does, and here the callee's body is not even available to show that no host
-//! exception leaves it, so the backend refuses the call and names `extern "C-unwind"`. Under the
-//! default `-Cpanic=abort` the program compiles and `js-cleanup=on` keeps the drop on a host throw.
+//! The guard is local but the C ABI function is in a dependency. Without its
+//! body the caller cannot rule out an escaping host exception.
 
 #![no_std]
 #![no_main]
@@ -21,7 +16,7 @@ impl Drop for Guard {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `1`.
+/// The guard lives in this crate while the host call lives in the dependency.
 #[unsafe(no_mangle)]
 pub fn guarded_dependency(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

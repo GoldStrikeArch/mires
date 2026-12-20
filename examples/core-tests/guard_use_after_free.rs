@@ -1,15 +1,15 @@
-//! A gap that is a run time refusal rather than a zombie: reaching a heap block after it is freed.
+//! The managed heap must reject a cast through a pointer to a freed block.
 //!
-//! `dealloc` unregisters the block and poisons it -- the array is emptied, so every stale pointer
-//! into it reads `undefined` rather than the value it used to hold (`CONTRACT.md`, "Allocation").
-//! That alone would be a silent wrong answer, so the block is also remembered as freed, and the
-//! next cast through a pointer into it says so.
+//! Dropping the allocation record alone would make a stale pointer look like
+//! a pointer to an untracked buffer. The runtime keeps a marker on the old
+//! buffer so that looking up its allocation can still identify the error.
 //!
-//! The cast is where the refusal lands because that is where the model is asked a question it can
-//! answer: a pointer arriving at `__rt.unscale` names a buffer, and whether that buffer is a live
-//! block is a fact the runtime has. A bare dereference is not checked, and is not meant to be.
+//! The first cast and read show that the block is live and holds the value
+//! written through the typed pointer. The second cast goes through the
+//! original byte pointer after `dealloc`.
 //!
-//! If a later round makes freed memory readable, this test starts failing by *succeeding*.
+//! This negative test exercises the cast's liveness check. It makes no
+//! guarantee about detecting arbitrary dangling pointer dereferences.
 
 #![no_std]
 #![no_main]
@@ -20,7 +20,7 @@ extern crate alloc;
 mod prelude;
 use prelude::*;
 
-use alloc::alloc::{Layout, alloc, dealloc};
+use alloc::alloc::{alloc, dealloc, Layout};
 
 #[unsafe(no_mangle)]
 pub fn rust_entry() {
@@ -34,7 +34,7 @@ pub fn rust_entry() {
     unsafe { dealloc(block, layout) };
 
     // The block is gone, and the cast through a pointer into it says so.
-    // `black_box` prevents `-Oz` MIR GVN from CSEing this cast into line 30's pre-dealloc cast.
+    // `black_box` keeps MIR GVN from reusing the result of the cast before deallocation.
     let again = core::hint::black_box(block) as *mut i32;
     print_i32(unsafe { *again });
 

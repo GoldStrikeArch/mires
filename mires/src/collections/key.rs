@@ -2,27 +2,19 @@
 
 use alloc::string::String;
 
-/// A type a host `Map` can key on.
+/// Sealed because JavaScript compares object keys by identity. A fresh
+/// aggregate equal to the original Rust key would miss its entry.
 ///
-/// Sealed: the integers, `bool`, `char`, `str`, `&str` and `String`, and nothing else ever. A host
-/// `Map` compares keys with SameValueZero, which is by value for a number, a string, a boolean and
-/// a BigInt and is object *identity* for everything else. An aggregate key would therefore be
-/// stored under the object that carried it and never found again by an equal one, so the bound is
-/// what turns that into a compile error at the call site.
+/// ```compile_fail
+/// use mires::collections::HashMap;
+/// let _map = HashMap::<(u32, u32), bool>::new();
+/// ```
 pub trait MapKey: sealed::Sealed {
-    /// What this key compares as.
-    ///
-    /// `String`, `&str` and `str` all compare as `str`; every other key compares as itself. A
-    /// lookup takes the class rather than the key type, which is what lets a `HashMap<String, V>`
-    /// be read with a `&str` and never needs a `String` built to ask a question.
+    /// Shared lookup type, e.g. `str` for both `String` and `&str`.
     type Class: ?Sized;
 
-    /// How one key appears in the array [`crate::collections::HashMap::iter`] snapshots the keys
-    /// into.
-    ///
-    /// The same as the class for a key that is already a value, and `&'static str` for the string
-    /// class, whose class is unsized. The `'static` is the model's own convention for a host
-    /// string: a JavaScript string is a value owned by nobody (`CONTRACT.md`, "The string sink").
+    /// A snapshot of a string key holds a host string independent of the
+    /// original Rust allocation.
     type Snapshot: Copy + 'static;
 
     /// This key, as the class it compares in.
@@ -108,10 +100,9 @@ impl MapKey for String {
     type Class = str;
     type Snapshot = &'static str;
 
-    /// The host string the bytes decode to, which is one `__rt.bytes_str` per operation. The key
-    /// the map holds is that string and not the `String`, so the two go their own ways from the
-    /// moment the key goes in: dropping the `String` frees its heap block and leaves the map's key
-    /// standing.
+    /// The host map stores the key as an independent JS string value (converting via
+    /// `__rt.bstr_of` when fat-slice `&str` is active), so dropping the `String` frees
+    /// its heap block without invalidating the map entry.
     fn as_class(&self) -> &str {
         self.as_str()
     }

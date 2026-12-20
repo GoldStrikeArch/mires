@@ -55,18 +55,16 @@ impl<'a> PanicTarget<'a> {
     }
 }
 
-/// Inputs needed to compute a canonical sysroot cache key (matching `scripts/sysroot-cache.sh`).
 #[derive(Clone, Debug)]
 pub struct SysrootKeyInput<'a> {
     /// Root containing `patches/`, `mires-std/`, `mires-test/`, and `targets/mires32-unwind.json`.
     pub sources_root: &'a Path,
     /// Path to the built `rustc_codegen_mires` backend dylib.
     pub dylib_path: &'a Path,
-    /// Pinned Rust nightly channel string (e.g. `"nightly-2026-07-27"`).
+    /// Pinned channel from `rust-toolchain.toml`.
     pub channel: &'a str,
     /// Target panic strategy and optional unwind JSON target spec.
     pub panic_target: PanicTarget<'a>,
-    /// Panic message formatting mode (`full` or `minimal`).
     pub panic_fmt: PanicFmt,
     /// Raw whitespace-separated backend `-Cllvm-args` options.
     pub emit_args_raw: &'a str,
@@ -160,8 +158,7 @@ pub fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(patches.into_iter().map(|(_, p)| p).collect())
 }
 
-/// Compute the SHA-256 digest of every non-hidden `*.patch` regular file directly inside
-/// `dir`, matching `scripts/sysroot-cache.sh`'s `jsc_patches_digest`.
+/// Include filenames because renaming a patch can change its application order.
 ///
 /// # Errors
 ///
@@ -184,9 +181,8 @@ pub fn patches_digest(dir: &Path) -> Result<Sha256Hex, String> {
     Ok(sha256_bytes(material.as_bytes()))
 }
 
-/// Compute the SHA-256 digest of `<sources_root>/<dir_name>/Cargo.toml` and every `.rs` file
-/// under `<sources_root>/<dir_name>/src/`, matching `scripts/sysroot-cache.sh`'s
-/// `jsc_mires_std_digest` / `jsc_mires_test_digest`.
+/// Hash the manifest and Rust sources relative to the crate so moving the
+/// checkout leaves the digest unchanged.
 ///
 /// # Errors
 ///
@@ -222,8 +218,7 @@ pub fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<Sha256H
     Ok(sha256_bytes(material.as_bytes()))
 }
 
-/// Format the canonical newline-delimited sysroot cache-key material hashed by
-/// [`compute_sysroot_key`], matching `scripts/sysroot-cache.sh` byte-for-byte.
+/// Changing the byte layout invalidates every key produced by [`compute_sysroot_key`].
 ///
 /// `rustc_identity` is the trimmed output of `rustc +<channel> -vV` with `\n` line endings.
 ///
@@ -311,9 +306,6 @@ pub fn format_sysroot_key_material_with_dylib_sha(
     Ok(material)
 }
 
-/// Compute the validated 64-character hexadecimal SHA-256 sysroot cache key matching
-/// `scripts/sysroot-cache.sh` byte-for-byte.
-///
 /// # Errors
 ///
 /// Propagates any error from [`format_sysroot_key_material`].

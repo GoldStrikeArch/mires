@@ -368,10 +368,8 @@ pub(super) fn propagate_closure_seeds(
     }
 }
 
-/// Excludes `MapEntry<V>`'s `Option<V>` across all CGUs whenever a `BoundaryKind::HostHashMap`
-/// (`mires_js::collections::HashMap<K, V>`) crossed a boundary walk (`BOUNDARY_WALK`), keeping
-/// cross-CGU export marshaling fallback (`{ TAG: "Some", _0 }`) sound while leaving internal
-/// non-exported `HostHashMap`s eligible for niche/`IntTag` specialization.
+/// A host map exposed by one codegen unit can have its entries built in another.
+/// Protect the layout expected by export conversion in both.
 pub(super) fn exclude_boundary_host_hashmap_entry_options_from_facts(
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
     map_entry_options: &[(TypeId, TypeId)],
@@ -395,7 +393,6 @@ pub(super) fn exclude_boundary_host_hashmap_entry_options_from_facts(
         return;
     }
 
-    // 1. Exclude `Option<V>` inside any `mires_js::collections::map::MapEntry<V>` across all CGUs.
     for &(val_ty, opt_ty) in map_entry_options {
         if val_tys.contains(&val_ty) {
             audit.mark_direct(
@@ -405,9 +402,7 @@ pub(super) fn exclude_boundary_host_hashmap_entry_options_from_facts(
         }
     }
 
-    // 2. Also exclude any `BoundaryKind::Option` descriptor in `global_types` matching `V`
-    //    (covers CGUs where `Option<V>` exists even when `MapEntry<V>` is not present in the
-    //    same descriptor table).
+    // Some codegen units describe `Option<V>` without describing `MapEntry<V>`.
     for (&id, desc) in global_types {
         if desc.boundary_kind() != BoundaryKind::Option {
             continue;

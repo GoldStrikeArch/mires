@@ -1,6 +1,6 @@
 //! BigInt constants inside closures and inside the arrow functions the lowering prints.
 //!
-//! On `js-ecma-target=2018` the JIR lane names each distinct BigInt constant by one module-level
+//! With `js-ecma-target=2018` the linker names each distinct BigInt constant by one module-level
 //! binding (`mires-link/src/lower/bigint.rs`). A use inside a closure body — called statically,
 //! through `&dyn Fn`, after a `move`, from an iterator adapter — and a use inside a JavaScript
 //! arrow the lowering itself prints (`u64::from_le_bytes`'s byte assembly, `to_le_bytes`) all name

@@ -1,33 +1,8 @@
-//! The pass pipeline: which passes run, in what order, and what a failed one costs.
+//! Rewrites consume the current IR. Check witnesses while the block and value IDs they
+//! name still refer to that revision, before cleanup can renumber them.
 //!
-//! Every pass is followed by [`Func::verify`]. A verify failure is a [`Decline`] — the item falls
-//! back to the baseline text and the link still produces a program — and never a panic: a pass
-//! that miscompiles one function must not take the build down with it.
-//!
-//! The order is `dce` and the escape analysis alternating to a short fixpoint, then `range`,
-//! then one cleanup `dce`. Running `dce` first matters for the discriminant jump-threading: a
-//! merge block split into per-variant edges *before* the escape analysis runs is what lets it
-//! scalarize an enum that would otherwise escape through the merge, and a scalarized outer
-//! object exposes its inner one to the next round. The `dce` after the escape analysis is the
-//! original cleanup: the optimistic per-field parameters are deleted where nothing varies.
-//! `range` runs late because its witnesses name blocks and values of the function it saw, and it
-//! only removes `Assert` ops — it never renumbers; the trailing `dce` then sweeps the dead
-//! comparisons and length reads the removed asserts leave, with witnesses of its own.
-//!
-//! `MIRES_JIR_PASSES` selects a subset of the passes by name for the metamorphic
-//! matrix: a comma-separated list out of
-//! `constprop,inline,devirt,pea,host-args,slice-iter,range,dce`; unset runs them all. `dce` maps to
-//! the deletions and the discriminant threading, `constprop` to the constant-value parameter merge;
-//! the constant folds themselves are `dce`'s always-on floor (see [`dce::Options`]) — without them
-//! a lane item would reference panics the producer-baked baseline folded away before its references
-//! were taken, and the link would refuse it. Names no pass here consumes yet (`inline`, `devirt`)
-//! are accepted and ignored.
-//!
-//! Every class-named rewrite records a [`Witness`], and the group ends with the independent
-//! [`witness::check_all`] in debug builds and under `MIRES_WITNESS_CHECK=1`. A failed check is a
-//! `proof.witness` decline: the item falls back, the link goes on. `MIRES_WITNESS_FAULT=1`
-//! corrupts every recorded witness before the check. `MIRES_WITNESS_FAULT=slice-iterator`
-//! corrupts only the exact slice-cursor witness.
+//! DCE can split a merge on a known discriminant, exposing an aggregate to escape analysis.
+//! Scalarizing it in turn exposes redundant block parameters for the next DCE round.
 
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
@@ -43,7 +18,6 @@ use super::{dce, partial_escape::PeaStats, range};
 #[path = "loop_unroll.rs"]
 mod loop_unroll;
 
-/// What the passes did to one function. The driver sums these for the sidecar's `passes` block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OptStats {
     pub host_args: super::host_args::HostArgsStats,
@@ -59,7 +33,6 @@ pub struct OptStats {
     pub slice_iterator_loops_would_lower: u32,
     /// Witnesses the passes recorded.
     pub witnesses_recorded: u32,
-    /// Witnesses that failed their independent check (the item declines when any does).
     pub witnesses_failed: u32,
     /// What the escape analysis saw.
     pub pea: PeaStats,
@@ -76,15 +49,12 @@ impl OptStats {
 /// Operating mode of one per-function optimizer pipeline invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PipelineMode {
-    /// Full optimization pass: verifies after each mutating step, runs pure-op sinking once at the
-    /// end, and validates witnesses.
     Full {
         inject_fault: bool,
         dynamic_witness: bool,
         max_pea_rounds: usize,
     },
-    /// Lightweight scratch probe (`plan::abi_flat`): single PEA round, skips GVN, range, and
-    /// pure-op sinking, and verifies the final IR once if modified.
+    /// A sizing probe may defer verification until the end. Its scratch IR is never emitted.
     LightProbe,
 }
 
@@ -143,9 +113,7 @@ struct PipelineCx<'a> {
     mode: PipelineMode,
 }
 
-/// Move-consumed target threaded through [`run`], separating verified capability tokens
-/// ([`VerifiedTarget`]) from borrowed mutable functions ([`RawTarget`]) with no `Option` slot or
-/// `unreachable!()` branches.
+/// Each step must return ownership of the target before another can mutate it.
 trait PipelineTarget: Sized {
     fn as_func(&self) -> &Func;
 
@@ -162,7 +130,6 @@ trait PipelineTarget: Sized {
     ) -> Result<(Self, T), Decline>;
 }
 
-/// Step-verified [`VerifiedFunc<S>`] pipeline target (zero extra verify passes).
 struct VerifiedTarget<S>(VerifiedFunc<S>);
 
 impl<S> VerifiedTarget<S> {
@@ -232,11 +199,8 @@ impl PipelineTarget for RawTarget<'_> {
     }
 }
 
-/// Epoch-bound wrapper moving a [`PipelineTarget`] into a witness-recording scope.
-///
-/// The wrapped target cannot be handed to any subsequent (possibly renumbering) pass until
-/// [`Self::finish_and_check`] consumes this epoch by move, checks all recorded witnesses against
-/// the current function, and returns the target.
+/// Keep the target with its witnesses until the caller finishes the batch. Renumbering the
+/// function before replay would make the recorded IDs ambiguous.
 #[must_use = "witnesses must be verified via finish_and_check before running another pass"]
 struct WitnessedTarget<T: PipelineTarget> {
     target: T,

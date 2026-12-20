@@ -1,28 +1,6 @@
-//! Whole-program `&str` pointer/offset provenance demand analysis.
-//!
-//! By default, shared `&str` references lower to primitive JavaScript strings (UTF-16 in dev,
-//! byte strings under `js-str=bytes`) for zero-overhead string operations and host FFI. Primitive
-//! JS strings have no memory address or parent-slice offset, so slicing `"a + a"` into two `"a"`
-//! subslices produces identical values.
-//!
-//! This analysis determines whether any reachable non-stdlib (`!core && !alloc`) function observes
-//! `&str` pointer/offset provenance — e.g. `str::as_ptr() as usize - base.as_ptr() as usize`,
-//! `offset_from`, `ptr::eq(a, b)` on `&str`, `(&str)::as_bytes().offset_from(&base.as_bytes())`,
-//! `String::as_ptr() == s.as_str().as_ptr()`, or `&mut str -> &str` pointer identity — while
-//! ignoring:
-//!
-//! - Internal `core`/`alloc` stdlib plumbing (`str::eq`, `str::len`, `str::chars`, `str::is_ascii`,
-//!   `count_chars`, `align_offset`, `align_to`, `fmt::Display`, etc.);
-//! - Pure small-alignment checks (`(ptr as usize) & mask` with `mask <= 63`, `addr % align` with
-//!   power-of-two `align <= 64`) and null checks (`ptr == null` / `(ptr as usize) == 0`);
-//! - Same-origin byte-slice cursor arithmetic (e.g. inlined `core::slice::Iter` or `memchr`
-//!   computing `ptr == end` or `end.offset_from_unsigned(ptr)` on pointers derived from one single
-//!   `s.as_bytes()` buffer, where the base address cancels out algebraically).
-//!
-//! When `analyze_reachable` returns `false`, the link step leaves the default primitive-string
-//! lowering untouched (0% speed/size regression, byte-identical output). When it returns `true`,
-//! the link step promotes `&str` to `{ $b, $o, $l }` fat slices (`PointerForm::FatSlice`) unified
-//! with `&mut str` / `*const str` / `Box<str>`.
+//! Equal slices can point at different bytes. Primitive JS strings lose that
+//! distinction, so observing pointer identity or a parent offset can require a fat
+//! slice. For cursors derived from the same buffer, subtraction cancels the base.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;

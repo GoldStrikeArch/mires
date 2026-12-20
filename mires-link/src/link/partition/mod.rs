@@ -137,10 +137,6 @@ pub(crate) fn extract_stable_cgu_tag(label: &str) -> Option<&str> {
     Some(cgu_hash)
 }
 
-/// Whole-program lowering plan computed in Stage 1 and sliced per partition in Stage 2.
-///
-/// Modeled as an exhaustive algebraic enum (`AGENTS.md` Pattern 4) unifying baseline (`dev`) and
-/// ThinLTO (`release-fast`) partitioned pipelines.
 #[derive(Clone, Debug)]
 pub(crate) enum GlobalPlan {
     Baseline(BaselinePlan),
@@ -720,8 +716,7 @@ fn hash_external_dep_for_baseline(
     }
 }
 
-/// Computes a partition's plan-independent `content_key` using ONLY S2 summaries, S1/S5 section
-/// checksums, and baseline text (ZERO JIR body decoding or S1 interns decompression).
+/// Keep cache lookup independent of body decoding and intern table decompression.
 pub(crate) fn compute_content_key(
     pid: &PartitionId,
     item_names: &[JsName],
@@ -1463,10 +1458,6 @@ pub(crate) fn body_needs_box_sym_non_enum(
         })
     })
 }
-
-// -------------------------------------------------------------------------------------------
-// Move-consumed Stage 1 → Stage 2 → Stage 3 pipeline (AGENTS.md Pattern 1)
-// -------------------------------------------------------------------------------------------
 
 /// Entry point for [`GlobalPlan::Baseline`] partitioned caching using CGU-aligned partitioning.
 pub(crate) fn run_baseline_with_cgu(

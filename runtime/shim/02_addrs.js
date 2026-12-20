@@ -1,25 +1,7 @@
-// `p as usize`: the synthetic address of a pointer, where `size` is the size of
-// the pointee in bytes. Every buffer is given a base the first time it is asked
-// about (`_addr_mint`, below), kept in a WeakMap so that it never moves, and an
-// element at offset `off` sits at `base + off * size`. A scaled slot's offset
-// is already in bytes and is added as it is; a number is an address already and
-// comes back unchanged.
+// A synthetic address must preserve alignment and byte distances. Element
+// offsets scale by the pointee size, while byte offsets already include it.
+// A zero-sized value can share an address as long as it is aligned and non-null.
 //
-// The four properties this scheme exists for: a base is never zero, so
-// `is_null()` is false for every real pointer and true only for `null()`; a
-// base is at least 4096, so `NonNull::dangling()` (an alignment, always
-// smaller) never collides with one; a base is aligned to the buffer's byte size
-// rounded up to a power of two (at least 16, at most 4096), so an address is a
-// multiple of the element alignment and alignment predicates answer correctly;
-// and the low bits are therefore determined by the element size, which is what
-// `fmt::Arguments` tests when it looks at `bits & 1`.
-//
-// `undefined` as a pointer is the reference form of a zero-sized value: every
-// pointer to a zero-sized local, to an element of a zero-sized array, and into a
-// slice unsized from one (CONTRACT.md, "Pointers"). Rust promises such a pointer
-// is non-null and aligned and nothing more, so all of them share one address,
-// `_zst_addr`: 2^29, the largest alignment a type can ask for. No base is ever
-// given that address, so it is never mistaken for an element of a real buffer.
 // Symbol-backed synthetic address map with a lazy WeakMap fallback for
 // non-extensible/frozen keys. Storing the base directly on extensible arrays
 // and objects avoids V8's EphemeronHashTable old-space retention during tight
@@ -93,6 +75,10 @@ globalThis.__rt._addrs = (() => {
     },
   };
 })();
+// Real bases start at 4096 (so `NonNull::dangling()` small alignments never collide)
+// and align to power-of-two sizes in 16..=4096 (so low bits reflect element alignment,
+// which `fmt::Arguments` tests via `bits & 1`). `_zst_addr` is 2^29 (max alignment)
+// and skipped when minting real bases so ZST pointers stay aligned, non-null and unique.
 globalThis.__rt._addrNext = 4096;
 globalThis.__rt._zst_addr = 536870912;
 globalThis.__rt._addr_res = { k: null, o: 0, e: 1 };

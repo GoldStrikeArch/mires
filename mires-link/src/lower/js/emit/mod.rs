@@ -1,29 +1,5 @@
-//! The region tree as JavaScript statements, and the ops of one block as the statements and
-//! expressions they become.
-//!
-//! # Ops
-//!
-//! A block's payload is its ops in order. An op whose result the plan inlined becomes an
-//! expression cached on the context and consumed at its use site (`JsCx::expr_of`); every other
-//! value-producing op is an assignment to its `let` name (declared once in the prelude); an effect
-//! is a statement. Every op is preceded by the `Stmt::Loc` marker of its origin under
-//! `js-source-map=on`, deduplicated per block.
-//!
-//! # Regions
-//!
-//! Labels are `L0..`, structurizer temporaries `$s0..`; tests are spelled by [`Emitter::test`]
-//! with the sign-bias decode over `TypeTable::int_info`; a switch on a tag enum spells its cases
-//! as variant names.
-//!
-//! # Module layout
-//!
-//! - `mod.rs`: naming helpers, [`ScrutRepr`], [`Emitter`] driver, block payload & edge copies.
-//! - `terms.rs`: branches, switches, dispatch loops, scrutinees, terminators, and returns.
-//! - `ops.rs`: general value/effect/call ops, assertions, and panic lang-item helpers.
-//! - `places.rs`: field/SoA/union/deref/slice-view/ptr-to-int/physical-lane/`SetField`/`StoreThrough`.
-//! - `i64.rs`: 64-bit integer pairs, pair arrays, fused div/rem, and `NullNicheI64` lowering.
-//! - `byte_view.rs`: closed byte-string view (`js-str=bytes`) lowering.
-//! - `sentinel.rs`: virtual `SentinelResult` and `NicheProduct` flat-ABI lowering.
+//! Emit operations in block order. A fused expression is consumed at its use
+//! site, so the inlining plan must account for intervening effects.
 
 mod byte_view;
 mod i128;

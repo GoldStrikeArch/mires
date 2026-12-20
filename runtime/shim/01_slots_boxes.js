@@ -1,23 +1,5 @@
-// ---------------------------------------------------------------------------
-// Pointer model (stage 1.5). Append below, do not reorder.
-//
-// A pointer is a slot: `{ buf, off }`, a container plus a key, with `off`
-// counted in units of the pointee type. Reading through one is `p.buf[p.off]`
-// and writing is an assignment to it, both emitted inline by the backend. What
-// needs a helper here is everything that has to look at a pointer's identity,
-// at its address, or at a run of elements at once. CONTRACT.md, section
-// "Pointers", is the specification.
-//
-// A helper that throws is refusing, not unfinished: every refusal names the
-// operation and what about the pointers it was handed has no meaning here.
-// ---------------------------------------------------------------------------
-
-// The slot a raw pointer to a bare aggregate points into. A reference to an
-// aggregate is the object itself, so a raw pointer taken from one has no slot
-// to name until this makes it one. The map keeps a single slot per object, so
-// two raw pointers taken from the same object are the same record and
-// `ptr::eq` on them is true; `buf[0]` is the object itself, so a write through
-// the pointer reaches every other alias.
+// A bare aggregate has no parent slot. Reuse the same slot for every raw
+// pointer to that object so address comparisons and writes agree.
 //
 // Symbol-backed with lazy WeakMap fallback for non-extensible/frozen keys:
 // non-enumerable Symbol property avoids WeakMap/EphemeronHashTable overhead on

@@ -66,7 +66,6 @@ const MAX_PARTITION_ITEMS: usize = 2_048;
 /// `SoaPlan`).
 const MAX_FULL_STRPROV_ITEMS: usize = 25_000;
 
-/// Exact 3-state `&str` provenance outcome solved in Stage 1 ThinLTO (AGENTS.md Pattern 4).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ThinStrProv {
     /// No reachable non-stdlib function observes `&str` provenance; primitive JS strings stay active.

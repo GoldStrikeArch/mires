@@ -1,5 +1,3 @@
-//! Direct `js-str=bytes` `str` method lowerings (`len`, ASCII predicates, search, strip, slice).
-
 use mires_jir_ssa::repr::{CellId, Op, OpKind, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_object::jir::interns::StrId;
@@ -233,8 +231,6 @@ impl JsCx<'_> {
                     )
                 }
             }
-            // The same answer one byte at a time over a `{ buf, off, len }` slice (or directly
-            // over a `js-str=bytes` byte-string view).
             (StandardOperation::SliceIsAscii, [bytes])
                 if matches!(
                     table.get(table.peeled(self.ty_of(*bytes)?)).map(|d| &d.kind),

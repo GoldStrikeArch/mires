@@ -1,11 +1,5 @@
-// Runs one examples/unwind-tests ESM program normally and with the host throwing.
-//
-//   node scripts/unwind-mode-check.mjs <program.mjs> <fixture name> [panic_mode]
-//
-// `host_note` records its argument and throws one marker object on `-1`. A row passes when the
-// export returns its value with the expected notes, or rethrows the marker itself with the guard's
-// note after the throw: the destructor ran and the exception left with its identity. A fixture with
-// several exports runs both rows for each.
+// The marker distinguishes propagation of the original host exception from
+// construction of a new error. Guard notes independently check cleanup.
 import { pathToFileURL } from 'node:url'
 
 const [program, name, panicMode = 'unwind'] = process.argv.slice(2)

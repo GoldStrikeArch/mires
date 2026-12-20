@@ -1,17 +1,6 @@
-//! What the producer hands the consumer.
-//!
-//! The dylib knows four things `mires-link` cannot work out for itself: the options this compilation
-//! parsed out of `-Cllvm-args`, which object files this crate just wrote, which rlibs rustc
-//! resolved for it and in what order, and where the output goes. It writes them into one file in
-//! the temp directory and execs `mires-link --manifest <path>`; nothing else crosses the seam.
-//!
-//! The encoding is postcard, the same codec the object format already uses, because both sides are
-//! always built from one tree and a typed round trip beats a hand-rolled parser. `mires-link
-//! --print-manifest <path>` dumps one when a build has to be inspected.
-//!
-//! The type lives in this crate rather than in `mires-link` so that the dylib never depends on the
-//! consumer. That is what keeps the sysroot cache key — a digest of the dylib — indifferent to a
-//! `mires-link` edit, which is the whole reason a linker change is not a sysroot rebuild.
+//! The backend hands rustc's resolved inputs to the linker via [`Manifest`].
+//! Keeping the wire type here lets the linker change without rebuilding the
+//! backend or invalidating its sysroots. Inspect with `mires-link --print-manifest <path>`.
 
 use std::path::PathBuf;
 

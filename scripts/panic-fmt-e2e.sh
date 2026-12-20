@@ -22,7 +22,7 @@ cargo_mires="${CARGO_MIRES_BIN:-$root/target/release/cargo-mires}"
 
 if [ ! -x "$cargo_mires" ]; then
 	echo "panic-fmt-e2e.sh: missing release cargo-mires at $cargo_mires" >&2
-	echo "panic-fmt-e2e.sh: run 'cargo build --release -p cargo-mires' first" >&2
+	echo "panic-fmt-e2e.sh: run 'bash scripts/build.sh --locked' from the repository root" >&2
 	exit 1
 fi
 

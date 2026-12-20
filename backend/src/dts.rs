@@ -547,7 +547,6 @@ fn result_type_args<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     Some((types.next()?, types.next()?))
 }
 
-/// If `ty` is `mires_js::promise::TypedPromise<R>`, returns `Some(R)`.
 fn typed_promise_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
         return None;
@@ -635,8 +634,6 @@ fn register_host_box_type(types: &mut BTreeMap<String, DtsTypeDecl>) {
         });
 }
 
-/// Formats `mires_js::HostBox<T>` as `HostBox<T>` while ensuring the generic brand alias is
-/// declared in `state.types`.
 fn ts_host_box_type<'tcx>(
     state: &mut DtsState<'tcx>,
     args: ty::GenericArgs<'tcx>,

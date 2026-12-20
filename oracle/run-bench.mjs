@@ -1014,7 +1014,7 @@ function main() {
   const cfg = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(cfg.cargoMires)) {
     throw new Error(
-      `cargo-mires binary not found at ${cfg.cargoMires}. Run 'cargo build --release --locked -p cargo-mires' first.`,
+      `cargo-mires binary not found at ${cfg.cargoMires}. Pass --cargo-mires <path> or run 'unset CARGO_INCREMENTAL && bash scripts/build.sh --locked' from the Mires repository root.`,
     );
   }
 

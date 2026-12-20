@@ -228,8 +228,8 @@ fn run(sess: &Session, outputs: &OutputFilenames, manifest: Manifest) {
 
     let Some(binary) = binary(sess) else {
         sess.dcx().err(format!(
-            "mires: cannot find the `mires-link` binary. Build it with \
-             `cargo build --release -p mires-link`, or name it with `{BIN_ENV}=<path>`"
+            "mires: cannot find the `mires-link` binary. Run `bash scripts/build.sh --locked` \
+             from the mires checkout or set `{BIN_ENV}=<path>`"
         ));
         return;
     };

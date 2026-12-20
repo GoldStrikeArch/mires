@@ -1,10 +1,6 @@
-//! Whole-program plans the lane driver makes once, before it optimizes or prints anything.
-//!
-//! A pass rewrites one function from what that function says. A plan decides something no single
-//! function can decide on its own — here, the calling convention of an item, which is a fact about
-//! every reference to it in the program — and then rewrites both ends of it. The lane driver runs
-//! the plans between phase A (build every `Func`) and phase C (optimize and print each one); see
-//! `link/lane.rs`.
+//! A representation change must agree across every producer and consumer. A calling
+//! convention change must also account for references outside the direct call graph.
+//! The linker coordinates these decisions and retries dependent rewrites together.
 
 pub mod abi_flat;
 pub mod bstr_abi;

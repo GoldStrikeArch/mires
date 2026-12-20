@@ -1,6 +1,3 @@
-//! Byte-string (`js-str=bytes`) `str` operations, fast `core::str` comparison/search hooks,
-//! `char::encode_utf8` / `core::str::from_utf8` fast paths, and `[u8]` byte-view search lowerings.
-
 mod bstr_ops;
 mod encode_utf8;
 mod fast_search;

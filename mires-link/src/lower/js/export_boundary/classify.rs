@@ -280,9 +280,9 @@ pub(super) enum MarshalPlan<'a> {
     StdHashMap(StdHashMapInfo),
     /// `mires-std` `HashSet<T, S>` (Rust→JS only).
     StdHashSet(StdHashSetInfo),
-    /// `mires_js::collections::HashMap<K, V>` (JS object / `Map` ↔ host `Map<K, MapEntry<V>>`).
+    /// Host map entries wrap values to preserve address identity.
     HostHashMap(MiresJsHashMapInfo),
-    /// `mires_js::collections::HashSet<T>` (JS `Set` / iterable ↔ host `Map<T, true>`).
+    /// Host sets use a map with a dummy value.
     HostHashSet(MiresJsHashSetInfo),
     /// Tuple `(T0, T1, ...)` with at least one converting element (or any non-empty tuple in
     /// `JsonCodec`).
@@ -589,13 +589,11 @@ pub(super) struct StdHashSetInfo {
     pub(super) map: StdHashMapInfo,
 }
 
-/// Structural info for `mires_js::collections::HashMap<K, V>`.
 pub(super) struct MiresJsHashMapInfo {
     pub(super) key_ty: TypeId,
     pub(super) val_ty: TypeId,
 }
 
-/// Structural info for `mires_js::collections::HashSet<T>`.
 pub(super) struct MiresJsHashSetInfo {
     pub(super) elem_ty: TypeId,
 }
@@ -1380,8 +1378,7 @@ fn std_hashset_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<
     })
 }
 
-/// Pre-indexed `Option<V>` lookup table for `mires_js::collections::map::MapEntry<V>`, built once
-/// per [`TypeTable`] in a single linear pass instead of 2× `O(|TypeTable|)` scans per map type.
+/// Avoid scanning the entire type table for each map value type.
 pub(super) struct MapEntryOptionIndex {
     map_entry: BTreeMap<TypeId, OptionInfo>,
     fallback: BTreeMap<TypeId, OptionInfo>,

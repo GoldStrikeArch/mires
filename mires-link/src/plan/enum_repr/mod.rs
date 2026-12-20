@@ -1,35 +1,9 @@
-//! Whole-program link-time enum representation specialization (`EnumRepr::NullNiche` and
-//! `EnumRepr::IntTag`) under `OptimizerMode::On`.
+//! Specialize before SSA construction so every use sees the same layout.
+//! Values that cross an unrewritten boundary must retain the expected layout,
+//! including values nested inside collections in other codegen units.
 //!
-//! Runs BEFORE Phase A (`ssa::lower` / `build_funcs`) so SSA cell boxing, `SetDiscriminant`,
-//! `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one consistent
-//! `TypeTable` across the entire program — without requiring a sysroot rebuild or bumping
-//! `JIR_SCHEMA`.
-//!
-//! # Soundness Guarantees
-//! - Every enum type crossing a JS/host/FFI/export/import/DTS/C-ABI boundary, an unlowered
-//!   `static`, a non-offered (fallback) item, or an explicit retry exclusion keeps its baseline
-//!   `EnumRepr::Tag` representation (per-`TypeId`, never string-name poisoning).
-//! - `mires.map.*` (`mires-js` `HashMap` / `HashSet`) markers are exempted from boundary
-//!   exclusion because `mires-link/src/lower/js/host.rs` emits them through `value::enum_value`
-//!   and `mires-js::HashMap` stores indirect `MapEntry<V>` cells. If a legacy prebuilt crate
-//!   ever stores an enum directly inside a host `Map` (without `MapEntry`), that inner stored
-//!   enum is excluded so its `PointerForm::Thin` assumption stays intact. When a
-//!   `BoundaryKind::HostHashMap` (`mires_js::collections::HashMap<K, V>`) itself crosses a
-//!   boundary (e.g. `#[js_export]`), `MapEntry<V>`'s `Option<V>` is excluded across all CGUs so
-//!   cross-CGU JS→Rust boundary marshaling fallback (`{ TAG: "Some", _0: v }`) stays sound while
-//!   internal non-exported host maps keep full niche/`IntTag` optimization.
-//! - `EnumRepr::NullNiche` (`None => null`, `Some(x) => x`) is selected bottom-up ONLY when:
-//!   1. The enum has 2 inhabited variants: one all-ZST-field `none_variant` and one `some_variant`
-//!      whose sole non-ZST payload field `T` is at field index `0` (trailing ZST sibling fields
-//!      such as `PhantomData` are allowed).
-//!   2. `may_inhabit_null(T)` is false across every transparent / `Pattern` wrapper layer
-//!      (rejecting `PinnedBoundary != None`, host-boundary transparent wrappers, `Opaque`/
-//!      `Foreign`/`Never`, and any inner `NullNiche` enum such as `Option<Option<T>>`).
-//! - Any non-excluded internal enum whose variants all carry only ZST fields (e.g. `Option<()>`,
-//!   `Result<(), fmt::Error>`) is promoted to `EnumRepr::IntTag { fieldless: true }` (`0 | 1`).
-//! - All remaining non-excluded internal `EnumRepr::Tag` enums become `EnumRepr::IntTag`
-//!   (`0, 1, 2, ...`).
+//! A null niche requires ruling out null throughout the payload, including
+//! transparent wrappers and inner enums that may already use that niche.
 
 mod analyze;
 mod apply;

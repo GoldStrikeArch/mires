@@ -1,26 +1,4 @@
 #!/usr/bin/env node
-// Deterministic Bundle-Size, Region `fat_str`, Zero-Witness & Runtime Hygiene Gate for Mires.
-//
-// Runs `oracle/run-bench.mjs` over a representative subset of real-world crates in
-// `release-size` and `release-speed` (with `MIRES_WITNESS_CHECK=1`,
-// `--assert-zero-witness-failures`, and bit-exact native checksum parity), then enforces:
-//   1. Zero optimizer witness failures and 100% native-vs-Mires checksum parity.
-//   2. Region-scoped `fat_str` discipline (`fat_str=false` on non-provenance crates,
-//      `fat_str=true` on `toml`).
-//   3. `release-size` Brotli-11 differentiation vs `release-speed`.
-//   4. Brotli-11 bundle-size ceilings vs the `oracle/BENCHMARKS.md` baseline (+10% default).
-//   5. Runtime hygiene on emitted `.mjs` bundles (no `nv_box_track_slot` regression, no
-//      unpruned `_unscale_refuse_view`, and bounded `new WeakMap` count).
-//
-// Usage:
-//   node scripts/perf-size-gate.mjs [options]
-//
-// Options:
-//   --only <w1,w2,...>              Subset of gate workloads (default: all 9 gate workloads)
-//   --max-regression-pct <N>        Max Brotli-11 growth % over baseline (default: 10)
-//   --out-dir <path>                Output dir for JSON/MD receipts (default: build/oracle)
-//   --cargo-mires <path>            Explicit cargo-mires binary path
-//   -v, --verbose                   Stream run-bench.mjs output
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -33,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "bench");
 
-// Baselines from oracle/BENCHMARKS.md (Brotli-11 bytes).
+// Compare Brotli-11 bytes from checksum-verified runs of the same workload and profile.
 const GATE_WORKLOADS = [
   {
     name: "serde_json",

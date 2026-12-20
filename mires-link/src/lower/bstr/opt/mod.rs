@@ -1,5 +1,3 @@
-//! Post-lowering AST rewrite and optimization passes for `js-str=bytes`.
-
 pub mod fat_str;
 mod fold_slice;
 

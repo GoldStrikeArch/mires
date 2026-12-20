@@ -150,7 +150,6 @@ fn apply_computes_bytes_min_only_when_lane_telemetry_is_requested() {
     assert_eq!(without_telemetry.js, with_telemetry.js);
 }
 
-/// The item table the driver holds the two lanes to: the names a program defines.
 fn defined(names: &[&str]) -> BTreeSet<JsName> {
     names
         .iter()
@@ -226,9 +225,7 @@ fn a_lowering_may_reach_fewer_items_than_the_baseline() {
     assert!(bytes.refs_changed);
 }
 
-/// The link step re-walks reachability when a lowering the lane KEPT reaches something else
-/// than its baseline did. A row that was refused says nothing about the program: the item
-/// kept its baseline text, which reaches what it always did.
+/// Only installed declarations can change the next reachability walk.
 #[test]
 fn a_run_reports_a_reference_change_only_for_an_item_it_kept() {
     let row = |disposition| LaneOutcome {
@@ -309,12 +306,10 @@ fn a_lowering_that_invents_a_namer_shaped_name_is_a_hard_error() {
     assert_eq!(dcx.errors(), 1);
 }
 
-/// The two lanes name their temporaries differently, and that is the point of having two.
-/// Only what the item table defines is held equal.
 #[test]
 fn a_lowering_may_name_its_locals_its_own_way() {
     let dcx = Sink::new();
-    // The baseline named its temporary `_13`; the lowering names the same one `$v103`.
+    // Locals are outside the set of linkable names.
     let mut one = item("one$h1", &["two$h2", "_13"]);
     let mut lowered = lowering("one$h1", "two$h2");
     // `function one$h1() { let $v103 = 1; return two$h2($v103); }`

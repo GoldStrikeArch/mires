@@ -277,8 +277,6 @@ fn should_prefer_incoming_backing(
     false
 }
 
-/// Whether a copy's producer recorded that it owes cleanup it could not lower: it has no JIR body,
-/// and its baseline text carries the [`CLEANUP_LOWERING_REQUIRED`] zombie instead.
 fn declined_cleanup(item: &LinkItem) -> bool {
     !item.jir.has_body()
         && item

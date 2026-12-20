@@ -165,8 +165,6 @@ pub(super) fn check_ordered_config(
     match k_kind {
         KeyKind::Primitive => {}
         KeyKind::StrRef | KeyKind::OwnedString => {
-            // Exact Rust UTF-8 lexicographical `Ord` on JS strings holds ONLY under `js-str=bytes`
-            // (Latin-1 code units 0x00..=0xFF) and without fat-slice `&str` promotion.
             if !cfg.bstr || cx.fat_str {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }

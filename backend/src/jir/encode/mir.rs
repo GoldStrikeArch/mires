@@ -342,8 +342,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     StatementKind::Assume(self.operand(value)?)
                 }
                 mir::NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
-                    // The consumer lowers this statement as an `Intrinsic` op named by an
-                    // interned string it cannot mint itself (`mires-link/src/lower/ssa.rs`).
+                    // SSA lowering needs the intrinsic name after the intern table is frozen.
                     self.core.types.str("copy_nonoverlapping");
                     StatementKind::CopyNonOverlapping {
                         source: self.operand(&copy.src)?,

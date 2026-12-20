@@ -1,19 +1,7 @@
-//! The flat direct-call ABI: an aggregate argument passed as its fields, and the spill register a
-//! `&mut` one is copied back through.
-//!
-//! The plan runs with `sroa`, so the shapes below are what `js-lane=jir js-opt=on` prints; every
-//! other mode prints the baseline call and the same numbers. `js-jir-flat-abi=off` is the same
-//! program again with the plan bisected out.
-//!
-//! Three shapes, on purpose:
-//!
-//! * `step` takes its accumulator by `&mut` and its step by value, and mutates both fields. Both
-//!   parameters flatten, and the two fields the callee writes back leave as the return value and
-//!   as `$r1`, so the loop below never builds a `Pair` at all;
-//! * `peek` takes a shared reference and only reads, which is the copy-in half with no copy-back;
-//! * `keep` hands its whole parameter to an exported function, whose calling convention this
-//!   program does not own. `keep`'s parameter therefore escapes and both stay in the baseline
-//!   shape, which is what the plan declining one item has to look like.
+//! Flattening a direct call can split a mutable argument into scalar fields.
+//! `step` must write back both fields. `peek` only reads its argument, and
+//! `keep` passes the whole argument to an export with a fixed calling convention.
+//! Use `js-jir-flat-abi=off` to compare with the original calls.
 
 #![no_std]
 #![no_main]

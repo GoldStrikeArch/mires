@@ -1,10 +1,6 @@
-//! Transitive hazards inside `extern "C"` callees: indirect `fn` pointer call and `Drop` glue.
-//!
-//! Neither `bridge_fn_ptr` (which calls through an `extern "C" fn` pointer) nor `bridge_drop`
-//! (which holds no other droppable value while dropping `DropThrower`, whose `Drop` calls an
-//! `extern "C"` import) has `UnwindTerminate(Abi)` in its own body. Under `-Cpanic=unwind`
-//! (`MIRES_PANIC=unwind`), the transitive check refuses both `guarded_c_fn_ptr` and `guarded_c_drop`.
-//! Under `-Cpanic=abort`, `js-cleanup=on` runs `Guard::drop` on the throw in both exports.
+//! One C bridge calls through a function pointer. The other drops a value
+//! whose destructor calls a foreign import. Both can let a host exception
+//! escape across the outer guard without a cleanup edge.
 
 #![no_std]
 #![no_main]

@@ -1,49 +1,16 @@
 #!/usr/bin/env bash
+# Run the whole core suite or pass fixture names, filenames or paths.
+# Use SKIP_BUILD=1 to reuse the compiler built by bash scripts/build.sh --locked.
 #
-# Builds the backend, compiles every test in `examples/core-tests/` to
-# JavaScript against the real `core` sysroot, runs it under node, and diffs
-# stdout against the matching .expected file.
+# Each fixture has a matching .expected stdout file unless .expect_fail lists
+# required compiler diagnostics. An .expect_abort case still checks stdout.
+# Use .unwind_only when the expected behavior requires cleanup on unwind.
 #
-#   scripts/test.sh                  # run every test
-#   scripts/test.sh --require-core   # explicit (always required)
-#   scripts/test.sh 03_structs       # run one test (name, file name or path)
-#
-# A core test may also name `mires`, the host interop & collections crate, which this
-# script builds through the backend into an rlib and offers to every one of them
-# with `--extern`. A test that does not name it links nothing.
-#
-# Set SKIP_BUILD=1 to reuse an already-built backend dylib.
-#
-# Per test companion files, all optional except the first:
-#
-#   NN.expected     exact expected stdout (required for a normal test)
-#   NN.maxbytes     a byte budget for the emitted .js; catches size regressions
-#                   from a lost dead-code elimination. Defaults to
-#                   $DEFAULT_CORE_MAXBYTES below. NOT enforced when $JS_EXTRA_ARGS
-#                   asks for `js-source-map` or `js-minify` or under unwind mode.
-#                   Sizes are still reported.
-#   NN.absent       one grep -F pattern per line; none may appear in the .js.
-#                   This is how a "the dead item is really gone" test is written.
-#   NN.expect_fail  marks a test that MUST fail to compile; every non-empty line
-#                   is a substring the compiler output has to contain. Such a
-#                   test is never run under node and has no .expected.
-#   NN.expect_abort marks a test that MUST compile, print its .expected and then
-#                   exit non-zero: a panic that reaches the `#[panic_handler]`.
-#                   A clean exit is a failure.
-#   NN.unwind_only  marks a test that requires `-Cpanic=unwind` (e.g. Drop guards
-#                   running across core panics via patches/unwind/*). Skipped when
-#                   `MIRES_PANIC=abort`.
-#   NN.no_bigint    the program runs a second time on an engine without `BigInt`:
-#                   the global is deleted before anything loads. Its stdout must be
-#                   this file's lines up to an optional last line `-- throws [<text>]`;
-#                   with that line the run must exit non-zero, with <text> in its
-#                   stderr when a text is given; without it the run must exit 0.
-#                   Only for ES2018 output (`js-ecma-target=2018`).
-#   NN.late_bigint  the same, except that after the module has loaded and before
-#                   its entry runs the host defines `globalThis.BigInt = Number`, a
-#                   stand-in whose zero-argument call returns instead of throwing.
-#
-# Every program is compiled as an ES module and executed through scripts/run-esm.sh.
+# .absent lists text forbidden in the emitted module. .maxbytes overrides
+# the byte budget when size checks apply. For ES2018, .no_bigint and
+# .late_bigint both remove BigInt before loading the module. The latter then
+# installs Number as a stand-in before the entry runs. End either expectation
+# with '-- throws [text]' to require a failure.
 
 set -uo pipefail
 
@@ -102,10 +69,8 @@ run_program() {
 	"$script_dir/run-esm.sh" "$1" "$2" >"$3" 2>"$4"
 }
 
-# The ECMAScript target the programs are printed for, which decides whether NN.no_bigint applies:
-# release-size selects 2018, release-speed/release-fast select 2020, dev selects latest, and an
-# explicit `js-ecma-target=` overrides a profile wherever it is written (the backend expands a
-# profile in front of the explicit options).
+# Match the backend's precedence so explicit targets override profiles
+# regardless of argument order when selecting the BigInt probes.
 ecma_target=latest
 for arg in ${JS_EXTRA_ARGS:-}; do
 	case $arg in

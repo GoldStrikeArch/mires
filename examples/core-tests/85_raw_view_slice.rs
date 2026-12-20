@@ -1,19 +1,6 @@
-//! The W5f raw-provenance whitelist and its guard (Phase 5).
-//!
-//! `whitelisted_box_view` is the one shape the FingerprintJS autopsy found behind every
-//! `legality.raw-provenance` candidate: a fresh allocation whose raw pointer is only ever
-//! re-typed, written through with candidate-free data, and transmuted into a candidate `Box`.
-//! The value-flow whitelist (`analysis/valueflow.rs::tame_fresh_box_views`) proves that chain
-//! observation-free, so the box candidate no longer declines `legality.raw-provenance` — it
-//! declines `legality.user-defined-drop`, its true class (every `Box` owns drop glue).
-//!
-//! `guarded_box_views` must STAY pinned: it compares the two allocations' addresses before
-//! forming the boxes, and an address comparison observes what a carrier change would alter, so
-//! both candidates keep the exact decline `legality.raw-provenance`.
-//!
-//! `scripts/raw-view-test.sh` asserts both sidecar facts and that stdout is byte-identical in
-//! every optimizer mode — a representation decline is a planning decision, never a behavior
-//! change.
+//! The first raw pointer only initializes a box. The second case compares
+//! two live allocations before boxing them. That address comparison affects
+//! the sum, so preserving contents alone is insufficient.
 
 #![no_std]
 #![no_main]
@@ -38,8 +25,8 @@ fn whitelisted_box_view() -> u32 {
     }
 }
 
-/// The guard: the same construction, but the addresses are compared first. The comparison is an
-/// observation, so the whitelist refuses both allocations and the raw-provenance pin stays.
+/// The addresses are compared while both objects are live. The comparison
+/// contributes to the sum returned by the function.
 #[inline(never)]
 fn guarded_box_views() -> u32 {
     unsafe {

@@ -1,30 +1,7 @@
-//! A program whose 64-bit constants sit only in functions loads on an engine without `BigInt`.
-//!
-//! `BigInt` is a runtime requirement of 64-bit code (`CONTRACT.md`), not of a program: before the
-//! ES2018 constant hoist (`mires-link/src/lower/bigint.rs`) a program touched `BigInt` only when a
-//! function that computes with a 64-bit value ran, so a program whose 32-bit paths never do loaded
-//! and ran on Safari 12.1–13.1 or Firefox 65–67. The hoisted bindings must keep that: they call
-//! `BigInt` only when the engine has it, and the first constant an activation reaches is guarded,
-//! so it throws the `ReferenceError` the inline `BigInt("…")` threw, at the same point.
-//!
-//! `scripts/test.sh` also runs this program with the global `BigInt` deleted before the runtime
-//! loads (`275_bigint_absent_engine.no_bigint`). Then the 32-bit work prints what it prints with
-//! `BigInt`, a 64-bit constant on a branch that is not taken costs nothing (`maybe_wide(.., false)`),
-//! the line printed just before the first 64-bit constant still prints, and the program stops with
-//! `ReferenceError: BigInt is not defined` there: never a wrong value. The first 64-bit work is
-//! `pick(w) == pick(w ^ 1)`, a function that only returns one of two constants and touches no other
-//! `BigInt` operation, so the guard is all that stands between it and a wrong `true` (a linker with
-//! the guards disabled prints `true` here). `hash64` is exported and holds the program's other
-//! 64-bit constants; with `BigInt` it runs last.
-//!
-//! `275_bigint_absent_engine.late_bigint` runs it once more: `BigInt` deleted before the program
-//! loads, then `globalThis.BigInt = Number` defined before `rust_entry` runs, a stand-in whose
-//! zero-argument call returns. A guarded read must still throw there rather than yield anything:
-//! the program stops at the same line. (The unmodified linker has no guards and computes with the
-//! stand-in, printing `false`; the guard that returned `BigInt()` printed `true`.)
-//!
-//! The expectations were validated by transplanting this file onto `std` and running it at `-O3`
-//! and `-C opt-level=0`, which agree.
+//! Hoisting an ES2018 constant must leave 32-bit paths usable on a host
+//! without `BigInt`. A guarded read must still throw at the first use of
+//! the constant, even if the host has installed a replacement constructor
+//! since module initialization.
 
 #![no_std]
 #![no_main]

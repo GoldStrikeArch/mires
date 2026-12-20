@@ -1,30 +1,8 @@
-// TypedArray constructor table indexed by element kind tags 0..=7:
-// u8, i8, u16, i16, u32, i32, f32, f64.
 globalThis.__rt._tv_ctors = [Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,Int32Array,Float32Array,Float64Array];
 
-// ---------------------------------------------------------------------------
-// The heap
-// ---------------------------------------------------------------------------
-//
-// A heap block is a JavaScript array, and everything else known about it lives
-// in a side table keyed by that array: its byte capacity, the size of the
-// elements it currently holds, whether it has been retyped yet, and whether it
-// was handed out zeroed. The array is the allocation, so a pointer into it is
-// an ordinary `{ buf, off }` slot and every operation the pointer model already
-// has -- offsets, writes, slices -- works over it unchanged.
-//
-// A block is born **byte granular**, because a `Layout` is a size in bytes and
-// nothing at the point of allocation says what will be put there. It is retyped
-// exactly once, by `unscale`, at the first `*mut u8` to `*mut T` cast while it
-// is still fresh: `RawVec::allocate_in` allocates and immediately casts, and so
-// does `Box::new`. See `CONTRACT.md`'s "Allocation" section.
-//
-// The table is a `WeakMap`, so a block nothing points at is collected with its
-// entry; `_freed` is the key of a mark `dealloc` writes onto the emptied array
-// of a block it frees, kept only so that a use after free is a refusal naming
-// itself rather than a read of an emptied array. The mark lives on the array,
-// not in a side table: a `WeakSet` insert per free cost an allocation-heavy
-// program a third of its run time.
+// Allocation provides a byte layout before the element type is known. Keep
+// ownership and retyping metadata on the backing storage so aliases see the
+// same layout and can detect use after free.
 globalThis.__rt._blocks = {
   get: (buf) => (buf != null ? buf[_blk] : undefined),
   has: (buf) => buf != null && buf[_blk] !== undefined,
@@ -37,6 +15,8 @@ globalThis.__rt._blocks = {
 };
 const _blk = Symbol("mires.blk");
 globalThis.__rt._blk = typeof _blk === "symbol" ? _blk : Symbol("mires.blk");
+// Mark freed buffers directly via a symbol property instead of a WeakSet:
+// a WeakSet insert per free cost allocation-heavy programs ~1/3 of runtime.
 globalThis.__rt._freed = Symbol("mires.freed");
 let _has_freed_ta = false;
 globalThis.__rt._retyped = Symbol("mires.retyped");
@@ -693,9 +673,7 @@ globalThis.__rt.retype = (p, size, mk) => {
 // pointer model already builds then works on the tail unchanged: it is an
 // ordinary slice at offset 1.
 //
-// The result is the fat pointer a reference to a struct with an unsized tail is,
-// `{ ptr, meta }` (CONTRACT.md, "A struct with an unsized tail"), whose `ptr` is
-// the slot naming the block's start.
+// The fat pointer retains the start of the whole block and the tail metadata.
 //
 // TWO ARRIVAL STATES, because `alloc` reaches this from two directions:
 //

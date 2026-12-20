@@ -1,34 +1,5 @@
-//! How Rust values are represented in JavaScript, and the small type queries the MIR walk needs
-//! to decide between those representations.
-//!
-//! The representation follows `CONTRACT.md`:
-//!
-//! * `i8..=i32`, `u8..=u32`, `isize`/`usize`, `char`, `f32`/`f64` are JS numbers, `bool` is a JS
-//!   boolean, `&str` is a JS string.
-//! * `i64`/`u64`/`i128`/`u128` are JS **BigInt**s — see [`mires_object::jir::types::IntRepr`].
-//! * A struct is an object keyed by field name; a field whose name is a number (a tuple struct) is
-//!   keyed `_0`, `_1`, ... so the key stays a plain identifier.
-//! * Tuples, arrays and closure environments are JS arrays.
-//! * An enum is one of three things, and which one follows from its declaration: see [`WireEnumRepr`].
-//! * `()` and zero sized values are `undefined`.
-//!
-//! # References
-//!
-//! One rule, chosen so that a `Deref` never has to know where the reference came from:
-//!
-//! * A reference to a place whose type is *indirect* (anything whose JS value is an object with
-//!   identity: structs, tuples, arrays, enums, closures, `str`, and every zero sized type) **is
-//!   that same JS value**. `Deref` of it is a no-op, and mutation through it works because JS
-//!   objects have reference semantics.
-//! * A reference to a place whose type is *direct* (a number, a boolean, a pointer — everything
-//!   whose JS value carries no identity) is a `{ buf, off }` **slot** naming the place, and `Deref`
-//!   of it is the assignable expression `p.buf[p.off]`. `CONTRACT.md`'s "Pointers" section is its
-//!   specification.
-//!
-//! A local whose address is taken and whose type is direct has no place for a slot to name, so it
-//! is **boxed**: declared `let x = []` and used as `x[0]` by link-time lowering. That replaces
-//! the accessor objects (`{ get, set }`) earlier stages emitted, and with them the last of the
-//! contract's cells.
+//! Derive wire facts while rustc layouts are available. The linker can specialize
+//! representations, but it must preserve which places require identity for writes.
 
 use mires_object::jir::interns::Interns;
 use mires_object::jir::types::{FieldKey, IntWidth, WireEnumRepr};
@@ -57,7 +28,6 @@ pub(crate) fn peel_pattern<'tcx>(mut ty: Ty<'tcx>) -> Ty<'tcx> {
     ty
 }
 
-/// Whether values of `ty` occupy no space, and so are `undefined` in JavaScript.
 pub(crate) fn is_zst<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     match tcx.layout_of(typing_env().as_query_input(ty)) {
         Ok(layout) => layout.is_zst(),
@@ -177,23 +147,8 @@ pub(crate) fn transparent_field<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option
     transparent_field_indexed(tcx, ty).map(|(_, field_ty)| field_ty)
 }
 
-/// The **unsized tail** of a struct that has one, together with the index of the field holding it.
-///
-/// A struct whose last field is unsized is unsized itself, and it is neither a slice nor a trait
-/// object: it is a record with a run of elements at the end of it. A pointer to one is therefore a
-/// fat pointer of its own -- `{ ptr, meta }`, the record and the tail's metadata, the shape
-/// `&dyn Trait` already has (CONTRACT.md, "Pointers"). Link-time lowering walks through it,
-/// unsizes it, and measures it.
-///
-/// `core`'s `array::IntoIter` is why this exists: it holds a
-/// `PolymorphicIter<[MaybeUninit<T>; N]>` and unsizes a reference to it to
-/// `&mut PolymorphicIter<[MaybeUninit<T>]>` for every operation, so `for x in [a, b, c]` reaches
-/// this shape.
-///
-/// `None` for a sized type, for a slice, a `str` or a `dyn` (which are their own fat forms rather
-/// than records carrying one) and for an enum (no variant of which may have an unsized field). A
-/// transparent wrapper answers the way the type inside it does, so a
-/// `ManuallyDrop<PolymorphicIter<[T]>>` is a record with a tail like the type it wraps.
+/// Unsizing a record preserves the base of the entire record and derives
+/// metadata from its tail. This also applies through transparent wrappers.
 pub(crate) fn unsized_tail_indexed<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
@@ -466,34 +421,10 @@ pub(crate) fn peel_non_union_transparent_at<'tcx>(
     })
 }
 
-/// Whether a reference to a place of this type is the place's own JS value (and `Deref` a no-op).
-///
-/// See the module documentation: everything except the JS primitives is indirect.
-///
-/// A pointer — a reference or a raw one — is **direct**, and deliberately so. A `{ buf, off }`
-/// slot record is an object, but it is an *immutable* one: pointer arithmetic builds a new record
-/// rather than moving `off`, so the record has no identity worth preserving. Treating it as
-/// indirect is what used to make `*p = q` on a `&mut &mut T` overwrite the *pointee* of `*p` with
-/// the pointee of `q` instead of re-pointing `*p`, which is a silent miscompile; a pointer to a
-/// pointer is a slot like any other, and the store through it is an assignment.
-///
-/// A pattern type is its base type (see [`peel_pattern`]), so `NonNull`'s field answers the same
-/// way the `*const T` inside it does.
-///
-/// A **transparent union is direct**, whatever its field is, and for the same reason a pointer is:
-/// its value carries no identity worth preserving. `MaybeUninit::uninit()` is `undefined`, so a
-/// value of one may be *nothing at all* — and a reference that is "the object itself" has nowhere
-/// to point when there is no object. As a slot it always has somewhere: `mu.write(v)` is
-/// `p.buf[p.off] = v`, which works over an uninitialized place and is seen by every alias of it.
-///
-/// A transparent *struct* is exactly its field here as everywhere else, so it is direct when the
-/// field is: `NonNull<T>` is a pointer, `NonZero<u32>` is a number, and `ManuallyDrop<Point>` is
-/// the object a `Point` is.
-///
-/// An enum whose every variant is fieldless is a number or a string ([`WireEnumRepr`]) and so is
-/// **direct** for the same reason a `bool` is. A reference to a local of one therefore needs the
-/// local boxed during link-time lowering. An enum with a payload keeps an object, and with it the
-/// identity a write through a reference to it depends on.
+/// Indirect values provide the identity of their own storage. A direct value
+/// needs a slot when borrowed. In particular, assigning through `&mut &mut T`
+/// must replace the pointer and leave both pointees untouched. A transparent
+/// union like `MaybeUninit<T>` also needs a slot because it may start empty.
 pub(crate) fn is_indirect<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if crosses_transparent_union(tcx, ty) {
         return false;
@@ -514,16 +445,9 @@ pub(crate) fn is_indirect<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     )
 }
 
-/// Whether `Operand::Copy` of this type has to clone the JS object rather than alias it.
-///
-/// References are deliberately excluded: copying a `&mut T` must keep aliasing the same slot. So is
-/// a `Box`, which is an owning handle to one allocation rather than a value to duplicate. The usual
-/// box is peeled to its pointer before the match is reached ([`transparent_field_indexed`]); the
-/// arm below is what still answers for one whose allocator is too large to peel away.
-///
-/// So is an enum whose JavaScript value is a [primitive](is_primitive_enum): a number or a string
-/// has nothing to share, and rebuilding one as an object would be a wrong answer rather than a
-/// wasteful one.
+/// A copied aggregate needs independent storage. A copied reference still
+/// aliases its original place. Even a box whose allocator prevents transparent
+/// peeling is a handle to one allocation.
 pub(crate) fn needs_clone<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if is_zst(tcx, ty) {
         return false;

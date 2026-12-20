@@ -1,10 +1,6 @@
-//! A foreign import declared `extern "C"`, called while a destructor is owed.
-//!
-//! Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`) rustc removes the cleanup edge of a call whose ABI
-//! cannot unwind, so a JavaScript exception thrown by `host_note` would leave `Guard` undropped.
-//! The backend refuses the program instead, with a message that names the fix: declare the import
-//! `extern "C-unwind"` (291 is that form). Under the default `-Cpanic=abort` the program compiles,
-//! and `js-cleanup=on` keeps the drop on a host throw. `scripts/unwind-mode-test.sh` runs both.
+//! Rustc omits the cleanup edge for an `extern "C"` import. In unwind mode,
+//! accepting this call would leak the guard on a host throw. Fixture 291 uses
+//! the unwind-capable ABI. In abort mode the throw bypasses cleanup.
 
 #![no_std]
 #![no_main]
@@ -21,7 +17,7 @@ impl Drop for Guard {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `1`.
+/// The harness throws on `-1` and records `1` when the guard drops.
 #[unsafe(no_mangle)]
 pub fn guarded_import(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

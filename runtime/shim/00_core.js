@@ -1,14 +1,5 @@
-// Runtime shim for rustc-codegen-js.
-//
-// Plain script (NOT an ES module): it is concatenated ahead of the compiled
-// output, so it only assigns to globalThis. The backend lowers every call to a
-// foreign item to `__rt.<symbol_name>(args...)`, so the keys here are exactly
-// the `extern "C"` symbol names declared by examples/mini_core.rs.
-//
-// This file is also the single source of the ES module form emitted by
-// `mires-runtime::runtime_emit` (`mires-link --emit-runtime --module`). Keep
-// installing members on `globalThis.__rt`; do not add an `export` to this file,
-// which would stop the classic-script VM tests from loading it directly.
+// Keep the sources loadable as a classic script for VM tests. The Rust
+// emitter indexes these assignments and generates module exports as needed.
 
 globalThis.__rt = {
   js_log_i32: (x) => console.log(x),

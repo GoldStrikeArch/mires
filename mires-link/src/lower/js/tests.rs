@@ -9922,7 +9922,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
     };
 
     interns.types.insert(mk_raw(ptr_u32, U32));
-    // Transparent wrapper around `u32` (models `mires_js::JsValue`), must NOT pick `Uint32Array`.
+    // A host handle can wrap arbitrary JS values despite its Rust u32 layout.
     interns.types.insert(mk_struct(js_val_adt, 1, U32, false));
     interns.types.insert(mk_raw(ptr_js_val, js_val_adt));
     interns.types.insert(mk_struct(pair_adt, 2, pair_adt, true));

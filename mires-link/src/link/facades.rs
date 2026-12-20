@@ -1,5 +1,5 @@
-//! Export boundary facade synthesis for `#[js_export]`, `js-str=bytes`/fat-slice `str`, and
-//! `#[track_caller]` `Location` parameters.
+//! Keep internal callers on the Rust ABI. A facade owns the exported name
+//! when host values need conversion or the caller location is implicit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -145,13 +145,8 @@ fn panic_location_field_keys(
     }
 }
 
-/// Builds the `(param_name, converted_expr)` pair for an exported `#[track_caller]` function's
-/// trailing `Location` argument across all facade modes (`#[js_export]`, `js-str=bytes`/fat-slice,
-/// and default UTF-16 `NonNull<str>` `Location`).
-///
-/// The emitted expression defaults omitted/`null` arguments to a synthetic `<host>:0:1` location
-/// and converts plain host string filenames into the target Rust representation while leaving
-/// already-converted Rust `Location` objects untouched.
+/// The host can omit `Location` or supply a plain filename. A Rust caller
+/// may already have converted the filename, so avoid a second conversion.
 fn build_caller_location_arg(keys: PanicLocationKeys, mode: StrWireRepr) -> (String, jsast::Expr) {
     let loc_param = "a_loc".to_owned();
     let loc_id = jsast::id(loc_param.clone());
@@ -258,13 +253,6 @@ fn build_unsupported_export_zombie(
     }
 }
 
-/// Wraps exported `#[js_export]` (`BodySemantic::JsExport`) functions in thin external JavaScript
-/// boundary facades (`name -> name$rs`) whenever their signature needs JS↔Rust marshaling (or
-/// `js-str=bytes` string conversion).
-///
-/// The compiled Rust body stays unmodified under `name$rs`, so Rust-to-Rust callers (recursion,
-/// sibling functions, function pointers, and `cargo mires test` unit tests) pass and receive pure
-/// Rust representations. Identity-only exports emit zero wrapper code.
 pub(super) fn js_export_facades(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
@@ -441,18 +429,8 @@ pub(super) fn js_export_facades(
     moved
 }
 
-/// `js-str=bytes` / fat-slice `str`: an exported function that takes or returns a `str` gets a
-/// **facade**.
-///
-/// An export is the item itself, called by the host under its fixed name, so the host's text
-/// would reach a byte-string body unencoded and Rust's byte string would reach the host
-/// undecoded. The body is renamed `<name>$bstr` (or `<name>$fstr`) — every reference to it in the
-/// program with it, so a Rust caller keeps calling the body directly and converts nothing — and a
-/// facade takes the exported name: `function name(a0, a1) { return <out>(name$bstr(<in>(a0), a1)); }`,
-/// each argument and the result converted wherever they reach a `str` (`bstr::host_convert`: the
-/// value itself, a field, an element, a variant payload, a shared pointee). A signature that
-/// conversion cannot rebuild exactly is refused with the reason, and so is one whose JavaScript
-/// parameters are not one per Rust argument.
+/// A nested `str` also needs conversion. Decline signatures whose arguments
+/// or results cannot be reconstructed exactly at the boundary.
 pub(super) fn byte_string_facades(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,

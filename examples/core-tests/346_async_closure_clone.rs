@@ -1,16 +1,6 @@
-//! `Clone` of an async closure that owns its captures: the other closure kind whose clone rustc
-//! writes as a shim that assembles the copy field by field (`341_clone_shim_aggregates`).
-//!
-//! An async closure's environment is a JavaScript array like a closure's, so its clone needs the
-//! same empty container before its first capture lands (`CONTRACT.md`, "Aggregates assembled in
-//! place"). Without it the clone threw `Cannot set properties of undefined (setting '0')`.
-//!
-//! The original is dropped before the copy runs, and a captured `Drop` value counts its drops, so
-//! a copy that shared its captures with the original would show. The baseline lane cannot take a
-//! field of an async closure at all and refuses this fixture at compile time; the JIR lane runs it.
-//! The captures are `String`s: dropping an async closure that captured a `Vec<T>` fails on its own,
-//! clone or no clone (`__rt.native_vec_set_len` on a value that is not a native vector), a separate
-//! gap this fixture does not test.
+//! The clone shim initializes an async closure one capture at a time.
+//! Dropping the original before using its copy checks that the captures
+//! survive independently. The token counts each closure's drop.
 
 #![no_std]
 #![no_main]

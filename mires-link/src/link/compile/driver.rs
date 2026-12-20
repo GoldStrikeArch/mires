@@ -1,5 +1,10 @@
-//! Multi-phase lane driver: Phase A (JIR-R build), Phase O, Phase B1/B2 planning, Phase C
-//! transactional lowering with retry, and installation into the link item table.
+//! Keep speculative lowering separate from installation. A rejected representation
+//! changes how other items call or access it, so a retry must rebuild dependent IR
+//! and refresh its analyses before committing any declarations.
+//!
+//! Phase order is encoded in [`run_with_opts`] via the move-consumed [`LaneSession`]
+//! typestate chain (`PhaseABuilt` -> `PhaseB1Planned` -> `PhaseB2Ready` -> `PhaseCLowered`
+//! -> `PhaseInstalled`); partitioned ThinLTO enters through [`run_thin_lto_lane_with_cgu`].
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -41,27 +46,6 @@ use super::fat_region::{install_fat_region_and_bodies, FatRegionEnv, InstalledFa
 use super::o_group::{merge_o_stats, o_group, o_group_with_cache, OGroupCache};
 use super::report::{LaneDisposition, LaneOutcome, LaneRun, OGroup, Passes};
 
-/// Lowers every promoted reachable item in `table` from its JIR-S body, in place.
-///
-/// Called once per lane pass, immediately after the bodies are decoded and before anything
-/// downstream reads the printed text.
-///
-/// # Three phases
-///
-/// A whole-program pass needs every item's JIR-R at once, and a per-item pass needs to run after
-/// it, so the driver is no longer one loop:
-///
-/// * **A** builds the [`Func`] of every offered function ([`crate::lower::build_func`]). A `static`
-///   and a vtable have no `Func` and skip to C.
-/// * **B** plans the flat direct-call ABI over all of them and rewrites callees and callers.
-/// * **C** runs [`crate::opt::optimize_with_facts`] over each `Func` and prints it
-///   ([`crate::lower::lower_func`]).
-///
-/// Phase C produces declarations without touching the table, and the whole of it is applied
-/// afterwards. That is what makes the **retry** affordable: an item the ABI plan changed that then
-/// declines in C would leave its callers printing calls in the old shape, which is a miscompile, so
-/// the run restarts from A with an **empty** plan. One retry is a fixed point — the empty plan
-/// touches nothing, so nothing it touched can decline.
 #[cfg(test)]
 pub(crate) fn run(
     dcx: &Sink,
@@ -3761,10 +3745,8 @@ impl LaneIndexes<'_> {
         }
     }
 
-    /// Context passed to Phase O (`o_group`): when `fat_str` is active but owned `String`
-    /// provenance is unobserved under `js-str=bytes`, run Phase O with `fat_str = false` so
-    /// `opt/inline.rs` preserves `NativeString`, `String` drop glue, and `fast_str_op` boundaries
-    /// for decoupled native-`String` lowering and fast fat-slice `NativeBody` substitution.
+    /// When only borrowed strings expose offsets, preserve native owned-string
+    /// operations through inlining even though some borrows need fat slices.
     fn o_group_ctx(&self) -> Ctx<'_> {
         let mut ctx = self.ctx();
         if self.str_prov.is_fat_decoupled() && self.opts.is_optimized() {
@@ -3774,8 +3756,7 @@ impl LaneIndexes<'_> {
     }
 }
 
-/// Lightweight O(1)-per-item snapshot of each `LinkItem`'s `Arc<Object>` and `Option<Arc<Interns>>`
-/// handles, avoiding full `BTreeMap<JsName, LinkItem>` deep clones for rare Phase A/C retries.
+/// Keep shared intern handles alive across retries without cloning the entire item table.
 struct JirShellSnapshot {
     shells: BTreeMap<JsName, InternsSnapshot>,
 }
@@ -3808,9 +3789,8 @@ enum OriginUndo {
     Saved(crate::jir::origin::OriginTable),
 }
 
-/// Incremental undo log recording original per-item `origins`, `summary`, `body`, and `js` values
-/// displaced while mutating `self.table` in place during Stages 2–4 so a rare Phase C retry
-/// restores `self.table` to its exact Stage A pristine state without cloning the table.
+/// Save the first displaced value for each item. A retry must undo all rewrites,
+/// including consecutive rewrites of the same body.
 #[derive(Default)]
 pub(super) struct TableUndoLog {
     origins: BTreeMap<JsName, OriginUndo>,
@@ -3872,12 +3852,8 @@ impl TableUndoLog {
     }
 }
 
-/// Validity state of whole-program [`EffectsSummaries`] computed by Phase O.
-///
-/// Encoding freshness in the enum prevents Phase B2 ABI planning from ever reusing stale
-/// summaries after post-O IR rewrites (`prune_drops`, `fmt_kernel`, or fat-region cloning):
-/// [`Self::fresh`] yields `None` once [`Self::mark_stale`] has run, while Phase C per-item
-/// optimization may still consult [`Self::latest`].
+/// ABI planning needs fresh summaries. Invalidate them after changing the IR even
+/// when later optimizations can use conservative estimates from the previous revision.
 enum EffectsState {
     Absent,
     Fresh(EffectsSummaries),
@@ -3919,16 +3895,8 @@ impl EffectsState {
     }
 }
 
-/// Phase B1 whole-type native-representation state.
-///
-/// Downstream Stage B1 passes (`fmt_kernel`, fat-region body installation) can still populate
-/// `touched` / `bodies` on [`ReprOutcome`] even when [`OptimizerPass::NativeRepresentations`] is
-/// skipped, so keeping `Skipped` vs `Applied` in one enum preserves exact sidecar reporting
-/// (`None` when skipped, `Some(block)` when applied) without a separate `repr_ran` boolean.
-///
-/// `Applied` embeds `locked_modes`, the [`NativeContainerModes`] against which `outcome.bodies`
-/// were emitted, so [`LaneCore::refresh_heap_post_repr`] clamps automatically and callers cannot
-/// forget mode locking.
+/// Other passes can install bodies even when native representation planning is skipped.
+/// Once that planner emits bodies, keep subsequent heap decisions compatible with them.
 enum ReprState {
     Skipped(ReprOutcome),
     Applied {
@@ -3996,7 +3964,6 @@ impl ReprState {
     }
 }
 
-/// SoA helper names currently registered in `defined` and `live` for the active Phase C attempt.
 #[derive(Default)]
 struct ActiveSoaHelpers(Vec<JsName>);
 
@@ -4023,19 +3990,16 @@ impl ActiveSoaHelpers {
     }
 }
 
-/// Classification of one transactional Phase C lowering attempt.
 enum LowerAttemptOutcome {
     Done(LoweringResult),
     Retry { disable_soa: bool },
 }
 
-/// Outputs of Phase A (enum specialization and initial JIR-R build).
 struct StageA {
     enum_plan: Option<EnumReprPlan>,
     pristine_shells: Option<JirShellSnapshot>,
 }
 
-/// Outputs of pre-representation Phase O, Phase B1 native types, and post-representation Phase O.
 struct StageB1 {
     table_undo: TableUndoLog,
     o_stats: OGroup,
@@ -4048,9 +4012,7 @@ struct StageB1 {
     react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
 }
 
-/// Post-Phase-C projection of [`StageB1`], retaining only the metadata needed by Stages 6–7 so
-/// retry-only rollback state (`table_undo`, `effects`, and `repr` native bodies) is freed
-/// immediately once Phase C succeeds.
+/// Release the undo log and native bodies before allocating the final rendered output.
 struct StageB1Committed {
     o_stats: OGroup,
     o_range_asserts: u64,
@@ -4082,28 +4044,25 @@ impl StageB1 {
     }
 }
 
-/// Outputs of Phase B2 physical ABI planning and pricing.
 struct StageB2 {
     plan: AbiPlan,
     abi_clone_names: BTreeSet<JsName>,
 }
 
-/// Synthetic item names prepared before transactional Phase C lowering.
 struct SyntheticNames {
     bigint_names: Option<crate::lower::bigint::BigIntNames>,
 }
 
-/// Per-item Stage 5→6→7 pipelining slot aligned 1:1 with [`LoweringResult::sparse_rows`].
+/// Aligned one-to-one with [`LoweringResult::sparse_rows`].
 enum PipelinedItem {
-    /// Proven hoist-free by `prescan_item_for_hoist_consts`; `prepare_apply` already ran in the
-    /// Stage 5 worker and the `jsast::Stmt` AST has been dropped.
+    /// No hoisting needed, so the worker can release the AST after printing.
     Streamed {
         commit: PreparedCommit,
         facts: Option<crate::link::hoist_consts::HoistSkippedItemFacts>,
     },
-    /// Retained with its `jsast::Stmt` AST in `sparse_rows` through Stage 6 hoisting.
-    Retained { ast_verified: bool },
-    /// Declined in Stage 5; carries its decline and stats for Stage 7 reporting.
+    Retained {
+        ast_verified: bool,
+    },
     Declined {
         name: JsName,
         decline: Decline,
@@ -4112,7 +4071,6 @@ enum PipelinedItem {
     },
 }
 
-/// Final Phase C lowering outputs passed to outcome commitment.
 struct LoweringResult {
     sparse_rows: Vec<crate::link::hoist_consts::SparseLoweredRow>,
     pipelined: Vec<PipelinedItem>,
@@ -4134,8 +4092,6 @@ fn install_enum_sentinels(
     }
 }
 
-/// Entry state of one lane pass before Phase A builds initial verified JIR-R functions and
-/// whole-program analyses (`str_prov`, `heap_state`, `track_panic_unwind`).
 struct LaneSession<'a> {
     dcx: &'a Sink,
     table: &'a mut BTreeMap<JsName, LinkItem>,
@@ -4144,7 +4100,6 @@ struct LaneSession<'a> {
     fault: Option<&'a str>,
 }
 
-/// Fully initialized program-wide tables and indexes shared across move-consumed lane phases.
 struct LaneCore<'a> {
     dcx: &'a Sink,
     table: &'a mut BTreeMap<JsName, LinkItem>,
@@ -4158,16 +4113,12 @@ struct LaneCore<'a> {
     names: Vec<JsName>,
 }
 
-/// Phase A output: enum specialization applied and every offered function built into a verified
-/// [`PreAbi`] JIR-R function.
 struct PhaseABuilt<'a> {
     core: LaneCore<'a>,
     stage_a: StageA,
     funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 }
 
-/// Phase B1 output: pre/post-repr Phase O, native container planning, `fmt_kernel`, and fat-region
-/// installation completed on [`PreAbi`] functions.
 struct PhaseB1Planned<'a> {
     core: LaneCore<'a>,
     stage_a: StageA,
@@ -4175,9 +4126,7 @@ struct PhaseB1Planned<'a> {
     funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 }
 
-/// Phase B2 output: physical ABI planned, clones installed, and synthetic names prepared; still
-/// holds [`PreAbi`] functions ready for the single [`AbiPlan::rewrite_verified`] transition in
-/// Phase C.
+/// Planning leaves signatures intact until the driver can rewrite both ends of each call.
 struct PhaseB2Ready<'a> {
     core: LaneCore<'a>,
     stage_a: StageA,
@@ -4187,9 +4136,6 @@ struct PhaseB2Ready<'a> {
     funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 }
 
-/// Phase C output: every function lowered from [`AbiRewritten`] JIR-R (or retried to fixed point),
-/// any failed tentative clones pruned from `core.table`, and retry-only rollback state already
-/// dropped.
 struct PhaseCLowered<'a> {
     core: LaneCore<'a>,
     has_enum_sentinel: bool,
@@ -4199,7 +4145,6 @@ struct PhaseCLowered<'a> {
     result: LoweringResult,
 }
 
-/// Stage 6 output: synthesized spill/BigInt/const/clone-helper items installed into `core.table`.
 struct PhaseInstalled<'a> {
     core: LaneCore<'a>,
     stage_b1: StageB1Committed,
@@ -4226,9 +4171,6 @@ impl<'a> LaneSession<'a> {
         }
     }
 
-    /// Stage 1: specialize enums (when `opts.is_optimized()`), build initial verified [`PreAbi`]
-    /// JIR-R functions, retry enum exclusions on Phase A declines, and initialize whole-program
-    /// `str_prov`, `heap_state`, and `track_panic_unwind`.
     fn build_phase_a(self) -> PhaseABuilt<'a> {
         let Self {
             dcx,
@@ -4240,8 +4182,7 @@ impl<'a> LaneSession<'a> {
         // The names the reachability walk can follow, taken before any item is replaced. Cloned
         // rather than borrowed because downstream loops hold `&mut` on items of the same table.
         let mut defined: BTreeSet<JsName> = table.keys().cloned().collect();
-        // What the walk has already decoded, ordered and will print. A lowering may reference any of
-        // it, whether or not the baseline did; see `apply`.
+        // Lowering can introduce dependencies on any item the walk already prepared.
         let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
         // Every item of the program by its semantic identity: what the host lowering resolves a
         // closure body's name and arity through (`lower/js/host.rs`).
@@ -4249,10 +4190,8 @@ impl<'a> LaneSession<'a> {
         let original_names = offered(table, reachable, opts);
         let names = original_names.clone();
 
-        // Link-time whole-program enum specialization (`EnumRepr::NullNiche` and `EnumRepr::IntTag`)
-        // runs BEFORE Phase A `build_funcs` when optimizing so SSA cell boxing, `SetDiscriminant`,
-        // `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one
-        // consistent `TypeTable`. Skipped completely under `Off`.
+        // Specialize before SSA construction so discriminants, cell boxing and pointer
+        // forms all use the same type table.
         let allow_enum_repr = PassConfig::from_opts(opts).enum_repr();
         let enum_plan = allow_enum_repr.then(|| {
             let empty_excluded = BTreeSet::new();
@@ -4269,8 +4208,7 @@ impl<'a> LaneSession<'a> {
             plan
         });
 
-        // Phase A, once: the plan is made over the same Funcs the first pass rewrites, and a retry
-        // rebuilds them because the rewrite consumed them.
+        // A retry rebuilds the functions consumed by the first rewrite.
         let default_heap = HeapPlan::default();
         let phase_a_ctx = Ctx {
             opts,
@@ -4325,8 +4263,7 @@ impl<'a> LaneSession<'a> {
         });
         let track_panic_unwind =
             crate::opt::prune_invoke::program_uses_js_panic_error(table, &pristine_funcs);
-        // Track 4 A2: evict JIR-S `Body::Function` `locals`/`blocks` CFGs immediately after
-        // Phase A builds `VerifiedFunc<PreAbi>` (reclaiming hundreds of MB before Phase O/B/C).
+        // Once SSA owns the CFG, only a retry needs to decode the original body again.
         crate::profile::time("lane.A.evict_fn_bodies", || {
             evict_phase_a_fn_bodies(table, &pristine_funcs, opts);
         });
@@ -4365,8 +4302,6 @@ impl<'a> LaneSession<'a> {
 }
 
 impl<'a> PhaseABuilt<'a> {
-    /// Stage 2: run pre-repr Phase O, Phase B1 native container planning, drop-glue pruning,
-    /// post-repr Phase O, and universal `NativeString` format-kernel commitment.
     #[expect(
         clippy::too_many_lines,
         reason = "stage 2 sequences O-group, native container planning, region partitioning, and fmt kernel"
@@ -4477,8 +4412,6 @@ impl<'a> PhaseABuilt<'a> {
             });
             let pre_repr_native_modes = NativeContainerModes::from_heap(self.core.indexes.heap());
 
-            // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision
-            // and order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
             let mut repr = if passes.native_representations() {
                 let repr_live = crate::analysis::heap::filter_live_for_repr(
                     self.core.table,
@@ -4802,12 +4735,8 @@ impl<'a> PhaseABuilt<'a> {
                 .compute_fat_region_plan(&self.funcs, &repr.outcome().bodies)
         });
 
-        // Universal `NativeString` call-site format kernel (`format!`/`write!`/`writeln!`): runs
-        // once `heap.native_string_enabled` is finalized after post-repr inlining and before
-        // `abi_flat` and Phase C, so helper functions containing `format!`/`write!` remain
-        // baseline during inlining and every proven site lowers inline to `{ s, cap }` / `out.s +=`.
-        // Under whole-program `fat_str = true`, skipped; under region-scoped `fat_str`, runs on
-        // all non-fat (`!R`) functions while skipping `R` functions.
+        // Let inlining see ordinary format calls. Decide which sites to rewrite
+        // once the heap plan and string representation are known.
         let active_region = match &region_plan {
             crate::analysis::str_provenance::FatStrRegion::Active(r) => Some(r.as_ref()),
             crate::analysis::str_provenance::FatStrRegion::Disabled => None,
@@ -4966,9 +4895,6 @@ impl<'a> PhaseABuilt<'a> {
 }
 
 impl<'a> PhaseB1Planned<'a> {
-    /// Stages 3–4: plan and locally cost-screen the Phase B2 flat direct-call ABI, install ABI
-    /// clones into `core.table` / `funcs`, and prepare synthetic spill/sentinel/helper/BigInt
-    /// names before transactional Phase C lowering.
     fn plan_abi_phase_b2(mut self) -> PhaseB2Ready<'a> {
         if !self.core.opts.is_optimized() {
             let plan = AbiPlan::default();
@@ -5093,12 +5019,8 @@ impl<'a> PhaseB1Planned<'a> {
 }
 
 impl<'a> PhaseB2Ready<'a> {
-    /// Stage 5: consume [`PreAbi`] functions through [`AbiPlan::rewrite_verified`], plan SoA, and
-    /// run transactional Phase C lowering over [`AbiRewritten`] functions, retrying from pristine
-    /// inputs whenever a planned or enum-specialized item declines.
-    ///
-    /// Before constructing [`PhaseCLowered`], unconditionally prunes any failed tentative ABI or
-    /// fat-region clones from `core.table`.
+    /// Retry incompatible shared plans as a unit. Installing only the successful
+    /// declarations could leave callers using a signature their callee rejected.
     fn lower_phase_c_with_retry(mut self) -> PhaseCLowered<'a> {
         let emitting_plans = self.core.opts.is_optimized();
         let mut funcs = self.funcs;
@@ -5111,9 +5033,8 @@ impl<'a> PhaseB2Ready<'a> {
                 let _rewrite_scope = crate::profile::scope("lane.rewrite");
                 self.stage_b2.plan.rewrite_verified(funcs, self.core.table)
             };
-            // Track 1 Step 3: recompute windowed chunk-slice param masks over post-ABI JIR
-            // parameter positions whenever an ABI plan rewrote signatures, keeping the pre-ABI
-            // map feeding `abi_excluded` unchanged.
+            // ABI rewriting shifts parameter positions. Keep the pre-rewrite map for
+            // exclusions and recompute masks for emission.
             let post_abi_windowed = if emitting_plans
                 && !self.stage_b2.plan.is_empty()
                 && !self.core.indexes.byte_views().raw_byte_derefs()
@@ -5170,8 +5091,6 @@ impl<'a> PhaseB2Ready<'a> {
             };
             active_soa_helpers.activate(&soa_plan, &mut self.core.defined, &mut self.core.live);
 
-            // Phase C: `lower_all_streaming` accepts only `VerifiedFunc<AbiRewritten>`, streams
-            // hoist-free functions straight through `prepare_apply` and drops their ASTs.
             let (sparse_rows, pipelined, recursive_fns, retry) =
                 crate::profile::time("lane.C.lower_all", || {
                     let ctx = self.core.indexes.ctx();
@@ -5317,9 +5236,7 @@ impl<'a> PhaseB2Ready<'a> {
             }
         }
 
-        // Retry can only happen inside Stage 5; release pre-specialization shells,
-        // `TableUndoLog`, Phase O effects cache, native repr bodies, and Phase-A/C-only lookup
-        // indexes before Stage 6/7 allocate hoisted constants and rendered JS strings.
+        // No further retries are possible. Release snapshots before hoisting and printing.
         let has_enum_sentinel = self
             .stage_a
             .enum_plan
@@ -5345,8 +5262,6 @@ impl<'a> PhaseB2Ready<'a> {
 }
 
 impl<'a> PhaseCLowered<'a> {
-    /// Stage 6: hoist constant tables and ES2018 BigInts and insert synthesized spill, BigInt, and
-    /// byte-string constant items into `core.table`.
     fn install_synthesized(mut self) -> PhaseInstalled<'a> {
         let (added_items, hoist_ran) = self.core.install_synthesized_items_sparse(
             &mut self.result.sparse_rows,
@@ -5371,8 +5286,6 @@ impl<'a> PhaseCLowered<'a> {
 }
 
 impl PhaseInstalled<'_> {
-    /// Stage 7: apply every lowered declaration into `core.table`, emit diagnostics for any
-    /// declined item, install required runtime helper items, and assemble the final [`LaneRun`].
     fn commit(self) -> LaneRun {
         self.core.commit_outcomes(
             self.result,
@@ -5385,8 +5298,6 @@ impl PhaseInstalled<'_> {
 }
 
 impl LaneCore<'_> {
-    /// Registers a synthetic item name in both `defined` and `live` so Phase C reference
-    /// validation accepts references to it.
     fn register_name(&mut self, name: JsName) {
         self.defined.insert(name.clone());
         self.live.insert(name);
@@ -5669,12 +5580,8 @@ impl LaneCore<'_> {
         self.install_heap_post_repr(snapshot, repr);
     }
 
-    /// Stage 4: register planned spill/sentinel/helper names and allocate ES2018 BigInt hoist
-    /// names before Phase C.
+    /// Reference validation needs the names of synthetic items before they are emitted.
     fn prepare_synthetic_names(&mut self, plan: &AbiPlan) -> SyntheticNames {
-        // A spill register is an item the lane is about to add, so a lowering that names one names
-        // something the link step has prepared. Known before phase C prints anything, because that
-        // is where a lowering is checked against these two sets.
         for register in plan.spill_names() {
             self.register_name(register.clone());
         }
@@ -5693,10 +5600,7 @@ impl LaneCore<'_> {
                 self.register_name(helper);
             }
         }
-        // ES2018 spells a BigInt constant as a call that parses its digits whenever it runs, so
-        // phase C names a module-level binding for each one instead (`lower/bigint.rs`). The prefix
-        // is allocated around every name the program spells, its first-pass clones and registers
-        // included; a retry spells a subset of those.
+        // Avoid collisions with private clones and spill registers as well as user symbols.
         let bigint_names = if !self.opts.ecma_target.supports_bigint_literals() {
             crate::lower::bigint::BigIntNames::allocate(self.table, plan.spill_names())
         } else {
@@ -5712,9 +5616,8 @@ impl LaneCore<'_> {
         stage_b2: &mut StageB2,
     ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> {
         let _scope = crate::profile::scope("lane.retry");
-        // Both plans are emptied: the retried run rebuilds pristine Funcs and rewrites nothing, so
-        // nothing it touched can decline. Each keeps its refusal accounting, so the sidecar still
-        // says what was considered on a run that kept none of it.
+        // Discard speculative layouts across callers and callees, preserving refusal
+        // counts for the optimization report.
         stage_b2.plan = stage_b2.plan.emptied();
         stage_b1.repr.clear_for_retry();
         self.indexes.pod_flat = PodFlatPlan::default();
@@ -5732,8 +5635,8 @@ impl LaneCore<'_> {
         }
         stage_b1.fat_region = InstalledFatRegion::default();
         self.names.clone_from(&self.original_names);
-        // Re-decode evicted JIR-S function bodies from backing `Object` S3 BEFORE undo so
-        // rollback and `build_funcs` observe full bodies.
+        // Restore original bodies before undoing edits. Re-decoding also lost the
+        // newtype constant rewrites that the retained enum layout still requires.
         let redecoded = redecode_evicted_fn_bodies(self.table, &self.original_names);
         stage_b1.table_undo.restore(self.table);
         if let Some(pristine) = &stage_a.pristine_shells {
@@ -6592,9 +6495,7 @@ impl<'a> LocalAbiScreener<'a> {
             }
         }
         if !abi.clones().is_empty() {
-            // Analytical screening only reads `item.jir.interns()` from private clones; build
-            // minimal O(1) `Arc`-sharing shells instead of deep-cloning `ItemSummary`,
-            // `OriginTable`, `FnBodyHeader`, `refs`, and baseline `js`.
+            // Screening needs only the intern tables of private clones.
             let mut shell_sources: BTreeMap<JsName, LinkItem> = BTreeMap::new();
             for source in abi.clones().values() {
                 if !shell_sources.contains_key(source) {
@@ -10722,8 +10623,8 @@ pub(crate) fn build_vtable_pic_index(
     pics
 }
 
-/// Runs the per-function optimizer and (when lane telemetry is requested) alloc-site counter for
-/// one item in Phase C.
+/// On a failed proof, replay can recover the pre-pass IR. Preserve the failure
+/// count so strict links still reject the result.
 fn prepare_opt_func(
     name: &JsName,
     func: VerifiedFunc<AbiRewritten>,
@@ -10778,8 +10679,6 @@ fn prepare_opt_func(
     }
 }
 
-/// Pre-optimizes all eligible functions and computes whole-program ASCII facts when `js-str=bytes`
-/// is enabled.
 fn prepare_bstr_ascii(
     lcx: &LowerAllCx<'_>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
@@ -11798,14 +11697,7 @@ fn native_body_item(
     }
 }
 
-/// The item substring `MIRES_JIR_ABI_FAULT` names, if any.
-///
-/// A **test-only** hook, and the only reason it is read in every build rather than behind
-/// `debug_assertions` is that the fixtures run the release linker. What it does is make one item
-/// the ABI plan rewrote (or any item while a ready driver is selected) decline in phase C,
-/// which is the ordinary decline path — the whole run then rebuilds with an empty plan and prints
-/// the baseline ABI. It can only ever make the link step keep *less* of a plan, so a build that
-/// sets it by accident is slower, never wrong.
+/// Release-mode fixtures inject a lowering decline to exercise the ordinary retry path.
 fn abi_fault() -> Option<String> {
     std::env::var("MIRES_JIR_ABI_FAULT")
         .ok()
@@ -13000,16 +12892,11 @@ struct PreparedApply {
 
 impl PreparedApply {
     fn install(self, item: &mut LinkItem) -> Applied {
-        // The item now references what ITS body references, which is what `stub_missing`, the
-        // chunk walk and any later `reach` read. Taken before `shorten_locals` for the reason the
-        // backend takes it there: a renamed local is not a new reference.
+        // Subsequent reachability walks must follow the emitted body.
         item.js = self.js;
         item.refs = self.refs;
         item.map = self.map;
-        // A `.d.ts` signature is produced by a type walk the lowerer does not run yet, so `None`
-        // means "nothing to say about it" rather than "this item has no signature": the baseline's
-        // is kept. `kind`, `linkage` and `order` are never a lane's to change at all — they are
-        // what the item IS, and printing it differently does not move it in the program.
+        // Preserve the encoded signature when lowering supplies no override.
         if self.dts.is_some() {
             item.dts = self.dts;
         }
@@ -13531,8 +13418,7 @@ fn prepare_apply(
             &mut lowered.decl,
             coalesce_policy,
         );
-    // Track 4 B2: skip redundant Stage 7 `verify_decl` when `finish()` already verified this
-    // exact AST and neither Stage 6 hoisting nor Stage 7 post-passes mutated `lowered.decl`.
+    // Reuse a previous verification only while the declaration is unchanged.
     if let Some(cfg) = verify_cfg {
         if !ast_verified || rewrote_decl || coalesced || hoist_touched {
             if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, cfg) {
@@ -13545,9 +13431,7 @@ fn prepare_apply(
             }
         }
     }
-    // Before `shorten_locals`, which renames locals and so changes the identifier set: the
-    // baseline's `refs` was taken at the same point in the backend. When coalescing did not run,
-    // `lowered.decl` has not changed since `lowered.refs` was computed or rewritten above.
+    // Coalescing may have changed the declaration since the last reference scan.
     let post_coalesce_refs = coalesced.then(|| refs_of(&lowered.decl, &item.name));
     let refs_ref = post_coalesce_refs.as_ref().unwrap_or(&lowered.refs);
     let refs_changed = match refusal(item, &lowered, refs_ref, defined, live) {
@@ -13579,7 +13463,6 @@ fn prepare_apply(
     } else {
         0
     };
-    // Track 4 A5: skip `MapState` / `Vec<Mapping>` / `ItemMap` construction when source maps are off.
     let (js, map) = if opts.source_map {
         let (js, mappings) = jsast::render_item_mapped(
             &decl,
@@ -13631,12 +13514,6 @@ fn measure_bytes_min(decl: &jsast::Stmt, opts: &Opts) -> usize {
     jsast::decl_compact_len(&measured, target)
 }
 
-/// Installs one lowering into its link item, and returns the bytes it printed and the bytes it
-/// would take minified.
-///
-/// Uses the same printing path as the production pipeline: the declaration goes into a [`JsItem`],
-/// through `minify::shorten_locals` and `JsItem::to_js_mapped`, so golden comparisons test the
-/// lowering itself rather than printer differences.
 #[cfg(test)]
 pub(super) fn apply(
     dcx: &Sink,
@@ -13688,16 +13565,11 @@ pub(super) struct Applied {
     pub(super) bytes: usize,
     /// The bytes it takes printed compact.
     pub(super) bytes_min: usize,
-    /// Whether its linkable references differ from the baseline's.
+    /// Whether the installed references require another reachability walk.
     pub(super) refs_changed: bool,
 }
 
-/// Whether the driver may install `lowered` over `item`, and whether doing so moves what the item
-/// reaches. `Err` is the message to report and the short name of the rule that refused it.
-///
-/// Split out of [`apply`] so phase C can ask the question before the table is touched: a lowering
-/// the driver is going to refuse leaves the item on its baseline text, and for an item the ABI
-/// plan rewrote that is the shape mismatch the retry exists to prevent.
+/// Check dependencies before mutating the table so a shared plan can still be retried.
 fn refusal(
     item: &LinkItem,
     lowered: &LoweredItem,
@@ -13735,7 +13607,6 @@ fn refusal(
     Ok(lowered_links != baseline_links)
 }
 
-/// The decline recorded for an item whose two lowerings do not agree about what they reference.
 fn refs_disagreement(what: &str) -> Decline {
     Decline::Lower(LowerDecline::Other {
         op: OpClass::Other,
@@ -13754,8 +13625,7 @@ fn linkable<'a>(refs: &'a BTreeSet<JsName>, defined: &BTreeSet<JsName>) -> BTree
         .collect()
 }
 
-/// Every free identifier `decl` mentions, its own name excluded: `JsItem::new`'s rule, which is
-/// what the baseline's `refs` was built with.
+/// Only free uses other than the declaration's own name can add dependencies.
 pub(crate) fn refs_of(decl: &jsast::Stmt, name: &JsName) -> BTreeSet<JsName> {
     let mut refs = BTreeSet::new();
     jsast::visit_free_idents(decl, &mut |ident| {

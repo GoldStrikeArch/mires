@@ -1,5 +1,3 @@
-//! The link-time item identity rule: duplicate, alias, and object header merging (W4).
-
 use super::{ItemClass, ItemSummary};
 use crate::ident::JsName;
 use crate::jir::decline::MergeDecline;
@@ -13,31 +11,11 @@ pub enum Side {
     Right,
 }
 
-/// What the linker does with two summaries that claim one [`super::SemanticKey`].
-///
-/// The rule, in full:
-///
-/// | situation | decision |
-/// | --- | --- |
-/// | headers disagree ([`merge_headers`], checked once per object pair) | [`MergeDecision::Error`] |
-/// | different [`super::SemanticKey`], same `link_name` | [`MergeDecision::Error`] |
-/// | same key, equal normalized hash | [`MergeDecision::Merge`] — keep either body, union the origins |
-/// | same key, one body only | [`MergeDecision::Available`] — keep the side that has one |
-/// | same key, different normalized hashes, cleanup edges on one side only | [`MergeDecision::Choose`] — keep the side with cleanup edges |
-/// | same key, different normalized hashes, otherwise | [`MergeDecision::Choose`] — keep the smaller hash |
-///
-/// A body difference is never unavailability; differing bodies pick deterministically.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MergeDecision {
-    /// The two summaries agree: keep either body and union the diagnostics.
+    /// Either backing can survive. Keep positional origins with the chosen body.
     Merge,
-    /// Only one side carries a body: keep that side's. Not a decline — an item encoded in one
-    /// codegen unit and declined in another is ordinary.
     Available(Side),
-    /// Both sides carry a body and the normal forms differ. Keep `keep`'s body, whose hash is
-    /// `chosen`, and drop the other, whose hash is `rejected`; record `decline` against the item.
-    /// See `choose_body`: the choice depends only on the two summaries, so the outcome does not
-    /// depend on the order objects were read in.
     Choose {
         keep: Side,
         chosen: Hash128,
@@ -51,17 +29,16 @@ pub enum MergeDecision {
 /// Why two summaries cannot be merged at all.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MergeError {
-    /// Two different Rust items were emitted under one JavaScript name. The likeliest cause is
-    /// objects compiled with different emit-affecting options, which [`merge_headers`] catches
-    /// first.
     NameCollision {
         link_name: JsName,
         left: Option<ItemId>,
         right: Option<ItemId>,
     },
     /// The caller grouped two summaries that do not even share a name.
-    DifferentNames { left: JsName, right: JsName },
-    /// The objects were not written by the same compiler, target, or options.
+    DifferentNames {
+        left: JsName,
+        right: JsName,
+    },
     Header(MergeDecline),
 }
 
@@ -83,10 +60,7 @@ impl std::fmt::Display for MergeError {
 
 impl std::error::Error for MergeError {}
 
-/// What the linker does with two summaries for one JavaScript name.
-///
-/// The headers are the caller's business: check them once per pair of objects with
-/// [`merge_headers`], not once per item.
+/// Check [`merge_headers`] once per object pair before resolving individual names.
 pub fn merge_duplicates(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
     if a.key.link_name != b.key.link_name {
         return MergeDecision::Error(MergeError::DifferentNames {
@@ -105,28 +79,15 @@ pub fn merge_duplicates(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
     choose_body(a, b)
 }
 
-/// What the linker does with two items `link_dedup` proved interchangeable.
-///
-/// `link_dedup` merges items whose printed JavaScript is byte-identical under *different* names —
-/// two monomorphizations of one generic that erase to the same code — and redirects every
-/// reference to one winner. Their [`super::SemanticKey`] and bodies differ legitimately; once
-/// text equality is established, this picks one surviving body deterministically without failing
-/// availability and records [`MergeDecline::BodyChoice`] when bodies differ.
+/// The caller must prove that redirecting references is safe. Aliases may have
+/// different Rust identities and link names.
 pub fn merge_aliases(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
     choose_body(a, b)
 }
 
-/// Which of two bodies for one item survives: the shared tail of [`merge_duplicates`] and
-/// [`merge_aliases`].
-///
-/// A copy with cleanup edges ([`ItemClass::UNWIND`]) beats a copy without them. Two duplicates
-/// were lowered from one Rust body, so the copy without cleanup edges came from MIR that had
-/// already lost them (rustc's optimized MIR under `-Cpanic=abort`), and keeping it would silently
-/// skip the destructors a host exception owes. (Aliases are already proved interchangeable by
-/// their printed text; the same rule only keeps the body that describes more.) Otherwise the
-/// smaller normalized hash wins. The decision reads only the two summaries, so it does not depend
-/// on the order objects were read in, and folding it over several copies keeps the same one
-/// whatever the order.
+// One copy may have lost cleanup edges under panic=abort. Retaining it could
+// skip destructors on a host exception. Break remaining ties by hash to keep
+// the choice independent of object order.
 fn choose_body(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
     match (a.semantic_hash(), b.semantic_hash()) {
         (None, None) => MergeDecision::Merge,
@@ -163,11 +124,7 @@ fn hash_key(hash: Hash128) -> u128 {
     (u128::from(hash.hi) << 64) | u128::from(hash.lo)
 }
 
-/// Whether two objects may contribute items to one program.
-///
-/// The JIR schema, the producing rustc, the target data layout and the emit-affecting options all
-/// have to agree: type ids, definition ids and printed text are only comparable within one of
-/// each. A mismatch is a hard error naming the rebuild that fixes it, never a silent degrade.
+/// Type and definition IDs are comparable only under compatible object headers.
 pub fn merge_headers(
     a: &crate::object::Header,
     b: &crate::object::Header,

@@ -2039,9 +2039,7 @@ impl AbiPlan {
             pool
         });
 
-        // Phase 5A: Interprocedural read-only ByteStr `&[u8]` physical specialization under
-        // `OptimizerMode::On` + `js-str=bytes`. Runs before `finalize_generated_names` so ByteStr
-        // clones inherit any regular `abi_flat` direct-call retargets automatically.
+        // Specialize before finalizing names so clones inherit direct-call retargets.
         crate::profile::time("abi_flat.bstr_abi", || {
             bstr_abi::augment_plan(
                 BstrAugmentCx {
@@ -2457,8 +2455,7 @@ fn scan_one_func(
     callees.sort_unstable();
     callees.dedup();
 
-    // A lowered item whose baseline text names a candidate without a modeled JIR direct call
-    // keeps that candidate ineligible so the two lowerings cannot disagree.
+    // A summary reference without a matching direct call may depend on the original ABI.
     let mut unmodeled_refs = Vec::new();
     if let Some(item) = entry.item {
         for referenced in &item.refs {

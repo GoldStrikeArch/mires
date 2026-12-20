@@ -1,29 +1,7 @@
-//! Phase 5A: Interprocedural read-only `js-str=bytes` specialization for `&[u8]` parameters.
-//!
-//! Under `OptimizerMode::On` + `js-str=bytes`, any immutable `&[u8]` parameter whose callee
-//! body only reads length, indexes bytes, subslices, iterates, compares bytes, checks ASCII,
-//! copies bytes out, converts back via `from_utf8_unchecked`, or forwards to other read-only
-//! ByteStr callees can stay a JS byte string across calls — eliminating `$rt_bstr_bytes(s)`
-//! `Uint8Array` allocations at parser/lexer boundaries (e.g. `marked`'s 25 block/inline helpers).
-//!
-//! # Two-Stage Soundness Architecture
-//! 1. **Greatest-fixpoint callee safety** (`safe_full`, `safe_sub`): runs the exact
-//!    `byte_view_analysis::analyze_with` engine (over scratch `opt::slice_iter`-canonicalized
-//!    bodies, treating slice phis conservatively as `VarSlice`) to find the maximal closed set of
-//!    `(callee, param_idx)` pairs whose parameters survive without escaping or mutating.
-//! 2. **Least-fixpoint caller provenance**: runs `byte_view_analysis::analyze_with` across all
-//!    lowered callers to propagate `&str`-backed `ByteView`s and lattice-join required modes
-//!    (`Full ⊔ Full = Full`, `Full ⊔ Sub = Sub`).
-//! 3. **In-place vs 1-clone (`$n*`) selection**:
-//!    - Private non-addr-taken callees where 100% of direct call sites pass ByteViews specialize
-//!      **in-place** (zero clones, zero code bloat).
-//!    - Mixed-caller or exported/addr-taken callees receive at most **one** private clone with a
-//!      fresh synthetic `ItemId` (`plan.synthetic_items`), and ONLY the exact ByteStr call sites
-//!      are retargeted via `AbiPlan::add_site_retarget` (applied before `rewrite_callee_with` so
-//!      block/op indices match 1-to-1).
-//! 4. **Fail-closed Phase C verification**: `lower/js/function.rs` and `lower/js/call.rs` verify
-//!    every `ByteStrParam` param and argument survived `byte_view_analysis` with the exact mode,
-//!    declining cleanly into `physical_cost` rejection or lane retry if any mismatch ever occurs.
+//! Keeping a shared byte slice on a JS string requires two proofs. The callee
+//! must preserve the read-only view, and each specialized caller must supply a
+//! compatible backing string. When only some sites qualify, retarget those calls
+//! to a clone and preserve the original ABI for the rest.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -267,8 +245,6 @@ fn remove_selected_params(selected: &mut SelectedMap, drop_params: Vec<(ItemId, 
     }
 }
 
-/// Augments `plan` with interprocedural read-only `ByteStrParam` specializations under
-/// `OptimizerMode::On` + `js-str=bytes`.
 pub(crate) fn augment_plan<F: std::borrow::Borrow<Func> + Sync>(
     cx: BstrAugmentCx<'_, F>,
     pool: &mut NamePool,

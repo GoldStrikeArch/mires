@@ -955,7 +955,7 @@ function main() {
 
   if (!fs.existsSync(opts.cargoMires)) {
     throw new Error(
-      `cargo-mires binary not found at ${opts.cargoMires}. Build it with: unset CARGO_INCREMENTAL && bash scripts/build.sh --locked && cargo build --release --locked -p cargo-mires`,
+      `cargo-mires binary not found at ${opts.cargoMires}. Pass --cargo-mires <path> or run 'unset CARGO_INCREMENTAL && bash scripts/build.sh --locked' from the Mires repository root.`,
     );
   }
 

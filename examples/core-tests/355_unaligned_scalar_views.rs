@@ -18,9 +18,9 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::hint::black_box;
 
-/// Every buffer is read as `&[u8]` before any word cast. A heap block written only through raw
-/// pointers is still a fresh allocation in this model ("Retyping" in CONTRACT.md), and its
-/// first word cast would retype it rather than view its bytes.
+/// Read the buffer as bytes before casting to a wider scalar. This exercises
+/// views over initialized byte storage. Later writes through those views must
+/// remain visible through the original byte slice.
 #[inline(never)]
 fn checksum(bytes: &[u8]) -> u32 {
     bytes.iter().map(|b| u32::from(*b)).sum()
@@ -32,7 +32,11 @@ fn fold(acc: u64, value: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_entry() {
-    let heap: Vec<u8> = black_box((0..40u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect());
+    let heap: Vec<u8> = black_box(
+        (0..40u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect(),
+    );
     let stack: [u8; 24] = black_box(core::array::from_fn(|i| (i as u8).wrapping_mul(53) ^ 0xa5));
     print_u32(checksum(&heap));
     print_u32(checksum(&stack));
@@ -97,7 +101,10 @@ pub extern "C" fn rust_entry() {
         }
         print_i32(facts);
         // Two pointers a byte apart are different places.
-        print_bool(core::ptr::eq(base.add(1).cast::<u32>(), base.add(2).cast::<u32>()));
+        print_bool(core::ptr::eq(
+            base.add(1).cast::<u32>(),
+            base.add(2).cast::<u32>(),
+        ));
         print_bool(base.add(1).cast::<u32>().addr() + 1 == base.add(2).cast::<u32>().addr());
     }
 
@@ -106,7 +113,11 @@ pub extern "C" fn rust_entry() {
     print_u32(checksum(&buffer));
     for k in 0..8 {
         unsafe {
-            buffer.as_mut_ptr().add(k).cast::<u32>().write_unaligned(0x0102_0304 + k as u32 * 0x1111);
+            buffer
+                .as_mut_ptr()
+                .add(k)
+                .cast::<u32>()
+                .write_unaligned(0x0102_0304 + k as u32 * 0x1111);
         }
         let mut acc = 0;
         for (index, byte) in buffer.iter().enumerate() {

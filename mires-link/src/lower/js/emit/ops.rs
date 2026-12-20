@@ -443,7 +443,6 @@ impl<'a> JsCx<'a> {
             OpKind::Binary { op: bin, l, r, ty } => {
                 self.emit_binary_op(*bin, *l, *r, *ty, result, result_ty)
             }
-            // `js-str=bytes`: closed byte-string views are handled by `byte_view_op_expr` above.
             OpKind::Unary { op: un, v, ty } => {
                 if *un == mires_object::jir::semantic::UnaryOp::PtrMetadata {
                     if let Some(&vec_ref) = self.utf16_chains.as_mut_slice_len_roots.get(v) {

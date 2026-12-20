@@ -1,22 +1,8 @@
-//! `mires::collections::{HashMap, HashSet}`: the host's own hash table, as Rust types.
+//! The host-backed collections use `MapKey` because JavaScript maps compare
+//! objects by identity. The integer keys `2^53` and `2^53 + 1` must stay
+//! distinct. An owned string key must also be found through a borrowed `&str`.
 //!
-//! `std`'s `HashMap` is `hashbrown`, and `hashbrown` cannot be compiled by this backend: its group
-//! scan reads sixteen control bytes as one wide integer and punnes the result back to a bitmask,
-//! and its one allocation holds control bytes and entries at two element granularities. A heap
-//! block here is a JavaScript array of ONE element type (`CONTRACT.md`, "Allocation"), so both are
-//! refusals rather than slow paths. The table therefore comes from the engine, and a `HashMap`
-//! **is** a host `Map`.
-//!
-//! What this file pins is the whole of `CONTRACT.md`, "Host collections":
-//!
-//! * every key class, including the ones that cross as **BigInt** (`u64`, `i64`, `u128`, `i128`)
-//!   and the string class, where `&str`, `str` and `String` are interchangeable;
-//! * an aggregate value mutated **through** `get_mut`, which only works because the reference
-//!   names the place inside the host object rather than a copy of it;
-//! * `insert` answering with the value the key held before, and `remove` answering with the value
-//!   it is taking away;
-//! * iteration over a snapshot of the keys, in the host's insertion order;
-//! * `HashSet` over the same shim.
+//! The map prints its keys so the test can check insertion order.
 
 #![no_std]
 #![no_main]
@@ -234,8 +220,8 @@ fn sets() {
 
     // Deduplicating a run of integers, which is what a set is for.
     let mut numbers: HashSet<u32> = HashSet::new();
-    // By reference: an array iterated BY VALUE is a separate gap in the emitter, and this file is
-    // about collections.
+    // Borrow the input so this checks deduplication independently of the
+    // by-value array iterator exercised in `28_array_into_iter.rs`.
     for n in [3u32, 1, 4, 1, 5, 9, 2, 6, 5, 3].iter() {
         numbers.insert(*n);
     }

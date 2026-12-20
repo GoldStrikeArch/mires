@@ -284,8 +284,7 @@ impl SiteCollector<'_> {
             CallSemantic::Ordinary => true,
             CallSemantic::Standard(std_op) if std_op.is_type_id_cmp() => true,
             CallSemantic::RawParts if self.config.allow_std_post_repr => true,
-            // A `str` identity (`js-str=bytes` only) stays a call: `lower/js/call.rs` spells it as
-            // the string operation it is, which inlining its body would take away.
+            // Inlining would erase the identity needed for native string lowering.
             CallSemantic::Standard(std_op)
                 if (!self.config.fat_str
                     && (std_op.is_str()
@@ -492,9 +491,7 @@ impl SiteCollector<'_> {
                 && is_protected_primitive_slice_cmp(callee_func, callee_interns.base_types()))
     }
 
-    /// Keeps constant-char `core::char::methods::{encode_utf8_raw,encode_utf8}` sites intact under
-    /// `js-str=bytes` so `str_ops::try_lower_encode_utf8_raw` can fold and elide the `[0u8; 4]`
-    /// scratch buffer, while still allowing dynamic-char sites to inline normally.
+    /// Keeping the constant-char call intact lets lowering remove the scratch buffer.
     pub(super) fn is_protected_const_encode_utf8_site(
         &self,
         caller_func: &Func,

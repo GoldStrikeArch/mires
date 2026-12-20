@@ -1,16 +1,6 @@
-//! `<`, `<=`, `>` and `>=` on slices, and the sorts that compare with them.
-//!
-//! `core` writes `PartialOrd::lt` for `[T]` as `as_underlying(self.__chaining_lt(other)) == 1`,
-//! where `as_underlying` is a `transmute` of a `ControlFlow<bool>` to the `u8` its niche layout
-//! stores (`core/src/slice/cmp.rs`): `Break(false)` is 0, `Break(true)` is 1 and `Continue(())` is
-//! the niche, 2. Here an enum is an object, so that transmute is an encode: the empty variant is
-//! its niche value and the other is its payload transmuted to the integer. Before it existed the
-//! transmute was a zombie, and with it `a < b` on slices and every `sort` of slices.
-//!
-//! The encode is the general one, under the conditions of the decode `NonZero::new` already used,
-//! so the transmutes at the end pin it for the other two-variant niche enums:
-//! `Option<NonZero<u32>>`, `Option<bool>` and `Option<char>`, each round-tripped. Their niches are
-//! unsigned; a signed niche with its high bit set does not decode back (`CONTRACT.md`).
+//! Slice ordering can depend on transmuting `ControlFlow<bool>` to its niche
+//! encoding. The payloads and the empty variant must all remain distinct.
+//! The direct transmute cases exercise the encoding independently of sorting.
 
 #![no_std]
 #![no_main]

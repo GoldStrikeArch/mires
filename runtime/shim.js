@@ -1,14 +1,5 @@
-// Runtime shim for rustc-codegen-js.
-//
-// Plain script (NOT an ES module): it is concatenated ahead of the compiled
-// output, so it only assigns to globalThis. The backend lowers every call to a
-// foreign item to `__rt.<symbol_name>(args...)`, so the keys here are exactly
-// the `extern "C"` symbol names declared by examples/mini_core.rs.
-//
-// This file is also the single source of the ES module form emitted by
-// `mires-runtime::runtime_emit` (`mires-link --emit-runtime --module`). Keep
-// installing members on `globalThis.__rt`; do not add an `export` to this file,
-// which would stop the classic-script VM tests from loading it directly.
+// Keep the sources loadable as a classic script for VM tests. The Rust
+// emitter indexes these assignments and generates module exports as needed.
 
 globalThis.__rt = {
   js_log_i32: (x) => console.log(x),
@@ -177,26 +168,8 @@ globalThis.__rt.overwrite = (target, value) => {
   return target;
 };
 
-// ---------------------------------------------------------------------------
-// Pointer model (stage 1.5). Append below, do not reorder.
-//
-// A pointer is a slot: `{ buf, off }`, a container plus a key, with `off`
-// counted in units of the pointee type. Reading through one is `p.buf[p.off]`
-// and writing is an assignment to it, both emitted inline by the backend. What
-// needs a helper here is everything that has to look at a pointer's identity,
-// at its address, or at a run of elements at once. CONTRACT.md, section
-// "Pointers", is the specification.
-//
-// A helper that throws is refusing, not unfinished: every refusal names the
-// operation and what about the pointers it was handed has no meaning here.
-// ---------------------------------------------------------------------------
-
-// The slot a raw pointer to a bare aggregate points into. A reference to an
-// aggregate is the object itself, so a raw pointer taken from one has no slot
-// to name until this makes it one. The map keeps a single slot per object, so
-// two raw pointers taken from the same object are the same record and
-// `ptr::eq` on them is true; `buf[0]` is the object itself, so a write through
-// the pointer reaches every other alias.
+// A bare aggregate has no parent slot. Reuse the same slot for every raw
+// pointer to that object so address comparisons and writes agree.
 //
 // Symbol-backed with lazy WeakMap fallback for non-extensible/frozen keys:
 // non-enumerable Symbol property avoids WeakMap/EphemeronHashTable overhead on
@@ -681,28 +654,10 @@ globalThis.__rt.byte_slice_ref = (p, signed) => {
   return globalThis.__rt._bv.byte_slice_ref(p, !!signed);
 };
 
-// `p as usize`: the synthetic address of a pointer, where `size` is the size of
-// the pointee in bytes. Every buffer is given a base the first time it is asked
-// about (`_addr_mint`, below), kept in a WeakMap so that it never moves, and an
-// element at offset `off` sits at `base + off * size`. A scaled slot's offset
-// is already in bytes and is added as it is; a number is an address already and
-// comes back unchanged.
+// A synthetic address must preserve alignment and byte distances. Element
+// offsets scale by the pointee size, while byte offsets already include it.
+// A zero-sized value can share an address as long as it is aligned and non-null.
 //
-// The four properties this scheme exists for: a base is never zero, so
-// `is_null()` is false for every real pointer and true only for `null()`; a
-// base is at least 4096, so `NonNull::dangling()` (an alignment, always
-// smaller) never collides with one; a base is aligned to the buffer's byte size
-// rounded up to a power of two (at least 16, at most 4096), so an address is a
-// multiple of the element alignment and alignment predicates answer correctly;
-// and the low bits are therefore determined by the element size, which is what
-// `fmt::Arguments` tests when it looks at `bits & 1`.
-//
-// `undefined` as a pointer is the reference form of a zero-sized value: every
-// pointer to a zero-sized local, to an element of a zero-sized array, and into a
-// slice unsized from one (CONTRACT.md, "Pointers"). Rust promises such a pointer
-// is non-null and aligned and nothing more, so all of them share one address,
-// `_zst_addr`: 2^29, the largest alignment a type can ask for. No base is ever
-// given that address, so it is never mistaken for an element of a real buffer.
 // Symbol-backed synthetic address map with a lazy WeakMap fallback for
 // non-extensible/frozen keys. Storing the base directly on extensible arrays
 // and objects avoids V8's EphemeronHashTable old-space retention during tight
@@ -776,6 +731,10 @@ globalThis.__rt._addrs = (() => {
     },
   };
 })();
+// Real bases start at 4096 (so `NonNull::dangling()` small alignments never collide)
+// and align to power-of-two sizes in 16..=4096 (so low bits reflect element alignment,
+// which `fmt::Arguments` tests via `bits & 1`). `_zst_addr` is 2^29 (max alignment)
+// and skipped when minting real bases so ZST pointers stay aligned, non-null and unique.
 globalThis.__rt._addrNext = 4096;
 globalThis.__rt._zst_addr = 536870912;
 globalThis.__rt._addr_res = { k: null, o: 0, e: 1 };
@@ -4654,19 +4613,9 @@ globalThis.__rt.note_prefix = (obj, chain) => {
   return obj;
 };
 
-// erase(p, size): `p as *const ()`, where `size` is the size of the pointee
-// being erased.
-//
-// The value is the pointer itself, unchanged in everything a dereference or a
-// comparison reads -- that is what lets `core::fmt` hand the erased pointer
-// straight to a formatter expecting a `&T` (CONTRACT.md, the casts table). What
-// it gains is `es`, the element size the type no longer says: `<*const T>::addr`
-// is written `transmute(self.cast::<()>())`, so without a record of it the
-// address of `&v[1]` would come out one past the address of `&v[0]` instead of
-// four, and every alignment predicate built on it would lie.
-//
-// A record that already counts in bytes (`sc`) knows its own scale, and an
-// address is a number with no offset to scale; both come back unchanged.
+// Casting to *const () erases the element type. Preserve the stride so a
+// later address calculation still measures byte distances, and leave the
+// original slot usable through the typed reference expected by core::fmt.
 globalThis.__rt.erase = (p, size, kind) => {
   if (p === null || typeof p !== "object") return p;
   if (p.$s !== undefined || p.$es !== undefined || p.$b === undefined) return p;
@@ -10344,9 +10293,6 @@ globalThis.__rt.bstr_copy_to = (s, so, dst, n) => {
   globalThis.__rt.copy_nonoverlapping(dst, { $b: bv.$b, $o: bv.$o + so }, n);
 };
 
-// bytes_is_ascii(s): `<[u8]>::is_ascii` on a `{ buf, off, len }` byte slice, one byte at a time
-// (`js-str=bytes`), where `core` reads a JavaScript array a word at a time through scalar views.
-// A byte is tested the way `core`'s own byte loop tests it, `b < 128`.
 globalThis.__rt.bytes_is_ascii = (s) => {
   const buf = s.$b;
   for (let i = s.$o, end = s.$o + s.$l; i < end; i++) if (!(buf[i] < 128)) return false;
@@ -12769,33 +12715,11 @@ globalThis.__rt.ilogb = (x) => {
 globalThis.__rt.ilogbf = (x) => globalThis.__rt.ilogb(Math.fround(x));
 
 
-// TypedArray constructor table indexed by element kind tags 0..=7:
-// u8, i8, u16, i16, u32, i32, f32, f64.
 globalThis.__rt._tv_ctors = [Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,Int32Array,Float32Array,Float64Array];
 
-// ---------------------------------------------------------------------------
-// The heap
-// ---------------------------------------------------------------------------
-//
-// A heap block is a JavaScript array, and everything else known about it lives
-// in a side table keyed by that array: its byte capacity, the size of the
-// elements it currently holds, whether it has been retyped yet, and whether it
-// was handed out zeroed. The array is the allocation, so a pointer into it is
-// an ordinary `{ buf, off }` slot and every operation the pointer model already
-// has -- offsets, writes, slices -- works over it unchanged.
-//
-// A block is born **byte granular**, because a `Layout` is a size in bytes and
-// nothing at the point of allocation says what will be put there. It is retyped
-// exactly once, by `unscale`, at the first `*mut u8` to `*mut T` cast while it
-// is still fresh: `RawVec::allocate_in` allocates and immediately casts, and so
-// does `Box::new`. See `CONTRACT.md`'s "Allocation" section.
-//
-// The table is a `WeakMap`, so a block nothing points at is collected with its
-// entry; `_freed` is the key of a mark `dealloc` writes onto the emptied array
-// of a block it frees, kept only so that a use after free is a refusal naming
-// itself rather than a read of an emptied array. The mark lives on the array,
-// not in a side table: a `WeakSet` insert per free cost an allocation-heavy
-// program a third of its run time.
+// Allocation provides a byte layout before the element type is known. Keep
+// ownership and retyping metadata on the backing storage so aliases see the
+// same layout and can detect use after free.
 globalThis.__rt._blocks = {
   get: (buf) => (buf != null ? buf[_blk] : undefined),
   has: (buf) => buf != null && buf[_blk] !== undefined,
@@ -12808,6 +12732,8 @@ globalThis.__rt._blocks = {
 };
 const _blk = Symbol("mires.blk");
 globalThis.__rt._blk = typeof _blk === "symbol" ? _blk : Symbol("mires.blk");
+// Mark freed buffers directly via a symbol property instead of a WeakSet:
+// a WeakSet insert per free cost allocation-heavy programs ~1/3 of runtime.
 globalThis.__rt._freed = Symbol("mires.freed");
 let _has_freed_ta = false;
 globalThis.__rt._retyped = Symbol("mires.retyped");
@@ -13464,9 +13390,7 @@ globalThis.__rt.retype = (p, size, mk) => {
 // pointer model already builds then works on the tail unchanged: it is an
 // ordinary slice at offset 1.
 //
-// The result is the fat pointer a reference to a struct with an unsized tail is,
-// `{ ptr, meta }` (CONTRACT.md, "A struct with an unsized tail"), whose `ptr` is
-// the slot naming the block's start.
+// The fat pointer retains the start of the whole block and the tail metadata.
 //
 // TWO ARRIVAL STATES, because `alloc` reaches this from two directions:
 //
@@ -14268,29 +14192,9 @@ globalThis.__rt.rc_str_to_raw = (p) => {
 };
 
 
-// ---------------------------------------------------------------------------
-// Host collections
-// ---------------------------------------------------------------------------
-//
-// `mires_js::collections::{HashMap, HashSet}` are one host `Map` each, and
-// these are the whole of what they reach for. `hashbrown` cannot be compiled by
-// this backend -- it scans sixteen control bytes as one wide integer and holds
-// two element granularities in one allocation, and a heap block here is a
-// JavaScript array of one element type -- so the table is the engine's.
-//
-// A map value is NOT the Rust value: it is the `Option<V>` object holding it,
-// built on the Rust side. So nothing below knows what a Rust value looks like,
-// `map_get` of a present key is always an object, and `insert`/`remove` move the
-// old value out with `Option::replace`/`Option::take`. See CONTRACT.md, "Host
-// collections".
-//
-// A key is a JavaScript value the `Map` compares with SameValueZero: a number, a
-// BigInt, a boolean or a string. The backend refuses anything else at the call
-// site, so nothing here validates.
-
-// map_keys(m) -> `&[K]`: a snapshot of the keys, as a fat slice over a fresh
-// array. Fresh because it is a snapshot: the map may change afterwards and the
-// array must not notice.
+// mires::collections restricts keys through MapKey. Rust owns each Option<V>
+// entry so it can move out the old value on replacement or removal. Snapshot
+// the keys before iteration so later changes cannot mutate the returned slice.
 globalThis.__rt.map_keys = (m) => {
   const keys = Array.from(m.keys());
   return { $b: keys, $o: 0, $l: keys.length };
@@ -14835,11 +14739,8 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
   globalThis.__rt.sync_boxes(buf, off, len);
 };
 
-// slice_sort_str(buf, off, len, isNativeString): specialized spec-stable sort
-// for `&str` (`isNativeString == false`, byte-string code units) and NativeString
-// `{ s, cap }` (`isNativeString == true`) under `Ord::lt` (`js-str=bytes`,
-// `!fat_str`). Compares strings directly via `<` with zero indirect comparator
-// calls and zero slot wrapper allocations.
+// Byte strings store one UTF-8 byte per code unit, so lexicographic JS
+// comparison preserves Rust byte order even for non-ASCII text.
 globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
   if (len < 2) return;
   if (!isNativeString) {
@@ -15049,7 +14950,6 @@ globalThis.__rt.bstr_to_uppercase = (s) =>
     ? s.toUpperCase()
     : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
 
-// Phase 5 native `{ s, cap }` `String` helpers (`ReleaseSpeed` + `js-str=bytes`).
 globalThis.__rt._cap_overflow = () => {
   if (globalThis.__rt._unwind_panic !== null) {
     globalThis.__rt.js_panic_error("capacity overflow");
@@ -15215,7 +15115,6 @@ globalThis.__rt.nstr_repeat = (s, n) => {
   return { s: r, cap: r.length };
 };
 
-// Phase 5 fast core::str byte-string comparison & search helpers (js-str=bytes).
 // Every code unit is an unsigned UTF-8 byte (0..=255), so native JS lexicographic
 // comparison and String.prototype.{indexOf,lastIndexOf} are exact and zero-allocation.
 

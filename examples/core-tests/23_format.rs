@@ -1,13 +1,5 @@
-//! `format!`, which is `core::fmt` writing into a `String` rather than into a borrowed sink.
-//!
-//! `examples/core-tests/11_fmt.rs` already pins the formatting machinery against a `fmt::Write`
-//! implementation of its own. What is new here is the destination: `format!` allocates, grows and
-//! decodes a heap block, so every width, fill and precision below is also a test of the block
-//! surviving the writes.
-//!
-//! The last section is the other destination -- the host string builder `prelude::JsStr` wraps
-//! (`CONTRACT.md`, "Allocation") -- which is what a program should reach for when it is only going
-//! to hand the text back to JavaScript anyway.
+//! Repeated appends can update the length while losing earlier writes.
+//! Check both the length and text of the growing formatting buffer.
 
 #![no_std]
 #![no_main]

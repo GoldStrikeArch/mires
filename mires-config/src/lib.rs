@@ -1,10 +1,5 @@
-//! Shared configuration enums, validated paths, IPC wire schemas, and toolchain helpers for Mires crates.
-//!
-//! Kept free of heavy default dependencies so `mires-object`, `cargo-mires`, and `mires-build`
-//! share a single source of truth for compiler profiles, module formats, minification modes,
-//! panic formatting, emit-affecting options, `cfg` validation, safe relative paths, environment
-//! scrubbing, (under `feature = "serde"`) JSON IPC schemas, and (under `feature = "sysroot"`)
-//! sysroot digests and cache keys.
+//! Shared configuration for the object format, driver and build scripts.
+//! Keep IPC and sysroot dependencies optional for compiler consumers.
 
 #[cfg(feature = "serde")]
 mod ipc;
@@ -48,7 +43,6 @@ pub enum Profile {
 }
 
 impl Profile {
-    /// Canonical CLI spelling of this profile (`"dev"`, `"release-fast"`, `"release-speed"`, or `"release-size"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -100,20 +94,16 @@ impl fmt::Display for Profile {
     }
 }
 
-/// Output JavaScript module format (`js-modules=esm`).
-///
-/// Mires emits ES modules universally; classic script mode has been retired.
+/// Output JavaScript module format (`js-modules`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Modules {
-    /// An ES module: imports the runtime (unless inlined) and exports items with `export`.
     #[default]
     Esm,
 }
 
 impl Modules {
-    /// Canonical CLI spelling of this module format (`"esm"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -121,7 +111,7 @@ impl Modules {
         }
     }
 
-    /// Default output file extension without a leading dot (`"mjs"`).
+    /// Default output file extension without a leading dot.
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
@@ -129,7 +119,6 @@ impl Modules {
         }
     }
 
-    /// Parse a module format from its CLI or backend spelling (`"esm"` only).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
@@ -150,17 +139,16 @@ impl fmt::Display for Modules {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum RuntimeMode {
-    /// Import `__rt` from `js-shim-module` in ESM output, or expect global `__rt` in script output.
+    /// Import `__rt` from `js-shim-module`.
     #[default]
     External,
     /// Inline the minimal transitive runtime closure as a lexical prelude inside each emitted unit.
     Inline,
-    /// Emit neither a runtime import nor an inline prelude; the host supplies `__rt`.
+    /// The host supplies `__rt`.
     None,
 }
 
 impl RuntimeMode {
-    /// Canonical CLI spelling of this runtime mode (`"external"`, `"inline"`, or `"none"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -204,7 +192,6 @@ pub enum DiscoverChunks {
 }
 
 impl DiscoverChunks {
-    /// Canonical CLI spelling of this chunk discovery mode (`"auto"`, `"on"`, or `"off"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -243,7 +230,6 @@ pub enum ChunkExt {
 }
 
 impl ChunkExt {
-    /// Canonical CLI spelling of this chunk extension (`"js"` or `"mjs"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -252,13 +238,13 @@ impl ChunkExt {
         }
     }
 
-    /// JavaScript chunk file extension without a leading dot (`"js"` or `"mjs"`).
+    /// JavaScript chunk file extension without a leading dot.
     #[must_use]
     pub const fn js_ext(self) -> &'static str {
         self.as_str()
     }
 
-    /// Matching TypeScript declaration file extension (`"d.ts"` or `"d.mts"`).
+    /// Matching TypeScript declaration file extension.
     #[must_use]
     pub const fn dts_ext(self) -> &'static str {
         match self {
@@ -297,7 +283,6 @@ pub enum PanicMode {
 }
 
 impl PanicMode {
-    /// Canonical CLI spelling of this panic mode (`"unwind"` or `"abort"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -324,7 +309,6 @@ impl PanicMode {
         }
     }
 
-    /// Parse an explicit panic mode string (`"unwind"` or `"abort"`).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
@@ -352,10 +336,7 @@ impl fmt::Display for PanicMode {
     }
 }
 
-/// Panic message formatting mode (`--panic-fmt minimal|full`).
-///
-/// Release profiles default to [`PanicFmt::Minimal`] to eliminate `core::fmt::Formatter`
-/// from stdlib panic paths, while `dev` builds default to [`PanicFmt::Full`].
+/// Panic message formatting mode (`--panic-fmt`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
@@ -367,7 +348,6 @@ pub enum PanicFmt {
 }
 
 impl PanicFmt {
-    /// Canonical CLI spelling (`"minimal"` or `"full"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -386,7 +366,6 @@ impl PanicFmt {
         }
     }
 
-    /// Profile default: [`PanicFmt::Full`] in `dev`, [`PanicFmt::Minimal`] in release profiles.
     #[must_use]
     pub const fn default_for_profile(profile: Profile) -> Self {
         match profile {
@@ -419,7 +398,6 @@ pub enum MinifyMode {
 }
 
 impl MinifyMode {
-    /// Canonical CLI and backend spelling (`"off"`, `"locals"`, or `"on"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -429,7 +407,6 @@ impl MinifyMode {
         }
     }
 
-    /// Parse a minification mode from its CLI or backend spelling (`"off"`, `"locals"`, or `"on"`).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
@@ -480,7 +457,6 @@ pub enum EcmaTarget {
 }
 
 impl EcmaTarget {
-    /// Canonical CLI and backend spelling (`"2018"`, `"2020"`, or `"latest"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -513,8 +489,6 @@ impl EcmaTarget {
         }
     }
 
-    /// Profile default syntax ceiling:
-    /// `Dev` -> `Latest`, `ReleaseFast`/`ReleaseSpeed` -> `Es2020`, `ReleaseSize` -> `Es2018`.
     #[must_use]
     pub const fn default_for_profile(profile: Profile) -> Self {
         match profile {
@@ -557,7 +531,6 @@ pub enum Edition {
 }
 
 impl Edition {
-    /// Canonical CLI spelling (`"2021"` or `"2024"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -603,7 +576,6 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    /// Canonical kebab-case wire spelling (`"entry"` or `"shared"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -650,7 +622,6 @@ pub enum RustOptLevel {
 }
 
 impl RustOptLevel {
-    /// Canonical `rustc -Copt-level` value (`"0"`, `"1"`, `"2"`, `"3"`, `"s"`, or `"z"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -696,9 +667,8 @@ pub fn prebuilt_sysroot_key(profile: Profile, panic: PanicMode, panic_fmt: Panic
     )
 }
 
-/// Normalize emit-affecting backend options into canonical spelling.
-///
-/// Matches `scripts/sysroot-cache.sh`'s `jsc_normalize_emit_args`.
+/// Known profiles can share sysroot objects when the other key inputs match.
+/// Keep unknown profiles in the key so they cannot silently reuse a valid build.
 #[must_use]
 pub fn normalized_emit_args(args: &[String]) -> String {
     normalize_emit_tokens(args.iter().map(String::as_str))

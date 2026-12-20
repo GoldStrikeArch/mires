@@ -1112,8 +1112,7 @@ pub(crate) fn active_caches() -> Option<Arc<DaemonCaches>> {
         .clone()
 }
 
-/// RAII guard installing a [`DaemonCaches`] instance as active for the daemon process and
-/// restoring the previous slot on drop (`AGENTS.md` Pattern 3).
+/// Restore the previous active cache on exit, including nested installations.
 struct ActiveCachesGuard {
     previous: Option<Arc<DaemonCaches>>,
 }
@@ -1467,7 +1466,6 @@ mod transport {
 
     const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-    /// RAII cleanup guard removing the bound Unix socket file on exit (`AGENTS.md` Pattern 3).
     struct SocketFileGuard {
         path: PathBuf,
     }

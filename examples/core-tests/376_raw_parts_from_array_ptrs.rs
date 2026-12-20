@@ -2,8 +2,8 @@
 //! `MaybeUninit<[T; N]>`, nested `[[T; K]; M]`, byte arrays to `str`, sized pointees, and erased
 //! `*const ()` pointers (MIRES-022).
 //!
-//! Directly targets MIR cast folding where rustc elides intermediate `PtrToPtr` casts feeding
-//! `AggregateKind::RawPtr`, across both JIR (including `slice_forward`) and baseline/v1 lanes.
+//! When rustc folds intermediate `PtrToPtr` casts into `AggregateKind::RawPtr`,
+//! the resulting pointer must still retain the correct stride and metadata.
 
 #![no_std]
 #![no_main]

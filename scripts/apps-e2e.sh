@@ -1,29 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end verification of Phase 4C Multi-Crate Composed Stress Applications (`examples/apps/`):
-#   1. `sql-notebook`     — sqlparser + csv + rust_decimal + chrono + serde + serde_json + mires
-#   2. `collab-markdown`  — ropey + pulldown-cmark + similar + taffy + mires (ES6 class)
-#   3. `vector-workbench` — glam + lyon_tessellation + rstar + mires (typed Vec & JsUint8Array)
-#   4. `crypto-vault`     — ed25519-dalek + chacha20poly1305 + hkdf + sha2 + hmac + postcard +
-#                           uuid + zeroize + getrandom + mires (deterministic + live WebCrypto CSPRNG)
-#
-# Usage:
-#   bash scripts/apps-e2e.sh [--skip-known-bugs] [app ...]
-#
-# Environment variables:
-#   APPS_E2E_PROFILES           Space-separated profiles (default: "dev release-size release-speed")
-#   APPS_E2E_BUILD_TIMEOUT_SECS Per-build timeout in seconds (default: 300)
-#   APPS_E2E_REPORT_JSON        Optional path to write JSON metrics & status report
-#   CARGO_NET_OFFLINE           Passed through to Cargo when set
-#
-# For each app:
-#   - Runs native `cargo test` and captures its deterministic digest.
-#   - Runs `cargo mires test --diff --compare-stdout` (with `MIRES_WITNESS_CHECK=1`).
-#   - Compiles with `cargo mires build` in `dev`, `release-size`, and `release-speed`
-#     (with `MIRES_WITNESS_CHECK=1`, plus `--npm` / `.d.mts` checks on `sql-notebook` & `crypto-vault`).
-#   - Runs `harness.mjs` under BOTH Node.js (V8) and Bun (JSC, when installed), asserting
-#     bit-identical native-vs-JS digest parity across profiles, and logs raw + gzip sizes.
-#   - In default strict mode, exits non-zero if ANY app/profile fails (including known bugs).
-#     Pass `--skip-known-bugs` to skip only cells documented in `examples/apps/discovered-bugs.json`.
+# See examples/apps/README.md for usage. Each engine must produce the same
+# digest as the native program, even when build profiles differ.
 
 set -euo pipefail
 unset CARGO_INCREMENTAL
@@ -33,7 +10,7 @@ root=$(cd -- "$script_dir/.." && pwd)
 cargo_mires="$root/target/release/cargo-mires"
 
 if [ ! -x "$cargo_mires" ]; then
-	echo "apps-e2e.sh: missing $cargo_mires (run \`bash scripts/build.sh --locked && cargo build --release --locked -p cargo-mires\`)" >&2
+	echo "apps-e2e.sh: missing $cargo_mires (run 'bash scripts/build.sh --locked' from the repository root)" >&2
 	exit 1
 fi
 
@@ -124,15 +101,6 @@ wants_npm_check() {
 	esac
 }
 
-# Cross-referenced with examples/apps/discovered-bugs.json.
-known_bug_for_cell() {
-	case "$1:$2" in
-	sql-notebook:release-size | sql-notebook:release-speed) echo "MIRES-4C-001" ;;
-	collab-markdown:release-size | collab-markdown:release-speed) echo "MIRES-4C-002" ;;
-	*) echo "" ;;
-	esac
-}
-
 fmt_kb() {
 	if [ "$1" = "-" ]; then
 		printf "%s" "-"
@@ -192,7 +160,21 @@ echo "Apps:    ${APPS[*]}"
 echo "Profiles:${PROFILES[*]}"
 echo "Timeout: ${BUILD_TIMEOUT_SECS}s per build"
 if [ "$skip_known_bugs" -eq 1 ]; then
-	echo "Mode:    --skip-known-bugs (skipping cells recorded in examples/apps/discovered-bugs.json)"
+	echo "Mode:    --skip-known-bugs (unresolved cases in examples/apps/discovered-bugs.json)"
+	node - "$root/examples/apps/discovered-bugs.json" >"$tmp/unresolved.tsv" <<'NODE'
+const { bugs } = require(process.argv[2]);
+for (const { id, status, app, affected_profiles } of bugs) {
+  if (!["open", "unresolved", "deferred"].includes(status)) continue;
+  if (!Array.isArray(affected_profiles) || ![app, id, ...affected_profiles].every(
+    value => typeof value === "string" && value.length && !/[\t\r\n]/.test(value)
+  )) {
+    throw new Error(`Invalid unresolved bug in discovered-bugs.json (${id})`);
+  }
+  for (const profile of affected_profiles) {
+    console.log([app, profile, id].join("\t"));
+  }
+}
+NODE
 else
 	echo "Mode:    strict (all apps x profiles required to pass)"
 fi
@@ -240,9 +222,17 @@ for app in "${APPS[@]}"; do
 		--target-dir "$app_target_dir"
 
 	for profile in "${PROFILES[@]}"; do
-		known_bug=$(known_bug_for_cell "$app" "$profile")
-		if [ "$skip_known_bugs" -eq 1 ] && [ -n "$known_bug" ]; then
-			echo "==> [$app] 3.${profile} SKIPPED known compiler bug $known_bug (see examples/apps/discovered-bugs.json)"
+		known_bug=""
+		if [ "$skip_known_bugs" -eq 1 ]; then
+			# Qualified profiles can describe a different witness mode.
+			while IFS=$'\t' read -r bug_app bug_profile bug_id; do
+				if [ "$bug_app" = "$app" ] && [ "$bug_profile" = "$profile" ]; then
+					known_bug="${known_bug:+$known_bug,}$bug_id"
+				fi
+			done <"$tmp/unresolved.tsv"
+		fi
+		if [ -n "$known_bug" ]; then
+			echo "==> [$app] 3.${profile} SKIPPED unresolved bug $known_bug (see examples/apps/discovered-bugs.json)"
 			printf "%s\t%s\t%s\t-\t-\tXFAIL(%s)\tXFAIL(%s)\n" \
 				"$app" "$profile" "$native_digest" "$known_bug" "$known_bug" \
 				>>"$summary_rows"

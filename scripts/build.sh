@@ -1,21 +1,7 @@
 #!/usr/bin/env bash
 #
-# Builds the mires backend dylib and the mires-link binary, and prints
-# both paths (the dylib first, so a caller reading one line still gets it).
-#
-#   scripts/build.sh [extra cargo args...]
-#
-# The compiler is two programs now: the dylib rustc loads, which turns MIR into
-# object files, and `mires-link`, which turns object files into a program. The
-# dylib execs its sibling, so the two are always built together.
-#
-# The nightly used is pinned by ./rust-toolchain.toml, so plain `cargo` picks it
-# up automatically.
-#
-# Only those two packages are built. The workspace holds crates that have nothing
-# to do with compiling Rust to JavaScript (the DOM runtime and its macro), and a
-# script whose whole job is to produce the compiler should not fail because one of
-# those does not compile.
+# Build the compiler and CLI together. Callers read the backend path from
+# the first stdout line and the linker path from the second.
 
 set -euo pipefail
 

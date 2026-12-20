@@ -5,9 +5,9 @@
 //!    hoisting (triggered by `VecDeque` equality/hashing after rotation).
 //! 3. `intrinsics`: `try_lower_local_scalar_byte_copy` handling `ByteView` (`ThinPtr`) sources
 //!    via `charCodeAt` (triggered by `core::hash::sip::u8to64_le` on `&str`).
-//! 4. `ptr.rs` + `runtime/shim.js::retype_rc`: unwrapping ZST slice `*mut [()]` nested slot
+//! 4. `retype_rc` in `runtime/shim/08_heap.js` must unwrap nested `*mut [()]` slot
 //!    objects when reshaping `RcInner<[()]>` (triggered by `Rc<[()]>::from_iter`).
-//! 5. `runtime/shim.js::erase_array`: registering `_boxes` with `totalSize` stride when unwrapping
+//! 5. `erase_array` in `runtime/shim/04_views_arrays.js` must register the full stride when unwrapping
 //!    an indirect array element (triggered by `slice::rotate_right` on `[[u32; 4]]`).
 
 #![no_std]

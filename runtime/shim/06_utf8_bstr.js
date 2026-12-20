@@ -379,9 +379,6 @@ globalThis.__rt.bstr_copy_to = (s, so, dst, n) => {
   globalThis.__rt.copy_nonoverlapping(dst, { $b: bv.$b, $o: bv.$o + so }, n);
 };
 
-// bytes_is_ascii(s): `<[u8]>::is_ascii` on a `{ buf, off, len }` byte slice, one byte at a time
-// (`js-str=bytes`), where `core` reads a JavaScript array a word at a time through scalar views.
-// A byte is tested the way `core`'s own byte loop tests it, `b < 128`.
 globalThis.__rt.bytes_is_ascii = (s) => {
   const buf = s.$b;
   for (let i = s.$o, end = s.$o + s.$l; i < end; i++) if (!(buf[i] < 128)) return false;

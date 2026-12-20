@@ -386,8 +386,6 @@ impl JsCx<'_> {
         None
     }
 
-    /// Lowers authenticated `core::str::converts::from_utf8` / `run_utf8_validation`, and
-    /// `core::slice::<impl [u8]>::{starts_with,ends_with}` over `ByteStr` (`js-str=bytes`) views.
     pub(in super::super) fn lower_bstr_slice_search(
         &mut self,
         op: &Op,

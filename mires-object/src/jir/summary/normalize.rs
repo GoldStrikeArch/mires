@@ -13,40 +13,13 @@ use crate::jir::semantic::{
 };
 use crate::jir::JIR_SCHEMA;
 
-/// A body rewritten into the one canonical form two objects have to agree on.
+/// Cross-object comparison must resolve interned data by content. Different
+/// codegen units can assign the same ID to unrelated data, or different IDs
+/// to the same data.
 ///
-/// [`super::ItemSummary::body_hash`] is the hash of the body's *postcard bytes*: it addresses the
-/// blob in S3 and answers "are these the same bytes", which is what a content-addressed blob table
-/// needs and what a dedup rule must not use. Two crates that codegen one monomorphic item run the
-/// same MIR through the same encoder, but not necessarily through the same MIR pipeline: the
-/// sysroot is built with `-Zinline-mir` and an application crate is not, and the passes that do
-/// run leave different numbers of storage markers, nops, false edges, dead blocks and dead locals
-/// behind. Hashing raw bytes would treat semantically identical bodies as conflicts.
-///
-/// The normal form drops exactly what cannot change what the body does:
-///
-/// 1. `StatementKind::{StorageLive, StorageDead, Nop}` are dropped. Storage markers are liveness
-///    annotations for a stack the JavaScript lowering does not have, and a nop is a hole a pass
-///    left.
-/// 2. `Terminator::FalseEdge { real, .. }` and `Terminator::FalseUnwind { real, .. }` become
-///    `Goto(real)`. Both exist for borrowck; the imaginary edge and the false unwind edge are not
-///    taken at run time.
-/// 3. Blocks are renumbered in reverse postorder from the entry block over the successor relation
-///    *after* (2), so two identical CFGs numbered differently normalize equal. Blocks the walk does
-///    not reach are dropped: a pass that made a block unreachable and a pass that also deleted it
-///    agree here.
-/// 4. Locals are renumbered: the return local and the arguments first, in declaration order (their
-///    positions are ABI), then every other local in the order of its first mention in the walk of
-///    (3). A local no surviving statement mentions is dropped.
-/// 5. Origins take no part: they are not in [`Body`] at all. The one source position a body carries
-///    semantically, `Call::track_caller`, is kept — it is spelled into a `Location` value.
-/// 6. Interned strings, byte blobs and source facts are re-interned **by content** in first-mention
-///    order and hashed as content, so ids assigned by two different codegen units compare equal.
-/// 7. Types are [`crate::jir::semantic::TypeId`]s, which are already global stable hashes, and are
-///    hashed as they are.
-///
-/// The result is a [`Body`] again, so a tool can walk two normal forms in parallel and name the
-/// first field that differs; see `examples/jir-conflicts.rs`.
+/// Follow executable edges so borrow-checker artifacts and dead blocks do not
+/// affect identity. Keep argument order for the ABI and caller locations for
+/// `#[track_caller]`, even when diagnostic origins differ.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NormalizedBody {
     /// The rewritten body. Its [`StrId`]/[`BytesId`]/[`SourceFactId`]s index the tables below, not

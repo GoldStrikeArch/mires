@@ -1,6 +1,5 @@
-//! Baseline JavaScript value spellings (masks, literals, tags, structural clones) derived from
-//! [`TypeTable`] facts (`is_indirect`, `needs_clone`, `enum_repr`, `int_info`, `peeled`, `field`).
-//! See `CONTRACT.md` ("JavaScript Value Representation") for canonical shapes.
+//! Derive JavaScript values from the active type table. Specialization can
+//! change a type's representation without changing its Rust identity.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 

@@ -97,7 +97,6 @@ impl FeatureSelection {
 pub struct CrateChunk {
     /// Chunk name (e.g., `"counter"`, `"shared"`).
     pub name: String,
-    /// Chunk kind (`Entry` or `Shared`).
     pub kind: EntryKind,
     /// Published JavaScript file path inside `out_dir`.
     pub path: PathBuf,
@@ -114,7 +113,7 @@ pub struct CrateChunk {
 /// Artifacts emitted by [`Crate::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateArtifacts {
-    /// Primary compiled JavaScript program (`.mjs` for ESM, `.js` for script).
+    /// Main JavaScript module.
     pub program: PathBuf,
     /// Source map emitted beside `program`, when `source_map` is enabled.
     pub source_map: Option<PathBuf>,
@@ -160,32 +159,6 @@ impl CrateArtifacts {
     }
 }
 
-/// Ergonomic builder for compiling a Cargo crate (with its own `Cargo.toml`, `std`,
-/// `alloc`, and crates.io dependencies) to JavaScript from a host `build.rs`.
-///
-/// Defaults:
-/// * `format`: [`ModuleFormat::Esm`]
-/// * `runtime`: [`RuntimeMode::Inline`] (or [`RuntimeMode::External`] when chunks or
-///   `shim_module` are configured without an explicit `.runtime(...)`)
-/// * `dts`: `true`
-/// * `source_map`: `true`
-/// * `profile`: [`super::profile_from_cargo()`] (`ReleaseSpeed` in release builds, `Dev` otherwise)
-/// * `out_dir`: `$OUT_DIR`
-/// * `target_dir`: `<target_root>/mires-target` derived from Cargo's `OUT_DIR` (isolated from
-///   the outer Cargo `.cargo-lock` and stable across `OUT_DIR` hashes), falling back to
-///   `<out_dir>/mires-target` for non-Cargo output paths
-/// * `auto_install`: `false`
-/// * `skip_on_clippy`: `false`
-/// * `skip_on_rust_analyzer`: `false`
-///
-/// ```rust,no_run
-/// let artifacts = mires_build::Crate::new("../client")
-///     .release()
-///     .emit_rust_module("client_assets.rs")
-///     .build()
-///     .unwrap();
-/// println!("built {}", artifacts.program.display());
-/// ```
 /// Cargo target selection for [`Crate`] (`--lib` or `--bin <name>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetSelection {
@@ -195,6 +168,17 @@ pub enum TargetSelection {
     Bin(String),
 }
 
+/// Compile a client package from the host's `build.rs`. The nested Cargo
+/// invocation uses a separate target directory to avoid the host's build lock.
+///
+/// ```rust,no_run
+/// let artifacts = mires_build::Crate::new("../client")
+///     .release()
+///     .emit_rust_module("client_assets.rs")
+///     .build()
+///     .unwrap();
+/// println!("built {}", artifacts.program.display());
+/// ```
 #[derive(Debug, Clone)]
 pub struct Crate {
     pub(super) manifest_path: PathBuf,
@@ -308,7 +292,7 @@ impl Crate {
         self
     }
 
-    /// Control TypeScript `.d.ts` declaration emission (`--dts` / `--no-dts`). Defaults to `true`.
+    /// Control TypeScript declaration emission (`--dts` / `--no-dts`).
     #[must_use]
     pub fn dts(mut self, on: bool) -> Self {
         self.common.dts = Some(on);
@@ -405,9 +389,7 @@ impl Crate {
         self
     }
 
-    /// Emit a zero-dependency Rust assets module `<out_dir>/<file_name>` exposing `ENTRY_NAME`,
-    /// `ENTRY_JS`, `ENTRY_SHA256`, `SOURCE_MAP`, `ChunkAsset`, `CHUNKS`, `FILES`,
-    /// `EXTERNAL_IMPORTS`, and `MANIFEST_JSON` for inclusion via
+    /// Emit a Rust module containing the published assets for inclusion via
     /// `include!(concat!(env!("OUT_DIR"), "/..."))`.
     #[must_use]
     pub fn emit_rust_module(mut self, file_name: impl Into<String>) -> Self {

@@ -33,7 +33,7 @@ cargo_mires="$root/target/release/cargo-mires"
 tsc_bin="$root/node_modules/.bin/tsc"
 
 if [ ! -x "$cargo_mires" ]; then
-	echo "react-vite-e2e.sh: missing $cargo_mires (run cargo build --release -p cargo-mires)" >&2
+	echo "react-vite-e2e.sh: missing $cargo_mires (run 'bash scripts/build.sh --locked' from the repository root)" >&2
 	exit 1
 fi
 

@@ -1,8 +1,5 @@
-//! Unified typed pass-control configuration (`PassConfig`) consolidating `Opts` pass flags,
-//! `MIRES_JIR_PASSES` (`JirPassMask`), and `MIRES_DISABLE_PASSES` (`PassGroupMask`).
-//!
-//! Every optimizer, representation planner, ABI planner, and JS-AST pass queries [`PassConfig`]
-//! instead of reading scattered environment variables or conflated Gen-1 pass flags directly.
+//! Environment overrides can change generated code even when the command line
+//! is identical. Include the effective masks in partition cache keys.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

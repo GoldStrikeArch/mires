@@ -683,19 +683,9 @@ globalThis.__rt.note_prefix = (obj, chain) => {
   return obj;
 };
 
-// erase(p, size): `p as *const ()`, where `size` is the size of the pointee
-// being erased.
-//
-// The value is the pointer itself, unchanged in everything a dereference or a
-// comparison reads -- that is what lets `core::fmt` hand the erased pointer
-// straight to a formatter expecting a `&T` (CONTRACT.md, the casts table). What
-// it gains is `es`, the element size the type no longer says: `<*const T>::addr`
-// is written `transmute(self.cast::<()>())`, so without a record of it the
-// address of `&v[1]` would come out one past the address of `&v[0]` instead of
-// four, and every alignment predicate built on it would lie.
-//
-// A record that already counts in bytes (`sc`) knows its own scale, and an
-// address is a number with no offset to scale; both come back unchanged.
+// Casting to *const () erases the element type. Preserve the stride so a
+// later address calculation still measures byte distances, and leave the
+// original slot usable through the typed reference expected by core::fmt.
 globalThis.__rt.erase = (p, size, kind) => {
   if (p === null || typeof p !== "object") return p;
   if (p.$s !== undefined || p.$es !== undefined || p.$b === undefined) return p;

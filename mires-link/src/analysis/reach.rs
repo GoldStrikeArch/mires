@@ -32,7 +32,6 @@ enum OpInterception {
     NativeVecCallSite,
     /// `core::str` fast comparison/search hooks (`Bstr*`).
     FastStrHook,
-    /// `js-str=bytes` `str` call-site identities (including `<[u8]>::is_ascii`).
     StrCallSite,
     /// Native `BTreeMap` and iterator operations (`BTreeMap*`).
     BTreeMapOp,
@@ -705,9 +704,8 @@ mod tests {
         assert!(pre_heap_typed.skips_hook_in_reachability(StandardOperation::TypedAlloc));
         assert!(!pre_heap_typed.skips_hook_in_reachability(StandardOperation::BstrEq));
 
-        // Under `fat_str = true` + `js-str=bytes`, `fat_region` replaces `Bstr*` fallback bodies
-        // with fat-slice `NativeBody`s: reachability skips expanding their fallback bodies, while
-        // call sites are NOT intercepted and the items themselves remain live (not dead hooks).
+        // Fat-slice replacements keep their symbols live even when reachability
+        // skips expansion of the original bodies.
         let fat_heap = HeapPlan {
             typed_heap_enabled: true,
             native_string_enabled: true,

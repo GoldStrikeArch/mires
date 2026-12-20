@@ -1747,7 +1747,7 @@ fn ordered_string_btree_map_declines_without_bstr_or_with_fat_str() {
             },
         )
         .is_ok(),
-        "js-str=bytes without fat_str must admit ordered String BTreeMap"
+        "byte strings without fat_str must admit ordered String BTreeMap"
     );
 }
 

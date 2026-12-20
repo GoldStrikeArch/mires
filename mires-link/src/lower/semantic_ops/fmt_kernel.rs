@@ -1,33 +1,9 @@
-//! The call-site format kernel: recognition and inline emission of proven `format_args!` sites.
+//! Recognize formatting machinery by its linked `BodySemantic::Standard` identity.
+//! Signature or expression shape alone cannot distinguish it from user code.
 //!
-//! A *site* is a consumer call — the linked `alloc::fmt::format` item
-//! ([`StandardOperation::FormatArgsToString`]) or the exact `String::write_fmt` op
-//! ([`StandardOperation::StringFmtWriteFmt`]) — whose `Arguments` operand is built in the same
-//! function by the linked `Arguments::new` item from a constant template and an array of linked
-//! `Argument::new_display` calls over proven default-`Display` values. Identity is exact, never
-//! shape: every callee resolves through the linked body's `BodySemantic::Standard` tag
-//! ([`analyze`]'s resolver), so a user function with the same signature is never mistaken for
-//! format machinery (`OPTIMIZER.md`: "the kernel inlines a format site only on exact identity").
-//!
-//! The planner ([`crate::plan::representation`]) runs [`analyze`] over each pre-commit `Func`:
-//! a proven site frees the consumer's edges to the machinery items, prices the machinery the
-//! commit would drop, and — when the destination labels native — **marks** the site in band by
-//! committing carriers onto the constructor calls' results (`Arguments::new` → the concatenated
-//! [`Carrier::FmtKernel`]; each `Argument::new_display` → the argument's host text; each single-use
-//! rename between those results and their consumers, [`Site::renames`], → the mark of the value
-//! it renames). The marks travel
-//! with the `Func` through phase C's optimizer, so [`intercept`] — the emission hook in
-//! `lower/js/call/` — needs no side table: a marked constructor call lowers to its text, the
-//! consumer call to the concatenation in the native `String` layout, and an *unmarked* machinery
-//! call stays a plain call to the baseline item. A marked call the emitter can no longer prove
-//! is a `Decline`, never a generic emission — the lane retry then prints the baseline program.
-//!
-//! Preservation invariants: a producer call feeding a template keeps its emission (only
-//! the constructor apparatus is recognized, and every recognized value must be used exactly once
-//! along the spine, so a value the rest of the function reads keeps its baseline meaning); a
-//! `String` display argument needs a planned native representation, not a runtime test; an
-//! identity-proven `format!` machinery call the pipeline cannot prove declines the whole item's
-//! format commit ([`Analysis::sites`] comes back empty), so nothing is elided out from under it.
+//! The planner marks single-use constructor chains in the IR. Preserve evaluation of
+//! argument producers. If emission cannot justify a marked call, decline the rewrite
+//! because its planned carriers may be incompatible with an ordinary call.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1073,11 +1049,8 @@ fn parse_stdlib_formatter_debug_path(
     Some((format, kind))
 }
 
-/// A borrow path the template and argument-list chases see through: `&v` itself (`[]`), or the
-/// reborrow `&*v` of a reference `v` (`[Deref]`), which names exactly what `v` already points at.
-/// Optimized MIR folds the reborrow away (`InstSimplify`); the runtime MIR `js-cleanup=on`
-/// prepares without the optimization passes keeps it, so a cleanup build's `Arguments::new`
-/// receives its template as `&*template`.
+/// MIR simplification can erase `&*v`. For reference arguments, both forms
+/// point at the same template or argument list.
 fn is_borrow_or_reborrow(path: &[Proj]) -> bool {
     matches!(path, [] | [Proj::Deref])
 }
@@ -1732,19 +1705,8 @@ fn sweep_dead_spine_ops(
     }
 }
 
-/// Marks and rewrites all proven `format!`/`write!` sites directly for universal `NativeString`
-/// (`heap.native_string_enabled`).
-///
-/// Under universal `NativeString` (`js-str=bytes` + `{ s, cap }`), every `String` stays
-/// `Carrier::Baseline` universally and every `&str` is already a UTF-8 byte string. Proven sites
-/// (both `Arguments::new` call chains and rustc 1.99 MIR-inlined `Arguments`/`Placeholder`
-/// aggregates) rewrite their constructor ops into flattened `Callee::Nop` `FormatArgumentNew*`
-/// and `FormatArgsNew` calls carrying `Carrier::FmtKernel`, then sweep the now-dead argument
-/// array / `Placeholder` / `RawView` / `Transmute` spine ops so neither dead array literals nor
-/// stale `&String -> NonNull<()>` raw erasures remain. Each rewritten function is carrier-verified
-/// before installation.
-///
-/// Returns the names of every modified function.
+/// After rewriting the constructors, sweep the old argument and placeholder
+/// operations so no erased raw references to native strings survive.
 pub(crate) fn commit_universal_native_string_sites<S>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<crate::jir::repr::VerifiedFunc<S>, Decline>>,
@@ -3203,12 +3165,7 @@ use crate::jir::decline::OpClass;
 use crate::lower::js::call::Lowered;
 use crate::lower::js::{decline, JsCx, Res};
 
-/// The kernel's emission hook (`lower/js/call.rs`): the inline lowering of a marked format call,
-/// `None` for every call the plan did not commit.
-///
-/// A mark is a committed non-`Baseline` carrier on a constructor call's result — a shape only
-/// [`crate::plan::representation`] produces, and only on identity-proven sites — so `off`,
-/// `report` and an uncommitted `on` run never reach past the identity check here.
+/// A recognized format operation still needs a committed carrier before interception.
 pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
     let OpKind::Call {
         callee,
@@ -3632,8 +3589,6 @@ fn format_text(
                 jsast::method_call(jsast::id("String"), "fromCodePoint", vec![loaded])
             }
         }
-        // Under `js-str=bytes` / universal `NativeString`, every `&str` is already a well-formed
-        // UTF-8 byte string.
         (ArgFormat::Display, DisplayKind::Str) => {
             if byte_strings || cx.is_host_utf16() {
                 loaded

@@ -1,9 +1,5 @@
-//! 2-hop transitive `extern "C"` -> `extern "Rust"` -> `extern "C"` foreign import.
-//!
-//! `bridge` holds no drops and calls `rust_mid`, which calls the `"C"` import `host_throw`.
-//! Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`), the transitive check walks `bridge` -> `rust_mid`
-//! -> `host_throw` and refuses `guarded_c_rust_c`'s call to `bridge`, naming `extern "C-unwind"`.
-//! Under `-Cpanic=abort`, `js-cleanup=on` runs `Guard::drop` on the throw.
+//! The unwind check must follow `bridge` through `rust_mid` to the potentially
+//! throwing import, even though `bridge` itself has no cleanup obligations.
 
 #![no_std]
 #![no_main]

@@ -203,7 +203,6 @@ impl RawAllocReach {
     }
 }
 
-/// Whole-program Tier-A typed native heap lowering mode (AGENTS.md Pattern 4).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TypedHeapMode {
     /// Tier-A typed heap disabled (`dev` builds, custom allocators, or unsafe byte retyping /
@@ -340,15 +339,11 @@ impl World2Mode {
 /// Whole-program heap and `_boxes` tracking plan passed into JIR-to-JS lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapPlan {
-    /// Whether full unregistered Tier A typed native heap lowering is active (`opts.is_optimized()`
-    /// and `!non_rc_raw_alloc_reachable`). Always matches `typed_heap_mode.is_unregistered()`.
+    /// Mirrors `typed_heap_mode.is_unregistered()`.
     pub typed_heap_enabled: bool,
-    /// Whole-program 3-state Tier-A typed-heap mode (`Off` / `BlkRegistered` / `Unregistered`).
     pub typed_heap_mode: TypedHeapMode,
-    /// Whole-program World-2 linear ArrayBuffer / mixed-region heap mode.
     pub world2_mode: World2Mode,
-    /// Whether universal native `{ s, cap }` `String` is active (`opts.is_optimized()` + `js-str=bytes`,
-    /// proven zero direct `.vec` / `Aggregate` / `Transmute` access to `String` internals).
+    /// Native strings require that no reachable code depend on the internal Vec layout.
     pub native_string_enabled: bool,
     /// Whether any reachable code can observe `String::capacity()` (directly or via `into_bytes` /
     /// fallback functions), requiring `NativeString` mutating ops to maintain `RawVec` amortized

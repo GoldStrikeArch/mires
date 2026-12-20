@@ -1,23 +1,7 @@
-//! `vec.into_iter().map(..).collect::<Vec<_>>()` and its relatives, where `alloc` would collect in
-//! place: reuse the source allocation for the result whenever the result's element fits in the
-//! source's (`alloc::vec::in_place_collect`).
-//!
-//! Reusing it means reinterpreting a block of one element type as a block of another: the buffer
-//! pointer is cast from `*mut Src` to `*mut Dst` and written through while the rest of the source
-//! is still being read. A heap block here is a JavaScript array of one element representation,
-//! retyped at most once (`CONTRACT.md`, "Allocation"), so that cast has no meaning unless the two
-//! types happen to share one. When they did not, the reuse was a compile-time refusal (`(u32,
-//! usize)` to `usize`), a run-time one (a newtype to its field) or a buffer projected into its
-//! first element (a one-tuple to its field). The custom sysroot therefore collects in place only
-//! when the element type stays the same, where the cast is the identity
-//! (`patches/0014-same-type-in-place-collect.patch`); every other pair is collected into an
-//! allocation of its own, as it is whenever the layouts do not fit.
-//!
-//! Covered, changing type: a smaller element, a newtype, a one-tuple, two same-sized aggregates,
-//! an owning element, a partly consumed source whose remaining elements must still drop, a
-//! `filter_map`, and the shape the MiniSearch port collected (four fields to a struct). Keeping
-//! the type, in place: a `map`, and a `filter` and a `take` over a `Drop` element, each checked
-//! for the reused allocation (the source's capacity), the values and the drop counts.
+//! Collecting in place can write destination elements while the source still
+//! has unread elements. Compatible Rust layouts need not share a JavaScript
+//! representation. See `patches/0014-same-type-in-place-collect.patch` for
+//! the type identity check that limits reuse.
 
 #![no_std]
 #![no_main]
@@ -75,7 +59,10 @@ fn singles(values: Vec<(u32,)>) -> Vec<u32> {
 
 #[inline(never)]
 fn points(pairs: Vec<(u32, u32)>) -> Vec<Point> {
-    pairs.into_iter().map(|(x, y)| Point { x: x + y, y }).collect()
+    pairs
+        .into_iter()
+        .map(|(x, y)| Point { x: x + y, y })
+        .collect()
 }
 
 #[inline(never)]
@@ -92,7 +79,10 @@ fn doubled(values: Vec<u32>) -> Vec<u32> {
 
 #[inline(never)]
 fn odd_kept(items: Vec<Counted<'_>>) -> Vec<Counted<'_>> {
-    items.into_iter().filter(|item| item.value % 2 == 1).collect()
+    items
+        .into_iter()
+        .filter(|item| item.value % 2 == 1)
+        .collect()
 }
 
 #[inline(never)]

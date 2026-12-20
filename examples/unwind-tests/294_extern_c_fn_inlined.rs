@@ -1,11 +1,6 @@
-//! 293 with `middle` marked `#[inline(always)]`.
-//!
-//! Without MIR inlining this is 293's direct call. With `MIRES_RUST_MIR_INLINE=on` rustc inlines
-//! `middle` into `guarded_inlined`: the call disappears, and `middle`'s `UnwindTerminate(Abi)` edge
-//! is left inside the caller, whose cleanup for `Guard` rustc had already removed. In unwind mode
-//! the backend refuses both forms and names the inlined function and the fix. Under the default
-//! `-Cpanic=abort` the program compiles, and `js-cleanup=on` keeps the drop on a host throw.
-//! `scripts/unwind-mode-test.sh` runs both modes, with and without MIR inlining.
+//! After MIR inlining, `middle` can leave its `UnwindTerminate(Abi)` edge in
+//! the caller, whose cleanup was already removed. The unwind diagnostic must
+//! still identify `middle` as the non-unwinding boundary.
 
 #![no_std]
 #![no_main]
@@ -27,7 +22,7 @@ extern "C" fn middle(throwing: bool) {
     unsafe { host_note(if throwing { -1.0 } else { 2.0 }) };
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `1`.
+/// Inlining must preserve the origin of the non-unwinding call for diagnostics.
 #[unsafe(no_mangle)]
 pub fn guarded_inlined(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

@@ -1,22 +1,5 @@
 #!/usr/bin/env bash
-#
-# Diff-aware fast local pre-push gate (~30-60s).
-#
-# Inspects files changed relative to origin/main (plus staged/unstaged/untracked
-# working tree edits) and runs ONLY the targeted checks
-# that catch CI failures before pushing without waiting 70 minutes for full CI.
-#
-# Usage:
-#   scripts/fast-gate.sh [options]
-#
-# Options:
-#   --base <ref>       Git ref to diff against (default: origin/main if present, else HEAD~1)
-#   --all              Run every fast bucket regardless of diff
-#   --no-fuzz          Skip the 9-seed fast differential fuzz smoke
-#   --no-oracle        Skip the fast crates oracle check when CLI/std changed
-#   -j, --jobs <N>     Parallel worker count for fuzz smoke (default: 4)
-#   --install-hooks    Set `git config core.hooksPath .githooks` and exit
-#   -h, --help         Show this help text
+# Select local pre-push checks from the diff, including working tree changes.
 
 set -euo pipefail
 
@@ -31,7 +14,7 @@ usage: scripts/fast-gate.sh [options]
 Options:
   --base <ref>       Git ref to diff against (default: origin/main if present, else HEAD~1)
   --all              Run every fast bucket regardless of diff
-  --no-fuzz          Skip the 9-seed (1/family) fast differential fuzz smoke
+  --no-fuzz          Skip the fast differential fuzz smoke
   --no-oracle        Skip the fast crates oracle check when CLI/std changed
   -j, --jobs <N>     Parallel worker count for fuzz smoke (default: 4)
   --install-hooks    Set `git config core.hooksPath .githooks` and exit
@@ -308,7 +291,6 @@ fi
 
 echo "==> [fast-gate] base=$base_ref changed=${#changed_files[@]} buckets=(compiler=$touch_compiler cli=$touch_cli runtime=$touch_runtime ecosystem=$touch_ecosystem plugins=$touch_plugins react_bindgen=$touch_react_bindgen react_memo=$touch_react_memo scaffold=$touch_scaffold) crates=($crates_label)"
 
-# 1. Always: shim sync check + formatting + workspace clippy + shell syntax check on touched scripts.
 step "node scripts/build-shim.mjs --check"
 node scripts/build-shim.mjs --check
 
@@ -351,7 +333,6 @@ if [ "${#touch_scripts[@]}" -gt 0 ]; then
 	fi
 fi
 
-# 2. Targeted unit tests for every touched workspace crate.
 if [ "${#touch_crates[@]}" -gt 0 ]; then
 	test_args=(test --locked)
 	for c in "${touch_crates[@]}"; do
@@ -366,7 +347,6 @@ if [ "$touch_ecosystem" -eq 1 ]; then
 	cargo test --manifest-path ecosystem/Cargo.toml --workspace
 fi
 
-# 3. Compiler/linker/runtime fast integration smoke.
 compiler_built=0
 if [ "$touch_compiler" -eq 1 ]; then
 	step "Incremental compiler build (scripts/build.sh --locked)"
@@ -395,12 +375,11 @@ if [ "$touch_compiler" -eq 1 ]; then
 	fi
 
 	if [ "$run_fuzz" -eq 1 ]; then
-		step "Fast 1-per-family differential fuzz smoke (10 seeds, dev + release-speed, --no-shrink)"
+		step "Differential fuzz smoke (scripts/fuzz/run.sh --fast-smoke)"
 		bash scripts/fuzz/run.sh --fast-smoke -j "$jobs"
 	fi
 fi
 
-# 4. Runtime / JS harness tests if runtime/shim* or scripts/*.mjs changed.
 if [ "$touch_runtime" -eq 1 ]; then
 	if [ "$compiler_built" -eq 0 ] && [ ! -f "$root/target/release/mires-link" ] && [ ! -f "$root/target/debug/mires-link" ]; then
 		step "Building mires-link for runtime shim tests"
@@ -414,7 +393,6 @@ if [ "$touch_runtime" -eq 1 ]; then
 		scripts/runtime-*.test.mjs
 fi
 
-# 5. JS bundler plugin tests & strict `.d.mts` typecheck.
 if [ "$touch_plugins" -eq 1 ]; then
 	step "JS bundler plugin unit & integration tests (unplugin-mires + vite-plugin-mires)"
 	node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
@@ -425,7 +403,6 @@ if [ "$touch_plugins" -eq 1 ]; then
 	fi
 fi
 
-# 6. CLI / std / build / DX fast integration smoke.
 if [ "$touch_cli" -eq 1 ] || [ "$touch_react_bindgen" -eq 1 ] || [ "$touch_react_memo" -eq 1 ] || [ "$touch_scaffold" -eq 1 ] || [ "$touch_plugins" -eq 1 ]; then
 	if [ "$compiler_built" -eq 0 ]; then
 		step "Release compiler & cargo-mires build (scripts/build.sh --locked)"

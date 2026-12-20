@@ -1,8 +1,5 @@
-//! Host-boundary converter synthesis for `js-str=bytes`.
-//!
-//! Walks reachable JIR types to classify how values containing `str` cross between Rust byte
-//! strings and host UTF-16 strings, hashes each converter shape to a deduplicated `$bstr$` name,
-//! and synthesizes the corresponding [`LinkItem`] declarations.
+//! Nested strings cross the host boundary too. Sharing converters by shape
+//! avoids generating the same traversal for structurally equivalent types.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1581,9 +1578,6 @@ impl<'a> ConvCx<'a> {
     }
 }
 
-/// `value`, a JavaScript value of Rust type `ty`, as it must cross the host boundary in
-/// `direction`: every `str` it reaches converted, everything else exactly as it was, so the host
-/// sees what it sees under `js-str=utf16` and Rust holds what it would have held.
 #[cfg(test)]
 pub fn host_convert(
     table: &TypeTable,

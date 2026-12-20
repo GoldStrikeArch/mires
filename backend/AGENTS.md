@@ -1,16 +1,11 @@
-# `backend` & Wire Schema Agent Traps
+# Backend and wire schema
 
-Read root [`AGENTS.md`](../AGENTS.md) first. This file covers traps specific to `backend/` (`rustc_codegen_mires`) and the shared wire schema in `mires-object/`.
+Read the [root rules](../AGENTS.md) for build and cache requirements. This guide also covers `mires-object`.
 
-## Sysroot Cache & Crate Boundary Traps
+- `backend/` uses `#![feature(rustc_private)]` against the pinned nightly in [rust-toolchain.toml](../rust-toolchain.toml) and targets [mires32-unwind.json](../targets/mires32-unwind.json) (`-Cpanic=unwind`) or `wasm32-unknown-unknown` (`-Cpanic=abort`). Sysroot builds also patch upstream `core`/`alloc` via [patches/](../patches/) (including diagnostic items recognized during classification).
+- Postcard uses positional fields and variant indices. Append variants to preserve existing indices. For wire changes bump the affected constant (`FORMAT_VERSION`, `JIR_SCHEMA`, `PHYSICAL_SUMMARY_FORMAT`, `THIN_SUMMARY_FORMAT`, `MANIFEST_VERSION`, `ARTIFACT_SCHEMA`), rebuild the producer and regenerate incompatible artifacts. Follow the [object reader](../mires-object/src/object.rs), [JIR schema](../mires-object/src/jir/mod.rs), [summary formats](../mires-object/src/jir/summary/), [manifest](../mires-object/src/manifest.rs) and [artifact schema](../mires-object/src/artifact.rs).
+- Keep diagnostic spans and names in `OriginTable` so `Body: Eq` and `semantic_hash` stay CGU-independent. A `#[track_caller]` location visible to Rust is semantic. Intern IDs are local to their table, so compare [normalized bodies](../mires-object/src/jir/summary/normalize.rs) across codegen units. Keep positional origins with the selected body.
+- [Classify FFI boundaries](src/jir/classify.rs) once while `TyCtxt` is available. TypeScript declarations and JS marshaling must consume that same classification.
+- Use `TypeTxn` to roll back partial encodings. When checking unwinding across foreign ABIs in [unwind_check.rs](src/unwind_check.rs), instantiate generic inlined callees before judging whether they can unwind, and verify with `bash scripts/unwind-mode-test.sh`.
 
-- **Backend edits invalidate every sysroot:** `mires-config/src/sysroot.rs` hashes the built `rustc_codegen_mires` dylib (`-Cllvm-args=js-producer=<sha256>`). Never move link-time optimization, JS-AST, or runtime-emitter logic into `backend/` or `mires-object/`.
-- **Pinned nightly & targets:** `backend/` uses `#![feature(rustc_private)]` against the exact nightly in [`rust-toolchain.toml`](../rust-toolchain.toml) and compiles target crates for [`targets/mires32-unwind.json`](../targets/mires32-unwind.json) (32-bit `usize`/pointers, `-Cpanic=unwind`) or `wasm32-unknown-unknown` (`-Cpanic=abort`).
-- **Rebuild via script:** Always rebuild with `bash scripts/build.sh --locked` (with `CARGO_INCREMENTAL` unset for reproducible sysroots).
-
-## Wire Schema & Encoding Traps
-
-- **Positional `postcard` versioning:** `mires-object` serializes JIR-S, objects, manifests, and physical summaries with positional `postcard`. Any added/reordered/changed struct field or enum variant requires bumping the corresponding constant (`JIR_SCHEMA`, `FORMAT_VERSION`, `MANIFEST_VERSION`, `PHYSICAL_SUMMARY_FORMAT`), syncing [`CONTRACT.md`](../CONTRACT.md) (checked by `mires-object` unit tests), and rebuilding sysroots.
-- **Semantic purity (`Body: Eq`):** Never put source spans, file paths, or diagnostic strings inside `mires-object/src/jir/{semantic,types}.rs`. Diagnostic metadata belongs exclusively in `OriginTable` so `semantic_hash` and `NormalizedBody` stay crate/CGU-independent.
-- **Single-source FFI classification:** `TypeMeta::boundary_kind` is classified once from `TyCtxt` in `backend/src/jir/classify.rs` and consumed identically by `.d.mts` synthesis (`backend/src/dts.rs`) and link-time marshaling (`mires-link/src/lower/js/export_boundary/`). Never duplicate type classification logic in `dts.rs` or `mires-link`.
-- **RAII encoding & unwind checks:** Guard `TypeTable` encoding mutations with `TypeTxn` so declined/partial items roll back cleanly. Keep `backend/src/unwind_check.rs` instantiating generic `data.inlined` callees when checking non-unwinding foreign ABIs (`scripts/unwind-mode-test.sh`).
+To inspect [duplicate resolution](../mires-object/src/jir/summary/merge.rs), pass `-Cllvm-args=js-jir-dump-conflicts=PATH` or run `cargo run -p mires-jir-ssa --example jir-conflicts -- <objects-or-rlibs>...`.

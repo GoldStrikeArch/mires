@@ -693,10 +693,7 @@ pub struct LowerEnv<'a> {
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
     pub nested_clone: crate::lower::NestedClone,
-    /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
-    /// Effective runtime wire representation of shared `&str` values (`Bytes` or `FatSlice`).
-    /// `FatSlice`).
     pub str_repr: crate::lower::StrWireRepr,
     /// Whether emitted cleanup landing pads bracket `Drop` execution with `__rt.unwind_enter` /
     /// `__rt.unwind_exit` (`mires-std` unwinding panic tracking).
@@ -728,8 +725,6 @@ pub struct LowerEnv<'a> {
     ptr_to_int: ptr::PtrToIntAnalysis,
     /// Per-function typed SSA scalar `compare_bytes == 0 / != 0` lowering plan.
     scalar_compare_eq: ptr::ScalarCompareEqAnalysis,
-    /// `js-str=bytes`: dense O(1) table of `as_bytes()` views this body holds as the string itself
-    /// ([`LowerEnv::byte_view`]), empty when none exist.
     byte_string_views: IndexVec<ValueId, Option<ByteView>>,
     /// Boxed scalar cells whose borrows only feed read-only `Deref` or `HostPayload::Map` key
     /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
@@ -2118,7 +2113,6 @@ impl<'a> LowerEnv<'a> {
             .is_some_and(|&f| (f & VF_INLINE) != 0)
     }
 
-    /// `js-str=bytes`: whether `v` is a closed byte-string view over `&str` / `&String`.
     #[inline]
     pub fn byte_view(&self, v: ValueId) -> Option<ByteView> {
         self.byte_string_views.get(v).copied().flatten()

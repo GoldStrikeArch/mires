@@ -1,5 +1,5 @@
 //! `f32`/`f64` NaN-payload constants must preserve their payload and sign bit
-//! across both lanes, unwind/abort, and MIR inlining (MIRES-023), while canonical
+//! with and without MIR inlining, while canonical
 //! quiet NaNs and all non-NaN edge constants continue to round-trip accurately.
 
 #![no_std]

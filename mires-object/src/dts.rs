@@ -1,8 +1,5 @@
-//! `.d.ts` wire representation shared between the producer (`backend/src/dts.rs`) and
-//! `mires-jsast::dts` (`module_dts`).
-//!
-//! Each exported entry point's signature is computed during codegen (where `TyCtxt` is) and
-//! serialized as a [`Dts`] inside the object file's S4 baseline section.
+//! The backend captures TypeScript signatures while rustc type information is
+//! available. The linker decides which declarations belong to each output module.
 
 use std::collections::{BTreeMap, BTreeSet};
 

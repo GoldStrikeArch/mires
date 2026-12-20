@@ -42,7 +42,6 @@ fn is_opaque_native_type(
     opaque_types.is_some_and(|set| set.contains(&ty) || set.contains(&table.peeled(ty)))
 }
 
-/// Read-only `js-str=bytes` specialization mode for an immutable `&[u8]` parameter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ByteStrParam {
     /// Whole `&str`-backed `&[u8]` passed as 1 JS parameter `p` (a Latin-1 byte string with
@@ -198,8 +197,7 @@ pub enum FlatParamKind {
         field_tys: Vec<TypeId>,
         zero_offset: bool,
     },
-    /// Read-only `js-str=bytes` specialization for an immutable `&[u8]` parameter (mutually
-    /// exclusive with canonical `Slice`). Remains one semantic JIR parameter until Phase C.
+    /// Keep the slice as one semantic parameter until JS lowering.
     ByteStr {
         mode: ByteStrParam,
         usize_ty: TypeId,

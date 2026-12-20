@@ -1,30 +1,8 @@
-//! Whole-program linking: reachability, zombie reporting and emission.
+//! The initial reachability walk prepares dependencies from object summaries. Lowering
+//! and deduplication can change that graph. Only the final graph determines which
+//! declarations are emitted and which reachable zombies must be diagnosed.
 //!
-//! # What "linking" means here
-//!
-//! There is no linker. A program is the set of JavaScript items reachable from its roots, printed
-//! in an order that respects module level initialization. So the link step is a graph walk:
-//!
-//! 1. collect every item from this crate's compiled modules and from each linked rlib — the summary
-//!    index and the printed text only, never a JIR body;
-//! 2. deduplicate — the same generic instantiation may be codegenned in several crates, which is
-//!    fine as long as the two spellings agree, and an outright bug if they do not;
-//! 3. mark the roots: the `#[no_mangle]`/`#[export_name]`/`#[used]` items **of the crate being
-//!    linked** and any `--js-root=NAME`;
-//! 4. breadth-first search over `refs` (the summary's `deps`) **intersected with the item table**,
-//!    remembering which item first reached each one;
-//! 5. decode and verify the JIR bodies of the reachable items, and only those;
-//! 6. report the zombies in reachable items only, each with the chain that made it reachable;
-//! 7. print the reachable items, module level bindings first.
-//!
-//! Step 4 is where the naming invariants earn their keep: `refs` is every identifier the item's
-//! JavaScript mentions, `Object` and `_3` and `bb` included, and the intersection is what turns
-//! that into a call graph. Step 5 is what keeps the link step's cost proportional to the program
-//! rather than to the sysroot: an unreachable body is never inflated.
-//!
-//! An rlib never gets here at all: the dylib hands it to rustc's own `link_binary`, which packs
-//! the objects into an archive for a later program link (`--crate-type bin`/`cdylib`/`dylib`) to
-//! read back.
+//! Keep decoding lazy so linking a small program does not inflate the entire sysroot.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -39,13 +17,11 @@ use crate::opts::Opts;
 
 mod chunks;
 mod classes;
+pub(crate) mod compile;
 mod dedup_items;
 mod dev_esm;
 mod emit;
 mod facades;
-// `pub(crate)`: the native-type planner (`plan/native_types.rs`) fills the sidecar's
-// `ReprBlock`, which is defined beside the sidecar it is rendered into.
-pub(crate) mod compile;
 mod hoist_consts;
 pub(crate) use hoist_consts::SLICE_POOL_MAX_ELEMS;
 pub(crate) mod partition;
@@ -802,8 +778,6 @@ fn read_archive_into(dcx: &Sink, path: &Path, out: &mut Read) {
 // The graph walk (move-consumed linker phases)
 // -------------------------------------------------------------------------------------------
 
-/// Phase 1: deduplicated item table with upfront-validated [`ResolvedLinkConfig`] and weak
-/// ecosystem fallbacks installed.
 struct DedupedTable<'a> {
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: partition::CguPartitionMap,
@@ -815,7 +789,6 @@ struct DedupedTable<'a> {
 /// Sentinel stored in `parent_idx` for reachability roots (no parent in the BFS tree).
 const NO_PARENT: u32 = u32::MAX;
 
-/// Phase 2: reachability walked and reachable JIR bodies decoded.
 struct DecodedProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: partition::CguPartitionMap,
@@ -830,8 +803,6 @@ struct DecodedProgram<'a> {
     pruned_dropped_bytes: usize,
 }
 
-/// Phase 3: JIR lane lowered, witness checked, ready for atomic facade installation and
-/// finalization.
 struct LoweredProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: partition::CguPartitionMap,
@@ -853,8 +824,6 @@ enum FinalizedStep {
     Cycle(Vec<LinkItem>),
 }
 
-/// Phase 4: facades installed, duplicates merged, summaries pruned to reachable, hybrid strings
-/// checked, zombies/misses reported, and static initialization order materialized.
 struct FinalizedProgram<'a> {
     table: BTreeMap<JsName, LinkItem>,
     cgu_map: partition::CguPartitionMap,
@@ -925,11 +894,7 @@ impl<'a> DedupedTable<'a> {
         parent_idx.resize(reachable.len(), NO_PARENT);
         let (pruned_dropped_items, pruned_dropped_bytes) =
             prune_unreachable_table(&mut self.table, &reachable, self.test_main);
-        // Source texts were already extracted during `read_all_inputs`; release S1 (`interns_section`
-        // when cached) and S6 (`sources`) immediately while keeping compressed S3 (`bodies`) and
-        // compressed S5 (`origins`) until `run_lane` completes so cold Phase-C origin lookups
-        // (zombies, `slice::align_to` casts, untracked `caller_location`) can decode S5 lazily
-        // under `OriginPolicy::None`. Line `1069` drops both buffers right after `run_lane`.
+        // Retain bodies for retries and origins for diagnostics during lowering.
         release_table_object_sections(&self.table, true, partition::OriginPolicy::All);
         DecodedProgram {
             table: self.table,
@@ -945,8 +910,7 @@ impl<'a> DedupedTable<'a> {
         }
     }
 
-    /// Walks S2 reachability without eagerly decoding non-exported JIR bodies so partitioned
-    /// baseline and ThinLTO pipelines can splice cache-hit partitions straight from disk.
+    /// Cache hits should require only summaries for non-exported items.
     fn reach_for_partitioned(mut self, dcx: &Sink) -> DecodedProgram<'a> {
         let (mut reachable, mut parent_idx) = reach_indexed(dcx, &self.table, &self.config.opts);
         let initial_count = reachable.len();
@@ -1034,11 +998,8 @@ impl<'a> DedupedTable<'a> {
                 parent_idx.push(NO_PARENT);
             }
         }
-        // Avoid calling `may_have_workspace_sources` on non-exported `.rlib` objects here so
-        // warm cache-hit partitioned links never decompress S1 interns eagerly. Keep compressed
-        // S5 (`origins`) attached across `run_lane` for lazy cold Phase-C lookups (`zombie`,
-        // `slice::align_to`, untracked `caller_location`); `run_lane` drops S3+S5 immediately on
-        // completion.
+        // Probing non-exported objects for workspace sources would decompress
+        // intern tables even on a cache hit.
         release_table_object_sections(&self.table, true, partition::OriginPolicy::All);
         DecodedProgram {
             table: self.table,
@@ -1121,8 +1082,7 @@ impl<'a> DecodedProgram<'a> {
                 }
             }
         }
-        // No Phase C retry is possible after `compile::run_with_cgu`; release compressed S3
-        // (`bodies`) and S5 (`origins`) buffers on all backing `Object`s immediately.
+        // Lowering has finished, so retries and lazy origin reads are complete.
         release_table_object_sections(&self.table, false, partition::OriginPolicy::None);
         if crate::opt::witness::strict_zero_failures() {
             eprintln!(
@@ -1287,8 +1247,7 @@ fn render_synthesized_item(
 }
 
 impl<'a> LoweredProgram<'a> {
-    /// Runs one facade installer and atomically propagates every `(facade_name, moved_body_name)`
-    /// rename into `self.lane_run`, ensuring facade renames can never be forgotten.
+    /// Attribute measurements to the renamed body when a facade takes its name.
     fn apply_facade_pass(
         &mut self,
         install: impl FnOnce(
@@ -2253,9 +2212,8 @@ fn write_reports_and_sidecars(
 pub(super) fn collect_jir_link_dependencies(jir: &crate::item::LinkJir) -> Vec<JsName> {
     let mut deps = Vec::new();
     if let (Some(body), Some(interns)) = (jir.body(), jir.interns()) {
-        // Lowering can introduce runtime operations absent from baseline text, such as
-        // the abort classifier on a cleanup edge. Prepare the namespace when defined;
-        // final emitted references still decide whether its import survives.
+        // Cleanup edges can introduce an abort classifier, so prepare the shim namespace
+        // even when the initial references omit it. The final graph may drop the import.
         deps.push(JsName::new(SHIM_NAMESPACE.to_owned()));
         deps.extend(
             body.link_dependencies()
@@ -2299,13 +2257,8 @@ struct DecodedWaveEntry {
     jir_deps: Option<Vec<JsName>>,
 }
 
-/// Decodes the baseline graph and, for JIR lanes, its potential semantic dependencies.
-///
-/// Each verified body can reveal items absent from its baseline declaration, including cleanup
-/// glue. Those items and their baseline support graphs are prepared before lowering. Final
-/// emitted references decide which prepared items survive. Unrelated bodies remain lazy.
-/// An invalid body is a rebuild error, never a silent fallback. `MIRES_JIR_SELFCHECK=1` reports
-/// the number of prepared items and decoded bodies.
+/// Decoded bodies can expose additional dependencies such as cleanup glue. Prepare their
+/// transitive closure before lowering so a newly emitted reference has a definition.
 fn decode_reachable_bodies(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,

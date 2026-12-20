@@ -14,19 +14,13 @@ pub mod verify;
 #[cfg(test)]
 mod tests;
 
-/// Wire schema version for every serialized type in this module.
-///
-/// Postcard encodes enum variants and struct fields positionally, so any non-append-only layout
-/// change bumps `JIR_SCHEMA` and forces stale objects/sysroots to be rejected rather than misread.
-/// See the crate documentation for the append-only rule and git history for past bumps.
+/// Wire schema version for the serialized JIR types.
 pub const JIR_SCHEMA: u16 = 38;
 
 use serde::{Deserialize, Serialize};
 
-/// One item's JIR-S: the semantic body and, beside it, its diagnostic origins.
-///
-/// What the encoder produces and what an object stores. The two travel together everywhere except
-/// in the object itself, where the body is content addressed in S3 and the origins live in S5.
+/// The encoder pairs each body with its positional origins. The object writer
+/// stores them separately so identical bodies can share a blob.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JirItem {
     pub body: Body,

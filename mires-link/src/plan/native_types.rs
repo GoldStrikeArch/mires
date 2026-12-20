@@ -1,27 +1,7 @@
-//! Whole-type native lowering for `Box<T, Global>` drop-glue elision and native JS `Map` / `Set`
-//! lowering for `BTreeMap<K, V, Global>` (including ordered iterators and `Clone`),
-//! `std::collections::HashMap<K, V, RandomState>`, `std::collections::HashSet<T, RandomState>`,
-//! and `mires_js::collections::HashMap<K, V>` (replaces the Gen-1 B1 min-cut planner).
-//!
-//! Gen-2 universal `String` (`{ s, cap }`) and `Vec` (`{ buf, len }` / `{ buf, len, cap }`)
-//! in `analysis/heap.rs` and `lower/js/call.rs` now serve all release profiles directly.
-//! This module retains the whole-type standard-container optimizations:
-//!
-//! 1. **Native `Box<T, Global>` drop-glue elision (`Carrier::NativeBox`)**: when the program uses
-//!    the default allocator and no reachable code derives raw pointers or observes allocation
-//!    identity of `Box<T>`, replace `DropGlue(Box<T>)` with `drop::box_drop` (calling exact
-//!    structural pointee glue if `T` needs drop and leaving deallocation to JS GC). Because
-//!    `Box<T>` keeps its exact baseline `{ buf, off }` shape, direct and indirect callers agree
-//!    without any private `$n1` version cloning.
-//! 2. **Whole-type native JS `Map` / `Set` lowering (`Carrier::NativeMap`)**: when every reachable
-//!    use of a concrete `BTreeMap<K, V, Global>` (and any `Iter`/`Keys`/`Values`/`IntoIter` it
-//!    produces), `std::collections::HashMap<K, V, RandomState>`,
-//!    `std::collections::HashSet<T, RandomState>`, or `mires_js::collections::HashMap<K, V>`
-//!    `TypeId` only passes through supported operations plus plain moves/borrows/field containment,
-//!    replace all reachable collection, iterator, and `DropGlue` bodies for that type with native
-//!    JS `Map` / `Set` + sorted-snapshot iterator bodies (storing direct non-`undefined` values
-//!    unboxed whenever `preserve_key`, `get_mut`, and `&V`-yielding iterators are absent and `get`
-//!    reference identity is unobserved).
+//! Replacing a collection's representation requires compatible operations for
+//! every reachable use of that type, including iterators and drop glue.
+//! Box deallocation can be elided only when its effects are unobservable.
+//! Destructors on the pointee must still run.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -8166,7 +8146,6 @@ mod tests {
         let prog = build_base_program(&f, None);
         let drop_glue = DropGlueIndex::default();
 
-        // 1. Under js-str=bytes + native_string_enabled + !fat_str: commits all 8 items!
         let heap = HeapPlan {
             native_string_enabled: true,
             fat_str: false,

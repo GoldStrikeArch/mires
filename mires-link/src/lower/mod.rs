@@ -1,40 +1,8 @@
-//! The JIR-S → JavaScript lowerer: one item in, one declaration out.
+//! The full lowering path produces declarations for the linker to validate and print.
+//! Functions can be built separately so whole-program passes see their callers and
+//! callees together. Statics and vtables lower directly from their JIR-S trees.
 //!
-//! This module is the contract between the lane driver (`link/lane/`) and the lowering itself
-//! (`lower/{ssa,fuse,structure,plan}.rs` and `lower/js/*`). A function runs the pipeline
-//! `ssa::build → fuse::plan → structure::structure → js::function::lower`; a `static` and a vtable
-//! are lowered from the body's own tree.
-//!
-//! # The contract
-//!
-//! [`lower_item`] is **total**: every input either produces a [`LoweredItem`] or a [`Decline`].
-//! It must never panic and must never emit a diagnostic — an item it cannot handle is a `Decline`
-//! that the driver counts, reports and falls back from, so the program still links. The
-//! declines are the vocabulary of `mires_object::jir::decline`, and the lowerer's own reason is
-//! [`LowerDecline::Other`], whose `op` names the class of construct that stopped it.
-//!
-//! # What the lowerer produces, and what the driver produces
-//!
-//! The lowerer produces an **AST**, never text. Printing is the driver's responsibility because
-//! the printed form depends on link-time options (`js-comments`, `js-minify`, source maps) that
-//! the lowerer does not thread. The driver builds an `mires_object::item::JsItem` out of what
-//! came back here and runs it through `minify::shorten_locals` and `JsItem::to_js_mapped`.
-//!
-//! What the lowerer therefore owes beyond the declaration is everything those two calls read that
-//! cannot be recovered from the AST: the `names` table that maps an emitted local to the Rust
-//! name behind it (the source map's `names` field), the item's own [`jsast::Loc`], its `.d.ts`
-//! signature, and the zombies its body carried. `refs` is returned too, and the driver checks it
-//! against the identifiers the printed declaration actually mentions: `refs` is what the
-//! reachability walk runs on, so a lowering that under-reports one would drop a live item from
-//! the program.
-//!
-//! What the driver tracks for reachability is the item-naming part of `refs` — its intersection
-//! with the item table, plus namer-shaped `$h` synthetic names. Local temporary names (`$vN`,
-//! `_N`) are private to each lowered declaration.
-//!
-//! `dts` is `None` when the lowerer has no override to emit, leaving any existing `.d.ts`
-//! signature intact. `kind`, `linkage` and `order` are not in [`LoweredItem`] at all, because
-//! they are intrinsic to the item.
+//! Return a [`Decline`] for unsupported input. The driver owns retries and diagnostics.
 
 pub mod assembly;
 pub mod bigint;
@@ -73,12 +41,7 @@ pub type CallRetargets = BTreeMap<ItemId, JsName>;
 /// The ordinary lowering contract: direct calls use their encoded link names.
 pub static EMPTY_CALL_RETARGETS: &CallRetargets = &BTreeMap::new();
 
-/// Whole-program flat direct-call ABI coupled with its allocated spill register names and
-/// optional per-body physical signature.
-///
-/// Deriving spill names directly from [`crate::plan::abi_flat::AbiPlan::spill_names`] makes
-/// mismatched `(abi, spills)` pairs and orphaned `target_abi` values without an `AbiPlan`
-/// unrepresentable by construction.
+/// Resolve the target signature and the spill names from the same ABI plan.
 #[derive(Clone, Copy, Debug)]
 pub struct ActiveAbi<'a> {
     plan: &'a crate::plan::abi_flat::AbiPlan,
@@ -86,14 +49,11 @@ pub struct ActiveAbi<'a> {
 }
 
 impl<'a> ActiveAbi<'a> {
-    /// Wraps a finalized [`crate::plan::abi_flat::AbiPlan`] without a resolved per-body target
-    /// signature.
     #[must_use]
     pub const fn new(plan: &'a crate::plan::abi_flat::AbiPlan) -> Self {
         Self { plan, target: None }
     }
 
-    /// Resolves this declaration's physical target signature for `(name, item)` from `plan`.
     #[must_use]
     pub(crate) fn for_target(self, name: &JsName, item: ItemId) -> Self {
         Self {
@@ -102,7 +62,6 @@ impl<'a> ActiveAbi<'a> {
         }
     }
 
-    /// Attaches an explicit target signature for single-body unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_target(
@@ -115,7 +74,6 @@ impl<'a> ActiveAbi<'a> {
         }
     }
 
-    /// Returns the underlying whole-program [`crate::plan::abi_flat::AbiPlan`].
     #[must_use]
     pub const fn plan(self) -> &'a crate::plan::abi_flat::AbiPlan {
         self.plan
@@ -127,31 +85,21 @@ impl<'a> ActiveAbi<'a> {
         self.plan.spill_names()
     }
 
-    /// Returns this body's selected physical signature, when resolved.
     #[must_use]
     pub(crate) const fn target(self) -> Option<&'a crate::plan::abi_flat::FlatSig> {
         self.target
     }
 
-    /// Returns the shared sentinel-error global name, if allocated.
     #[must_use]
     pub fn sentinel_err_name(self) -> Option<&'a JsName> {
         self.plan.sentinel_err_name()
     }
 }
 
-/// Explicit lowering pipeline phase carried on [`LowerInput`].
-///
-/// Couples each lowering phase with the exact context valid in that phase so invalid combinations
-/// (such as non-final SSA building carrying hoisted BigInt bindings or active ABI spills) are
-/// unrepresentable.
+/// Only final emission can rely on module-level bindings and allocated ABI spills.
 #[derive(Clone, Copy, Debug)]
 pub enum LoweringPhase<'a> {
-    /// Non-final lowering (Phase A SSA building and isolated lowerer unit tests): omits
-    /// module-level BigInt hoisting, source-map `Stmt::Loc` markers, and final telemetry.
     BuildOnly,
-    /// Final Phase-C emission: enables switch outlining, post-speed cleanup, lane telemetry
-    /// alloc-origin tracking, source maps, and optional ES2018 BigInt constant hoisting.
     Final {
         abi: Option<ActiveAbi<'a>>,
         bigints: Option<&'a bigint::BigIntNames>,
@@ -159,13 +107,11 @@ pub enum LoweringPhase<'a> {
 }
 
 impl<'a> LoweringPhase<'a> {
-    /// Returns `true` during final Phase-C lowering.
     #[must_use]
     pub const fn is_final(self) -> bool {
         matches!(self, Self::Final { .. })
     }
 
-    /// Returns the active whole-program flat ABI, if this phase applies one.
     #[must_use]
     pub const fn abi(self) -> Option<ActiveAbi<'a>> {
         match self {
@@ -174,13 +120,11 @@ impl<'a> LoweringPhase<'a> {
         }
     }
 
-    /// Returns the allocated spill register names from the active ABI (empty when absent).
     #[must_use]
     pub fn spills(self) -> &'a [JsName] {
         self.abi().map_or(&[], ActiveAbi::spills)
     }
 
-    /// Returns the module-level BigInt hoisting names, available only during [`Self::Final`].
     #[must_use]
     pub const fn bigints(self) -> Option<&'a bigint::BigIntNames> {
         match self {
@@ -190,11 +134,7 @@ impl<'a> LoweringPhase<'a> {
     }
 }
 
-/// Effective runtime wire representation of shared `&str` values for one lowered item.
-///
-/// Mutually exclusive between default Latin-1 byte strings (`Bytes`), selective provenance-promoted
-/// `{ $b, $o, $l }` fat UTF-8 slices (`FatSlice`), and native well-formed JS UTF-16 strings
-/// (`HostUtf16`, when no UTF-8 byte-offset / byte-view operation is observed in the region).
+/// Byte strings and host text both use JS strings, but only the former preserve UTF-8 offsets.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum StrWireRepr {
     /// `&str` is a byte-string JavaScript `string` (one UTF-8 byte per code unit).
@@ -207,7 +147,6 @@ pub enum StrWireRepr {
 }
 
 impl StrWireRepr {
-    /// Derives the effective [`StrWireRepr`] from the `fat_str` provenance flag.
     #[must_use]
     pub const fn from_fat(fat_str: bool) -> Self {
         if fat_str {
@@ -217,78 +156,51 @@ impl StrWireRepr {
         }
     }
 
-    /// Returns `true` when `&str` is lowered as a primitive byte string.
     #[must_use]
     pub const fn is_bytes(self) -> bool {
         matches!(self, Self::Bytes)
     }
 
-    /// Returns `true` when `&str` is promoted to a `{ $b, $o, $l }` fat UTF-8 slice.
     #[must_use]
     pub const fn is_fat(self) -> bool {
         matches!(self, Self::FatSlice)
     }
 
-    /// Returns `true` when `&str` is lowered as a native well-formed JS UTF-16 host string.
     #[must_use]
     pub const fn is_host_utf16(self) -> bool {
         matches!(self, Self::HostUtf16)
     }
 
-    /// Returns `true` when `&str` is lowered as a primitive JS `string` (`Bytes` or `HostUtf16`).
     #[must_use]
     pub const fn is_js_string(self) -> bool {
         matches!(self, Self::Bytes | Self::HostUtf16)
     }
 }
 
-/// Everything the lowerer is given about one item.
-///
-/// Borrowed rather than owned: the driver holds the decoded body in the link item it is about to
-/// replace, and the interns and the type table belong to the object the item was read from and
-/// are shared by every item of that object.
+/// Resolve interned IDs against the tables belonging to this body's object.
 #[derive(Clone, Copy)]
 pub struct LowerInput<'a> {
     /// The item's emitted JavaScript identifier — the name the declaration must bind.
     pub name: &'a JsName,
-    /// The summary index entry: the ABI signature, the class, the linkage, the kind.
     pub summary: &'a ItemSummary,
-    /// The decoded JIR-S body or evicted function header.
     pub body: crate::item::BodyRef<'a>,
-    /// The body's origin table, positional with its statements. `None` when the object carried
-    /// none, which is what a body encoded with origins disabled looks like.
+    /// Origins are positional and must match this revision of the body.
     pub origins: Option<&'a OriginTable>,
-    /// The strings, byte blobs and signatures the body's ids refer into.
     pub interns: &'a Interns,
-    /// The crate-scope type table, out of the same interns. Passed separately because it is what
-    /// nearly every lowering rule consults and threading `interns.types` at each use reads worse.
     pub table: &'a TypeTable,
-    /// The options this link step runs under.
     pub opts: &'a Opts,
-    /// Every item of the program by its [`crate::jir::semantic::ItemId`]: how the host lowering
-    /// names the body of a closure a marker is handed (`js/host.rs`).
+    /// Host markers resolve closure bodies by semantic item identity.
     pub items: &'a js::host::ItemIndex,
-    /// The drop glue of every type the program drops anywhere, by that type: what a host marker
-    /// that takes ownership of a closure or a future names (`js/host.rs`).
+    /// Host markers taking ownership of closures or futures must be able to drop them.
     pub drop_glue: &'a js::host::DropGlueIndex,
-    /// Every vtable item of the program by the `(concrete type, trait)` pair it is the vtable of:
-    /// what an unsizing coercion to `dyn` names (`js/unsize.rs`), read from the vtable items the
-    /// program already contains.
+    /// Unsizing needs the vtable for the concrete type and principal trait.
     pub vtables: &'a js::unsize::VtableIndex,
-    /// Explicit lowering phase carrying any active flat direct-call ABI (with its spill register
-    /// names) and final-only ES2018 BigInt hoisting names.
     pub phase: LoweringPhase<'a>,
-    /// A private native version's direct callees, keyed by their semantic item identity. The
-    /// encoded `StrId` remains untouched; version names are a linker decision and never mutate an
-    /// object file's shared intern table.
+    /// Retarget a private version's calls without changing the shared intern table.
     pub call_retargets: &'a CallRetargets,
-    /// Whole-program lazy byte-view lowering policy (`analysis::byte_views`).
     pub byte_views: crate::analysis::byte_views::ByteViewPlan,
-    /// Whole-program Tier A typed-heap and `_boxes` tracking plan (`analysis::heap`).
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
-    /// Per-function nested native carrier clone guard (`value::clone_expr_with`).
     pub nested_clone: NestedClone,
-    /// Effective `&str` wire representation (`Bytes` or `FatSlice`).
     pub str_repr: StrWireRepr,
     /// Whether this program links an unwinding panic runtime (`__rt.js_panic_error`), requiring
     /// emitted cleanup landing pads to bracket `Drop` execution with `__rt.unwind_enter` /
@@ -300,18 +212,17 @@ pub struct LowerInput<'a> {
 pub struct LoweredItem {
     /// The top level declaration binding [`LowerInput::name`].
     pub decl: jsast::Stmt,
-    /// Every identifier the declaration mentions, its own name excluded. Over-approximate exactly
-    /// as the baseline's is: the reachability walk intersects it with the item table.
+    /// Free identifiers excluding the declaration's own name. Missing references can
+    /// cause a later reachability walk to discard live items.
     pub refs: BTreeSet<JsName>,
     /// Emitted JavaScript name to the Rust name behind it, for the source map's `names` table.
     pub names: Vec<(String, String)>,
     /// Where the item was declared, which is the location its first line maps to. `None` for a
     /// synthesized item and whenever source maps are off.
     pub loc: Option<jsast::Loc>,
-    /// The item's TypeScript signature, or `None`. Replaces the baseline's.
+    /// `None` preserves the existing TypeScript signature.
     pub dts: Option<crate::dts::Dts>,
-    /// The unsupported constructs this lowering left in the body as a runtime throw. Replaces the
-    /// baseline's, so a lowering that resolved a baseline zombie reports fewer.
+    /// Report only unsupported operations that survive lowering.
     pub zombies: Vec<Zombie>,
     /// JIR provenance for allocation-bearing expressions in [`Self::decl`].
     pub js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
@@ -324,10 +235,6 @@ pub struct LoweredItem {
     pub hoisted_consts: std::collections::BTreeMap<JsName, jsast::Expr>,
 }
 
-/// Lowers one item's JIR-S body to a JavaScript declaration.
-///
-/// A `static` and a vtable are lowered from the body's own tree; a function runs the pipeline
-/// `ssa::build → fuse::plan → structure::structure → js::function::lower`.
 #[cfg_attr(
     not(test),
     expect(
@@ -339,9 +246,6 @@ pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
     lower_item_with_plans(input, None, None).map(|out| out.item)
 }
 
-/// Lowers one non-function (`static` or vtable) or function item carrying both
-/// [`crate::plan::pod_flat::PodFlatPlan`] and [`crate::plan::flat_i64_array::FlatI64ArrayPlan`],
-/// returning [`js::function::LoweredOutput`] with `ast_verified` for Track 4 B2.
 pub(crate) fn lower_item_with_plans(
     input: &LowerInput<'_>,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
@@ -378,12 +282,6 @@ pub(crate) fn lower_item_with_plans(
     }
 }
 
-/// The front half of the function pipeline: the verified JIR-R [`VerifiedFunc<PreAbi>`] of
-/// `input`'s body.
-///
-/// Split out from [`lower_func`] so the lane driver can hold every item's `Func` at once — which
-/// is what a whole-program pass (`plan::abi_flat`) and a per-function one (`opt::optimize`) run
-/// between the two halves. `lower_item` still runs both back to back.
 pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Decline> {
     let Some(body) = input.body.as_decoded() else {
         return Err(js::decline(
@@ -402,8 +300,6 @@ pub fn build_func(input: &LowerInput<'_>) -> Result<VerifiedFunc<PreAbi>, Declin
     )
 }
 
-/// The back half: `fuse::plan → structure::structure → js::function::lower` over a verified
-/// [`VerifiedFunc`].
 #[cfg_attr(
     not(test),
     expect(
@@ -418,7 +314,6 @@ pub fn lower_func<S>(
     lower_func_with_ascii(input, func, None)
 }
 
-/// [`lower_func`] carrying whole-program ASCII facts (`js-str=bytes`).
 #[cfg_attr(
     not(test),
     expect(
@@ -434,8 +329,6 @@ pub fn lower_func_with_ascii<S>(
     lower_func_with_plans(input, func, ascii, None)
 }
 
-/// Optional whole-program inter-procedural analysis plans threaded into Phase C lowering without
-/// widening [`LowerInput`].
 #[derive(Clone, Copy)]
 pub struct LowerPassPlans<'a> {
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
@@ -474,7 +367,6 @@ impl Default for LowerPassPlans<'_> {
     }
 }
 
-/// [`lower_func`] carrying whole-program ASCII facts and an optional SoA `Vec` plan.
 #[cfg_attr(
     not(test),
     expect(
@@ -499,8 +391,6 @@ pub fn lower_func_with_plans<S>(
     )
 }
 
-/// [`lower_func`] carrying the full set of Phase C whole-program lowering plans (ASCII, SoA,
-/// inter-procedural windowed chunk slices, `has_int_to_ptr`, and read-only callees).
 pub fn lower_func_with_pass_plans<S>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,

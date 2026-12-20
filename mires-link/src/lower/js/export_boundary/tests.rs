@@ -2141,7 +2141,6 @@ fn map_entries_and_hashmap_marshaling_in_node() {
     wrap_js_export(&cx_raw, &f_hm_i32, &[], &mut b_hm_i32);
     let d_hm_i32 = jsast::function("out_hm_i32_raw", vec!["m".to_owned()], b_hm_i32);
 
-    // 6. mires_js::collections::HashMap<String, String> & <i32, i32>
     let f_host_str = dummy_func(Vec::new(), host_hm_str);
     let mut b_host_str = vec![jsast::ret(jsast::id("m"))];
     wrap_js_export(&cx_native, &f_host_str, &[], &mut b_host_str);
@@ -2227,13 +2226,13 @@ fn map_entries_and_hashmap_marshaling_in_node() {
            tombstones: 0, hash_builder: undefined\n\
          }});\n\
          assert.ok(emptyRawMap instanceof Map && emptyRawMap.size === 0);\n\
-         // mires_js::collections::HashMap<String, String> (with Option<String> Tag in TypeTable)\n\
+         // mires::collections::HashMap<String, String> (with Option<String> Tag in TypeTable)\n\
          const hostStr = new Map([\n\
            [__rt.bstr_in('greeting'), {{ value: {{ TAG: 'Some', _0: mkNStr('héllo') }} }}],\n\
            [__rt.bstr_in('dead'), {{ value: {{ TAG: 'None' }} }}],\n\
          ]);\n\
          assert.deepStrictEqual(out_host_hm_str(hostStr), {{ greeting: 'héllo' }});\n\
-         // mires_js::collections::HashMap<i32, i32> (dynamic MapEntry unwrap: Tag + NullNiche)\n\
+         // mires::collections::HashMap<i32, i32> (dynamic MapEntry unwrap: Tag + NullNiche)\n\
          const hostI32 = new Map([\n\
            [1, {{ value: {{ TAG: 'Some', _0: 100 }} }}],\n\
            [2, {{ value: 200 }}],\n\
@@ -3017,7 +3016,6 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         classify(&cx, std_hs, out_bstr).1,
         MarshalPlan::StdHashSet(_)
     ));
-    // `mires_js::collections::{HashMap, HashSet}` are bidirectional.
     assert!(matches!(
         classify(&cx, host_hm, in_bstr).1,
         MarshalPlan::HostHashMap(_)

@@ -1,21 +1,8 @@
-//! Native JS `Map` / `Set` collection emitters for `BTreeMap<K, V, Global>` (including ordered
-//! `iter`, `keys`, `values`, `into_iter`, their iterator trait methods, and `clone`),
-//! `std::collections::HashMap<K, V, RandomState>`, `std::collections::HashSet<T, RandomState>`,
-//! and `mires_js::collections::HashMap<K, V>`.
+//! Mutable or identity-observable borrows need a stable slot. Storing a value
+//! directly also requires ruling out JS `undefined`, which signals a missing key.
 //!
-//! Direct (non-indirect) values `V` are stored inside a 1-element slot array `[v]` when `get_mut`
-//! or `&V`-yielding iterators (`iter`/`values`) are reachable or `get` reference identity may be
-//! observed, so `get` / `get_mut` / `iter` / `values` can return `{ $b: box, $o: 0 }` with stable
-//! address identity and in-place mutability. When `get_mut` and `&V`-yielding iterators are
-//! unreachable, `preserve_key` is inactive, `get` reference identity is unobserved, and `V` is
-//! provably never JS `undefined`, `V` is stored directly (unboxed) in the JS `Map` with zero `[v]`
-//! array allocations.
-//!
-//! Ordered iteration on `BTreeMap` with `&str`/`String` keys is admitted only under `js-str=bytes`
-//! (`bstr && !fat_str`), where JS string code units are raw UTF-8 bytes so JS `<` matches
-//! bit-exact UTF-8 lexicographical `Ord`. When `preserve_key` is active (for `OwnedString` keys
-//! whose map observes keys via `iter`/`keys`/`into_iter`), every entry stores `[v, orig_k]` so key
-//! identity, capacity, and overwrite key-preservation semantics match Rust `BTreeMap` exactly.
+//! Replacing an equal key in a Rust `BTreeMap` retains the original key. Keep
+//! the owned key alongside the value when iteration can expose it.
 
 mod btree;
 mod classify;
@@ -63,8 +50,7 @@ pub(crate) use ssa::try_build_ssa_op;
 /// `BTreeMap<K, V, Global>` family.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MapLowerConfig {
-    /// Whether `js-str=bytes` (`StrRepr::Bytes`) is active, so JS `<` on strings matches
-    /// bit-exact UTF-8 lexicographical `Ord`.
+    /// JS string comparison matches Rust ordering when each code unit is one UTF-8 byte.
     pub bstr: bool,
     /// Whether `OwnedString` keys are stored alongside values as `[v, orig_k]` so `iter`,
     /// `keys`, `into_iter`, and overwrite semantics preserve the original `String` object.
@@ -84,7 +70,7 @@ pub(crate) enum NativeCollectionKind {
     StdHashMap,
     /// `std::collections::HashSet<T, RandomState>` -> JS `Set`.
     StdHashSet,
-    /// `mires_js::collections::HashMap<K, V>` -> JS `Map` (without `MapEntry<V>` boxing).
+    /// Host map with direct values instead of `MapEntry<V>` wrappers.
     HostHashMap,
 }
 
@@ -326,9 +312,7 @@ pub(super) fn receiver() -> Expr {
     jsast::id("$native0")
 }
 
-/// Extracts the JS `Map` / `Set` receiver expression and reports whether it is already a plain
-/// identifier (`$native0`) or requires a slot dereference (`$native0.$b[$native0.$o]`, e.g. for
-/// `&mires_js::HashMap` which is direct/transparent).
+/// The boolean is true when the receiver is already a plain identifier.
 pub(super) fn receiver_access(cx: &LowerCx<'_>) -> Result<(Expr, bool), SemanticDecline> {
     let arg0_ty = slot_type(cx.sig, SignatureSlot::Argument(0))?;
     if crate::lower::js::value::is_slot(cx.table, arg0_ty) {

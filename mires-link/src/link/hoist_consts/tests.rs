@@ -2175,7 +2175,6 @@ fn location_hoists_with_bstr_bytes_const() {
         optimizer: crate::opts::OptimizerConfig::on(),
         ..crate::opts::Opts::default()
     };
-    // Hoisted inline Location uses `bstr_bytes_const` under `js-str=bytes`.
     let loc_expr = Expr::Object(vec![
         (
             "filename".to_owned(),

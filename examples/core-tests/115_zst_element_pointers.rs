@@ -1,13 +1,6 @@
-//! Every pointer to a zero-sized element is one address, whichever way it was made.
-//!
-//! An element of `[Z; N]` or `[Z]` has no storage (`114_zst_aggregate_drops`), so a pointer to it
-//! cannot name a slot. What it is instead is the address the whole run shares: the array's own
-//! pointer, or the data pointer the slice was built from, which is what `as_ptr` answers and what
-//! `from_raw_parts` round trips. So `&a[i]`, `a.as_ptr()`, `s.as_ptr()`, `s.first()`, an iterator's
-//! item, `as_ptr().add(n)` and a `Vec<Z>`'s own pointer all compare equal under `ptr::eq`,
-//! `addr_eq` and a `usize` cast, none of them is null, and every one is aligned (CONTRACT.md,
-//! "Pointers"). Only relations Rust defines are printed: two different zero-sized arrays may or
-//! may not share an address, so that is never asked.
+//! Zero-sized elements in one array share a non-null, aligned address.
+//! Indexing, iteration and pointer arithmetic must preserve it. Distinct
+//! zero-sized arrays can share an address, so their pointers are never compared.
 
 #![no_std]
 #![no_main]

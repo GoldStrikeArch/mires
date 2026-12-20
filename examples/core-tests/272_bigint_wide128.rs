@@ -1,6 +1,6 @@
 //! 128-bit constants: the widest and the most negative digits a BigInt binding has to spell.
 //!
-//! On `js-ecma-target=2018` the JIR lane names each distinct BigInt constant by one module-level
+//! With `js-ecma-target=2018` the linker names each distinct BigInt constant by one module-level
 //! binding (`mires-link/src/lower/bigint.rs`). A `u128` or `i128` constant has up to 39 digits and
 //! a sign, and must survive exactly: `u128::MAX`, `i128::MIN`, a constant in a static and in a
 //! function, and 128-bit shift and rotate amounts past 64. Each value is printed as its two 64-bit

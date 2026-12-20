@@ -1,38 +1,7 @@
 #!/usr/bin/env bash
-# The unwind build mode's own fixtures (examples/unwind-tests/), in the mode MIRES_PANIC selects:
-# run it once unset (`unwind` default) and once with `MIRES_PANIC=abort`. Each fixture compiles under
-# js-profile=release-speed in optimizer modes off and on, in two settings (rustc's defaults, and
-# MIRES_RUST_MIR_INLINE=on MIRES_RUST_OPT_LEVEL=z), then runs normally and with the host throwing
-# (scripts/unwind-mode-check.mjs): the guard must drop and the thrown value must leave unchanged.
-#
-#   290  a foreign import declared extern "C".
-#   291  the same import declared extern "C-unwind": both modes keep the drop.
-#   292  an exported `extern "C" fn` holding a guard, whose cleanup path ends in
-#        UnwindTerminate(Abi) under -Cpanic=unwind: both modes keep the drop.
-#   293  a Rust-defined `extern "C" fn` called from a guard-holding Rust frame.
-#   294  the same `extern "C" fn` marked #[inline(always)], which rustc inlines in the second
-#        setting, leaving its UnwindTerminate(Abi) edge in the caller.
-#   295  an `extern "C" fn` reached through an `extern "C" fn` pointer and as a `dyn` method.
-#   296  a foreign import declared extern "cdecl".
-#   297  an extern "C" import called only through a function pointer.
-#   298  an extern "C" import declared in a dependency compiled as `--crate-name compiler_builtins`.
-#   299  a dependency's non-generic `extern "C" fn`.
-#   310  Audit F02: an `extern "C" fn` calling an `extern "C"` import across a live guard.
-#   311  2-hop `extern "C" fn` -> `extern "Rust" fn` -> `extern "C"` import across a live guard.
-#   312  `extern "C" fn` calling an `extern "C" fn` pointer or dropping a local whose `Drop`
-#        calls an `extern "C"` import.
-#   313  positive control: mutually recursive pure `extern "C"` cycle (`even`/`odd`), accepted in
-#        both modes and followed by an `extern "C-unwind"` throw verifying `[9, 1]`.
-#
-# 290, 293-299, and 310-312 lose a destructor on a host exception if they build in unwind mode, so
-# there each must be refused, with messages that contain every fragment `refusal` lists (each names
-# the fix, extern "C-unwind"), and nothing may be linked. In abort mode every fixture compiles
-# cleanly (no unwind_check refusal), passes normal-path drops, and propagates the host exception
-# marker untouched without landing-pad drops. 313 compiles
-# and passes in both modes. A fixture that `dependency` names is compiled against that crate, built
-# from examples/unwind-tests/deps/ first.
-#
-# Every result is retained. SKIP_BUILD=1 reuses the backend.
+# Run with MIRES_PANIC=unwind and MIRES_PANIC=abort. Both modes must
+# preserve the thrown host value. Only unwind runs cleanup on that path,
+# and it must reject calls where rustc omitted required cleanup edges.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/.." && pwd)

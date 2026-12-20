@@ -1,12 +1,5 @@
-//! `Box`: the first thing `alloc` gives a program, and the smallest allocation there is.
-//!
-//! A box is its pointer here (`CONTRACT.md`, "Value representation"), so `Box::new` is an
-//! allocation, a retype of the fresh block to the element size, and one write; `*b` is the
-//! ordinary dereference of a slot. What this pins is that all four shapes a box comes in behave:
-//! a scalar, a struct written through, a trait object, and a boxed slice.
-//!
-//! Drop order is the last section, and it is the part a value model can most easily get wrong: a
-//! box owns its allocation, so dropping one has to run the pointee's glue *and* free the block.
+//! Unsizing a box must preserve the vtable or slice length. Dropping the box
+//! must run the pointee's destructor exactly once.
 
 #![no_std]
 #![no_main]

@@ -1,18 +1,8 @@
-//! The duplicate autopsy: what two bodies that claim one item actually disagree about.
-//!
+//! Explain duplicate choices on demand. Keep this walk off the ordinary link path.
+//! Comparing [`NormalizedBody`] values uses the same equivalence rules as
 //! [`mires_object::jir::summary::merge_duplicates`] and
-//! [`mires_object::jir::summary::merge_aliases`] answer *which* body
-//! survives. This module answers *why they differed*, which is what a person needs when the answer
-//! is surprising. It is deliberately separate from the rule: the rule runs on every link and must
-//! be cheap, and this runs only for the pairs the rule had to choose between.
-//!
-//! Both consumers share it. `mires-link` records a [`ConflictRecord`] per choice and writes them out
-//! under `-Cllvm-args=js-jir-dump-conflicts=<path>`; `examples/jir-conflicts.rs` does the same
-//! walk over objects read straight off disk, which is how the numbers in `JIR.md` were produced.
-//!
-//! The comparison is between two **normal forms** ([`NormalizedBody`]), not two encoded bodies, so
-//! everything the identity rule already forgives — storage markers, block numbering, dead blocks,
-//! intern ids — is gone before the first field is compared and cannot be reported as a difference.
+//! [`mires_object::jir::summary::merge_aliases`], so local numbering and diagnostic
+//! origins cannot appear as differences.
 
 use std::fmt::Write as _;
 use std::fs;

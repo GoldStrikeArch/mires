@@ -30,7 +30,6 @@ const fn default_runtime() -> RuntimeMode {
 pub struct JsonChunkInfo {
     /// Chunk name (e.g., `"counter"`, `"shared"`).
     pub name: String,
-    /// Chunk kind (`"entry"` or `"shared"`).
     pub kind: EntryKind,
     /// Published JavaScript file path inside `out_dir`.
     pub path: PathBuf,
@@ -57,13 +56,10 @@ pub struct BuildJsonOutput<M = ()> {
     /// Cargo package name that was built.
     #[serde(default)]
     pub package: String,
-    /// Resolved Mires compiler profile (`"dev"`, `"release-speed"`, or `"release-size"`).
     #[serde(default = "default_profile")]
     pub profile: Profile,
-    /// Output JavaScript module format (`"esm"` or `"script"`).
     #[serde(default = "default_format")]
     pub format: Modules,
-    /// Runtime delivery mode (`"inline"`, `"external"`, or `"none"`).
     #[serde(default = "default_runtime")]
     pub runtime: RuntimeMode,
     /// Directory containing all published artifacts.
@@ -117,16 +113,12 @@ pub struct CompileJsonOutput {
     /// Resolved Rust crate name.
     #[serde(default)]
     pub crate_name: String,
-    /// Resolved Mires compiler profile (`"dev"`, `"release-speed"`, or `"release-size"`).
     #[serde(default = "default_profile")]
     pub profile: Profile,
-    /// Output JavaScript module format (`"esm"` or `"script"`).
     #[serde(default = "default_format")]
     pub format: Modules,
-    /// Runtime delivery mode (`"inline"`, `"external"`, or `"none"`).
     #[serde(default = "default_runtime")]
     pub runtime: RuntimeMode,
-    /// Rust edition used to compile the input file (`"2021"` or `"2024"`).
     #[serde(default)]
     pub edition: Edition,
     /// Directory containing emitted artifacts.

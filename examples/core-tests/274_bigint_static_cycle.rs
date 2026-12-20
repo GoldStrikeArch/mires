@@ -1,6 +1,6 @@
 //! BigInt constants in statics that name each other, beside a function that uses the same values.
 //!
-//! On `js-ecma-target=2018` the JIR lane names each distinct BigInt constant of a function by one
+//! With `js-ecma-target=2018` the linker names each distinct BigInt constant of a function by one
 //! module-level binding (`mires-link/src/lower/bigint.rs`); a static's initializer runs once and
 //! keeps its inline constants. A cycle of statics is printed as every member declared empty and
 //! then filled in (`mires-link/src/link/statics.rs`): `A` and `B` name each other and hold 64-bit

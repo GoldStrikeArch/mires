@@ -1,7 +1,7 @@
-//! Regression test for explicit `callee_tracks_caller` encoding (`JIR_SCHEMA = 25`):
-//! `#[track_caller]` bodies calling non-`#[track_caller]` functions, closures (`unwrap_or_else`),
-//! and trait-object methods must compile and preserve exact caller locations without link-time
-//! ABI guessing.
+//! A `#[track_caller]` function can call both tracked and untracked functions.
+//! Each call must use the callee's ABI. A closure or trait-object call in
+//! the same body must leave the original caller location available to the
+//! next tracked call.
 
 #![no_std]
 #![no_main]
@@ -36,7 +36,11 @@ fn tracked_caller_line() -> u32 {
 
 #[track_caller]
 #[inline(never)]
-fn tracked_calling_mixed(opt: Option<i32>, dyn_c: &dyn Compute, f: impl FnOnce() -> i32) -> (i32, u32) {
+fn tracked_calling_mixed(
+    opt: Option<i32>,
+    dyn_c: &dyn Compute,
+    f: impl FnOnce() -> i32,
+) -> (i32, u32) {
     let a = opt.unwrap_or_else(f);
     let b = plain_helper(a);
     let c = dyn_c.compute(b);

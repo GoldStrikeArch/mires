@@ -112,13 +112,13 @@ mod unix_e2e {
     }
 
     #[test]
-    #[ignore = "requires prebuilt release backend (`cargo build --release -p rustc_codegen_mires -p mires-link`); run with -- --ignored"]
+    #[ignore = "requires prebuilt release backend (`bash scripts/build.sh --locked`); run with -- --ignored"]
     fn mires_link_hash_change_relinks_program_and_tests_without_recompiling_deps() {
         let root = repo_root();
         let real_mires_link = root.join("target/release/mires-link");
         assert!(
             real_mires_link.is_file(),
-            "missing prebuilt `{}`; run `cargo build --release -p rustc_codegen_mires -p mires-link` first",
+            "missing prebuilt `{}`; run `bash scripts/build.sh --locked` first",
             real_mires_link.display()
         );
 

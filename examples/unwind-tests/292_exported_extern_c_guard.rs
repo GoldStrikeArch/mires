@@ -1,11 +1,7 @@
-//! An exported `extern "C" fn` that holds a guard across a host call.
-//!
-//! Under `-Cpanic=unwind` rustc ends the cleanup path of a function that cannot unwind in
-//! `UnwindTerminate(Abi)` rather than `UnwindResume`. In this compiler what reaches it is a host
-//! exception (a Rust panic is an abort every handler rethrows), and it leaves the export as the same
-//! value once the guard has dropped: the link step lowers the terminator as the rethrow
-//! `UnwindResume` is. In the default abort mode `js-cleanup=on` gives the same behaviour.
-//! `scripts/unwind-mode-test.sh` runs both modes, normally and with the host throwing.
+//! The host call can unwind, but the exported function uses the C ABI.
+//! In unwind mode its cleanup ends at `UnwindTerminate(Abi)`. The guard must
+//! drop and the host must receive the original exception. Abort mode skips
+//! the guard only on the exceptional path.
 
 #![no_std]
 #![no_main]
@@ -22,7 +18,7 @@ impl Drop for Guard {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `7`.
+/// The guard records `7` so the harness can distinguish cleanup from the host call.
 #[unsafe(no_mangle)]
 pub extern "C" fn exported_guard(throwing: bool) -> u32 {
     let _guard = Guard(7.0);

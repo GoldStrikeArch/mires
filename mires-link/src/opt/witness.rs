@@ -1,9 +1,6 @@
-//! Small-TCB optimizer witness verification.
-//!
-//! Semantic rewrites record a [`Witness`] (and whole-program `prune_invoke` records
-//! [`InvokePrunedSite`]s). When [`enabled`] is true, [`check_all_with_effects`] and
-//! [`check_invoke_pruning_with_program`] validate those claims; any failure declines the rewrite
-//! with `proof.witness` so the function rolls back cleanly.
+//! Independent checks for optimizer claims. Replay rejects an invalid candidate even when
+//! the driver can recover the original function. [`strict_zero_failures`] also makes a
+//! nonzero failure count a link error.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -520,13 +517,9 @@ pub(crate) struct InvokePrunedSite {
     pub reason: InvokePruneReason,
 }
 
-/// Epoch-bound witness batch borrowing a [`Func`] exclusively until [`Self::finish_and_check`]
-/// consumes it by move.
-///
-/// While a `WitnessedPass<'f>` is alive, the function cannot be passed to any renumbering pass
-/// (such as `dce`) because `&'f mut Func` is exclusively held inside the batch. Calling
-/// [`Self::finish_and_check`] verifies all accumulated witnesses against the function's current
-/// block and value IDs before releasing the borrow.
+/// Holds an exclusive borrow while collecting witnesses. Finish the batch before any
+/// renumbering rewrite, including one performed through [`Self::func_mut`]. Dropping a
+/// nonempty, unfinished batch trips a debug assertion.
 #[must_use = "witnesses must be verified via finish_and_check before any renumbering pass"]
 pub(crate) struct WitnessedPass<'f> {
     func: &'f mut Func,
@@ -535,7 +528,6 @@ pub(crate) struct WitnessedPass<'f> {
 }
 
 impl<'f> WitnessedPass<'f> {
-    /// Opens a witness-recording epoch over `func`.
     pub(crate) fn new(func: &'f mut Func) -> Self {
         Self {
             func,
@@ -544,23 +536,18 @@ impl<'f> WitnessedPass<'f> {
         }
     }
 
-    /// Exclusively borrows the function inside this epoch.
     pub(crate) fn func_mut(&mut self) -> &mut Func {
         self.func
     }
 
-    /// Records a witness produced against the current function epoch.
     pub(crate) fn record(&mut self, witness: Witness) {
         self.witnesses.push(witness);
     }
 
-    /// Splits the function and witness accumulator borrows for passes taking `(&mut Func, &mut Vec<Witness>)`.
     pub(crate) fn split_mut(&mut self) -> (&mut Func, &mut Vec<Witness>) {
         (self.func, &mut self.witnesses)
     }
 
-    /// Consumes this epoch by move, verifying all recorded witnesses against the function before
-    /// releasing `&'f mut Func` back to the caller.
     pub(crate) fn finish_and_check<E>(
         mut self,
         check: impl FnOnce(&mut [Witness], &Func) -> Result<(), E>,

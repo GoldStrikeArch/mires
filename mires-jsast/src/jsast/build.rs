@@ -575,12 +575,8 @@ pub fn throw_abort(message: impl Into<String>) -> Stmt {
     ))
 }
 
-/// Wraps a `#[panic_handler]` (`LangItem::PanicImpl`) body so any exception escaping it is
-/// registered via `__rt.abort_error` and rethrown as a non-unwinding compiler abort
-/// (`CONTRACT.md`: "A Rust panic is still an abort").
-///
-/// Bodies whose statements are already unconditional literal aborts (`__rt.js_abort("...")` or
-/// `throw __rt.abort_error(new Error("..."))`) are left unwrapped.
+/// An exception escaping a `#[panic_handler]` must bypass Rust cleanup and
+/// `catch_unwind`. Register it as an abort before rethrowing it.
 pub fn wrap_panic_impl_body(body: Vec<Stmt>) -> Vec<Stmt> {
     fn is_unconditional_abort(stmt: &Stmt) -> bool {
         match stmt {

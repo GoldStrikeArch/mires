@@ -1,14 +1,6 @@
-//! Pure-Rust runtime shim trimmer and emitter.
-//!
-//! Replaces `scripts/minimal-shim.mjs` with an in-process implementation over the bundled
-//! `runtime/shim.js` index (`crate::runtime_shim::shim()`). Supports three output formats:
-//!
-//! * [`RuntimeFormat::Script`] — plain script assigning `globalThis.__rt.<name> = ...`.
-//! * [`RuntimeFormat::EsmModule`] — lexical `$rt_<name>` ES module with dead-feature elisions and
-//!   `export { $rt_<name> as <name>, ... };`.
-//! * [`RuntimeFormat::InlinePrelude`] — compact lexical `$rt_<name>` prelude with the same
-//!   dead-feature elisions, ending in `const __rt = { <direct>: $rt_<direct>, ... };` so a
-//!   self-contained module resolves `__rt.<name>` lexically with zero global mutation.
+//! Trim the runtime to the dependencies of the requested helpers. Keep the
+//! dependency walk shared across [`RuntimeFormat`] variants so changing packaging
+//! cannot leave a referenced helper undefined.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

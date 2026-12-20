@@ -852,69 +852,40 @@ impl Default for AdtMeta {
     }
 }
 
-/// Canonical JS↔Rust FFI boundary classification computed once from `rustc` (`TyCtxt`)
-/// and shared by `.d.mts` synthesis (`backend/src/dts.rs`) and link-time boundary marshaling
-/// (`mires-link/src/lower/js/export_boundary.rs`).
+/// Capture type identity while rustc is available so declaration generation
+/// and link-time marshaling agree on the JavaScript boundary.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BoundaryKind {
-    /// Append-only: postcard serializes this enum by index.
-    ///
-    /// Ordinary Rust type with no special boundary container or host handle identity.
     #[default]
     None,
-    /// `alloc::string::String` (`std::string::String`).
     String,
-    /// `alloc::vec::Vec<T, A>` (`std::vec::Vec`).
     Vec,
-    /// `core::option::Option<T>` (`std::option::Option`).
     Option,
-    /// `core::result::Result<T, E>` (`std::result::Result`).
     Result,
-    /// `alloc::boxed::Box<T, A>` (`std::boxed::Box`).
     Box,
-    /// `std::collections::HashMap<K, V, S>` or `mires_std::collections::HashMap<K, V, S>`.
     StdHashMap,
-    /// `mires_js::collections::HashMap<K, V>` (host `Map`-backed map).
     HostHashMap,
-    /// `alloc::collections::BTreeMap<K, V, A>` (`std::collections::BTreeMap`).
     BTreeMap,
-    /// `std::collections::HashSet<T, S>` or `mires_std::collections::HashSet<T, S>`.
     StdHashSet,
-    /// `mires_js::collections::HashSet<T>` (host `Map`-backed set).
     HostHashSet,
-    /// `alloc::collections::BTreeSet<T, A>` (`std::collections::BTreeSet`).
     BTreeSet,
-    /// `mires_js::JsMapEntries<K, V>` transparent adapter (`Vec<(K, V)>`).
     JsMapEntries,
-    /// `mires_js::JsBTreeMapEntries<K, V>` transparent adapter (`Vec<(K, V)>`).
     JsBTreeMapEntries,
-    /// `mires_js::JsSetEntries<T>` transparent adapter (`Vec<T>`).
     JsSetEntries,
-    /// `mires_js::JsBTreeSetEntries<T>` transparent adapter (`Vec<T>`).
     JsBTreeSetEntries,
-    /// `mires_js::JsValue` or `mires_js::HostHandle` (TS `unknown`, runtime identity).
+    /// An untyped host value or handle.
     HostAny,
-    /// `mires_js::JsString` (TS `string`, runtime identity).
     JsString,
-    /// `mires_js::JsArray<T>` (TS `T[]`, runtime identity).
     JsArray,
-    /// `mires_js::JsUint8Array` (TS `Uint8Array`, runtime identity).
     JsUint8Array,
-    /// `mires_js::JsFn<Args, Ret>` (TS `(...args) => Ret`, runtime identity).
     JsFn,
-    /// `mires_js::Promise` (TS `Promise<unknown>`, runtime identity).
     Promise,
-    /// `mires_js::TypedPromise<R>` (TS `Promise<R>`, runtime identity).
     TypedPromise,
-    /// User/framework `#[js_opaque]` or `#[js_opaque(ts = "...")]` handle (runtime identity).
+    /// A user-defined `#[js_opaque]` handle.
     Opaque,
-    /// `mires_js::JsObject` (TS `Record<string, unknown>`, runtime identity).
     JsObject,
-    /// `mires_js::HostBox<T>` (GC-owned Rust value handle, runtime identity).
     HostBox,
-    /// `mires::DisposableCallback<Args, Ret>` (disposable JS function handle, runtime identity).
     DisposableCallback,
-    /// `mires::JsCallback<Args, Ret>` (boundary-marshaled JS function handle, runtime identity).
     JsCallback,
 }
 

@@ -1,21 +1,7 @@
-//! `compare_bytes` over the pointer a heap block was allocated with, after the block has been
-//! retyped to wider elements: what `[u16] == [u16]` reaches once rustc's MIR inliner has run.
-//!
-//! The bytewise `PartialEq` of a slice of integers calls `compare_bytes(a as *const u8, b as *const
-//! u8, len * size_of::<T>())`. `Vec::as_ptr` is a cast of the `*mut u8` that `RawVecInner` stores,
-//! so with the bodies inlined into one, rustc's GVN folds `NonNull<u8> -> *const u16 -> *const u8`
-//! into a single cast of the stored pointer, and the intrinsic is handed the allocation's own
-//! pointer rather than the byte view `as *const u8` makes of an element pointer. Here that pointer
-//! is keyed in the block's elements, not in bytes (`CONTRACT.md`, "Allocation"), so the byte count
-//! was read as an element count: two equal-length slices whose capacity was their length threw
-//! "`compare_bytes` over 4 elements at 0 reaches past the end of a buffer of 2", and two with spare
-//! capacity compared the stale or empty slots past their length as well.
-//!
-//! The first half calls the intrinsic on such a pointer directly, which needs no inliner, so the
-//! suite pins it in every mode; the second is the slice comparisons themselves, which reach it only
-//! under `MIRES_RUST_MIR_INLINE=on scripts/test.sh 345_byte_compare_heap_pointer` (the suite runs with
-//! the inliner off). Only equality is printed: the sign of an unequal answer is the order of two
-//! elements here and of two bytes natively.
+//! Inlining can fold a round trip from the allocation's byte pointer to an
+//! element pointer and back. The length passed to `compare_bytes` still counts
+//! bytes. Treating it as an element count can overrun a full buffer or include
+//! stale values from spare capacity.
 
 #![no_std]
 #![no_main]

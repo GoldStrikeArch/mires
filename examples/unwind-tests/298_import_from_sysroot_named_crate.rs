@@ -1,11 +1,5 @@
-//! 290's `extern "C"` import declared in a dependency that is merely named like a sysroot crate.
-//!
-//! `scripts/unwind-mode-test.sh` compiles `deps/298_dep.rs` with `--crate-name compiler_builtins`
-//! and passes it as `--extern sysroot_named`. The imports of the sysroot's own crates are the
-//! runtime's and are accepted, but which crates those are is decided by where rustc loaded the
-//! crate from, not by its name: this one is the program's, so under `-Cpanic=unwind`
-//! (`MIRES_PANIC=unwind`) the call is refused like 290's, naming `extern "C-unwind"`. Under the
-//! default `-Cpanic=abort` the program compiles and `js-cleanup=on` keeps the drop on a host throw.
+//! The harness names the dependency `compiler_builtins` and imports it as
+//! `sysroot_named`. Its name must not exempt a user crate from unwind checks.
 
 #![no_std]
 #![no_main]
@@ -18,7 +12,7 @@ impl Drop for Guard {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `1`.
+/// The diagnostic must use the dependency name visible at this call site.
 #[unsafe(no_mangle)]
 pub fn guarded_import(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

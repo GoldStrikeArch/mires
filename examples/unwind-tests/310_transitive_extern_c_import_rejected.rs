@@ -1,10 +1,5 @@
-//! Audit F02 reproducer: an `extern "C"` Rust bridge calling an `extern "C"` foreign import.
-//!
-//! Neither `bridge` (no drops held) nor `bridge`'s call to `host_throw` (`"C"` ABI gives
-//! `UnwindAction::Unreachable`, not `UnwindTerminate(Abi)`) triggers a shallow `UnwindTerminate(Abi)`
-//! check on `bridge`. Under `-Cpanic=unwind` (`MIRES_PANIC=unwind`), the transitive check walks
-//! `bridge` -> `host_throw` and refuses `audit_entry`'s call to `bridge`, naming `extern "C-unwind"`.
-//! Under `-Cpanic=abort`, `js-cleanup=on` runs `Guard::drop` on the throw.
+//! The C bridge has no guard of its own. Only following its call to the
+//! foreign import reveals the hazard to the guard held by its caller.
 
 #![no_std]
 #![no_main]

@@ -1,21 +1,6 @@
-//! A written by-value copy stays apart from its source, whatever the source and whatever the
-//! write.
-//!
-//! `210_dead_copy_writes` pins the shape (a copy whose one use is the write) over statics, local
-//! arrays and slice parameters. This file walks the rest of the sources: a `const`, a `const` slice,
-//! a promoted constant behind a reference (whose corruption outlives the call), a local array, a
-//! `Box`, a `Vec`, a field of a boxed struct. It also walks the rest of the writes: a nested field,
-//! a whole nested struct, an array inside a tuple struct, an array of structs, a new variant written
-//! over a copied enum (directly, through a `&mut`, or into a payload), and the `Option` methods that
-//! write in place (`take`, `replace`, `insert`, `get_or_insert`, `as_mut`). Each case prints the
-//! source afterwards and, where it is live, the copy; `sources` reprints every static at the end,
-//! so a write that leaked into one shows up again.
-//!
-//! The nested, constant-slice, promoted, local-array and box cases are wrong on the base linker
-//! under `js-profile=release-balanced`, and all of them but `promoted` and `box by reference` with
-//! `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on` too; the other cases are the neighbours that were
-//! already right and must stay so. The expectations come from this file run natively at `-O0` and
-//! `-O3`.
+//! Writing through a copy must leave its source unchanged even if the write
+//! replaces an entire variant. Repeated calls expose damage to a promoted
+//! constant that outlives the copy.
 
 #![no_std]
 #![no_main]

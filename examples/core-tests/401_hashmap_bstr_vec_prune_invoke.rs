@@ -1,6 +1,6 @@
-//! `mires::collections::HashMap` + `&str` (`js-str=bytes` & utf16) + `Vec<u32>` inside a
-//! function holding a live `Drop` guard must prune ALL unnecessary `try/catch` blocks under
-//! `MIRES_WITNESS_CHECK=1` and preserve exact runtime semantics.
+//! A live guard spans operations on a host map, borrowed strings and vectors.
+//! Pruning redundant cleanup edges must preserve both the computed total
+//! and the single guard drop observed after `work` returns.
 
 #![no_std]
 #![no_main]

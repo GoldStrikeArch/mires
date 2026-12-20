@@ -1,18 +1,18 @@
-//! A gap that is a run time refusal rather than a zombie: reading one heap block at two element
-//! sizes.
+//! A cast must preserve earlier writes or fail before producing a value.
 //!
-//! A block is born byte granular and is retyped exactly once, at the first cast away from `*mut u8`
-//! (`CONTRACT.md`, "Allocation"). That is sound only while the block is *fresh*: its bytes are
-//! uninitialized, so there is nothing in them to lose. Once something has been written at one
-//! element size, the same bytes read at another are a reinterpretation the model cannot express --
-//! a JavaScript array of four numbers holds no two-element run of wider ones.
+//! The first cast asks a fresh managed allocation for storage for four `i32`
+//! elements. After the write, a second cast asks for two `i64` elements in
+//! the same space. Simply replacing the element storage would lose the
+//! first write.
 //!
-//! Nothing in the *type* of a cast says whether the block behind it is fresh, so the question
-//! cannot be answered when the item is lowered; `__rt.unscale` asks it when the program runs. What
-//! this file pins is that the answer is an exception and not a wrong number.
+//! The static types of the pointers cannot tell the runtime whether a block
+//! has already been initialized. This fixture deliberately uses the original
+//! byte pointer for both casts so the runtime must check the allocation
+//! behind it.
 //!
-//! If a later round makes the reinterpretation work, this test starts failing by *succeeding*.
-//! Replace it with the ordinary expectation then.
+//! This is a negative test for the managed heap. The first printed value
+//! confirms that the original write succeeded. The second load must never
+//! produce an answer from uninitialized bytes.
 
 #![no_std]
 #![no_main]
@@ -23,7 +23,7 @@ extern crate alloc;
 mod prelude;
 use prelude::*;
 
-use alloc::alloc::{Layout, alloc, dealloc};
+use alloc::alloc::{alloc, dealloc, Layout};
 
 #[unsafe(no_mangle)]
 pub fn rust_entry() {

@@ -414,9 +414,7 @@ fn emit_ssa_owned_key(
     }
 }
 
-/// Extracts the map receiver operand in SSA: if `arg0` is a `PointerForm::Slot` reference
-/// (e.g. `&mires_js::HashMap` which is `#[repr(transparent)]`), emits `OpKind::Deref(arg0)` so
-/// `promote_cell_borrows` + PEA can eliminate the temporary slot cell on inlined callers.
+/// An explicit slot dereference lets inlined callers eliminate the receiver cell.
 fn emit_ssa_map_recv(
     b: &mut FuncBuilder,
     bb: RBlockId,

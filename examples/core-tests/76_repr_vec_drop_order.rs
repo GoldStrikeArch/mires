@@ -1,13 +1,13 @@
-//! Drop order and panic timing of `Vec` destruction, differentially vs the baseline (Phase 4).
+//! Observable drop order and panic timing for a vector of owned values.
 //!
-//! The element has its own destructor, which is a permanent exact decline
-//! (`ElementHasOwnDrop`): this vector stays on the baseline carrier on every lane in every mode,
-//! and its observable drop order pins what any native lowering would have to preserve —
-//! `remove` drops the removed element when the returned value dies, `clear` runs destructors in
-//! ascending index order, and an out-of-bounds `remove` panics **before** any mutation, so the
-//! abort keeps the still-owned elements' destructors from ever printing. The panic reaches the
-//! prelude's handler, which prints this file and the panicking line; the runner requires the
-//! non-zero exit (`.expect_abort`).
+//! The element destructor prints its identity. A successful `remove` transfers
+//! ownership to the caller, so the output must appear only when the returned
+//! value is dropped. Clearing the vector drops the remaining elements.
+//!
+//! An out-of-bounds `remove` must panic before any mutation. The fixture's
+//! panic handler aborts, so no later destructor should print. The expected
+//! output includes the location of the panic, and `.expect_abort` requires
+//! a nonzero exit.
 
 #![no_std]
 #![no_main]

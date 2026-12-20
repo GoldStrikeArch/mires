@@ -1,17 +1,6 @@
-//! A by-value copy written through a borrow of it — handed to a callee, held by a closure,
-//! reborrowed, re-viewed as a slice, or turned into a raw pointer — keeps the write to itself.
-//!
-//! Every such write reaches the copy through a view of the copy's own storage, and a view is a use
-//! that needs the copy declared: spelled inline, the copy's clone `{ x: s.x, y: s.y }` folded under
-//! the store into the source's field. Struct update syntax (`P { x: 99, ..s[1] }`) is the same
-//! shape, since MIR copies the whole source first and then writes the named field. A transparent
-//! `Drop` wrapper (`struct G(u32)`) and a niche-encoded `Option<&u32>` are the copies with no
-//! JavaScript object of their own. `totals` reprints every source at the end.
-//!
-//! The moved-copy, `ptr::write`, `mem::swap`, closure, struct-update, transparent-aggregate and
-//! reborrow cases are wrong on the base linker under `js-profile=release-balanced`, with and
-//! without `MIRES_RUST_OPT_LEVEL=z MIRES_RUST_MIR_INLINE=on`; the others are neighbours that were
-//! already right. The expectations come from this file run natively at `-O0` and `-O3`.
+//! A helper, closure or reborrow can hide a write to a by-value copy.
+//! Inlining must preserve the identity of the copy's storage. The final
+//! source reads expose a write redirected to the original value.
 
 #![no_std]
 #![no_main]

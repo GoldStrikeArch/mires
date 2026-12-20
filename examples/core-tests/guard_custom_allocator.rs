@@ -1,17 +1,6 @@
-//! A custom allocator pins its values to the baseline representation (Phase 5, D10f).
-//!
-//! `Vec<i32, Arena>` names an allocator type other than `Global`, and a custom allocator can
-//! observe every allocation — the size it is asked for, the address it hands back — so converting
-//! the vec to a native carrier would change what the allocator sees. The backend records
-//! `TypeMeta.allocator = Custom` for the type (`backend/src/late_ir.rs::allocator_identity`), the
-//! planner turns that into a unary INF term (`analysis/legality.rs`), and the region declines
-//! `boundary.custom-allocator` in the lane sidecar. That decline is the subject of this guard —
-//! `scripts/allocator-guard-test.sh` asserts it — and the program itself must keep printing the
-//! same thing in every optimizer mode, because a decline is a representation decision, never a
-//! behavior change.
-//!
-//! `Arena` delegates every call to `Global`: the point is the allocator's *type identity*, not a
-//! different memory source, and delegation keeps the runtime on the ordinary heap model.
+//! Replacing a vector with a host collection can bypass observable allocator
+//! calls. `Arena` delegates to `Global` to isolate the effect of a distinct
+//! allocator type while exercising ordinary vector growth.
 
 #![no_std]
 #![no_main]

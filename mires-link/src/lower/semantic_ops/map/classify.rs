@@ -22,7 +22,7 @@ pub(crate) fn collection_kind_of(
     table: &TypeTable,
     ty: TypeId,
 ) -> Option<(NativeCollectionKind, TypeId)> {
-    // Check unpeeled first because `mires_js::HashMap` is `#[repr(transparent)]` over `RawMap`.
+    // Peeling the transparent host map first would lose its collection identity.
     if let Some(raw_desc) = table.get(ty) {
         if raw_desc.boundary_kind() == BoundaryKind::HostHashMap {
             return Some((NativeCollectionKind::HostHashMap, ty));
@@ -426,7 +426,6 @@ pub(super) enum KeyKind {
     Primitive,
     /// Packed 2-tuple of integers/`char`/`bool` with total width <= 52 bits (e.g. `(usize, u16)`).
     PackedIntTuple(PackedTupleSpec),
-    /// `&str` key (plain JS string in UTF-16 mode, `{ $b, $o, $l }` fat slice in `js-str=bytes`).
     StrRef,
     /// Canonical global `String` key (`{ s, cap }` when `native_string_enabled`, else baseline).
     OwnedString,
@@ -473,7 +472,7 @@ pub(super) enum KeyLowering {
     SlotDeref,
     /// Argument is a 2-tuple `(A, B)` or `&(A, B)` (indirect JS array `[a, b]`) packed into an exact integer.
     PackedTuple(PackedTupleSpec),
-    /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) decoded via `__rt.bytes_str`.
+    /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) converted to a JS byte string via `__rt.bstr_of`.
     FatStrRef,
     /// Argument is a `{ $b, $o }` slot holding a fat-slice `&str` (`&&str` under `fat_str`).
     FatStrSlotDeref,

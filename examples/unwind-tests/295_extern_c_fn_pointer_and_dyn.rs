@@ -1,11 +1,5 @@
-//! 293's `extern "C" fn` reached without naming it: through an `extern "C" fn` pointer, and as a
-//! `dyn` method declared `extern "C"`.
-//!
-//! Neither callee is known where the call is compiled, and both ABIs cannot unwind, so under
-//! `-Cpanic=unwind` (`MIRES_PANIC=unwind`) both calls lose their cleanup edge. The backend refuses
-//! each call and names the fix: an `extern "C-unwind"` pointer type, and a method declared
-//! `extern "C-unwind"`. Under the default `-Cpanic=abort` the program compiles, and
-//! `js-cleanup=on` keeps both drops on a host throw. `scripts/unwind-mode-test.sh` runs both.
+//! Both indirect calls lose their cleanup edge under the C ABI. The unwind
+//! diagnostics must distinguish the function pointer's ABI from the method's.
 
 #![no_std]
 #![no_main]
@@ -40,7 +34,7 @@ impl Act for Actor {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on) through a pointer, then the guard notes `1`.
+/// The pointer's ABI determines whether the caller keeps its cleanup edge.
 #[unsafe(no_mangle)]
 pub fn guarded_pointer(throwing: bool) -> u32 {
     let _guard = Guard(1.0);
@@ -49,7 +43,7 @@ pub fn guarded_pointer(throwing: bool) -> u32 {
     3
 }
 
-/// The same through a `dyn Act`.
+/// The method's ABI must survive dispatch through a trait object.
 #[unsafe(no_mangle)]
 pub fn guarded_dyn(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

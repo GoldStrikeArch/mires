@@ -1650,15 +1650,8 @@ fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
     None
 }
 
-/// The `str` call-site identity of a resolved method instance (`StandardOperation::is_str`), for
-/// the link step's `js-str=bytes` lowering (`mires-link/src/lower/bstr.rs`).
-///
-/// Identity is the rustc definition, never a name alone: an inherent method of `impl str`, or
-/// the `Index`/`PartialEq`/`Ord` impl whose self type is `str`, with the exact argument types the
-/// lowering spells (a `&str` receiver; a `&str` or `char` pattern; a `usize` range of the four
-/// `core::ops` shapes). Anything else, a user method of the same name included, is untagged.
-/// One method of `impl [u8]` joins them, `is_ascii` (`&[u8] -> bool`), which `str::is_ascii` is
-/// written with: an inherent impl of a primitive type is one only `core` can write.
+// A user method with the same spelling may have different semantics. Check
+// the defining impl and instantiated signature before tagging the call.
 fn byte_slice_op<'tcx>(
     tcx: TyCtxt<'tcx>,
     definition: DefId,

@@ -1,6 +1,6 @@
 //! A stable, seedless 128-bit hash for content that is persisted.
 //!
-//! Object files content-address their body blobs, checksum their sections, and (W4) key
+//! Object files content-address their body blobs, checksum their sections, and key
 //! deduplication on a hash of the semantic body, so the hash has to come out the same on every
 //! machine, in every process, and across releases. `std`'s `DefaultHasher` guarantees none of that,
 //! which is why this exists. The function is SipHash-1-3 with a 128-bit output and fixed keys: the

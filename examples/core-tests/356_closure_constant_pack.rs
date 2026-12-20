@@ -1,18 +1,6 @@
-//! A closure called with constant arguments, in a caller that has cleanup paths (MIRES-020).
-//!
-//! A call to a closure is a `"rust-call"` call whose last argument is the tuple of the closure's
-//! arguments. When every argument is a constant, MIR's optimizations (`-Copt-level=z`) fold that
-//! tuple into one constant. A tuple whose layout is a single scalar, such as `(usize,)` or
-//! `(u32, ())`, then evaluates to that scalar rather than to memory, and the JIR encoder refused
-//! to split it into the arguments (`SpreadNotTuple`). In a caller with cleanup paths, which
-//! cannot fall back to the baseline lane, that refused the whole program.
-//!
-//! Every closure is kept out of line (`#[inline(never)]`), so its call survives the MIR inliner.
-//! Each caller is stamped out twice: once holding a value with a destructor across the calls,
-//! which gives it cleanup paths, and once holding a plain value, which gives it none. The cases
-//! are `Fn`, `FnMut` and `FnOnce` closures with zero, one and three arguments, returning a scalar,
-//! a pair of words and a larger aggregate, and the original shape: a pair read by index, then
-//! consumed by an owning array iterator.
+//! A constant closure argument tuple can be folded into a single scalar.
+//! The encoder must still recover the tuple's arity, including zero-sized
+//! arguments, whether or not the caller has cleanup edges.
 
 #![no_std]
 #![no_main]

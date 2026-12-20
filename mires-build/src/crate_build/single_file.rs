@@ -23,7 +23,7 @@ use super::{CommonBuildSpec, SKIP_BUILD_ENV};
 /// Artifacts emitted by [`SingleFile::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleFileArtifacts {
-    /// Compiled JavaScript program (`.mjs` for ESM, `.js` for script).
+    /// Compiled JavaScript module.
     pub program: PathBuf,
     /// Source map emitted beside `program`, when `source_map` is enabled.
     pub source_map: Option<PathBuf>,
@@ -58,22 +58,8 @@ impl SingleFileArtifacts {
     }
 }
 
-/// Slim, zero-dependency builder for compiling a standalone `.rs` source file to JavaScript
-/// from a host `build.rs` via `cargo-mires compile --message-format=json`.
-///
-/// Works outside a local Mires repository checkout by delegating directly to
-/// `cargo-mires`. Emits `cargo:rerun-if-changed` for the input `.rs` file and
-/// toolchain inputs automatically.
-///
-/// Defaults:
-/// * `format`: [`ModuleFormat::Esm`]
-/// * `runtime`: [`RuntimeMode::Inline`]
-/// * `dts`: `true` for ESM, `false` for script
-/// * `source_map`: `true`
-/// * `profile`: [`super::profile_from_cargo()`] (`ReleaseSpeed` in release builds, `Dev` otherwise)
-/// * `edition`: `"2021"`
-/// * `out_dir`: `$OUT_DIR`
-/// * `output_name`: `<input_stem>.mjs` (for ESM) or `<input_stem>.js` (for script)
+/// Compile a standalone Rust file from the host's `build.rs`. Cargo tracks
+/// changes to the input file and toolchain automatically.
 ///
 /// ```rust,no_run
 /// let artifacts = mires_build::SingleFile::new("client/hello.rs")
@@ -156,9 +142,7 @@ impl SingleFile {
         self
     }
 
-    /// Emit a zero-dependency Rust assets module `<out_dir>/<file_name>` exposing `ENTRY_NAME`,
-    /// `ENTRY_JS`, `ENTRY_SHA256`, `SOURCE_MAP`, `ChunkAsset`, `CHUNKS`, `FILES`,
-    /// `EXTERNAL_IMPORTS`, and `MANIFEST_JSON` for inclusion via
+    /// Emit a Rust module containing the published assets for inclusion via
     /// `include!(concat!(env!("OUT_DIR"), "/..."))`.
     #[must_use]
     pub fn emit_rust_module(mut self, file_name: impl Into<String>) -> Self {

@@ -1,13 +1,5 @@
-//! `Vec`: the allocation the heap model was built for.
-//!
-//! A `Vec` is a `RawVec`, which is a byte granular pointer plus a capacity, and every access casts
-//! that pointer back to `*mut T`. So this exercises the retype directly (`CONTRACT.md`,
-//! "Allocation"): growth through `push`, the in-place `realloc`, the zeroed block `vec![0; n]`
-//! asks for, and the borrow of the whole thing as an ordinary `&[T]`.
-//!
-//! Both a scalar element and an aggregate one, because they retype to different things: a block of
-//! `i32` holds numbers, a block of `Point` holds objects, and only the second needs a fresh object
-//! per element when the block was zeroed.
+//! Growing a vector must preserve initialized elements. A slice borrow must
+//! expose just those elements even if the allocation has spare capacity.
 
 #![no_std]
 #![no_main]

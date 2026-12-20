@@ -1,41 +1,6 @@
-//! Zero-macro JS↔Rust boundary marshaling for `#[js_export]` functions
-//! (`BodySemantic::JsExport`, tagged by `link_section = "mires.export.v1"`).
-//!
-//! Plain `#[unsafe(no_mangle)]` and `#[js_export(raw)]` functions remain `BodySemantic::Ordinary`
-//! and never pass through this module. For `BodySemantic::JsExport` functions, identity types
-//! (primitives, `()`, host handles `JsValue`/`JsString`/`JsArray`, `&str`, fieldless enums, and
-//! plain structs/enums whose fields are all identity) emit **zero** wrapper code.
-//!
-//! Supported recursive conversions (arbitrary depth via deduplicated named marshaling helpers
-//! `$m_in_N` / `$m_out_N` with zero depth ceiling, driven by a single canonical [`classify::MarshalPlan`]):
-//! - `Option<T>`: JS `null`/`undefined` ↔ Rust `None` / `Some(T)` (matching exact `EnumRepr`,
-//!   including `Tag`, `IntTag`, `NullNiche`, `SentinelNiche`, and `Number`).
-//! - Top-level return `Result<T, E>`: `Ok(v)` returns converted `v` (or `undefined` for `()`);
-//!   `Err(e)` converts `e` and throws a JavaScript `Error` (preserving `Error` instances and
-//!   attaching `{ cause: e }` for structured non-string errors).
-//! - `alloc::boxed::Box<T>` (sized, global allocator): transparent JS `T` ↔ Rust heap slot
-//!   (`{ $b: [val], $o: 0 }` / `__rt.t_box_new_tracked` in typed-heap mode, `_register`'d heap
-//!   block in debug/raw-alloc mode, dangling align for ZST `Box<()>`), enabling recursive ADTs.
-//! - `alloc::string::String`: JS UTF-16 string ↔ Rust `String` in all representation modes
-//!   (`native_string_enabled`, `native_vec_enabled`, and `RawVec` fallback, under both `utf16` and
-//!   `bytes` string modes).
-//! - `alloc::vec::Vec<T>`: JS `Array` ↔ Rust `Vec<T>` in both `native_vec_enabled` (TypedArray /
-//!   JS Array) and `RawVec` modes.
-//! - `&[T]`: JS `Array` ↔ Rust fat slice `{ buf, off, len }`.
-//! - `JsMapEntries<K, V>` / `JsBTreeMapEntries<K, V>`: JS plain object / `Map` ↔ Rust `Vec<(K, V)>`.
-//! - `JsSetEntries<T>` / `JsBTreeSetEntries<T>`: JS `Set<T>` (or iterable) ↔ Rust `Vec<T>`.
-//! - `std::collections::HashMap<K, V, S>` (`mires-std`) and `mires_js::collections::HashMap<K, V>`:
-//!   Rust map → JS plain object `{}` (string keys) or `Map` (non-string keys).
-//! - `std::collections::HashSet<T, S>` (`mires-std`) and `mires_js::collections::HashSet<T>`:
-//!   Rust set → JS `Set<T>` (both top-level and nested inside structs/enums/collections).
-//! - Plain Rust `struct`s, `enum`s, tuples, fixed arrays, and shared `Thin` references (`&T`):
-//!   recursive field/element marshaling when any constituent requires conversion.
-//! - `BodySemantic::JsExportOut` (`link_section = "mires.export.out.v1"`): direct Rust→JS return
-//!   marshaling helper for `#[js_export] async fn`.
-//! - `BodySemantic::JsMarshalToJs` (`link_section = "mires.export.tojs.v1"`) and
-//!   `BodySemantic::JsMarshalFromJs` (`link_section = "mires.export.fromjs.v1"`): compiler-driven
-//!   2-phase [`MarshalRecorder`] / [`FinalizedMarshalPool`] intrinsics backing
-//!   `mires::marshal_to_js` / `marshal_from_js`.
+//! Use the same marshaling plan for wrapper selection and conversion. A nested
+//! field can require a wrapper even when the outer layout is unchanged.
+//! Recursive types need shared, named helpers so converter generation terminates.
 
 mod classify;
 mod codec;
@@ -116,11 +81,6 @@ impl BoundaryCx<'_> {
     }
 }
 
-/// Whether an exported `#[js_export]` function with signature `sig` requires a separate external
-/// JavaScript wrapper function to marshal arguments, return values, or `js-str=bytes` strings.
-///
-/// Returns `false` when all parameters and the return type are identity at the JS↔Rust boundary
-/// (so the internal Rust function can be exported directly with zero wrapper bytes).
 #[cfg_attr(
     not(test),
     expect(

@@ -1,13 +1,6 @@
 #!/usr/bin/env node
 /**
- * Pass-ablation bisector for `mires-link` (`MIRES_DISABLE_PASSES`).
- *
- * Given a failing Rust reproducer where `dev` passes and `release-speed` (or `release-size`)
- * fails — or an arbitrary shell test command (`--cmd`) — automatically toggles the 10
- * `MIRES_DISABLE_PASSES` optimization groups via single-pass ablation and memoized delta-debugging
- * (`ddmin`) to pinpoint the minimal culprit pass set.
- *
- * Usage:
+ * Find a set of mires-link optimizations whose removal fixes a failure.
  *   node scripts/bisect-pass.mjs --file examples/core-tests/11_fmt.rs
  *   node scripts/bisect-pass.mjs --file repro.rs --profile release-size
  *   node scripts/bisect-pass.mjs --cmd "JS_EXTRA_ARGS='js-profile=release-speed' SKIP_BUILD=1 scripts/test.sh 11_fmt"

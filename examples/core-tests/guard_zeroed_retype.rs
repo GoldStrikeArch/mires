@@ -1,17 +1,17 @@
-//! A gap that is a run time refusal rather than a zombie: a zeroed heap block read as a type whose
-//! zero this backend cannot spell.
+//! A zeroed allocation can only acquire a layout with a valid all-zero value.
 //!
-//! `alloc_zeroed` hands back a block of zero *bytes*, and the retype has to turn those into zero
-//! *elements* -- which is not the same thing. A zero `bool` is `false`, a zero niched `Option` is
-//! `{ $t: 0 }`, a zero struct is an object with a zero in every field, and only the compiler knows
-//! which. So the cast carries a factory for one (`CONTRACT.md`, "Allocation").
+//! The allocator supplies zero bytes. On the managed heap the first typed
+//! access must turn those bytes into values of the requested type. An
+//! integer block can start with a zero in every slot, which the first
+//! case checks by reading an `i32` before making any writes.
 //!
-//! A **fat** pointer has no such factory. `&[T]` is `{ buf, off, len }`, and there is no buffer for
-//! an all-zero one to name: a slice with no provenance is not a value this model has. `vec![0; n]`
-//! and `vec![false; n]` are the shapes that do work, and this file is the edge of that.
+//! A slice reference needs a non-null, aligned data pointer even when the
+//! length is zero. Filling both parts of the reference with zero would
+//! produce an invalid reference. Substituting an empty slice would invent
+//! a pointer that was never stored.
 //!
-//! If a later round finds a meaning for the zero of every type, this test starts failing by
-//! *succeeding*.
+//! The second cast must therefore fail before the program can print a
+//! fabricated length.
 
 #![no_std]
 #![no_main]
@@ -22,7 +22,7 @@ extern crate alloc;
 mod prelude;
 use prelude::*;
 
-use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 
 #[unsafe(no_mangle)]
 pub fn rust_entry() {

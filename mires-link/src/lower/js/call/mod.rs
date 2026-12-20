@@ -245,8 +245,6 @@ impl JsCx<'_> {
         }
     }
 
-    /// Tries all call-site lowering interceptors (host markers, native Vec/String/SoA/typed-heap,
-    /// `js-str=bytes` str ops, format kernel, `RCallee::Nop`, and slice search/reverse).
     fn try_lower_special_call(
         &mut self,
         op: &Op,
@@ -919,7 +917,6 @@ impl JsCx<'_> {
             }
         }
 
-        // Universal native `{ s, cap }` `String` hooks (`opts.is_optimized()` + `js-str=bytes`).
         if self.heap().native_string_enabled && *operation == StandardOperation::F64SpecToString {
             if let Some(lowered) = self.try_lower_f64_spec_to_string(op, args)? {
                 return Ok(Some(lowered));
@@ -1005,8 +1002,6 @@ impl JsCx<'_> {
             }
         }
 
-        // `js-str=bytes` / `HostUtf16`: a `str` method with a producer-tagged identity is the
-        // JavaScript string operation it is on that string carrier (`lower/bstr.rs`).
         if operation.is_str() && self.str_repr.is_js_string() {
             if let Some(lowered) =
                 self.lower_str_call(op, *operation, callee, args, track_caller)?
@@ -1298,9 +1293,7 @@ impl JsCx<'_> {
                 }
             }
         }
-        // An `extern "C"` item is the host's (`__rt.<symbol>`): under `js-str=bytes` every `str`
-        // an argument reaches is decoded to the host text it encodes and every `str` the result
-        // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
+        // Host text and UTF-8 byte strings coincide for ASCII arguments.
         let mode = self.str_repr;
         for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
             if mode.is_host_utf16() || (mode.is_bytes() && self.is_known_ascii(*arg)) {

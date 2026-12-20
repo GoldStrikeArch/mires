@@ -1,11 +1,5 @@
-//! The mutable native `String` carrier's contract, exercised end to end (Phase 4, D5).
-//!
-//! Everything the `{ text, cap, len }` StringBuilder carrier must keep when the representation
-//! planner commits it: construction with and without an explicit capacity, UTF-8 byte length
-//! (ASCII and multi-byte), capacity growth on `push`/`push_str`, `clear` keeping the capacity,
-//! `as_str` borrowing, and the `fmt::Write` sinks. The expected stdout is mode-independent: the
-//! baseline lane, the jir lane and every optimizer mode must print exactly this — that is the
-//! metamorphic gate the carrier rewrite is held to.
+//! The initial string has three characters occupying six UTF-8 bytes.
+//! Checking both length and capacity catches a counter based on host code units.
 
 #![no_std]
 #![no_main]

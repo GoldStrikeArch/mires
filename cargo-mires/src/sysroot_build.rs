@@ -1,8 +1,5 @@
-//! Pure-Rust sysroot cache key computation and native sysroot builder.
-//!
-//! Replaces `scripts/sysroot-cache.sh` and `scripts/build_sysroot.sh` with 100%
-//! pure Rust so `cargo-mires` builds and caches sysroots identically on macOS,
-//! Linux, and Windows with zero `bash`, `rsync`, or external `patch` tools.
+//! `mires-config` defines cache identity. The CLI serializes competing builds
+//! of the same key and stages the sysroot before publishing it to readers.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -20,10 +17,9 @@ use crate::sysroot::scrub_cargo_env;
 use crate::toolchain;
 use crate::util::{collect_cargo_artifact_dirs, target_rustflags_env_name, TempDirGuard};
 
-/// Request to ensure or build a native sysroot on disk.
 #[derive(Clone, Debug)]
 pub struct SysrootBuildRequest<'a> {
-    /// Directory containing `patches/`, `mires-std/`, and `targets/mires32-unwind.json`.
+    /// Root of a checkout or installed sysroot source bundle.
     pub sources_root: &'a Path,
     /// Directory under which `sysroot-cache/<key>/` scratch builds are stored.
     pub cache_root: &'a Path,
@@ -40,19 +36,16 @@ pub struct SysrootBuildRequest<'a> {
     pub verbose: bool,
 }
 
-/// Normalize emit-affecting backend options identically to `scripts/sysroot-cache.sh`.
 pub fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
     mires_config::normalized_emit_args_str(raw)
 }
 
-/// Compute the 64-character SHA-256 sysroot cache key matching `scripts/sysroot-cache.sh` byte-for-byte.
 #[cfg(test)]
 pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<Sha256Hex> {
     let rustc_identity = query_rustc_identity(input.channel)?;
     mires_config::compute_sysroot_key(input, &rustc_identity).map_err(MiresError::Toolchain)
 }
 
-/// Compute the sysroot cache key reusing a precomputed backend dylib SHA-256 digest.
 pub fn compute_sysroot_key_with_dylib_sha(
     input: &SysrootKeyInput<'_>,
     dylib_sha256: &Sha256Hex,
@@ -62,8 +55,6 @@ pub fn compute_sysroot_key_with_dylib_sha(
         .map_err(MiresError::Toolchain)
 }
 
-/// Check whether a sysroot directory has all expected core libraries (`core`,
-/// `compiler_builtins`, `alloc`, `std`, and `test`).
 pub fn sysroot_has_core_libs(sysroot: &Path, target_name: &str) -> bool {
     let lib_dir = sysroot
         .join("lib")
@@ -144,7 +135,6 @@ pub fn keyed_sysroot_is_ready(
     true
 }
 
-/// Build (or reuse) a keyed Mires sysroot in 100% pure Rust.
 pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
     toolchain::ensure_rustup_channel(req.channel, false, req.verbose)?;
 
@@ -703,7 +693,7 @@ fn locate_rust_src_library(channel: &str) -> Result<PathBuf> {
     Ok(library)
 }
 
-/// Pure-Rust recursive directory sync mirroring `rsync -a --delete --exclude target/`.
+/// Restore pristine sources before reapplying patches, preserving Cargo's build directory.
 fn sync_library_sources(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .map_err(|err| io_err(format!("failed to create `{}`", dst.display()), err))?;

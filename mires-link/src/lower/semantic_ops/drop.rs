@@ -17,12 +17,8 @@ use crate::jsast::{self, Stmt};
 
 use super::{slot_type, type_get, LowerCx, SemanticDecline, SignatureSlot};
 
-/// True when dropping `raw_ty` has no user-defined `Drop` side effects under the global
-/// allocator: only drop-free scalars/aggregates, canonical global
-/// `Vec`/`String`/`Box`/`BTreeMap` containers, standard `HashMap`/`HashSet` (with default
-/// `RandomState`), and `mires_js::HashMap`/`HashSet` over recursively trivially-nonthrowing
-/// elements. Checks unpeeled transparent wrappers so a `#[repr(transparent)]` newtype with
-/// `impl Drop` is never misclassified.
+/// A transparent wrapper can implement `Drop` even if its payload has no destructor.
+/// Check the wrapper before looking through it.
 pub(super) fn element_drop_is_trivially_nonthrowing(
     table: &TypeTable,
     interns: &Interns,

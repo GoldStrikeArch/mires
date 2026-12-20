@@ -46,8 +46,7 @@ impl RefScan {
     }
 }
 
-/// The items named by the `refs` of everything the lane did not lower, whose baseline text may
-/// mention them any way at all.
+/// Without a lowered body, a summary reference cannot establish a direct call.
 pub fn named_by_unlowered<F>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,

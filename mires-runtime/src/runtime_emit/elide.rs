@@ -1384,8 +1384,6 @@ pub(super) fn is_assign_or_update_punct(punct: &str) -> bool {
 }
 
 /// Removes `_put`'s `_boxes` registration branch when `_boxes` is elided.
-///
-/// Mirrors `scripts/minimal-shim.mjs`'s `_put` elision regex.
 pub(super) fn strip_put_boxes_block(stmt: &str) -> String {
     let Some((start, end)) = find_put_boxes_block(stmt) else {
         return stmt.to_owned();

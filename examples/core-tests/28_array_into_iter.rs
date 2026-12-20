@@ -1,31 +1,8 @@
-//! An array iterated BY VALUE, which is a reference to a struct with an unsized tail.
+//! Unsizing the last field of `PolymorphicIter` must preserve the enclosing
+//! record. The iterator reads its live range through the same reference that
+//! carries the tail length. Treating the record as a slice loses that range.
 //!
-//! `for x in [a, b, c]` does not iterate a slice. `<[T; N] as IntoIterator>::into_iter` builds an
-//! `array::IntoIter<T, N>`, which holds a `ManuallyDrop<PolymorphicIter<[MaybeUninit<T>; N]>>` and
-//! unsizes it to `&mut PolymorphicIter<[MaybeUninit<T>]>` for every operation:
-//!
-//! ```text
-//! struct PolymorphicIter<DATA: ?Sized> { alive: IndexRange, data: DATA }
-//! ```
-//!
-//! That is a struct whose LAST field is unsized, and a reference to one is a fat pointer of its
-//! own: `{ ptr, meta }`, the record and the length of its tail, the same shape `&dyn Trait` has
-//! (CONTRACT.md, "Pointers"). Without it the coercion collapsed to the lockstep tails and handed
-//! back a fat slice over the whole record, while the dereference on the other side read that
-//! record as the struct: `next()` asked a `{ buf, off, len }` for `.alive.end` and got a
-//! `TypeError`.
-//!
-//! What is exercised here:
-//!
-//! * `for s in ["a", "b", "c", "d"]` -- the exact shape a view's `for` over a literal array takes,
-//!   and the one the showcase island hit;
-//! * a `[u32; N]` by value, so the element is a number rather than a string;
-//! * `.rev()` and `nth`, which move `alive.end` and `alive.start` respectively, so both ends of
-//!   the alive range are read and written through the fat pointer;
-//! * an element type with a `Drop`, whose glue runs over `data[alive]` through the same reference.
-//!
-//! The heap half of the same representation -- `Rc<[T]>`, whose block is a header plus an unsized
-//! tail -- is a separate landing and still a zombie.
+//! For the corresponding heap case, see `29_rc.rs`.
 
 #![no_std]
 #![no_main]

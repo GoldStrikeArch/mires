@@ -1,16 +1,7 @@
-//! The item summary index: what the link step knows about every item **before** decoding any body.
-//!
-//! An object's section S2 is one [`ItemSummary`] per item, read eagerly. It carries the identity
-//! the linker deduplicates on ([`SemanticKey`]), the dependency edges the reachability walk follows
-//! (`deps`, which are exactly the printed item's over-approximate `refs`), whether the item has a
-//! JIR body and where it is, and a coarse [`ItemClass`] for reports and lane policy. Everything a
-//! whole-program pass wants to decide *without* inflating bodies is here; the body itself is
-//! decoded only once the item is known to be reachable.
-//!
-//! The second half of the module is the identity rule the link step deduplicates with:
-//! [`NormalizedBody`] and [`semantic_hash`] (what makes two bodies the same body),
-//! [`merge_duplicates`] (one item reached the linker twice) and [`merge_aliases`] (two items whose
-//! printed JavaScript `link_dedup` proved identical). See `JIR.md` for the rule in prose.
+//! The linker follows [`ItemSummary`] dependencies before decoding bodies.
+//! [`merge_duplicates`] checks identities for a shared link name. [`merge_aliases`]
+//! requires the caller to establish interchangeability first. Both use the hash
+//! of the [`NormalizedBody`] when comparing bodies across objects.
 
 mod merge;
 mod normalize;
@@ -53,40 +44,24 @@ pub struct SemanticKey {
     pub item: Option<ItemId>,
 }
 
-/// The JIR body payload metadata carried inside an [`ItemSummary`].
-///
-/// Grouping all body-dependent facts (`body_hash`, `semantic_hash`, `abi`, `physical`, `thin`,
-/// `body`, `origin`, `class`) inside [`SummaryPayload::Available`] makes half-populated summaries
-/// unrepresentable at compile time.
 #[expect(
     clippy::large_enum_variant,
     reason = "nearly every S2 ItemSummary is Available and LinkJir already boxes ItemSummary"
 )]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SummaryPayload {
-    /// The item carries a JIR-S body in S3 and an origin table in S5.
     Available {
-        /// The content hash of the body's postcard bytes: the **address of its blob** in S3, and
-        /// the check the reader makes after inflating it.
-        ///
-        /// This is a hash of bytes, not of meaning: two codegen units that ran one item through
-        /// different MIR pipelines produce bodies that do the same thing and hash differently here.
-        /// It is deliberately *not* what the linker deduplicates on — see `semantic_hash`.
+        /// Identifies the encoded blob and verifies its bytes after decompression.
         body_hash: Hash128,
-        /// The hash of the body's normal form ([`NormalizedBody`]): the identity the link step's
-        /// duplicate rule compares.
+        /// Identifies the [`NormalizedBody`] across objects.
         semantic_hash: Hash128,
         /// The JavaScript parameter shape, when the item is a function.
         abi: Option<AbiSignature>,
         /// Representation-neutral physical-call facts produced beside the body and validated by the
         /// final linker before an ABI decision may use them.
         physical: Option<PhysicalSummary>,
-        /// Compact single-pass whole-program summary produced once during codegen and read eagerly
-        /// from S2 without decoding S3 bodies.
         thin: Option<ThinSummary>,
-        /// The deflated body blob in S3.
         body: BlobRef,
-        /// The deflated origin table blob in S5.
         origin: BlobRef,
         /// Coarse classification of the body.
         class: ItemClass,
@@ -202,7 +177,6 @@ impl ItemSummary {
         self.payload.decline()
     }
 
-    /// The S3 content hash of the body's postcard bytes, if available.
     pub const fn body_hash(&self) -> Option<Hash128> {
         match &self.payload {
             SummaryPayload::Available { body_hash, .. } => Some(*body_hash),
@@ -272,7 +246,6 @@ impl ItemSummary {
         }
     }
 
-    /// The deflated body blob location in S3, if available.
     pub const fn body_blob(&self) -> Option<BlobRef> {
         match &self.payload {
             SummaryPayload::Available { body, .. } => Some(*body),
@@ -280,7 +253,6 @@ impl ItemSummary {
         }
     }
 
-    /// Mutably borrows the deflated body blob location in S3, if available.
     pub fn body_blob_mut(&mut self) -> Option<&mut BlobRef> {
         match &mut self.payload {
             SummaryPayload::Available { body, .. } => Some(body),
@@ -288,7 +260,6 @@ impl ItemSummary {
         }
     }
 
-    /// The deflated origin table blob location in S4, if available.
     pub const fn origin_blob(&self) -> Option<BlobRef> {
         match &self.payload {
             SummaryPayload::Available { origin, .. } => Some(*origin),
@@ -436,8 +407,6 @@ impl ItemClass {
         ItemClass(bits)
     }
 
-    /// Parses `js-lane-classes`: `all`, `none`, or a comma list of the names [`Self::names`]
-    /// writes. `None` for a name no flag has, which the caller reports as a bad option value.
     pub fn parse(list: &str) -> Option<ItemClass> {
         match list {
             "all" => return Some(Self::all()),

@@ -146,7 +146,7 @@ pub enum HostOperation {
     /// `JsUint8Array::copy_to_slice`: a `Uint8Array`'s bytes copied into a Rust byte slice of
     /// the same length by one runtime call (`__rt.u8array_into_bytes`).
     Uint8ArrayIntoBytes,
-    /// `mires_js::abort`: terminates execution with a registered compiler abort (`__rt.js_abort`).
+    /// `mires::abort` must bypass Rust cleanup even in unwind mode.
     Abort,
 }
 

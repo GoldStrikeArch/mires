@@ -1,8 +1,8 @@
-//! A by-value copy of an enum with MORE THAN EIGHT variants shares its aggregate payload with the
-//! source (`clone_expr` falls back to a one-level `Object.assign` above `MAX_CLONED_VARIANTS`:
-//! mires-link/src/lower/js/value.rs:557, backend/src/value.rs:717), so a write into the copy's
-//! payload lands in the source. Safe Rust, every lane, main and the A1 commit alike.
-//! Native (-O0 and -O3): 12 / 992012 / 12 / 34 / 12 / 12
+//! Copying a large enum must keep its aggregate payload independent of the source.
+//!
+//! A shallow copy of the outer object can leave the nested payload shared.
+//! Mutating the copy then changes the source even though the discriminant
+//! stays the same. Reading both payloads catches the alias.
 #![no_std]
 #![no_main]
 #[path = "prelude.rs"]

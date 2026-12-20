@@ -1,16 +1,7 @@
-//! A reference read out of a place is a pointer *value*: made into a raw pointer, compared with
-//! `ptr::eq`/`addr_eq` or cast to `usize`, it is the address it holds, never the address of the
-//! field or element it was read from.
-//!
-//! A reference to an aggregate is the object itself, and the raw pointer made from it is that
-//! object's one `__rt.box` slot, so every route to the same object yields one pointer. The fusion
-//! planner may spell a loaded reference inline as the read itself (`a.r`, `refs[i]`, `xs[i]`,
-//! `pp.buf[pp.off]`), and the raw-pointer conversion must still see a value there, not the slot
-//! of the place the value came from. Every shape is asked twice: in a body with no
-//! cleanup edge, and beside a live `Drop` guard, which gives every later call an unwind edge. With
-//! `js-cleanup=on` the two take the two fusion paths (`decide_inline` and the adjacent-view path of
-//! a body with an `Invoke`); with `js-cleanup=off` both take the first. Only relations Rust defines
-//! are printed: distinct live objects have distinct addresses.
+//! A raw pointer made from a reference loaded out of a field must point to
+//! the referent. Inlining the load can accidentally expose the field's address.
+//! Each case runs with and without a live guard because cleanup edges can
+//! change which reads the compiler fuses.
 
 #![no_std]
 #![no_main]
@@ -184,8 +175,8 @@ plain_and_guarded!(element_refs, element_refs_guarded, 104, {
 });
 
 // A reference read back through a reference to it, and one read through a `&mut &P` to a local.
-// (The raw pointer of that local's own read after the write is not asked: the baseline lane
-// answers the local's slot there, a gap outside fusion.)
+// Reading through the extra indirection must recover the target address. The slot
+// that held the reference has its own address.
 plain_and_guarded!(behind_reference, behind_reference_guarded, 105, {
     let h = mk(1);
     let h2 = mk(2);

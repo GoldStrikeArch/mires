@@ -1,17 +1,16 @@
-# `mires-link` Agent Traps
+# Linker, SSA and JS lowering
 
-Read root [`AGENTS.md`](../AGENTS.md) first. This file covers traps specific to whole-program analysis, optimization, and JS lowering in `mires-link/`.
+Read the [root rules](../AGENTS.md). Follow `LaneSession` / `run_with_opts` (and `run_thin_lto_lane_with_cgu` for ThinLTO) in the [driver](src/link/compile/driver.rs) for phase order and [pass configuration](src/opt/pass_config.rs) for enabled transformations.
 
-## Pipeline & Invariant Traps
+- Use the current IR. After inlining, `LinkItem::refs` can miss newly introduced vtables. Resolve unsize coercions from their source and target types via `collect_unsize_vtables_with`. Refresh affected analyses before planning.
+- Validate changed IR through [`VerifiedFunc`](../mires-jir-ssa/src/repr/mod.rs). Report mutations accurately. Check witnesses (`WitnessedPass`) before renumbering the blocks or values they reference.
+- An optional rewrite may roll back. A representation or ABI retry (`pristine_shells`, `TableUndoLog`) must restore every affected caller, callee, constant, intern table and analysis together. Exercise a forced decline against the corresponding unspecialized plan. A final lowering refusal for an offered item is a link error.
+- Lower from typed SSA/place/type-table facts — never branch on `jsast::Expr` spelling (`x.f` vs local ident), because [expression fusion](src/lower/fuse.rs) relies on inline expressions meaning the same as named locals. Test both fused and unfused (`Invoke`) shapes and every adjacent pointer form (slot, scaled, window, prefix, fat slice, `Box`, static, `NullNiche`). Account for spill and scratch values clobbered by calls and control-flow joins.
+- Emit arbitrary property names such as `__proto__` via `__rt._set_prop` / `Object.defineProperty` (never plain object literal keys) and verify with `node oracle/run-adversarial-safe.mjs --polluted-proto`. Under `js-ecma-target=2018`, emit `BigInt("...")` (never `1n` literals) and run `bash scripts/es2018-test.sh`. Check both V8 (Node/Deno) and JavaScriptCore (Bun) when changing emission.
+- When changing ThinLTO partition cache layouts or daemon IPC, bump the corresponding schema version in [partition/cache.rs](src/link/partition/cache.rs) or [daemon.rs](src/daemon.rs).
 
-- **Phase & retry rollback completeness:** `link/compile/driver.rs` executes a move-consumed `LaneSession` state machine (`PhaseABuilt -> PhaseB1Planned -> PhaseB2Ready -> PhaseCLowered -> PhaseInstalled`). If Phase C declines after Phase B reshaped ABIs, repr, SoA, or PodFlat, the retry path (`pristine_shells`, `TableUndoLog`) must restore **all** mutated state—including `raw_byte_derefs` and rewritten items.
-- **Post-inline analyses vs. pre-inline `LinkItem::refs`:** Post-Phase-O analyses (`analysis/byte_views/`, `analysis/heap/`, `link/compile/fat_region.rs`) walk post-inline `Func`s while `LinkItem::refs` still records pre-inline references. Resolve `CastKind::PointerCoercion` unsize vtables directly from `(from, to)` via `collect_unsize_vtables_with` instead of assuming `item.refs` lists every vtable introduced by inlining.
-- **Consume semantics, never JS expression spelling:** Lowering helpers must branch on typed SSA/place/type-table facts—never on the syntactic shape of an emitted `jsast::Expr` (`x.f` vs. a local identifier). Expression fusion (`lower/fuse.rs`) relies on inline expressions meaning the same as named locals; always test both fused and unfused (`Invoke`-bearing) shapes.
-- **Use `VerifiedFunc<S>` & witnesses:** Every IR transform runs through `opt/tx.rs` and `Func::verify`. Run tests with `MIRES_WITNESS_CHECK=1`, and pass `--assert-zero-witness-failures` when modifying `opt/`. Bisect optimizer regressions with `scripts/bisect-pass.mjs` or `MIRES_JIR_PASSES=...`.
+## Checking a transformation
 
-## Lowering & JS-Engine Traps
+`scripts/test.sh` defaults to unoptimized output and replaying witnesses. For optimized checks use `MIRES_WITNESS_STRICT=1 JS_EXTRA_ARGS='js-opt=on' bash scripts/test.sh --require-core`. Strict mode fails the link on witness failures except during deliberate fault injection. Replay disables `fast_dev`, so also check shipped behavior with [the metamorphic suite](../scripts/metamorphic-test.sh) (`--shipped`).
 
-- **Avoid untyped JS-AST dataflow heuristics:** Most historical Wave 3C miscompiles came from missing WAW, multi-branch alias, `Stmt::Labeled`, or call-clobber invalidation in `lower/js/loop_opt/`, `post_opt/`, and `i64_pair/`. Put new value/range/escape optimizations in `opt/` (typed SSA) with witness coverage.
-- **Prototype-safe property writes:** Rust struct fields or map keys can literally be named `"__proto__"`. Emit via `__rt._set_prop` / `Object.defineProperty`, never plain object literal keys, and verify with `--polluted-proto`.
-- **ES2018 & multi-engine safety:** Under `js-ecma-target=2018`, emit `BigInt("...")` (never `1n` literals) and avoid post-ES2018 syntax (`scripts/es2018-test.sh`). Keep function-body scoping compatible with both V8 (Node/Deno) and JSC (Bun).
-- **Adjacent-form testing:** When fixing a pointer/representation bug, test every adjacent form (slot, scaled, window, prefix, fat slice, `Box`, static, `NullNiche`), not only the reported repro.
+Follow [CI](../.github/workflows/ci.yml) for release-size, release-speed, MIR inlining with `MIRES_RUST_MIR_INLINE=on MIRES_RUST_OPT_LEVEL=z` and abort with ES2018. Use `js-opt-report=PATH` to confirm the rewrite ran. [Bisect pass groups](../scripts/bisect-pass.mjs) with `--passes` or select SSA passes with `MIRES_JIR_PASSES`.

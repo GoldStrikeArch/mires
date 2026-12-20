@@ -1,40 +1,6 @@
-//! Backend options, parsed out of `-Cllvm-args`.
-//!
-//! `-Cllvm-args` is the one channel a hot-plugged codegen backend gets for free: rustc collects
-//! every occurrence into `sess.opts.cg.llvm_args`, splitting each on whitespace. Every option this
-//! backend understands is spelled `js-<name>` or `js-<name>=<value>`:
-//!
-//! ```text
-//! -Cllvm-args=js-root=NAME        repeatable         an extra DCE root, by emitted JS name
-//! -Cllvm-args=js-comments=on      on|off             per item header comments
-//! -Cllvm-args=js-source-map=off   on|off             emit a source map beside the program
-//! -Cllvm-args=js-minify=off       on|locals|off      rename and print for size (minify.rs)
-//! -Cllvm-args=js-ecma-target=latest 2018|2020|latest emitted JavaScript syntax ceiling
-//! -Cllvm-args=js-modules=esm      esm                ES module output (always enabled; legacy `script` retired)
-//! -Cllvm-args=js-runtime=external external|inline|none how the runtime shim is supplied (link.rs)
-//! -Cllvm-args=js-shim-module=...  a module specifier where `__rt` is imported from
-//! -Cllvm-args=js-chunk=NAME:ENTRY repeatable         split the program per entry point (link.rs)
-//! -Cllvm-args=js-chunk-shared=... a chunk name       where two chunks' common items go
-//! -Cllvm-args=js-discover-chunks=auto auto|on|off    discover `#[js_export(chunk = ...)]` splits
-//! -Cllvm-args=js-chunk-ext=js     js|mjs             file extension for split chunks (.js/.d.ts or .mjs/.d.mts)
-//! -Cllvm-args=js-opt=off          off|on             whole-program optimizer mode
-//! -Cllvm-args=js-thin-lto=auto    auto|on|off        partitioned ThinLTO linking (link-only)
-//! -Cllvm-args=js-fast-dev=on      on|off             fast dev lowering path (link-only)
-//! -Cllvm-args=js-dev-modules=off  on|off             unbundled per-partition ESM dev output (link-only)
-//! -Cllvm-args=js-opt-passes=all   a comma list       developer-only optimizer pass mask
-//! -Cllvm-args=js-opt-report=PATH  a file path        write the deterministic optimizer & lane report
-//! -Cllvm-args=js-cache-dir=PATH   a directory        persistent linker cache directory
-//! -Cllvm-args=js-jir-flat-abi=on  on|off             plan the JIR lane's flat direct-call ABI
-//! -Cllvm-args=js-opt-weight-alloc=24 an integer      the representation cost model's bytes per allocation site
-//! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
-//! -Cllvm-args=js-profile=dev      an alias bundle    dev|release|release-fast|release-speed|release-size
-//! ```
-//!
-//! `js-profile` is an **alias layer**, not a setting of its own: it is resolved before the
-//! individual options are read, so a profile names a starting point and any flag spelled out
-//! alongside it wins, wherever the two appear on the command line. See [`Profile`].
-//!
-//! All valid `-Cllvm-args=js-*` options are link-only and never require a sysroot rebuild.
+//! rustc splits `-Cllvm-args` on whitespace. [`parse_args`] applies profiles
+//! before individual flags so explicit overrides win regardless of argument order.
+//! See [`RawOpts::apply_profile`] for the bundles.
 
 use serde::{Deserialize, Serialize};
 

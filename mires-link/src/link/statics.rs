@@ -1,83 +1,12 @@
-//! The initialization order of module level bindings, cycles among `static`s included.
+//! A cycle of statics cannot use ordinary declaration order. A JavaScript
+//! initializer would read a binding in its temporal dead zone. Allocate the
+//! identities first, then populate them so references keep pointing at the same
+//! objects. Projected fields need the same treatment. Reject shapes that cannot
+//! be populated safely, including assignments through a `__proto__` setter.
 //!
-//! # What a binding's initializer reads
-//!
-//! A `static` is printed as one declaration, `let NAME = <value>;`, by both producers
-//! (`backend/src/base.rs::codegen_static` and the JIR lane's `lower_static`). Its value was
-//! const-evaluated by rustc, so the initializer is a literal: an object or array literal built out
-//! of numbers, strings and the names of other items. A name in it is always a *reference*, never a
-//! read of what the named binding holds: a reference to a `static` of an indirect type is the
-//! binding itself, a reference to a boxed one is `{ buf: NAME, off: 0 }`, and a raw pointer to one
-//! is `__rt.box(NAME)`, which keys on the object's identity. So an initializer needs every binding
-//! it names to *exist*, and nothing more.
-//!
-//! [`crate::link::order`] therefore declares a binding after the bindings it names, which is a
-//! depth-first post-order over `refs`. That is enough unless the bindings name each other.
-//!
-//! # A cycle
-//!
-//! Rust allows it: `static A: Node = Node { next: &B }; static B: Node = Node { next: &A };`, a
-//! `static` that names itself, a ring of any length. No order of plain `let`s initializes one: the
-//! first declaration names a binding that is still in its temporal dead zone, and the module throws
-//! a `ReferenceError` before any Rust code runs. A native program has no such moment, because its
-//! statics are bytes in the image before `main`.
-//!
-//! The cycle is printed in two steps instead ([`initialize`]):
-//!
-//! ```js
-//! let A = {};
-//! let B = {};
-//! Object.assign(A, { id: 1, next: B });
-//! Object.assign(B, { id: 2, next: A });
-//! ```
-//!
-//! Every member is declared first as an empty object (or an empty array, for an initializer that
-//! is an array literal), so that every name in the cycle exists; then each member's own literal is
-//! evaluated, now that the names it holds are bound, and copied onto it. The binding keeps the
-//! identity it was declared with, which is the identity every other initializer and every function
-//! captured, so `ptr::eq` of the two ways to reach a member is still true. `Object.assign` copies
-//! the literal's own enumerable properties, in their own order, onto an empty object or array
-//! with the literal's prototype, and for every literal this printer emits that gives the same
-//! object, with one exception: a `__proto__` key, which an object literal takes as the object's
-//! prototype instead of a property, so there is no own property to copy. A Rust field named
-//! `__proto__` prints as that key, and a cycle member holding one is refused (below). Where in
-//! the literal a reference
-//! sits does not matter — a field, an enum payload (`{ TAG: "Some", _0: B }`, a decoded
-//! `Option<&'static T>`), an array element, a slice's buffer — because the whole literal is
-//! evaluated only once every member exists.
-//!
-//! The members are kept together where the post-order would have put the cycle as a whole: after
-//! every binding any member names outside the cycle, and before every binding that names a member.
-//! No Rust code runs while a cycle is half filled, because module evaluation runs initializers
-//! only, and a binding outside the cycle that names a member is declared after the whole cycle.
-//!
-//! A binding with no cycle is printed exactly as before, byte for byte: the walk that finds the
-//! cycles ([`layout`]) visits in the order the plain post-order did, and only a cycle is rewritten.
-//!
-//! # What is refused
-//!
-//! The two-step form needs the shape this module documents above: a `static` item whose text is
-//! one `let NAME = <literal>;` (after its `//` header comments), where the literal is one object or
-//! array literal with no `__proto__` key. A cycle with any other member, or through a binding of
-//! another kind, is a link error naming the statics, never a program that throws at load or
-//! silently holds `undefined` or a wrong prototype. Apart from a field named `__proto__`, no
-//! producer emits such a cycle today; the refusal is what keeps a future one from being printed
-//! in an order that cannot work.
-//!
-//! # Chunks
-//!
-//! A cycle cannot span two chunks: whichever chunk reaches one member reaches them all, so they
-//! share one owner (see `write_chunks`). The one way to split one, a `static` named as a chunk's
-//! entry point, is refused by [`split_cycles`].
-//!
-//! Across files the same hazard has a second shape. Inside a cycle of chunk imports, which file
-//! evaluates first depends on which one the host loads first, so a module level initializer that
-//! reads a binding imported from a file that imports it back reads it uninitialized under some
-//! load order. A function is safe to import around such a cycle: function declarations exist
-//! before any module evaluates. [`evaluation_cycles`] refuses every other import read by an
-//! initializer around a cycle. Only a `static` named as an entry point creates one, because a
-//! chunk another file imports from owns nothing but its entry: everything that entry reaches is
-//! reached by two chunks, so it is shared.
+//! Keep the cycle in one chunk. Across an import cycle, function declarations
+//! are available before evaluation, but reading another module's uninitialized
+//! data can fail depending on which entry the host loads first.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Index;

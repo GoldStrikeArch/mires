@@ -410,8 +410,6 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         self.style.is_export_checked()
     }
 
-    /// Cached lookup of `Option<val_ty>` for `mires_js::collections::map::MapEntry<V>`, indexing
-    /// `self.cx.table` at most once per emitter.
     pub(super) fn find_map_entry_option(&mut self, val_ty: TypeId) -> Option<OptionInfo> {
         let cx = self.cx;
         let index = self

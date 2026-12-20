@@ -1,6 +1,6 @@
-//! `ref mut rest @ ..` in an array pattern yields a COPY of the tail, so a write through it is
-//! lost (the reverse of copy aliasing). Safe Rust, every lane, main and the A1 commit alike.
-//! Native (-O0 and -O3): 99 / 99 / 3
+//! `ref mut rest @ ..` borrows the tail of the original array. A write through
+//! the pattern must reach that array for both a local and a borrowed array.
+//! A shared borrow of a fresh array provides the read-only control.
 #![no_std]
 #![no_main]
 #[path = "prelude.rs"]

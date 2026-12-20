@@ -1,9 +1,6 @@
-//! The accepted form of 290: the same import declared `extern "C-unwind"`.
-//!
-//! The call keeps its cleanup edge under `-Cpanic=unwind`, so a JavaScript exception thrown by
-//! `host_note` drops `Guard` on its way out and leaves `guarded_import` as the same value. In the
-//! default abort mode `js-cleanup=on` gives the same behaviour. `scripts/unwind-mode-test.sh` runs
-//! both modes, normally and with the host throwing.
+//! The `extern "C-unwind"` import keeps its cleanup edge in unwind mode.
+//! The host must catch its original marker in both modes. Only unwind mode
+//! drops the guard on the exceptional path.
 
 #![no_std]
 #![no_main]
@@ -20,7 +17,7 @@ impl Drop for Guard {
     }
 }
 
-/// Notes `2` (or `-1`, which the host throws on), then drops the guard, which notes `1`.
+/// The harness distinguishes a normal return (`2`), a throw (`-1`) and a drop (`1`).
 #[unsafe(no_mangle)]
 pub fn guarded_import(throwing: bool) -> u32 {
     let _guard = Guard(1.0);

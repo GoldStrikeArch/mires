@@ -1,13 +1,5 @@
-//! Two string regions under the representation solver (Phase 4, D3/D4): one legal,
-//! cost-positive builder region commits to the mutable native carrier, while a raw-provenance
-//! pin keeps the other baseline — and because both are born from the same `String::new`, the
-//! pinned region's result crosses the cut through a `Convert` adapter right after the call
-//! (the `research/v2/representation_cut.py` scenario as a program).
-//!
-//! The expected stdout is mode-independent: baseline lane, jir lane, and every optimizer mode
-//! must print exactly this — `scripts/repr-report-test.sh` additionally holds `js-opt=off` and
-//! `js-opt=report` to identical bytes over this fixture while the sidecar's `repr` block says
-//! what `on` commits.
+//! Both strings come from `String::new`, but the second exposes its backing vector
+//! through `as_mut_vec`. Optimizing the first builder must preserve that projection.
 
 #![no_std]
 #![no_main]

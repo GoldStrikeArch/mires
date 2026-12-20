@@ -1,25 +1,12 @@
-//! `Rc` and `Arc`: shared ownership over a heap block that counts its owners.
+//! Clones share the counts and value. A weak reference can keep the counts
+//! alive after the last strong owner has dropped the value.
 //!
-//! An `Rc<T>` is a pointer to an `RcInner<T>` -- `{ strong, weak, value }` -- so everything below
-//! is the allocation model already has: one block, a record written into it, and a count read and
-//! written through a pointer every clone and every drop. Nothing here is unsized; the pointee is a
-//! plain struct and the pointer to it is an ordinary slot.
+//! For `Rc<[T]>` and `Arc<[T]>`, the counts precede the elements. Dereferencing
+//! must skip the header and preserve the tail length in elements, even when
+//! that length is zero. The byte and word cases distinguish the two units.
 //!
-//! The sections are the whole of the shared-ownership surface a program actually uses: the counts,
-//! the unique-access check they gate, pointer identity, the weak half and what it does when the
-//! last strong owner goes, drop order, and interior mutability through a clone. `Arc` is the same
-//! surface again, because it is the same block with a different count type.
-//!
-//! # The unsized tail
-//!
-//! Sections 10 onwards are `Rc<[T]>`, which is a different block shape: a header plus a run of
-//! elements, laid out as `[ { strong, weak }, t0, t1, ... ]` with the tail starting at index 1
-//! (`CONTRACT.md`, "A struct with an unsized tail"). Everything above has to keep answering the
-//! same way with that landed, which is why the two halves share one page.
-//!
-//! `Rc<str>` is **not** here. Its only constructor goes through `Rc::into_raw` and `Rc::from_raw`,
-//! whose `byte_sub(data_offset)` steps across the header boundary -- an offset this model has no
-//! place for -- so it stays a refusal and `CONTRACT.md` says so under "Not supported".
+//! See `433_str_tail_dst.rs` for shared strings and `guard_rc_str.rs` for an
+//! invalid raw pointer that has no live reference-count header.
 
 #![no_std]
 #![no_main]

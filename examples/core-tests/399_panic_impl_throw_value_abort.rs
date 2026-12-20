@@ -1,5 +1,5 @@
 //! `#[panic_handler]` (`LangItem::PanicImpl`) calling `mires::throw_value(JsValue::erase("boom"))`
-//! must abort WITHOUT running live Rust `Drop` guards (`CONTRACT.md`), wrap primitive throws as a
+//! must abort without running live Rust `Drop` guards, wrap primitive throws as a
 //! registered `AbortError`, and allow `prune_invoke` to prune caller `Invoke` edges under
 //! `MIRES_WITNESS_CHECK=1`. Also exercises `mires::abort`.
 

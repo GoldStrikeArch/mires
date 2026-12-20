@@ -1,11 +1,7 @@
 //! Compiles Rust client crates and standalone `.rs` files to JavaScript from a Cargo build script.
 //!
-//! Two builders cover how a host Cargo crate embeds Rust-compiled JavaScript:
-//!
-//! * [`Crate`] compiles a full Cargo package (with its own `Cargo.toml`, `std`,
-//!   `alloc`, and crates.io dependencies) via `cargo-mires build --message-format=json`,
-//!   defaulting to self-contained ES modules with inline runtime, `.d.ts`
-//!   declarations, source maps, and an isolated `--target-dir`:
+//! * [`Crate`] compiles a Cargo package. Guard against recursive builds with
+//!   [`is_target_build`] when the client and host share a build script.
 //!
 //!   ```rust,no_run
 //!   if mires_build::is_target_build() {
@@ -19,9 +15,7 @@
 //!   println!("built {}", client.program.display());
 //!   ```
 //!
-//! * [`SingleFile`] compiles a standalone `.rs` source file directly via
-//!   `cargo-mires compile --message-format=json`, working outside a local Mires
-//!   checkout and emitting `cargo:rerun-if-changed` for the input `.rs` file:
+//! * [`SingleFile`] compiles a standalone Rust source file without a Cargo manifest.
 //!
 //!   ```rust,no_run
 //!   let script = mires_build::SingleFile::new("client/app.rs")
@@ -37,18 +31,10 @@
 //!
 //! # Setup
 //!
-//! For installed users, install `cargo-mires` (e.g. via `cargo binstall cargo-mires`
-//! or `cargo install cargo-mires`). [`Crate::build`] and [`SingleFile::build`] invoke
-//! `cargo-mires`, which resolves its managed toolchain cache automatically (or
-//! downloads a prebuilt toolchain bundle when [`Crate::auto_install`] or
-//! [`SingleFile::auto_install`] is enabled).
-//!
-//! From a local Mires checkout, build the compiler backend and `cargo-mires` once:
-//!
-//! ```sh
-//! scripts/build.sh                      # the codegen backend + mires-link
-//! cargo build --release -p cargo-mires  # the pure-Rust CLI driver
-//! ```
+//! Both builders invoke `cargo-mires`. Install the CLI first. [`Crate::auto_install`]
+//! and [`SingleFile::auto_install`] let it fetch a missing toolchain bundle.
+//! To use a local checkout, run `bash scripts/build.sh --locked` there and set
+//! `MIRES_ROOT` to the checkout path when building the host.
 //!
 //! # Rebuilds
 //!

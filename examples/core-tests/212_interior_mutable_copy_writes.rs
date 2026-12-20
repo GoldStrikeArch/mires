@@ -1,27 +1,7 @@
-//! A store through a shared view of a fresh value lands in that value, never in what it was built
-//! or copied from.
-//!
-//! `Cell::set`, `RefCell::borrow_mut`, an atomic store and `UnsafeCell::get` write through a `&`,
-//! and `UnsafeCell::raw_get` through a `*const`, so a shared view designates storage exactly as a
-//! `&mut` does. The fusion planner kept a value declared only for a mutable view of it, and spelled
-//! `let q = C { a: Cell::new(n), b: m }` at its one use, the shared borrow `&q.a`: once MIR inlining
-//! (`MIRES_RUST_MIR_INLINE=on`, as the package builders run) put the store into the same body, the
-//! store's place folded through the literal to its operand and `q.a.set(99)` became `n = 99`, and
-//! with a slice element or a static as the operand it overwrote the caller's array or the static.
-//! The JIR lane otherwise declined the borrow, and the baseline text it fell back to made the same
-//! write.
-//!
-//! Each case builds a value with an interior-mutable field out of a parameter, a slice element, a
-//! static element, a local or a tuple field, stores through a shared view of it, and prints the
-//! operand afterwards. `from_mut` turns a dead copy's `&mut` field into a `Cell` and sets it, and
-//! `drop` writes a copy held in a struct from its `Drop` impl. `read_back` and `only_read` are the
-//! controls: the stored value is read back, or the copy is only read through its shared view.
-//!
-//! On the base linker under `js-profile=release-balanced` with `MIRES_RUST_OPT_LEVEL=z
-//! MIRES_RUST_MIR_INLINE=on`, the `Cell::set` and `UnsafeCell` cases from `parameters` to `loop` and
-//! `unsafecell get`/`raw_get` are wrong, and `from_mut` is wrong without those settings as well;
-//! `replace`, `whole struct`, `refcell`, `atomic`, `as_ptr` and `drop` are neighbours that were
-//! already right. The expectations come from this file run natively at `-O0` and `-O3`.
+//! An interior-mutable field needs its own storage even when accessed only
+//! through a shared reference. Folding `Cell::new(n)` into a subsequent store
+//! can redirect that write to `n`, including after MIR inlining. Each case
+//! checks the original operand after the mutation.
 
 #![no_std]
 #![no_main]

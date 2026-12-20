@@ -1,11 +1,5 @@
-//! Constant and `static` `&dyn Trait` / `*const dyn Trait` / `NonNull<dyn Trait>` fat pointers
-//! decoded from allocations across both JIR and baseline lanes (MIRES-024 follow-up).
-//!
-//! Covers promoted `&fn_item`, non-capturing closures, `FnPtr`, structs, direct primitives, ZSTs,
-//! `&str`, principal-less `dyn Sync`, const-time & runtime trait upcasting, slices and structs
-//! holding `&dyn`, `Option<&dyn>` and `Option<NonNull<dyn>>`, interior-mutable statics (both
-//! indirect structs and direct boxed `repr(transparent)` cells), null raw `*const dyn`, and JIR
-//! cross-function inlining of `ConstTree::Dyn`.
+//! A constant trait-object pointer must retain both its data address and its
+//! vtable when decoded, including after upcasting or inlining.
 
 #![no_std]
 #![no_main]

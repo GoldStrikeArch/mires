@@ -1,32 +1,6 @@
-//! The unit of linking: one named, self contained piece of JavaScript.
-//!
-//! Codegen no longer produces one string per codegen unit. It produces a [`JsItem`] per mono item,
-//! carrying enough structure for the whole-program pass in `link.rs` to work out what is reachable
-//! and what may therefore be dropped:
-//!
-//! * `refs` contains the item's outgoing identifier references (collected from JIR
-//!   [`Body::link_dependencies`] for JIR items, or recorded explicitly for synthesized allocator
-//!   shims and extern imports). The linker follows names present in its item table and handles
-//!   compiler stubs separately; ordinary JavaScript builtins do not create item edges.
-//! * `zombies` are the things the backend could not lower. Recording rather than reporting them is
-//!   the whole point: a zombie in an item nothing reaches costs nothing, and only a zombie the
-//!   program can actually reach is an error. See [`Zombie`].
-//! * `linkage` says what the item's name and visibility are: whether the name is fixed, whether the
-//!   item is a root, and whether the module exports it. See [`Linkage`].
-//!
-//! # Object file format
-//!
-//! A codegen unit's object file uses [`crate::object`] (pure binary format [`FORMAT_VERSION`]):
-//! crate-scope interns (S1), the eagerly read summary index (S2), content-addressed JIR bodies
-//! (S3), per-item metadata (S4: zombies, debug path, TypeScript signature, allocator provider,
-//! synthesized item descriptors), origin tables (S5), and captured source texts (S6). Spans do not
-//! survive serialization (they are meaningless in another compilation session), so every zombie
-//! carries a location string rendered when it was recorded.
-//!
-//! The format is versioned because postcard is not self describing: a table written in an older
-//! shape does not fail to parse, it parses into something else, and the program that comes out is
-//! wrong rather than rejected. The version turns that into a diagnostic naming the rebuild that
-//! fixes it.
+//! [`JsItem`] carries dependency edges so the linker can determine reachability
+//! before decoding bodies. Keep unsupported operations as [`Zombie`] diagnostics
+//! until reachability is known. A dead item must not fail the link.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -71,18 +45,13 @@ impl AllocatorProvider {
     }
 }
 
-/// How the zombie of an item that owes cleanup but carries no JIR body begins: its baseline text
-/// cannot run its cleanup paths. The producer records it and the linker keeps it through
-/// duplicate resolution, so a reachable copy that owes cleanup fails the link rather than losing
-/// its destructors to a copy lowered from MIR without cleanup.
+/// Preserve this diagnostic through duplicate resolution. A copy compiled without
+/// cleanup edges cannot discharge another copy's destructor obligations.
 pub const CLEANUP_LOWERING_REQUIRED: &str =
     "requires semantic cleanup lowering; cleanup paths cannot be discarded";
 
-/// Something the backend could not lower, standing in the emitted JavaScript as a runtime abort.
-///
-/// Nothing is reported when a zombie is recorded. `link.rs` reports the ones the program can
-/// actually reach, which is why `loc` is rendered eagerly: by the time a zombie from another crate
-/// is read back out of an rlib there is no source map that could render its span.
+/// Render the location in the producer. The linker cannot interpret a span from
+/// another compilation session.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Zombie {
     /// `file.rs:LINE:COL`, rendered when the zombie was recorded.
@@ -153,10 +122,7 @@ pub enum AllocShimBody {
     Forward { callee: JsName, returns: bool },
 }
 
-/// Structured descriptor for a compiler-synthesized item that has no Rust MIR body.
-///
-/// Stored in object section S4 (`ItemMeta`) and lowered to JavaScript at link time by `mires-link`
-/// according to the active link options (`js-minify`, `js-comments`, `js-ecma-target`).
+/// The linker generates these items after it knows the output options.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SynthesizedItem {
     /// Allocator shim function (`ItemKind::Alloc`).
@@ -173,16 +139,12 @@ pub enum SynthesizedItem {
     GlobalAsmPoison { message: String },
 }
 
-/// The content payload of a [`JsItem`] during codegen.
-///
-/// Unifies synthesized items, encoded JIR-S items, and declined JIR-S items into one exhaustive
-/// enum so object serialization carries structured IR only, never pre-formatted JavaScript text.
+/// Codegen hands the linker structured items, leaving JavaScript emission until link time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JsItemPayload {
     /// A synthesized compiler item (allocator shim, extern import, global-asm poison) with no
     /// Rust MIR body.
     Synthesized(SynthesizedItem),
-    /// An item carrying an encoded JIR-S body and origins, written to S3/S5.
     JirEncoded(Box<JirItem>),
     /// The encoder declined this item; `item` keeps its stable identity when known so direct
     /// calls and function pointers still resolve to it.
@@ -708,8 +670,7 @@ impl LinkJir {
         }
     }
 
-    /// Whether the item's original `OriginTable` can be lazily re-decoded from section S5 of its
-    /// backing [`Object`] on retry rather than held in heap undo storage.
+    /// Only discard the undo copy if the original can be recovered from the backing object.
     pub fn can_redecode_origins_from_object(&self) -> bool {
         match self {
             LinkJir::Decoded {
@@ -725,8 +686,6 @@ impl LinkJir {
         }
     }
 
-    /// Re-decodes and restores this item's original `OriginTable` from section S5 of its backing
-    /// [`Object`].
     pub fn redecode_origins_from_object(&mut self) -> Result<bool, String> {
         match self {
             LinkJir::Decoded {
@@ -1007,9 +966,8 @@ impl LinkJir {
 
     /// Inflates, decodes, and verifies the body (and optionally origins).
     ///
-    /// Returns `Ok(false)` for an item that has no body. When `load_origins` is `false`, section
-    /// S5 (`OriginTable`) is not decompressed or decoded and [`LinkJir::origins`] returns `None`.
-    /// Idempotent when already decoded (loading missing origins lazily if requested later).
+    /// Returns `Ok(false)` for a bodyless item. A later call can load missing origins
+    /// without decoding the body a second time.
     pub fn decode_with_origins(&mut self, load_origins: bool) -> Result<bool, String> {
         match self {
             LinkJir::Synthesized | LinkJir::SummaryOnly { .. } => Ok(false),
@@ -1560,7 +1518,6 @@ mod tests {
         assert_eq!(jir.decode_with_origins(false), Ok(true));
         assert_eq!(jir.origins(), None);
 
-        // Requesting origins later loads S5 cleanly without dropping the body.
         assert_eq!(jir.decode_with_origins(true), Ok(true));
         assert_eq!(jir.body(), Some(&body));
         assert_eq!(jir.origins(), Some(&origins));

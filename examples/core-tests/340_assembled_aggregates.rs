@@ -1,24 +1,6 @@
-//! Aggregates MIR assembles in place: a local that receives its value one field at a time through
-//! projections (`_0.0 = ..; _0.1 = ..`) rather than by one assignment of the whole.
-//!
-//! An aggregate is a JavaScript array or object here, so such a local has no container until
-//! something makes one, and a fresh one is owed every time its storage starts over: at the top of
-//! the function, at `StorageLive`, and after the value has been moved out of it, since the
-//! object that left is now somebody else's (`CONTRACT.md`, "Aggregates assembled in place").
-//!
-//! rustc writes this shape in the clone shim of a tuple or a closure (`341_clone_shim_aggregates`)
-//! and in every body its MIR inliner splices that shim into. This fixture writes the shape
-//! directly, in custom MIR, so it does not depend on what the inliner chose:
-//!
-//! * the return place assembled field by field, for a pair, a triple filled by call
-//!   destinations, a struct, an array, an enum (payload, then `SetDiscriminant`) and an enum
-//!   variant with no payload (`SetDiscriminant` alone);
-//! * a local assembled in a loop and moved into a `Vec` every iteration, with storage markers
-//!   (`fill_scoped`) and without them (`fill_bare`): every element must be its own object;
-//! * a local assigned whole on one path and assembled on the other (`fill_mixed`), and one
-//!   assigned whole before a loop that moves it and assembles it again (`fill_carried`).
-//!
-//! The vectors are changed after they are filled, and their other elements read back.
+//! Initializing an aggregate field by field after a move requires fresh storage.
+//! Reusing the previous container would also change the moved value. Custom MIR
+//! keeps these cases independent of whether rustc inlines a clone shim.
 
 #![no_std]
 #![no_main]

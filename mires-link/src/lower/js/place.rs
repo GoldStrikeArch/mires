@@ -387,8 +387,6 @@ impl<'a> JsCx<'a> {
     }
 
     fn walk_place_with(&mut self, root: &Root, path: &[Proj], track_addr: bool) -> Res<Walk> {
-        // `js-str=bytes`: one byte of a byte view held as its string (or `{ buf, off, len }`
-        // byte-string subslice) is that string's code unit.
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
             return Ok(walk);
         }
@@ -533,8 +531,7 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    /// Fast path for indexing a `js-str=bytes` byte view (`FullSlice`, `VarSlice`, or array
-    /// `ThinPtr`) directly via `base.charCodeAt(total)`.
+    /// Each JS code unit of a byte view is one byte, even inside a multibyte character.
     fn try_walk_byte_view_place(&mut self, root: &Root, path: &[Proj]) -> Res<Option<Walk>> {
         let (
             Root::Value(view),

@@ -1,14 +1,6 @@
-//! The element of a constant closure argument tuple whose layout is one scalar, at every kind of
-//! type that can be that scalar (MIRES-020).
-//!
-//! A tuple is a single scalar when exactly one of its elements is not zero-sized and that element
-//! is itself a scalar: `(bool,)`, `(char,)`, an integer or float of any width, a newtype, an enum
-//! whose tag or niche is the whole value (`Ordering`, `Option<NonZero<u32>>`, `Option<char>`,
-//! `Option<&u32>`), a raw pointer, or any of those next to zero-sized elements, as in
-//! `(u32, (), PhantomData<u8>)`. With `-Copt-level=z` a call with such a constant tuple passes
-//! it as that scalar, and the scalar has to come apart into the right value for each element.
-//! Every caller here also holds a value with a destructor across the calls, so it cannot fall
-//! back to the baseline lane.
+//! A closure argument tuple with one non-zero-sized scalar field can have
+//! the same layout as the scalar. Unpacking must preserve its precise type
+//! and the positions of the zero-sized fields.
 
 #![no_std]
 #![no_main]

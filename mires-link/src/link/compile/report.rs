@@ -11,24 +11,21 @@ use mires_object::ident::push_json_string as push_string;
 /// The schema of the `jir_lane` telemetry payload embedded in `js-opt-report`.
 const LANE_TELEMETRY_SCHEMA: u32 = 19;
 
-/// Whether the JIR lowering succeeded or was declined.
 #[derive(Clone, Debug)]
 pub(crate) enum LaneDisposition {
-    /// Lowered and installed on the JIR lane.
     Jir {
-        /// The bytes the JIR lowering printed.
         bytes_jir: usize,
-        /// The bytes the item takes printed compact (`jsast::Style::Compact`) with its locals
-        /// shortened (`minify::shorten_locals_for_measurement`), always measured.
+        /// Compact size after local shortening, or zero when telemetry skips measurement.
         bytes_min: usize,
         /// Whether the lowering reaches the same linkable set as the initial summary `refs`.
         refs_equal: bool,
     },
-    /// Declined during lowering or refused during installation (hard link error).
-    Declined { decline: Decline, refs_equal: bool },
+    Declined {
+        decline: Decline,
+        refs_equal: bool,
+    },
 }
 
-/// What the driver did with one item it offered to the lowerer.
 #[derive(Clone, Debug)]
 pub(crate) struct LaneOutcome {
     pub name: JsName,
@@ -38,10 +35,9 @@ pub(crate) struct LaneOutcome {
     pub alloc_json: Option<String>,
     /// Fresh literals in the final lowered JavaScript AST.
     pub js_alloc_json: Option<String>,
-    /// Exact slice-adapter loops verified on the optimizer's working function.
     pub host_args: crate::opt::host_args::HostArgsStats,
     pub slice_iterator_would_lower: u32,
-    /// Those loops retained in the item's final emitted lowering.
+    /// Count only loops retained after speculative lowering and retries.
     pub slice_iterator_final_emitted: u32,
 }
 
@@ -477,8 +473,7 @@ impl LaneRun {
         }
     }
 
-    /// `js-str=bytes` moved the lowered body of an export to `to` and put a facade under its
-    /// name (`link.rs::byte_string_facades`); the outcome follows the body.
+    /// When a facade takes the export name, the report follows the renamed body.
     pub(crate) fn rename(&mut self, from: &JsName, to: &JsName) {
         if let Some(mut outcome) = self.outcomes.remove(from) {
             outcome.name = to.clone();
@@ -505,20 +500,13 @@ impl LaneRun {
         self.heap.world2_mode
     }
 
-    /// Whether any item the lane printed reaches something other than what its baseline reached.
-    ///
-    /// The driver accepts a lowering with fewer linkable references than the baseline's — that
-    /// is what a folded branch looks like — and one that names something the walk already
-    /// prepared. Either way the `refs` the reachability walk ran on are no longer the item's, so
-    /// the link step walks again: without that, an item nothing calls any more stays in the
-    /// program.
+    /// Even a removed reference can require another walk to drop newly unreachable items.
     pub(crate) fn references_changed(&self) -> bool {
         self.outcomes
             .values()
             .any(|outcome| outcome.is_jir() && !outcome.refs_equal())
     }
 
-    /// `<out>.lane.json`: what each offered item did, sorted by name.
     pub(crate) fn render(&self) -> String {
         let mut out = String::with_capacity(128 * self.outcomes.len() + 128);
         let slice_iterator_would_lower: u64 = self
