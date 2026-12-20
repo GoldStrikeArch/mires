@@ -283,6 +283,26 @@ globalThis.__rt._arr_scalar_proxy = (src, size, parts, phase) => {
   });
 };
 
+function _scalar_mk_view(buf, size, kind, parts, ph) {
+  if (ArrayBuffer.isView(buf) && !(buf instanceof DataView)) {
+    const absOff = buf.byteOffset + ph;
+    let Ctor = null;
+    if (globalThis.__rt._is_le && absOff % size === 0 && buf.byteLength >= ph) {
+      if (kind === "u64") {
+        Ctor = typeof BigUint64Array === "function" ? BigUint64Array : null;
+      } else if (kind === "i64") {
+        Ctor = typeof BigInt64Array === "function" ? BigInt64Array : null;
+      } else {
+        Ctor = globalThis.__rt._pod_ta_ctor(kind);
+      }
+    }
+    return Ctor !== null
+      ? _tag_view(new Ctor(buf.buffer, absOff, Math.floor((buf.byteLength - ph) / size)))
+      : globalThis.__rt._dv_view(buf, size, kind, parts, ph);
+  }
+  return globalThis.__rt._arr_scalar_proxy(buf, size, parts, ph);
+}
+
 globalThis.__rt._scalar_view = (p, size, kind) => {
   const parts = globalThis.__rt._scalar_parts(kind);
   if (parts === null || parts.size !== size || !Number.isInteger(p.$o) || p.$o < 0) {
@@ -304,18 +324,7 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
         return { $b: blk.sv2, $o: p.$o / size };
       }
       if (blk.svk === undefined || (blk.svk === kind && blk.sv === undefined) || blk.svk2 === undefined) {
-        let view;
-        if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
-          const absOff = p.$b.byteOffset;
-          const Ctor = globalThis.__rt._is_le && absOff % size === 0
-            ? globalThis.__rt._pod_ta_ctor(kind)
-            : null;
-          view = Ctor !== null
-            ? _tag_view(new Ctor(p.$b.buffer, absOff, Math.floor(p.$b.byteLength / size)))
-            : globalThis.__rt._dv_view(p.$b, size, kind, parts, 0);
-        } else {
-          view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, 0);
-        }
+        const view = _scalar_mk_view(p.$b, size, kind, parts, 0);
         if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
         globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase: 0 });
         if (blk.svk === undefined || blk.svk === kind) {
@@ -335,18 +344,7 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
           return { $b: cached, $o: (p.$o - phase) / size };
         }
       }
-      let view;
-      if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
-        const absOff = p.$b.byteOffset + phase;
-        const Ctor = globalThis.__rt._is_le && absOff % size === 0
-          ? globalThis.__rt._pod_ta_ctor(kind)
-          : null;
-        view = Ctor !== null
-          ? _tag_view(new Ctor(p.$b.buffer, absOff, Math.floor((p.$b.byteLength - phase) / size)))
-          : globalThis.__rt._dv_view(p.$b, size, kind, parts, phase);
-      } else {
-        view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, phase);
-      }
+      const view = _scalar_mk_view(p.$b, size, kind, parts, phase);
       if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
       globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase });
       if (blk.svk === undefined) blk.svk = kind;
@@ -355,6 +353,24 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
         blk.svp = svp;
       }
       svp[phase] = view;
+      return { $b: view, $o: (p.$o - phase) / size };
+    } else if (blk.svk2 === kind || blk.svk2 === undefined) {
+      let svp2 = blk.svp2;
+      if (blk.svk2 === kind && svp2 !== undefined) {
+        const cached = svp2[phase];
+        if (cached !== undefined) {
+          return { $b: cached, $o: (p.$o - phase) / size };
+        }
+      }
+      const view = _scalar_mk_view(p.$b, size, kind, parts, phase);
+      if (globalThis.__rt._scalar_view_of === null) globalThis.__rt._scalar_view_of = new WeakMap();
+      globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase });
+      if (blk.svk2 === undefined) blk.svk2 = kind;
+      if (svp2 === undefined) {
+        svp2 = new Array(size);
+        blk.svp2 = svp2;
+      }
+      svp2[phase] = view;
       return { $b: view, $o: (p.$o - phase) / size };
     }
   }
@@ -372,17 +388,7 @@ globalThis.__rt._scalar_view = (p, size, kind) => {
   }
   let view = byPhase[phase];
   if (view === undefined) {
-    if (ArrayBuffer.isView(p.$b) && !(p.$b instanceof DataView)) {
-      const absOff = p.$b.byteOffset + phase;
-      const Ctor = globalThis.__rt._is_le && absOff % size === 0
-        ? globalThis.__rt._pod_ta_ctor(kind)
-        : null;
-      view = Ctor !== null
-        ? _tag_view(new Ctor(p.$b.buffer, absOff, Math.floor((p.$b.byteLength - phase) / size)))
-        : globalThis.__rt._dv_view(p.$b, size, kind, parts, phase);
-    } else {
-      view = globalThis.__rt._arr_scalar_proxy(p.$b, size, parts, phase);
-    }
+    view = _scalar_mk_view(p.$b, size, kind, parts, phase);
     byPhase[phase] = view;
     globalThis.__rt._scalar_view_of.set(view, { buf: p.$b, size, kind, phase });
   }
@@ -1717,8 +1723,8 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     views = new Map();
     globalThis.__rt._pod_unbytes.set(buf, views);
   }
-  const phase = baseOff >= 0 ? baseOff % size : baseOff;
-  const elemOff = baseOff >= 0 ? (baseOff - phase) / size : 0;
+  const phase = baseOff >= 0 ? baseOff % size : ((baseOff % size) + size) % size;
+  const elemOff = (baseOff - phase) / size;
   const cacheKey = phase + ":" + size + ":" + dagSig;
   let view = views.get(cacheKey);
   if (view !== undefined) return { $b: view, $o: elemOff };
@@ -2628,8 +2634,8 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
     views = new Map();
     globalThis.__rt._pod_unelems.set(buf, views);
   }
-  const phase = baseOff >= 0 ? baseOff % count : baseOff;
-  const elemOff = baseOff >= 0 ? (baseOff - phase) / count : 0;
+  const phase = baseOff >= 0 ? baseOff % count : ((baseOff % count) + count) % count;
+  const elemOff = (baseOff - phase) / count;
   const cacheKey = phase + ":" + count + ":" + dagSig;
   let view = views.get(cacheKey);
   if (view !== undefined) return { $b: view, $o: elemOff };
@@ -3144,6 +3150,9 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
           if (block.svk2 === kind && block.sv2 !== undefined) return { $b: block.sv2, $o: p.$o / size };
         } else if (block.svk === kind && block.svp !== undefined) {
           const pv = block.svp[phase];
+          if (pv !== undefined) return { $b: pv, $o: (p.$o - phase) / size };
+        } else if (block.svk2 === kind && block.svp2 !== undefined) {
+          const pv = block.svp2[phase];
           if (pv !== undefined) return { $b: pv, $o: (p.$o - phase) / size };
         }
       }

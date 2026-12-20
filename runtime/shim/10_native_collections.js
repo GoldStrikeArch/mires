@@ -164,33 +164,116 @@ globalThis.__rt.nstr_repeat = (s, n) => {
 };
 
 // Every code unit is an unsigned UTF-8 byte (0..=255), so native JS lexicographic
-// comparison and String.prototype.{indexOf,lastIndexOf} are exact and zero-allocation.
+// comparison and bounded String.prototype.{indexOf,lastIndexOf} are exact.
 
 globalThis.__rt.bstr_find_char = (s, start, end, ch) => {
-  const p = ch < 128 ? String.fromCharCode(ch) : globalThis.__rt.bstr_char(ch);
-  const i = s.indexOf(p, start);
-  return i !== -1 && i + p.length <= end ? i : 4294967295;
+  if (start < 0 || end > s.length) return 4294967295;
+  if (ch < 128) {
+    const len = end - start;
+    if (len <= 0) return 4294967295;
+    if (len <= 64) {
+      for (let i = start; i < end; i++) if (s.charCodeAt(i) === ch) return i;
+      return 4294967295;
+    }
+    const p = String.fromCharCode(ch);
+    if (end === s.length) {
+      const i = s.indexOf(p, start);
+      return i === -1 ? 4294967295 : i;
+    }
+    const i = s.slice(start, end).indexOf(p);
+    return i === -1 ? 4294967295 : start + i;
+  }
+  const p = globalThis.__rt.bstr_char(ch);
+  if (end - start < p.length) return 4294967295;
+  if (end === s.length) {
+    const i = s.indexOf(p, start);
+    return i === -1 ? 4294967295 : i;
+  }
+  const i = s.slice(start, end).indexOf(p);
+  return i === -1 ? 4294967295 : start + i;
 };
 
 globalThis.__rt.bstr_rfind_char = (s, start, end, ch) => {
-  const p = ch < 128 ? String.fromCharCode(ch) : globalThis.__rt.bstr_char(ch);
+  if (start < 0 || end > s.length) return 4294967295;
+  if (ch < 128) {
+    const len = end - start;
+    if (len <= 0) return 4294967295;
+    if (len <= 64) {
+      for (let i = end - 1; i >= start; i--) if (s.charCodeAt(i) === ch) return i;
+      return 4294967295;
+    }
+    const p = String.fromCharCode(ch);
+    if (start === 0) {
+      const i = s.lastIndexOf(p, end - 1);
+      return i === -1 ? 4294967295 : i;
+    }
+    const i = s.slice(start, end).lastIndexOf(p);
+    return i === -1 ? 4294967295 : start + i;
+  }
+  const p = globalThis.__rt.bstr_char(ch);
   const lim = end - p.length;
   if (lim < start) return 4294967295;
-  const i = s.lastIndexOf(p, lim);
-  return i >= start ? i : 4294967295;
+  if (start === 0) {
+    const i = s.lastIndexOf(p, lim);
+    return i === -1 ? 4294967295 : i;
+  }
+  const i = s.slice(start, end).lastIndexOf(p);
+  return i === -1 ? 4294967295 : start + i;
 };
 
 globalThis.__rt.bstr_find_str = (s, start, end, p) => {
-  if (p.length === 0 || end - start < p.length) return 4294967295;
-  const i = s.indexOf(p, start);
-  return i !== -1 && i + p.length <= end ? i : 4294967295;
+  const plen = p.length;
+  const len = end - start;
+  if (plen === 0 || start < 0 || end > s.length || len < plen) return 4294967295;
+  if (plen === 1 && len <= 64) {
+    const b = p.charCodeAt(0);
+    for (let i = start; i < end; i++) if (s.charCodeAt(i) === b) return i;
+    return 4294967295;
+  }
+  if (end === s.length) {
+    const i = s.indexOf(p, start);
+    return i === -1 ? 4294967295 : i;
+  }
+  const i = s.slice(start, end).indexOf(p);
+  return i === -1 ? 4294967295 : start + i;
 };
 
 globalThis.__rt.bstr_rfind_str = (s, start, end, p) => {
-  const lim = end - p.length;
-  if (p.length === 0 || lim < start) return 4294967295;
-  const i = s.lastIndexOf(p, lim);
-  return i >= start ? i : 4294967295;
+  const plen = p.length;
+  const lim = end - plen;
+  if (plen === 0 || start < 0 || end > s.length || lim < start) return 4294967295;
+  if (plen === 1 && end - start <= 64) {
+    const b = p.charCodeAt(0);
+    for (let i = end - 1; i >= start; i--) if (s.charCodeAt(i) === b) return i;
+    return 4294967295;
+  }
+  if (start === 0) {
+    const i = s.lastIndexOf(p, lim);
+    return i === -1 ? 4294967295 : i;
+  }
+  const i = s.slice(start, end).lastIndexOf(p);
+  return i === -1 ? 4294967295 : start + i;
+};
+
+// Bounded byte search on a flat Uint8Array or plain JS Array slice. Returns the
+// relative index in `0..len` on hit or `-1` on miss; guards `len <= 0` before
+// touching `buf` because empty slices may carry a dangling numeric alignment.
+globalThis.__rt.slice_index_of_u8 = (buf, off, len, byte) => {
+  if (len <= 0) return -1;
+  const end = off + len;
+  if (len <= 64) {
+    for (let i = off; i < end; i++) if (buf[i] === byte) return i - off;
+    return -1;
+  }
+  if (end === buf.length) {
+    const i = buf.indexOf(byte, off);
+    return i === -1 ? -1 : i - off;
+  }
+  if (ArrayBuffer.isView(buf) && !(buf instanceof DataView)) {
+    return buf.subarray(off, end).indexOf(byte);
+  }
+  for (let i = off; i < end; i++) if (buf[i] === byte) return i - off;
+  return -1;
 };
 
 // Mires v4 Phase 3 universal flat `Vec<T, Global>` helpers (`ReleaseSpeed` + `Default` allocator

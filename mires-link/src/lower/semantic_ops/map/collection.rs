@@ -729,31 +729,34 @@ pub(super) fn emit_collection_op(
                     "$nmp",
                     jsast::method_call(map_expr.clone(), "get", vec![jsast::id("$nmk")]),
                 ));
+                let mut miss_stmts = vec![jsast::expr_stmt(jsast::method_call(
+                    map_expr,
+                    "set",
+                    vec![
+                        jsast::id("$nmk"),
+                        jsast::array(vec![insert_val.clone(), jsast::id("$native1")]),
+                    ],
+                ))];
+                if validated.trivially_nonthrowing_drop {
+                    miss_stmts.push(jsast::if_(unused_result_cond(), vec![jsast::ret_void()]));
+                }
+                miss_stmts.push(jsast::ret(none_expr(cx, none_idx)?));
                 stmts.push(jsast::if_(
                     jsast::binary(BinOp::StrictEq, jsast::id("$nmp"), jsast::undefined()),
-                    vec![
-                        jsast::expr_stmt(jsast::method_call(
-                            map_expr,
-                            "set",
-                            vec![
-                                jsast::id("$nmk"),
-                                jsast::array(vec![insert_val.clone(), jsast::id("$native1")]),
-                            ],
-                        )),
-                        jsast::if_(unused_result_cond(), vec![jsast::ret_void()]),
-                        jsast::ret(none_expr(cx, none_idx)?),
-                    ],
+                    miss_stmts,
                 ));
-                stmts.push(jsast::if_(
-                    unused_result_cond(),
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::AssignTarget::index(jsast::id("$nmp"), jsast::num(0)),
-                            insert_val.clone(),
-                        ),
-                        jsast::ret_void(),
-                    ],
-                ));
+                if validated.trivially_nonthrowing_drop {
+                    stmts.push(jsast::if_(
+                        unused_result_cond(),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::index(jsast::id("$nmp"), jsast::num(0)),
+                                insert_val.clone(),
+                            ),
+                            jsast::ret_void(),
+                        ],
+                    ));
+                }
                 let old_payload = if val_is_zst {
                     jsast::undefined()
                 } else {
@@ -1583,28 +1586,42 @@ fn emit_tier2_aux_op(
             }
         }
         HashAuxOp::IterNext(family) => {
-            // `HostHashMap::iter` yields `(&K::Class, &V)`, where `K::Class` is `str` for String/`&str`.
+            // `HostHashMap::{iter,iter_mut,keys}` yield `&K::Class` (where `K::Class` is `str`
+            // for `String`/`&str`, and `K` itself for primitive keys).
+            let host_k_class_ty = || -> Result<TypeId, SemanticDecline> {
+                if matches!(validated.k_kind, KeyKind::OwnedString | KeyKind::StrRef) {
+                    cx.table
+                        .iter()
+                        .find(|d| d.kind == TypeKind::Str)
+                        .map(|d| d.id)
+                        .ok_or(SemanticDecline::WrongReturnType)
+                } else {
+                    Ok(validated.k_desc.id)
+                }
+            };
             let expected = match family {
                 HashIterFamily::HostIter => {
                     let Some((_, v_desc)) = validated.val else {
                         return Err(SemanticDecline::UnknownElementLayout);
                     };
-                    let str_ty = cx
-                        .table
-                        .iter()
-                        .find(|d| d.kind == TypeKind::Str)
-                        .map(|d| d.id);
-                    let k_class_ty =
-                        if matches!(validated.k_kind, KeyKind::OwnedString | KeyKind::StrRef) {
-                            str_ty.ok_or(SemanticDecline::WrongReturnType)?
-                        } else {
-                            validated.k_desc.id
-                        };
                     ExpectedOptionPayload::RefPair {
-                        first: k_class_ty,
+                        first: host_k_class_ty()?,
                         second: v_desc.id,
                     }
                 }
+                HashIterFamily::HostIterMut => {
+                    let Some((_, v_desc)) = validated.val else {
+                        return Err(SemanticDecline::UnknownElementLayout);
+                    };
+                    ExpectedOptionPayload::RefMutPair {
+                        first: host_k_class_ty()?,
+                        second: v_desc.id,
+                    }
+                }
+                HashIterFamily::HostKeys => ExpectedOptionPayload::Ref {
+                    pointee: host_k_class_ty()?,
+                    mutable: false,
+                },
                 HashIterFamily::MapIter => {
                     let Some((_, v_desc)) = validated.val else {
                         return Err(SemanticDecline::UnknownElementLayout);
@@ -1666,25 +1683,38 @@ fn emit_tier2_aux_op(
             };
             let (none_idx, some_idx, some_field) = option_layout(cx, expected)?;
             let mut stmts = Vec::new();
+            let direct_snapshot_key_slot = opts.iter_snapshot
+                && !cfg.preserve_key
+                && validated.k_kind == KeyKind::Primitive
+                && !validated.k_desc.js.is_indirect
+                && matches!(
+                    family,
+                    HashIterFamily::HostKeys | HashIterFamily::MapKeys | HashIterFamily::SetIter
+                );
             let raw_item = if opts.iter_snapshot {
                 stmts.push(jsast::const_("$ni", jsast::member(e.clone(), "i")));
+                stmts.push(jsast::const_("$na", jsast::member(e.clone(), "a")));
                 stmts.push(jsast::if_(
                     jsast::binary(
                         BinOp::Ge,
                         jsast::id("$ni"),
-                        jsast::member(jsast::member(e.clone(), "a"), "length"),
+                        jsast::member(jsast::id("$na"), "length"),
                     ),
                     vec![jsast::ret(none_expr(cx, none_idx)?)],
                 ));
                 stmts.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(e.clone(), "i"),
+                    jsast::AssignTarget::member(e, "i"),
                     jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
                 ));
-                stmts.push(jsast::const_(
-                    "$ne",
-                    jsast::index(jsast::member(e, "a"), jsast::id("$ni")),
-                ));
-                jsast::id("$ne")
+                if direct_snapshot_key_slot {
+                    jsast::undefined()
+                } else {
+                    stmts.push(jsast::const_(
+                        "$ne",
+                        jsast::index(jsast::id("$na"), jsast::id("$ni")),
+                    ));
+                    jsast::id("$ne")
+                }
             } else {
                 stmts.push(jsast::const_(
                     "$nr",
@@ -1706,16 +1736,30 @@ fn emit_tier2_aux_op(
                 jsast::id("$ne")
             };
             let payload = match family {
-                HashIterFamily::HostIter => {
+                HashIterFamily::HostIter | HashIterFamily::HostIterMut => {
                     let (_, v_desc) = validated.val.expect("checked above");
-                    let k_raw = jsast::index(raw_item.clone(), jsast::num(0));
-                    let v_raw = jsast::index(raw_item, jsast::num(1));
-                    let k_ref =
-                        if matches!(validated.k_kind, KeyKind::OwnedString | KeyKind::StrRef) {
-                            if cx.fat_str {
-                                return Err(SemanticDecline::WrongReturnType);
-                            }
+                    let is_host_str_key =
+                        matches!(validated.k_kind, KeyKind::OwnedString | KeyKind::StrRef);
+                    if is_host_str_key && cx.fat_str {
+                        return Err(SemanticDecline::WrongReturnType);
+                    }
+                    // When `!opts.iter_snapshot`, `$ne` is a fresh unshared `[key, val]` pair from
+                    // `Map.prototype.entries().next()`. If `K::Class` is `str` (direct JS string)
+                    // and `V` is indirect, `$ne` is already `[&str, &V]` / `[&str, &mut V]`.
+                    if is_host_str_key && v_desc.js.is_indirect && !opts.iter_snapshot {
+                        raw_item
+                    } else {
+                        let k_raw = jsast::index(raw_item.clone(), jsast::num(0));
+                        let v_raw = jsast::index(raw_item.clone(), jsast::num(1));
+                        let k_ref = if is_host_str_key {
                             k_raw
+                        } else if !cfg.preserve_key
+                            && validated.k_kind == KeyKind::Primitive
+                            && !validated.k_desc.js.is_indirect
+                        {
+                            // Reuse `$ne` (`[k, v]`) at index 0 as the immutable `&K` slot backing
+                            // array instead of allocating an extra `[k]` wrapper per entry.
+                            ptr::slot(raw_item.clone(), jsast::num(0))
                         } else {
                             tier2_key_ref(
                                 cx,
@@ -1726,32 +1770,77 @@ fn emit_tier2_aux_op(
                                 cfg,
                             )?
                         };
-                    let v_ref = tier2_val_ref(v_raw, v_desc, opts, cfg);
-                    jsast::array(vec![k_ref, v_ref])
+                        let v_ref = if !cfg.preserve_key
+                            && opts.unboxed_values
+                            && !v_desc.js.is_indirect
+                            && !v_desc.layout.is_zst()
+                        {
+                            ptr::slot(raw_item, jsast::num(1))
+                        } else {
+                            tier2_val_ref(v_raw, v_desc, opts, cfg)
+                        };
+                        jsast::array(vec![k_ref, v_ref])
+                    }
+                }
+                HashIterFamily::HostKeys => {
+                    if matches!(validated.k_kind, KeyKind::OwnedString | KeyKind::StrRef) {
+                        if cx.fat_str {
+                            return Err(SemanticDecline::WrongReturnType);
+                        }
+                        raw_item
+                    } else if direct_snapshot_key_slot {
+                        ptr::slot(jsast::id("$na"), jsast::id("$ni"))
+                    } else {
+                        tier2_key_ref(
+                            cx,
+                            raw_item,
+                            jsast::undefined(),
+                            validated.k_desc,
+                            validated.k_kind,
+                            cfg,
+                        )?
+                    }
                 }
                 HashIterFamily::MapIter | HashIterFamily::MapIterMut => {
                     let (_, v_desc) = validated.val.expect("checked above");
                     let (k_js, v_entry) = if cfg.preserve_key {
-                        (jsast::undefined(), raw_item)
+                        (jsast::undefined(), raw_item.clone())
                     } else {
                         (
                             jsast::index(raw_item.clone(), jsast::num(0)),
-                            jsast::index(raw_item, jsast::num(1)),
+                            jsast::index(raw_item.clone(), jsast::num(1)),
                         )
                     };
-                    let k_ref = tier2_key_ref(
-                        cx,
-                        k_js,
-                        v_entry.clone(),
-                        validated.k_desc,
-                        validated.k_kind,
-                        cfg,
-                    )?;
-                    let v_ref = tier2_val_ref(v_entry, v_desc, opts, cfg);
+                    let k_ref = if !cfg.preserve_key
+                        && validated.k_kind == KeyKind::Primitive
+                        && !validated.k_desc.js.is_indirect
+                    {
+                        ptr::slot(raw_item.clone(), jsast::num(0))
+                    } else {
+                        tier2_key_ref(
+                            cx,
+                            k_js,
+                            v_entry.clone(),
+                            validated.k_desc,
+                            validated.k_kind,
+                            cfg,
+                        )?
+                    };
+                    let v_ref = if !cfg.preserve_key
+                        && opts.unboxed_values
+                        && !v_desc.js.is_indirect
+                        && !v_desc.layout.is_zst()
+                    {
+                        ptr::slot(raw_item, jsast::num(1))
+                    } else {
+                        tier2_val_ref(v_entry, v_desc, opts, cfg)
+                    };
                     jsast::array(vec![k_ref, v_ref])
                 }
                 HashIterFamily::MapKeys | HashIterFamily::SetIter => {
-                    if cfg.preserve_key {
+                    if direct_snapshot_key_slot {
+                        ptr::slot(jsast::id("$na"), jsast::id("$ni"))
+                    } else if cfg.preserve_key {
                         tier2_key_ref(
                             cx,
                             jsast::undefined(),

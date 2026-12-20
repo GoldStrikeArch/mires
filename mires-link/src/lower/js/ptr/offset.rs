@@ -1,13 +1,16 @@
 //! Pointer arithmetic, comparison, address/copy lowering, ref/raw conversions, fat-slice
 //! builders, and `unwindow` folding.
 
+use std::collections::BTreeSet;
+
 use crate::jir::decline::OpClass;
 use mires_jir_ssa::repr::{OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, BUF, LEN, META, OFF, PTR};
+use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, StandardOperation};
 use mires_object::jir::types::{
-    AdtKind, FieldKey, IntWidth, RepresentationCandidate, TypeId, TypeKind,
+    AdtKind, FieldKey, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -806,11 +809,125 @@ impl<'a> JsCx<'a> {
             match unwrap_rt_box(unwrap_offset_cond(raw.into_expr())) {
                 Ok((prefix, inner)) => return RefExpr::from_expr(sequenced_vec(prefix, inner)),
                 Err(raw) => {
-                    return RefExpr::from_expr(shim_call(ShimHelper::PodInitRef, vec![raw, dag]));
+                    return RefExpr::from_expr(self.emit_pod_init_ref_guarded(raw, dag));
                 }
             }
         }
         RefExpr::from_expr(raw.into_slot_unchecked().read(self))
+    }
+
+    /// Emits `__rt.pod_init_ref(raw, dag)` with an inline fast-path guard in `ReleaseSpeed` so
+    /// already-initialized numeric slots skip the runtime helper call (`typeof off !== "string"`
+    /// preserves polluted-prototype safety for string-keyed field slots).
+    pub(in super::super) fn emit_pod_init_ref_guarded(&mut self, raw: Expr, dag: Expr) -> Expr {
+        if self.opts.is_optimized()
+            && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+        {
+            let (mut prefix, target) = super::slot_element_target_parts(self, raw);
+            if let jsast::AssignTarget::Index(buf_box, off_box) = target {
+                let buf = if matches!(buf_box.as_ref(), Expr::Ident(_)) {
+                    *buf_box
+                } else {
+                    let tmp = self.alloc_temp();
+                    prefix.push(jsast::assign(
+                        jsast::AssignTarget::Ident(tmp.clone()),
+                        *buf_box,
+                    ));
+                    jsast::id(tmp)
+                };
+                let off_is_numeric = matches!(
+                    off_box.as_ref(),
+                    Expr::Num(_)
+                        | Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::UShr, _, _)
+                );
+                let off = if matches!(off_box.as_ref(), Expr::Ident(_) | Expr::Num(_)) {
+                    *off_box
+                } else {
+                    let tmp = self.alloc_temp();
+                    prefix.push(jsast::assign(
+                        jsast::AssignTarget::Ident(tmp.clone()),
+                        *off_box,
+                    ));
+                    jsast::id(tmp)
+                };
+                let val_tmp = self.alloc_temp();
+                let read_assign = jsast::assign(
+                    jsast::AssignTarget::Ident(val_tmp.clone()),
+                    jsast::index(buf.clone(), off.clone()),
+                );
+                let defined = jsast::binary(BinOp::StrictNe, read_assign, jsast::undefined());
+                let cond = if off_is_numeric {
+                    defined
+                } else {
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::unary(UnOp::TypeOf, off.clone()),
+                            jsast::string("string"),
+                        ),
+                        defined,
+                    )
+                };
+                let slow = shim_call(ShimHelper::PodInitRef, vec![ptr::slot(buf, off), dag]);
+                return sequenced_vec(prefix, jsast::cond(cond, jsast::id(val_tmp), slow));
+            }
+            return sequenced_vec(prefix, target.into_expr());
+        }
+        shim_call(ShimHelper::PodInitRef, vec![raw, dag])
+    }
+
+    /// Emits `__rt.pod_init_slot(value, dag)` (returning `value`) with an inline fast-path guard
+    /// in `ReleaseSpeed` so already-initialized numeric slots and null/dangling numeric pointers
+    /// skip the runtime helper call while preserving polluted-prototype safety on string keys.
+    pub(super) fn emit_pod_init_slot_value_guarded(&mut self, value: Expr, dag: Expr) -> Expr {
+        if self.opts.is_optimized()
+            && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+        {
+            let (setup, slot) = self.reread(value, &[]);
+            let is_slot_obj = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, slot.clone(), jsast::null()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, slot.clone()),
+                        jsast::string("object"),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    ptr::slot_buf(slot.clone()),
+                    jsast::undefined(),
+                ),
+            );
+            let needs_init = jsast::binary(
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, ptr::slot_off(slot.clone())),
+                    jsast::string("string"),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::index(ptr::slot_buf(slot.clone()), ptr::slot_off(slot.clone())),
+                    jsast::undefined(),
+                ),
+            );
+            let guard = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, is_slot_obj, needs_init),
+                shim_call(ShimHelper::PodInitSlot, vec![slot.clone(), dag]),
+            );
+            let mut seq = Vec::new();
+            if let Some(s) = setup {
+                seq.push(s);
+            }
+            seq.push(guard);
+            return sequenced_vec(seq, slot);
+        }
+        shim_call(ShimHelper::PodInitSlot, vec![value, dag])
     }
 
     /// Returns the POD DAG descriptor for lazy slot materialization (`__rt.pod_init_ref` /
@@ -2389,6 +2506,125 @@ pub(super) fn extract_window_ptr_add(expr: &Expr) -> Option<WindowPtrAdd> {
         count: count_w.as_ref().clone(),
         fallback_slot: tail.clone(),
     })
+}
+
+/// True iff `ty` and every transitively embedded by-value field/element contains NO
+/// `UnsafeCell`/`SyncUnsafeCell` (i.e. `ty: Freeze`) and NO `Union` or transparent union
+/// (such as `MaybeUninit<U>`), and every type descriptor is known and sized.
+///
+/// Because `PodByteDagBuilder` peels transparent unions (`MaybeUninit<U> -> U`) and
+/// `UnsafeCell<U> -> U`, this check walks every **unpeeled** transparent wrapper step
+/// before descending into peeled fields, failing closed on missing descriptors, unions,
+/// opaque ADTs, coroutines, unsized types, and `UnsafeCell`.
+pub(in super::super) fn is_deeply_freeze_and_uninit_free(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> bool {
+    let mut stack = vec![ty];
+    let mut seen = BTreeSet::new();
+    while let Some(mut cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        // Walk unpeeled transparent wrappers one step at a time, rejecting
+        // transparent unions (`MaybeUninit<T>`) and `UnsafeCell` before peeling.
+        for _ in 0..32 {
+            let Some(desc) = table.get(cur) else {
+                return false;
+            };
+            if table.crosses_transparent_union(cur)
+                || crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns)
+            {
+                return false;
+            }
+            if matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                    ..
+                } | TypeKind::Opaque
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Slice(_)
+                    | TypeKind::Str
+                    | TypeKind::Foreign(_)
+                    | TypeKind::Coroutine(_)
+            ) {
+                return false;
+            }
+            if let Some(tf) = desc.js.transparent {
+                if tf.ty == cur {
+                    break;
+                }
+                cur = tf.ty;
+                seen.insert(cur);
+            } else {
+                break;
+            }
+        }
+        let Some(desc) = table.get(cur) else {
+            return false;
+        };
+        if desc.js.transparent.is_some() || !desc.layout.is_sized() {
+            return false;
+        }
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::FnDef { .. } => {}
+            TypeKind::Array { element, .. } => {
+                stack.push(*element);
+            }
+            TypeKind::Tuple(elems) => {
+                for &elem in elems {
+                    stack.push(elem);
+                }
+            }
+            TypeKind::Pattern(base) => {
+                stack.push(*base);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                for v in variants {
+                    for f in &v.fields {
+                        stack.push(f.ty);
+                    }
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for &u in upvars {
+                    stack.push(u);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Opaque
+            | TypeKind::Coroutine(_)
+            | TypeKind::Slice(_)
+            | TypeKind::Str
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]

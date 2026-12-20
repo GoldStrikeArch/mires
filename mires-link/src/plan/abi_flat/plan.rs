@@ -759,7 +759,10 @@ impl AbiPlan {
     /// Whether any flattened signature in this plan passes or returns a 64-bit integer as `(lo, hi)`.
     pub(crate) fn has_i64_pair_abi(&self) -> bool {
         self.flat.values().any(|sig| {
-            sig.params.iter().flatten().any(FlatParam::is_i64_pair)
+            sig.params
+                .iter()
+                .flatten()
+                .any(FlatParam::has_i64_pair_lanes)
                 || sig.result.as_ref().is_some_and(FlatResult::is_i64_pair)
         })
     }
@@ -2543,6 +2546,15 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
             .collect()
     };
 
+    // Callees known to NOT take a trailing `$loc` (`!func.sig.abi.caller_location`) bypass
+    // `callee_takes_caller_location`'s arity check in `call/mod.rs::caller_location_argument`,
+    // so a `#[track_caller]` caller does not need to pin their ABI (unlocking `I64Pair` / flat
+    // ABI for internal callees such as `hashbrown::RawTable::entry` called from `#[track_caller]`
+    // framework APIs). Unknown/external callees and `#[track_caller]` callees remain pinned.
+    let non_tracked_callees: FastSet<ItemId> = lowered_entries
+        .iter()
+        .filter_map(|&(_, func)| (!func.sig.abi.caller_location).then_some(func.item))
+        .collect();
     let mut callers: FastMap<ItemId, Vec<usize>> =
         FastMap::with_capacity_and_hasher(lowered_entries.len(), Default::default());
     let mut dropped: Vec<ItemId> = Vec::new();
@@ -2559,7 +2571,11 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
             callers.entry(callee).or_default().push(entry_idx);
         }
         if res.caller_location {
-            pinned_by_tracked_caller.extend(res.callees);
+            for callee in res.callees {
+                if !non_tracked_callees.contains(&callee) {
+                    pinned_by_tracked_caller.insert(callee);
+                }
+            }
         }
         result_used.extend(res.result_used);
         invoke_call_sites.extend(res.invoke_call_sites);
@@ -3726,6 +3742,38 @@ fn finalize_pending_candidate(
         Err(decline) => return FinalizedPending::Decline(decline),
     };
 
+    let caller_slice = cx
+        .call_scan
+        .callers
+        .get(&entry.func.item)
+        .map(Vec::as_slice);
+    if !all_callers_agree_initial(
+        cx.index,
+        entry.table_idx,
+        caller_slice,
+        &shapes,
+        &uses,
+        cx.opaque_types,
+    ) {
+        // Instead of declining the entire callee when one aggregate parameter's type is not
+        // spelled in a caller table, drop only the disagreeing parameter shapes so independent
+        // parameters (such as `I64Pair` `u64` hash arguments) still flatten cleanly.
+        if is_slice_sort_item
+            || !strip_disagreeing_shapes_initial(
+                cx.index,
+                entry.table_idx,
+                caller_slice,
+                &mut shapes,
+                &mut uses,
+                cx.opaque_types,
+            )
+            || (!shapes.iter().any(Option::is_some)
+                && (clear_result || entry.eval_res.result.is_none()))
+        {
+            return FinalizedPending::Decline(BoundaryDecline::NonCallReference);
+        }
+    }
+
     let has_tagged_param = shapes
         .iter()
         .flatten()
@@ -3737,20 +3785,6 @@ fn finalize_pending_candidate(
                 .all_ops()
                 .all(|op| scalar_leaf_op(entry.types, entry.func, op))
         });
-
-    if !all_callers_agree_initial(
-        cx.index,
-        entry.table_idx,
-        cx.call_scan
-            .callers
-            .get(&entry.func.item)
-            .map(Vec::as_slice),
-        &shapes,
-        &uses,
-        cx.opaque_types,
-    ) {
-        return FinalizedPending::Decline(BoundaryDecline::NonCallReference);
-    }
 
     FinalizedPending::Ready {
         shapes,
@@ -4381,6 +4415,60 @@ fn all_callers_agree_initial(
             opaque_types,
         )
     })
+}
+
+/// Drops any individual `shapes[i]` that disagrees with at least one caller's type table,
+/// returning `false` if any caller lacks a type table (fail closed).
+fn strip_disagreeing_shapes_initial(
+    index: &PartitionIndex<'_>,
+    callee_table_idx: usize,
+    callers: Option<&[usize]>,
+    shapes: &mut [Option<FlatParam>],
+    uses: &mut [ParamUse],
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> bool {
+    let Some(callers) = callers else {
+        return true;
+    };
+    let mut seen_tables = SmallTableSet::new();
+    for &caller_idx in callers {
+        let Some(table_idx) = index.entries[caller_idx].table_idx else {
+            return false;
+        };
+        if !seen_tables.insert(table_idx) {
+            continue;
+        }
+        let cached = &index.tables[table_idx];
+        let same_table = table_idx == callee_table_idx;
+        for (shape_opt, use_) in shapes.iter_mut().zip(uses.iter_mut()) {
+            let Some(shape) = shape_opt.as_ref() else {
+                continue;
+            };
+            let has_whole_forwards = matches!(
+                use_,
+                ParamUse::FieldOnly { whole_forwards, .. } if !whole_forwards.is_empty()
+            );
+            let defer_copy_back = matches!(
+                shape.kind,
+                FlatParamKind::Aggregate {
+                    access: ParamAccess::MutRef { .. },
+                    ..
+                }
+            ) && has_whole_forwards;
+            if !shape_agrees_with_ref_check(
+                cached.table,
+                shape,
+                !defer_copy_back,
+                opaque_types,
+                same_table,
+                |field| cached.has_store_view_ty(field),
+            ) {
+                *shape_opt = None;
+                *use_ = ParamUse::escapes();
+            }
+        }
+    }
+    true
 }
 
 /// Closes parameter forwarding, narrows per-field `&mut Struct` `written_mask`s across direct-call

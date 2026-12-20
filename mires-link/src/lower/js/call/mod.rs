@@ -2228,6 +2228,25 @@ impl JsCx<'_> {
             DropGlue::Direct(target) => {
                 let item = target.item;
                 let link_name = target.link_name;
+                // Elide direct drops of bare `core::option::Option<T>` values and non-escaping
+                // cells whose value is statically known to be `Option::None` (e.g., after
+                // dominating absent-key `NativeMap::insert` folding). Done in JS lowering rather
+                // than JIR-SSA DCE so the JIR-SSA interpreter's drop trace stays unchanged.
+                if self.opts.is_optimized()
+                    && path.is_empty()
+                    && self.is_known_none_option_root(root)?
+                {
+                    let mut stmts = Vec::new();
+                    if let Root::Value(v) = root {
+                        if self.is_inline(*v) {
+                            let expr = self.expr_of(*v)?;
+                            if !jsast::is_droppable(&expr) {
+                                stmts.push(jsast::expr_stmt(expr));
+                            }
+                        }
+                    }
+                    return Ok(Lowered::Done(stmts));
+                }
                 // Guard bare `core::option::Option<T>` (`NullNiche`) drops with `if (val !== null)`
                 // so `None` skips both slot-box allocation and the `drop_in_place` call.
                 let null_niche_guard = if self.opts.is_optimized() && path.is_empty() {
@@ -2293,6 +2312,162 @@ impl JsCx<'_> {
             }
         }
     }
+
+    fn is_known_none_option_value(&self, mut v: ValueId, none_var: u32) -> bool {
+        for _ in 0..16 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                OpKind::Aggregate {
+                    variant,
+                    active_field: None,
+                    fields,
+                    ..
+                } => return *variant == none_var && fields.is_empty(),
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Variant {
+                    variant,
+                    fields,
+                }) => return *variant == none_var && fields.is_empty(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_known_none_option_root(&mut self, root: &Root) -> Res<bool> {
+        match root {
+            Root::Value(v) => {
+                let ty = self.ty_of(*v)?;
+                let Some(none_var) = bare_option_none_variant(self.table, ty) else {
+                    return Ok(false);
+                };
+                Ok(self.is_known_none_option_value(*v, none_var))
+            }
+            Root::Cell(cell) => {
+                let ty = self.cell_ty(*cell)?;
+                let Some(none_var) = bare_option_none_variant(self.table, ty) else {
+                    return Ok(false);
+                };
+                if self.state.known_none_option_cells.is_none() {
+                    let n = self.func.cells.len();
+                    let mut escaped = mires_object::index_vec::IndexVec::from_elem(false, n);
+                    let mut all_stores_none = mires_object::index_vec::IndexVec::from_elem(true, n);
+                    let mut store_count = vec![0u32; n];
+                    let cell_none_var: Vec<Option<u32>> = self
+                        .func
+                        .cells
+                        .iter()
+                        .map(|def| bare_option_none_variant(self.table, def.ty))
+                        .collect();
+                    for block in &self.func.blocks {
+                        for op in block.all_ops() {
+                            match &op.kind {
+                                OpKind::BorrowView {
+                                    root: Root::Cell(c),
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: Root::Cell(c),
+                                    ..
+                                } => {
+                                    escaped[*c] = true;
+                                }
+                                OpKind::Drop {
+                                    root: Root::Cell(c),
+                                    path,
+                                    glue,
+                                } if !path.is_empty() || matches!(glue, DropGlue::Dynamic) => {
+                                    escaped[*c] = true;
+                                }
+                                OpKind::CellStore { cell: c, v } => {
+                                    let ci = c.0 as usize;
+                                    store_count[ci] = store_count[ci].saturating_add(1);
+                                    if all_stores_none[*c] {
+                                        let ok = cell_none_var[ci].is_some_and(|nv| {
+                                            self.is_known_none_option_value(*v, nv)
+                                        });
+                                        if !ok {
+                                            all_stores_none[*c] = false;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for (ci, count) in store_count.into_iter().enumerate() {
+                        if count == 0 || cell_none_var[ci].is_none() {
+                            all_stores_none[mires_jir_ssa::repr::CellId(ci as u32)] = false;
+                        }
+                    }
+                    self.state.known_none_option_cells = Some(super::KnownNoneOptionCells {
+                        escaped,
+                        all_stores_none,
+                    });
+                }
+                let summary = self
+                    .state
+                    .known_none_option_cells
+                    .as_ref()
+                    .expect("initialized above");
+                if summary.escaped[*cell] {
+                    return Ok(false);
+                }
+                if summary.all_stores_none[*cell] {
+                    return Ok(true);
+                }
+                let Some((bb, oi)) = self.state.cur_op_loc else {
+                    return Ok(false);
+                };
+                let plain = &self.func.blocks[bb].plain_ops;
+                let limit = (oi as usize).min(plain.len());
+                for prev in plain[..limit].iter().rev() {
+                    match &prev.kind {
+                        OpKind::CellStore { cell: c, v } if *c == *cell => {
+                            return Ok(self.is_known_none_option_value(*v, none_var));
+                        }
+                        OpKind::CellAlloc(c) if *c == *cell => return Ok(false),
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Returns the zero-field `None` variant index of a bare `core::option::Option<T>`.
+///
+/// Rejects transparent/newtype wrappers (`peeled(ty) != ty`) so a custom `Drop` impl on a wrapper
+/// like `struct Guard(Option<T>)` is never skipped when the inner `Option` is `None`.
+fn bare_option_none_variant(
+    table: &mires_object::jir::types::TypeTable,
+    ty: mires_object::jir::types::TypeId,
+) -> Option<u32> {
+    if table.peeled(ty) != ty {
+        return None;
+    }
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != mires_object::jir::types::BoundaryKind::Option {
+        return None;
+    }
+    let variants = table.variants(ty);
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut none_var = None;
+    let mut some_var = None;
+    for (idx, v) in variants.iter().enumerate() {
+        match v.fields.as_slice() {
+            [] => none_var = Some(idx as u32),
+            [_] => some_var = Some(idx as u32),
+            _ => return None,
+        }
+    }
+    some_var?;
+    none_var
 }
 
 /// `receiver.meta[slot]`: one entry of the vtable a fat pointer carries.

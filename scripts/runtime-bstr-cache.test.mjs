@@ -515,3 +515,96 @@ test('mires_fmt_f64_parts and mires_fmt_f32_parts match mires_fmt_float_parts ac
     assert.equal(asF64.rendered, '0.10000000149011612')
   }
 })
+
+test('_bsub_put O(1) provenance matching avoids O(N) memcmp on equal-length re-slices and sliding windows', () => {
+  for (const polluteProto of [false, true]) {
+    const { rt, unwind } = createRuntime({ polluteProto })
+    const spy = spyMapGet(rt)
+
+    // 1. All-'a' 128 KiB doc is worst-case for string `===` because every equal-length slice
+    //    matches byte-for-byte across the entire 64 KiB window.
+    const repeatDoc = 'a'.repeat(131072)
+    const repeatRec = rt.bstr_bytes(repeatDoc)
+    spy.reset()
+
+    // Exact re-slice of the same range refreshes slot key pointer and preserves cached record identity.
+    const rSub1 = rt.bstr_slice(repeatDoc, 100, 65636)
+    const rRec1 = rt.bstr_bytes(rSub1)
+    assert.equal(rRec1.$b, repeatRec.$b)
+    assert.equal(rRec1.$o, 100)
+    assert.equal(rRec1.$l, 65536)
+
+    const rSub2 = rt.bstr_slice(repeatDoc, 100, 65636)
+    const rRec2 = rt.bstr_bytes(rSub2)
+    assert.equal(rRec2, rRec1, 'exact provenance re-slice must reuse cached view record')
+    assert.equal(spy.total, 0)
+
+    // 4,000 equal-length 64 KiB slices over an all-'a' 128 KiB doc: with O(N) `===` in _bsub_put,
+    // 4,000 * 64 KiB * 4 slots = ~1 GiB of memcmp; with O(1) ($b, $o, $l) provenance matching this
+    // completes in a few milliseconds.
+    const t0 = Date.now()
+    for (let i = 0; i < 4000; i++) {
+      const off = (i % 64) * 16
+      const win = rt.bstr_slice(repeatDoc, off, off + 65536)
+      assert.equal(win.length, 65536)
+    }
+    const elapsed = Date.now() - t0
+    assert.equal(spy.total, 0, 'equal-length sliding windows must incur 0 memo.map.get calls')
+    assert.ok(elapsed < 2000, `expected O(1) _bsub_put, got ${elapsed}ms`)
+
+    // 2. Pseudo-random 128 KiB doc verifies exact ($b, $o, $l) provenance across exact re-slices,
+    //    nested child slices, and equal-length sliding windows with zero memo.map.get calls.
+    const doc =
+      makeDoc(32768, 1337) + makeDoc(32768, 1338) + makeDoc(32768, 1339) + makeDoc(32768, 1340)
+    const docRec = rt.bstr_bytes(doc)
+    spy.reset()
+
+    const sub1 = rt.bstr_slice(doc, 100, 65636)
+    const rec1 = rt.bstr_bytes(sub1)
+    assert.equal(rec1.$b, docRec.$b)
+    assert.equal(rec1.$o, 100)
+    assert.equal(rec1.$l, 65536)
+
+    const sub2 = rt.bstr_slice(doc, 100, 65636)
+    const rec2 = rt.bstr_bytes(sub2)
+    assert.equal(rec2, rec1, 'exact provenance re-slice must reuse cached view record')
+
+    const nested = rt.bstr_slice(sub2, 50, 250)
+    const nestedRec = rt.bstr_bytes(nested)
+    assert.equal(nestedRec.$b, docRec.$b)
+    assert.equal(nestedRec.$o, 150)
+    assert.equal(nestedRec.$l, 200)
+
+    for (let i = 0; i < 200; i++) {
+      const off = i * 16
+      const win = rt.bstr_slice(doc, off, off + 65536)
+      const winRec = rt.bstr_bytes(win)
+      assert.equal(winRec.$b, docRec.$b)
+      assert.equal(winRec.$o, off)
+      assert.equal(winRec.$l, 65536)
+    }
+    assert.equal(spy.total, 0)
+
+    // 3. _bsub_set O(1) length-based miss-cache invalidation clears stale equal-length misses
+    //    without clearing unrelated-length misses.
+    const unmemo = makeDoc(50000, 4242)
+    const sameLenMemo = makeDoc(50000, 4343)
+    const diffLenMemo = makeDoc(12000, 4444)
+    spy.reset()
+    rt.bstr_slice(unmemo, 0, 128) // populates _bsub_miss0 with len=50000
+    assert.equal(spy.countFor(unmemo), 1)
+    rt.bstr_bytes(diffLenMemo) // len=12000 !== 50000 -> keeps _bsub_miss0
+    rt.bstr_slice(unmemo, 10, 138)
+    assert.equal(spy.countFor(unmemo), 1, 'different-length insert must keep _bsub_miss0')
+    rt.bstr_bytes(sameLenMemo) // len=50000 === 50000 -> clears _bsub_miss0 in O(1)
+    const unmemoRec = rt.bstr_bytes(unmemo)
+    const unmemoSub = rt.bstr_slice(unmemo, 20, 220)
+    const unmemoSubRec = rt.bstr_bytes(unmemoSub)
+    assert.equal(unmemoSubRec.$b, unmemoRec.$b)
+    assert.equal(unmemoSubRec.$o, 20)
+    assert.equal(unmemoSubRec.$l, 200)
+
+    unwind()
+    assert.equal(rt._bsub_prop, null)
+  }
+})

@@ -1128,3 +1128,135 @@ test("scalbn/scalbnf/ilogb/ilogbf handle normals, subnormals, signed zero, inf, 
   assert.equal(rt.ilogbf(Math.fround(1.4012985e-45)), -149);
   assert.equal(rt.ilogbf(Math.fround(32.0)), 5);
 });
+
+test("bounded slice_index_of_u8, bstr_slice_index_of, bstr_slice_contains, and bstr_find*/bstr_rfind*", () => {
+  const NF = 4294967295;
+  for (const polluteProto of [false, true]) {
+    const context = vm.createContext({ console });
+    if (polluteProto) {
+      vm.runInContext(
+        "Object.prototype.x = 123; Object.prototype[0] = 999; Object.prototype.length = 777; Object.prototype.BYTES_PER_ELEMENT = 1;",
+        context,
+      );
+    }
+    vm.runInContext(source, context);
+    const rt = context.__rt;
+
+    // 1. slice_index_of_u8: empty dangling pointer safety
+    assert.equal(rt.slice_index_of_u8(1, 0, 0, 65), -1);
+    assert.equal(rt.slice_index_of_u8(null, 0, 0, 65), -1);
+    assert.equal(rt.slice_index_of_u8(undefined, 0, -1, 65), -1);
+
+    // 2. slice_index_of_u8: Uint8Array & plain JS Array across short (<=64), suffix (>64), interior (>64)
+    const makeU8 = (s) => new Uint8Array([...s].map((c) => c.charCodeAt(0)));
+    const makeArr = (s) => [...s].map((c) => c.charCodeAt(0));
+    for (const mk of [makeU8, makeArr]) {
+      const buf = mk("z".repeat(10) + "a".repeat(30) + "x" + "a".repeat(50) + "y" + "a".repeat(30) + "q");
+      // Short slice (len <= 64): hits & misses strictly within [off, off + len)
+      assert.equal(rt.slice_index_of_u8(buf, 10, 31, 120), 30); // 'x' at index 40
+      assert.equal(rt.slice_index_of_u8(buf, 10, 30, 120), -1); // 'x' is at off + len
+      assert.equal(rt.slice_index_of_u8(buf, 10, 30, 122), -1); // 'z' is before off
+      // Long interior slice (len > 64, off + len < buf.length)
+      assert.equal(rt.slice_index_of_u8(buf, 10, 82, 121), 81); // 'y' at index 91
+      assert.equal(rt.slice_index_of_u8(buf, 10, 81, 121), -1); // 'y' is at off + len
+      assert.equal(rt.slice_index_of_u8(buf, 10, 81, 113), -1); // 'q' is past end
+      assert.equal(rt.slice_index_of_u8(buf, 10, 81, 122), -1); // 'z' is before off
+      // Long suffix slice (len > 64, off + len === buf.length)
+      assert.equal(rt.slice_index_of_u8(buf, 10, buf.length - 10, 113), buf.length - 11);
+      assert.equal(rt.slice_index_of_u8(buf, 10, buf.length - 10, 122), -1);
+    }
+
+    // 3. Deterministic bounded-scan proof on JS Array (throwing getters outside [off, off + len))
+    for (const len of [16, 80]) {
+      const off = 5;
+      const guarded = new Array(off + len + 10).fill(97);
+      for (let i = 0; i < off; i++) {
+        Object.defineProperty(guarded, i, {
+          get() {
+            throw new Error(`read before slice at ${i}`);
+          },
+        });
+      }
+      for (let i = off + len; i < guarded.length; i++) {
+        Object.defineProperty(guarded, i, {
+          get() {
+            throw new Error(`read past slice at ${i}`);
+          },
+        });
+      }
+      assert.equal(rt.slice_index_of_u8(guarded, off, len, 120), -1);
+      guarded[off + len - 1] = 120;
+      assert.equal(rt.slice_index_of_u8(guarded, off, len, 120), len - 1);
+    }
+
+    // 4. Deterministic bounded-scan proof on Uint8Array (short & interior never call full-buf indexOf)
+    const trackedU8 = new Uint8Array(256).fill(97);
+    trackedU8[250] = 120;
+    let subarrayArgs = null;
+    trackedU8.indexOf = () => {
+      throw new Error("unbounded indexOf on full Uint8Array");
+    };
+    const origSubarray = trackedU8.subarray.bind(trackedU8);
+    trackedU8.subarray = (a, b) => {
+      subarrayArgs = [a, b];
+      return origSubarray(a, b);
+    };
+    assert.equal(rt.slice_index_of_u8(trackedU8, 10, 20, 120), -1);
+    assert.equal(subarrayArgs, null, "len <= 64 must not allocate subarray");
+    assert.equal(rt.slice_index_of_u8(trackedU8, 10, 100, 120), -1);
+    assert.deepEqual(subarrayArgs, [10, 110], "len > 64 interior must bound via subarray(off, off+len)");
+    trackedU8[80] = 120;
+    assert.equal(rt.slice_index_of_u8(trackedU8, 10, 100, 120), 70);
+
+    // 5. bstr_slice_index_of & bstr_slice_contains
+    const bstr = "z".repeat(10) + "a".repeat(30) + "x" + "a".repeat(50) + "y" + "a".repeat(30) + "q";
+    assert.equal(rt.bstr_slice_index_of(bstr, 0, 0, 122), -1);
+    assert.equal(rt.bstr_slice_contains(bstr, 0, 0, 122), false);
+    assert.equal(rt.bstr_slice_index_of(bstr, 10, 31, 120), 30);
+    assert.equal(rt.bstr_slice_contains(bstr, 10, 31, 120), true);
+    assert.equal(rt.bstr_slice_index_of(bstr, 10, 30, 120), -1);
+    assert.equal(rt.bstr_slice_contains(bstr, 10, 30, 120), false);
+    assert.equal(rt.bstr_slice_index_of(bstr, 10, 82, 121), 81);
+    assert.equal(rt.bstr_slice_index_of(bstr, 10, 81, 121), -1);
+    assert.equal(rt.bstr_slice_index_of(bstr, 10, bstr.length - 10, 113), bstr.length - 11);
+    assert.equal(rt.bstr_slice_contains(bstr, 10, bstr.length - 10, 122), false);
+
+    // 6. bstr_find_char, bstr_rfind_char, bstr_find_str, bstr_rfind_str
+    const eacute = "\xc3\xa9"; // U+00E9 in UTF-8 byte-string form
+    const crab = "\xf0\x9f\xa6\x80"; // U+1F980 in UTF-8 byte-string form
+    const hay = "ab" + eacute + "x" + "m".repeat(80) + "ab" + crab + "y";
+    assert.equal(rt.bstr_find_char(hay, 0, 4, 120), NF); // 'x' at 4
+    assert.equal(rt.bstr_find_char(hay, 0, 5, 120), 4);
+    assert.equal(rt.bstr_find_char(hay, 5, hay.length - 1, 121), NF); // 'y' at hay.length - 1
+    assert.equal(rt.bstr_find_char(hay, 5, hay.length, 121), hay.length - 1);
+    assert.equal(rt.bstr_find_char(hay, 0, 3, 0xe9), NF); // straddling end
+    assert.equal(rt.bstr_find_char(hay, 0, 4, 0xe9), 2);
+    assert.equal(rt.bstr_find_char(hay, 3, hay.length, 0xe9), NF); // straddling start
+    assert.equal(rt.bstr_find_char(hay, 5, hay.length - 2, 0x1f980), NF); // straddling end
+    assert.equal(rt.bstr_find_char(hay, 5, hay.length - 1, 0x1f980), 87);
+    assert.equal(rt.bstr_find_char(hay, 10, 5, 109), NF); // start > end
+    assert.equal(rt.bstr_find_char(hay, 0, hay.length + 1, 97), NF); // end > length
+
+    assert.equal(rt.bstr_rfind_char(hay, 5, hay.length, 120), NF); // 'x' before start
+    assert.equal(rt.bstr_rfind_char(hay, 4, hay.length, 120), 4);
+    assert.equal(rt.bstr_rfind_char(hay, 0, 4, 120), NF);
+    assert.equal(rt.bstr_rfind_char(hay, 0, 5, 120), 4);
+    assert.equal(rt.bstr_rfind_char(hay, 3, hay.length, 0xe9), NF);
+    assert.equal(rt.bstr_rfind_char(hay, 2, 4, 0xe9), 2);
+    assert.equal(rt.bstr_rfind_char(hay, 88, hay.length, 0x1f980), NF); // straddling start
+    assert.equal(rt.bstr_rfind_char(hay, 87, hay.length, 0x1f980), 87);
+    assert.equal(rt.bstr_rfind_char(hay, 87, 90, 0x1f980), NF); // straddling end
+
+    assert.equal(rt.bstr_find_str(hay, 0, hay.length, ""), NF);
+    assert.equal(rt.bstr_rfind_str(hay, 0, hay.length, ""), NF);
+    assert.equal(rt.bstr_find_str(hay, 1, 86, "ab"), NF); // straddling both ends
+    assert.equal(rt.bstr_find_str(hay, 1, 87, "ab"), 85);
+    assert.equal(rt.bstr_rfind_str(hay, 1, 86, "ab"), NF);
+    assert.equal(rt.bstr_rfind_str(hay, 0, 86, "ab"), 0);
+    assert.equal(rt.bstr_rfind_str(hay, 1, 87, "ab"), 85);
+    assert.equal(rt.bstr_find_str(hay, 5, 20, "x"), NF); // 1-byte short miss
+    assert.equal(rt.bstr_find_str(hay, 4, 20, "x"), 4); // 1-byte short hit
+    assert.equal(rt.bstr_rfind_str(hay, 5, 20, "x"), NF); // 1-byte short backward miss
+    assert.equal(rt.bstr_rfind_str(hay, 4, 20, "x"), 4); // 1-byte short backward hit
+  }
+});

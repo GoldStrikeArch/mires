@@ -39,8 +39,41 @@ use crate::opts::Opts;
 
 use discover::{
     assign_soa_layouts, audit_live_items, audit_live_items_with_pod_flat, collect_any_soa_mentions,
-    discover_candidates, discover_candidates_with_pod_flat,
+    discover_candidates, discover_candidates_with_pod_flat, refine_live_for_soa,
 };
+
+/// Inspection hook allowing [`plan_with_pod_flat`] to distinguish inert `repr_bodies` stubs
+/// (empty no-op drops and constant-Error unreachable traps) from active JS-AST replacement bodies
+/// without leaking the internal `NativeBody` type across public signatures.
+pub trait ReprBodyAudit {
+    /// True iff this replacement body executes zero reads/writes of parameters, globals, or
+    /// Rust value representations.
+    fn is_inert_stub(&self) -> bool;
+
+    /// Identifiers referenced by this replacement body, or `None` when the body is opaque and
+    /// reachability must fall back conservatively to `LinkItem::refs`.
+    fn referenced_idents(&self) -> Option<BTreeSet<String>>;
+}
+
+impl ReprBodyAudit for crate::plan::native_types::NativeBody {
+    fn is_inert_stub(&self) -> bool {
+        crate::plan::native_types::NativeBody::is_inert_stub(self)
+    }
+
+    fn referenced_idents(&self) -> Option<BTreeSet<String>> {
+        Some(crate::analysis::reach::native_body_idents(self))
+    }
+}
+
+impl ReprBodyAudit for () {
+    fn is_inert_stub(&self) -> bool {
+        false
+    }
+
+    fn referenced_idents(&self) -> Option<BTreeSet<String>> {
+        None
+    }
+}
 
 /// Minimum number of non-ZST scalar columns for an element type to benefit from SoA.
 pub(super) const MIN_SOA_FIELDS: usize = 2;
@@ -352,6 +385,11 @@ pub struct SoaPlan {
 }
 
 impl SoaPlan {
+    #[cfg(test)]
+    pub(crate) fn from_layouts_for_test(layouts: BTreeMap<TypeId, SoaLayout>) -> Self {
+        Self::with_noop_drops(layouts, BTreeSet::new())
+    }
+
     pub(super) fn with_noop_drops(
         layouts: BTreeMap<TypeId, SoaLayout>,
         noop_drop_fns: BTreeSet<JsName>,
@@ -482,7 +520,7 @@ impl CandidateSet {
 
 /// Computes the whole-program fail-closed SoA plan over `table` and post-rewrite `funcs`.
 #[cfg(test)]
-pub fn plan<F: std::borrow::Borrow<Func>, V>(
+pub fn plan<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
@@ -495,7 +533,7 @@ pub fn plan<F: std::borrow::Borrow<Func>, V>(
 
 /// Computes the whole-program fail-closed SoA plan over `table` and post-rewrite `funcs`,
 /// excluding types owned by `pod_flat`.
-pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
+pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
@@ -517,7 +555,8 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
         return SoaPlan::default();
     }
 
-    let effective_live = filter_live_for_repr(table, funcs, live, opts, heap);
+    let base_live = filter_live_for_repr(table, funcs, live, opts, heap);
+    let effective_live = refine_live_for_soa(table, funcs, repr_bodies, &base_live, opts, heap);
 
     let mut state = match pod_flat {
         Some(_) => discover_candidates_with_pod_flat(

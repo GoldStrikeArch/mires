@@ -564,6 +564,7 @@ impl<'a> JsCx<'a> {
                     }
                 }
                 let op = self.op(id, index)?;
+                self.state.cur_op_loc = Some((id, index));
                 self.at(super::super::plan::origin_opt(op.origin));
                 if has_invoke && self.func.blocks[id].is_invoke_op(index as usize) {
                     let mut body = Vec::new();
@@ -647,6 +648,7 @@ impl<'a> JsCx<'a> {
             }
             // What the block's terminator runs before it transfers control: a thrown value, and the
             // returned value parked for the `Region::Return` that follows.
+            self.state.cur_op_loc = None;
             let before = out.len();
             self.term_stmts_into(id, out)?;
             if emit_locs && out.len() > before {

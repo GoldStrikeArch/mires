@@ -288,7 +288,15 @@ impl I64PairExpr {
         if let Some(src) = self.as_unpacked_bigint() {
             return BigIntExpr::from_bigint(jsast::bigint_mask(signed, 64, src.clone()));
         }
-        let lo_u32 = jsast::call(jsast::id("BigInt"), vec![self.lo.into_u32_expr()]);
+        // When `hi === 0` (e.g. zero-extended `u32 -> u64` hash values), the 64-bit value lies
+        // in `0..=0xFFFF_FFFF`, whose exact BigInt representation is `BigInt(lo >>> 0)` for both
+        // signed and unsigned interpretations (bit 63 is 0), avoiding `BigInt(0) << 32n | ...`.
+        if self.hi.is_zero() {
+            return BigIntExpr::from_bigint(jsast::call(
+                jsast::id("BigInt"),
+                vec![self.lo.into_u32_expr()],
+            ));
+        }
         let hi_word = if signed {
             self.hi.into_expr()
         } else {
@@ -296,6 +304,10 @@ impl I64PairExpr {
         };
         let hi_big = jsast::call(jsast::id("BigInt"), vec![hi_word]);
         let shifted_hi = jsast::binary(JsBinOp::Shl, hi_big, jsast::bigint(32u32));
+        if self.lo.is_zero() {
+            return BigIntExpr::from_bigint(shifted_hi);
+        }
+        let lo_u32 = jsast::call(jsast::id("BigInt"), vec![self.lo.into_u32_expr()]);
         BigIntExpr::from_bigint(jsast::binary(JsBinOp::BitOr, shifted_hi, lo_u32))
     }
 

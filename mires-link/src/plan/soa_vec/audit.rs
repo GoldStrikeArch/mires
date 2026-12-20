@@ -11,7 +11,7 @@ use crate::jir::semantic::{
     CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, StandardOperation,
 };
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, FieldKey, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use crate::lower::js::value;
 
@@ -567,21 +567,22 @@ impl SoaFuncAuditor<'_> {
                     cur_ty = pointee;
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let raw_elem = match value::kind(self.types, self.types.peeled(cur_ty)) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            Some(*element)
+                        }
+                        _ => None,
+                    };
                     if let Some(t) =
                         is_soa_slice(self.types, cur_ty, self.candidates).or_else(|| {
                             is_soa_array(self.types, cur_ty, self.candidates).map(|(t, _)| t)
                         })
                     {
                         from_soa_elem = Some((t, Vec::new()));
-                        cur_ty = t;
+                        cur_ty = raw_elem.unwrap_or(t);
                     } else {
                         from_soa_elem = None;
-                        cur_ty = match value::kind(self.types, self.types.peeled(cur_ty)) {
-                            Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
-                                *element
-                            }
-                            _ => return None,
-                        };
+                        cur_ty = raw_elem?;
                     }
                 }
                 Proj::Subslice { .. } | Proj::Downcast { .. } => {}
@@ -591,7 +592,13 @@ impl SoaFuncAuditor<'_> {
                 } => {
                     if let Some((elem_t, mut sub_path)) = from_soa_elem.take() {
                         if !self.types.is_zst(*field_ty) {
-                            if let Some(shape) = self.candidates.get(&elem_t) {
+                            if self
+                                .types
+                                .field(cur_ty, None, *field)
+                                .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                            {
+                                from_soa_elem = Some((elem_t, sub_path));
+                            } else if let Some(shape) = self.candidates.get(&elem_t) {
                                 if let Some(child) = shape
                                     .root
                                     .aggregate_at(&sub_path)
@@ -673,6 +680,12 @@ impl SoaFuncAuditor<'_> {
                     cur_ty = pointee;
                 }
                 Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let raw_elem = match value::kind(self.types, self.types.peeled(cur_ty)) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            Some(*element)
+                        }
+                        _ => None,
+                    };
                     if let Some(t) =
                         is_soa_slice(self.types, cur_ty, self.candidates).or_else(|| {
                             is_soa_array(self.types, cur_ty, self.candidates).map(|(t, _)| t)
@@ -680,16 +693,14 @@ impl SoaFuncAuditor<'_> {
                     {
                         from_soa_elem = Some((t, Vec::new()));
                         from_soa_slice = None;
-                        cur_ty = t;
+                        cur_ty = raw_elem.unwrap_or(t);
                     } else {
                         from_soa_elem = None;
                         from_soa_slice = None;
-                        cur_ty = match value::kind(self.types, self.types.peeled(cur_ty)) {
-                            Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
-                                *element
-                            }
-                            _ => return,
+                        let Some(elem) = raw_elem else {
+                            return;
                         };
+                        cur_ty = elem;
                     }
                 }
                 Proj::Subslice { from, to, from_end } => {
@@ -716,7 +727,13 @@ impl SoaFuncAuditor<'_> {
                     }
                     if let Some((elem_t, mut sub_path)) = from_soa_elem.take() {
                         if !self.types.is_zst(*field_ty) {
-                            if let Some(shape) = self.candidates.get(&elem_t) {
+                            if self
+                                .types
+                                .field(cur_ty, None, *field)
+                                .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                            {
+                                from_soa_elem = Some((elem_t, sub_path));
+                            } else if let Some(shape) = self.candidates.get(&elem_t) {
                                 match shape
                                     .root
                                     .aggregate_at(&sub_path)

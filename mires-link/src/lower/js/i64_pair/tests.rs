@@ -7809,4 +7809,62 @@ if (cross_cmp(-1n, 0n) !== false) throw new Error("cross_cmp (-1 as u64) == 0 fa
         );
         run_node("bigint_cmp_and_cross_sign_soundness", &script);
     }
+
+    #[test]
+    fn i64_pair_into_bigint_zero_hi_and_zero_lo_execute_in_node() {
+        let u_hi0 = jsast::expr_to_string(
+            &I64PairExpr::new(Int32Expr::from_i32(jsast::id("lo")), Int32Expr::lit(0))
+                .into_bigint(false)
+                .into_expr(),
+        );
+        let s_hi0 = jsast::expr_to_string(
+            &I64PairExpr::new(Int32Expr::from_i32(jsast::id("lo")), Int32Expr::lit(0))
+                .into_bigint(true)
+                .into_expr(),
+        );
+        let u_lo0 = jsast::expr_to_string(
+            &I64PairExpr::new(Int32Expr::lit(0), Int32Expr::from_i32(jsast::id("hi")))
+                .into_bigint(false)
+                .into_expr(),
+        );
+        let s_lo0 = jsast::expr_to_string(
+            &I64PairExpr::new(Int32Expr::lit(0), Int32Expr::from_i32(jsast::id("hi")))
+                .into_bigint(true)
+                .into_expr(),
+        );
+        assert!(
+            !u_hi0.contains("<<") && !u_hi0.contains("BigInt(0)"),
+            "unsigned hi==0 must elide shift & BigInt(0): {u_hi0}"
+        );
+        assert!(
+            !s_hi0.contains("<<") && !s_hi0.contains("BigInt(0)"),
+            "signed hi==0 (bit 63 == 0) must elide shift & BigInt(0): {s_hi0}"
+        );
+        assert!(
+            !u_lo0.contains('|') && !u_lo0.contains("BigInt(0)"),
+            "unsigned lo==0 must elide | BigInt(0): {u_lo0}"
+        );
+        assert!(
+            !s_lo0.contains('|') && !s_lo0.contains("BigInt(0)"),
+            "signed lo==0 must elide | BigInt(0): {s_lo0}"
+        );
+        let script = format!(
+            r#"
+const uHi0 = (lo) => ({u_hi0});
+const sHi0 = (lo) => ({s_hi0});
+const uLo0 = (hi) => ({u_lo0});
+const sLo0 = (hi) => ({s_lo0});
+for (const v of [0, 1, 0x7fffffff, -0x80000000, -1]) {{
+  const expectU = BigInt(v >>> 0);
+  if (uHi0(v) !== expectU) throw new Error(`uHi0(${{v}}): got ${{uHi0(v)}}, expected ${{expectU}}`);
+  if (sHi0(v) !== expectU) throw new Error(`sHi0(${{v}}): got ${{sHi0(v)}}, expected ${{expectU}}`);
+  const expectULo0 = BigInt(v >>> 0) << 32n;
+  const expectSLo0 = BigInt(v | 0) << 32n;
+  if (uLo0(v) !== expectULo0) throw new Error(`uLo0(${{v}}): got ${{uLo0(v)}}, expected ${{expectULo0}}`);
+  if (sLo0(v) !== expectSLo0) throw new Error(`sLo0(${{v}}): got ${{sLo0(v)}}, expected ${{expectSLo0}}`);
+}}
+"#
+        );
+        run_node("i64_pair_into_bigint_zero_hi_and_zero_lo", &script);
+    }
 }

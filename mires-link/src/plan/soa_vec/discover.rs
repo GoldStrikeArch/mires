@@ -1,24 +1,30 @@
 //! Candidate discovery, nested flat-aggregate extraction, and SoA layout assignment.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
 use mires_object::index_vec::IndexVec;
 
-use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, HeapPlan};
+use crate::analysis::byte_views::{
+    build_vtable_ref_map, collect_unsize_vtables_with, reachable_blocks,
+};
+use crate::analysis::heap::{
+    drop_targets_native_string, drop_targets_noop_native_vec_for_heap, global_vec_elem_ty,
+    is_direct_global_vec_ty, HeapPlan,
+};
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::type_escape::{
-    audit_post_ssa_boundaries, body_mentioned_types, descriptor_escape_flags, for_each_child_type,
-    is_root_or_js_boundary_item, transparent_step, visit_reachable_types, ChildTypeMode,
-    InternsKey, PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
+    audit_post_ssa_boundaries_with_repr, body_mentioned_types, descriptor_escape_flags,
+    for_each_child_type, is_root_or_js_boundary_item, transparent_step, visit_reachable_types,
+    ChildTypeMode, InternsKey, PostSsaBoundaryAudit, TypeCycleGuard, TypeEscapeFlags,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, Body, BodySemantic, CallSemantic, ConstTree, DropGlue, GlobalReference,
-    StandardOperation, VtableMethod,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
+    GlobalReference, StandardOperation, VtableMethod,
 };
 use crate::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth,
@@ -32,9 +38,9 @@ use crate::plan::pod_flat::PodFlatPlan;
 use super::audit::{audit_const_tree_with, ConstTreeAuditCx, SoaFuncAuditor};
 use super::profitability::filter_profitable_candidates;
 use super::{
-    soa_debug, soa_explain, CandidateSet, CandidateShape, SoaAggregate, SoaAggregateKind, SoaChild,
-    SoaChildKind, SoaColIdx, SoaField, SoaFieldKey, SoaFields, SoaLayout, SoaPlan, SoaScalar,
-    MAX_SOA_DEPTH, MAX_SOA_FIELDS, MIN_SOA_FIELDS,
+    soa_debug, soa_explain, CandidateSet, CandidateShape, ReprBodyAudit, SoaAggregate,
+    SoaAggregateKind, SoaChild, SoaChildKind, SoaColIdx, SoaField, SoaFieldKey, SoaFields,
+    SoaLayout, SoaPlan, SoaScalar, MAX_SOA_DEPTH, MAX_SOA_FIELDS, MIN_SOA_FIELDS,
 };
 
 /// Visits every [`TypeId`] referenced directly by `func` (matching `func_referenced_types`)
@@ -390,8 +396,376 @@ fn func_may_touch_soa_candidates(func: &Func, touching_types: &HashSet<TypeId>) 
     false
 }
 
+fn collect_const_tree_symbols(root: &ConstTree, interns: &Interns, enqueue: &mut impl FnMut(&str)) {
+    let mut stack = vec![root];
+    while let Some(tree) = stack.pop() {
+        match tree {
+            ConstTree::Global { target, .. } => {
+                if let Some(s) = target.link_name().and_then(|id| interns.str(id)) {
+                    enqueue(s);
+                }
+            }
+            ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
+                if let Some(s) = interns.str(target.link_name) {
+                    enqueue(s);
+                }
+            }
+            ConstTree::Dyn { data, vtable, .. } => {
+                if let Some(s) = interns.str(*vtable) {
+                    enqueue(s);
+                }
+                stack.push(data);
+            }
+            ConstTree::Reference(inner) => stack.push(inner),
+            ConstTree::Aggregate(subs)
+            | ConstTree::Variant { fields: subs, .. }
+            | ConstTree::Slice(subs)
+            | ConstTree::ConstSlot { elements: subs, .. } => {
+                stack.extend(subs.iter());
+            }
+            ConstTree::Unit
+            | ConstTree::Scalar { .. }
+            | ConstTree::Str(_)
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. } => {}
+        }
+    }
+}
+
+fn expand_soa_non_fn_refs(item: &LinkItem, enqueue: &mut impl FnMut(&str)) {
+    for r in &item.refs {
+        enqueue(r.as_str());
+    }
+    let Some(interns) = item.jir.interns() else {
+        return;
+    };
+    let Some(body) = item.jir.body() else {
+        return;
+    };
+    match body {
+        Body::Vtable(vtable) => {
+            if let Some(drop_fn) = vtable.drop_in_place {
+                if let Some(s) = interns.str(drop_fn.link_name) {
+                    enqueue(s);
+                }
+            }
+            for method in &vtable.methods {
+                match method {
+                    VtableMethod::Method(target) => {
+                        if let Some(s) = interns.str(target.link_name) {
+                            enqueue(s);
+                        }
+                    }
+                    VtableMethod::TraitVPtr(vptr) => {
+                        if let Some(s) = interns.str(*vptr) {
+                            enqueue(s);
+                        }
+                    }
+                    VtableMethod::Vacant => {}
+                }
+            }
+        }
+        Body::Static(stat) => {
+            collect_const_tree_symbols(&stat.init, interns, enqueue);
+        }
+        Body::Function(_) => {}
+    }
+}
+
+fn expand_soa_func_refs(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    vtables: &BTreeMap<(TypeId, Option<DefinitionId>), &JsName>,
+    heap: &HeapPlan,
+    op_policy: InterceptedOpPolicy,
+    enqueue: &mut impl FnMut(&str),
+) {
+    let mut fallback_to_item_refs = false;
+    let mut assert_lang_fns: BTreeSet<&'static str> = BTreeSet::new();
+
+    for block_id in reachable_blocks(func, &interns.types) {
+        let Some(block) = func.blocks.get(block_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    if let CallSemantic::Standard(std_op) = *semantic {
+                        if op_policy.skips_hook_in_reachability(std_op) {
+                            continue;
+                        }
+                    }
+                    if let CallSemantic::Host(payload) = semantic {
+                        fallback_to_item_refs = true;
+                        for (_, helper) in payload.helpers() {
+                            if let Some(s) = interns.str(helper.link_name) {
+                                enqueue(s);
+                            }
+                        }
+                    }
+                    match callee {
+                        RCallee::Direct { link_name, .. } => {
+                            if let Some(s) = interns.str(*link_name) {
+                                enqueue(s);
+                            }
+                        }
+                        RCallee::Foreign { symbol, .. } => {
+                            if let Some(s) = interns.str(*symbol) {
+                                enqueue(s);
+                            }
+                        }
+                        RCallee::Indirect { .. }
+                        | RCallee::Virtual { .. }
+                        | RCallee::Runtime { .. }
+                        | RCallee::Nop => {}
+                    }
+                }
+                OpKind::Intrinsic {
+                    name,
+                    fallback,
+                    args,
+                    ..
+                } => {
+                    let intr_name = interns.str(*name);
+                    if intr_name == Some("const_eval_select") {
+                        if let Some(&rt_arg) = args.get(2) {
+                            if let Some(ty) = func.ty(rt_arg) {
+                                if let Some(TypeKind::FnDef {
+                                    instance: Some(d), ..
+                                }) = value::kind(&interns.types, interns.types.peeled(ty))
+                                {
+                                    if let Some(s) = interns.str(d.link_name) {
+                                        enqueue(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if intr_name != Some("typed_swap_nonoverlapping") {
+                        if let Some(d) = fallback {
+                            if let Some(s) = interns.str(d.link_name) {
+                                enqueue(s);
+                            }
+                        }
+                    }
+                }
+                OpKind::Host { payload, .. } => {
+                    fallback_to_item_refs = true;
+                    for (_, helper) in payload.helpers() {
+                        if let Some(s) = interns.str(helper.link_name) {
+                            enqueue(s);
+                        }
+                    }
+                }
+                OpKind::Drop {
+                    root,
+                    path,
+                    glue: DropGlue::Direct(target),
+                } => {
+                    if heap.native_string_enabled
+                        && drop_targets_native_string(func, &interns.types, root, path)
+                    {
+                        continue;
+                    }
+                    if drop_targets_noop_native_vec_for_heap(
+                        func,
+                        &interns.types,
+                        interns,
+                        root,
+                        path,
+                        heap,
+                    ) {
+                        continue;
+                    }
+                    if let Some(s) = interns.str(target.link_name) {
+                        enqueue(s);
+                    }
+                }
+                OpKind::Const(tree) => {
+                    collect_const_tree_symbols(tree, interns, enqueue);
+                }
+                OpKind::VtableEq { vtable, .. } => {
+                    if let Some(s) = interns.str(*vtable) {
+                        enqueue(s);
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. } => {
+                    match value::kind(&interns.types, interns.types.peeled(*from)) {
+                        Some(TypeKind::FnDef {
+                            instance: Some(d), ..
+                        }) => {
+                            if let Some(s) = interns.str(d.link_name) {
+                                enqueue(s);
+                            }
+                        }
+                        Some(TypeKind::Closure {
+                            fn_pointer_shim: Some(shim),
+                            ..
+                        }) => {
+                            if let Some(s) = interns.str(shim.link_name) {
+                                enqueue(s);
+                            }
+                        }
+                        Some(TypeKind::Closure {
+                            fn_pointer_shim: None,
+                            ..
+                        }) => {
+                            fallback_to_item_refs = true;
+                        }
+                        _ => {}
+                    }
+                    if *kind == CastKind::PointerCoercion {
+                        let mut unsize_vtables = BTreeSet::new();
+                        collect_unsize_vtables_with(
+                            &interns.types,
+                            *from,
+                            *to,
+                            &mut |concrete, principal| {
+                                vtables.get(&(concrete, principal)).map(|n| n.as_str())
+                            },
+                            &mut unsize_vtables,
+                            0,
+                        );
+                        for vname in unsize_vtables {
+                            enqueue(vname);
+                        }
+                    }
+                }
+                OpKind::Assert { msg, .. } => {
+                    assert_lang_fns.insert(crate::lower::js::emit::panic_function(msg));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if fallback_to_item_refs {
+        for r in &item.refs {
+            enqueue(r.as_str());
+        }
+    } else if !assert_lang_fns.is_empty() {
+        let deps = item.jir.summary().into_iter().flat_map(|s| s.deps.iter());
+        for dep in deps.chain(item.refs.iter()) {
+            if assert_lang_fns
+                .iter()
+                .any(|&lang_fn| crate::lower::js::emit::names_lang_fn(dep.as_str(), lang_fn))
+            {
+                enqueue(dep.as_str());
+            }
+        }
+    }
+}
+
+/// Refines `base_live` to items actually reachable from roots/exports in the **current post-SSA
+/// IR** (resolving unsize vtables via [`collect_unsize_vtables_with`], skipping intercepted
+/// `NativeVec`/`NativeStr`/typed-heap hooks, no-op `NativeVec`/`NativeStr` drops, and inert
+/// `repr_bodies` stubs, and avoiding stale pre-inlining `LinkItem::refs` on post-SSA functions).
+///
+/// Standalone unrooted unit-test graphs (no root/exported seeds) keep `base_live` unchanged.
+pub(super) fn refine_live_for_soa<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    base_live: &BTreeSet<JsName>,
+    opts: &Opts,
+    heap: &HeapPlan,
+) -> BTreeSet<JsName> {
+    let seeds: Vec<JsName> = reach::root_seeds(table, &opts.roots, true)
+        .into_iter()
+        .filter(|name| base_live.contains(name) && !heap.skips_hook(table.get(name)))
+        .collect();
+    if seeds.is_empty() {
+        return base_live.clone();
+    }
+
+    let skip_fast_str_hooks = heap.typed_heap_enabled && (!heap.fat_str || opts.is_optimized());
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str)
+        .with_skip_fast_str_hooks(skip_fast_str_hooks);
+    let vtables = build_vtable_ref_map(table);
+    let mut visited: BTreeSet<JsName> = BTreeSet::new();
+    let mut queue: VecDeque<JsName> = VecDeque::new();
+    for seed in seeds {
+        if visited.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+
+    while let Some(name) = queue.pop_front() {
+        let mut enqueue_str = |sym: &str| {
+            if let Some(live_name) = base_live.get(sym) {
+                if !heap.skips_hook(table.get(live_name)) && visited.insert(live_name.clone()) {
+                    queue.push_back(live_name.clone());
+                }
+            }
+        };
+
+        if let Some(repr_body) = repr_bodies.get(&name) {
+            if repr_body.is_inert_stub() {
+                continue;
+            }
+            if let Some(idents) = repr_body.referenced_idents() {
+                for ident in idents {
+                    enqueue_str(ident.as_str());
+                }
+                continue;
+            }
+            if let Some(item) = table.get(&name) {
+                expand_soa_non_fn_refs(item, &mut enqueue_str);
+            }
+            continue;
+        }
+        let Some(item) = table.get(&name) else {
+            continue;
+        };
+        if reach::item_standard_op(item).is_some_and(|op| op_policy.skips_hook_in_reachability(op))
+            || heap.skips_hook(Some(item))
+        {
+            continue;
+        }
+        if item.kind == ItemKind::Fn {
+            let is_replaced_boundary_stub = matches!(
+                item.jir.semantic(),
+                Some(
+                    BodySemantic::JsExportOut
+                        | BodySemantic::JsMarshalToJs
+                        | BodySemantic::JsMarshalFromJs
+                        | BodySemantic::JsCodecToJs
+                        | BodySemantic::JsCodecFromJs
+                )
+            );
+            if !is_replaced_boundary_stub {
+                if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
+                    expand_soa_func_refs(
+                        item,
+                        func.borrow(),
+                        interns,
+                        &vtables,
+                        heap,
+                        op_policy,
+                        &mut enqueue_str,
+                    );
+                    continue;
+                }
+            }
+        }
+        expand_soa_non_fn_refs(item, &mut enqueue_str);
+    }
+
+    if soa_debug() && visited.len() != base_live.len() {
+        eprintln!(
+            "[soa] refined post-SSA live set: {} -> {} items",
+            base_live.len(),
+            visited.len()
+        );
+    }
+    visited
+}
+
 /// Phase 2: whole-program fail-closed audit across every effective-live item.
-pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
+pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
@@ -417,7 +791,11 @@ pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V>(
     clippy::too_many_arguments,
     reason = "whole-program SoA audit threads link tables, live set, heap plan, and PodFlatPlan"
 )]
-pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
+#[expect(
+    clippy::too_many_lines,
+    reason = "whole-program SoA boundary audit across repr bodies, boxed-slice drops, and per-function IR"
+)]
+pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     repr_bodies: &BTreeMap<JsName, V>,
@@ -431,7 +809,9 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
 
     // 2a. Whole-program item-boundary audit via shared `TypeEscapeAudit` (exports, roots,
     //     imports, vtables, boundary statics, `repr_bodies`, declined functions, missing interns).
-    let boundary_audit = match audit_post_ssa_boundaries(
+    //     Inert `repr_bodies` stubs (empty no-op drops or constant-Error unreachable fallback
+    //     traps) execute zero operations on Rust values and never taint candidate types.
+    let boundary_audit = match audit_post_ssa_boundaries_with_repr(
         table,
         funcs,
         repr_bodies,
@@ -441,6 +821,7 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
             ItemKind::Fn => is_known_synthesized_fn(name),
             _ => is_known_synthesized_static(name, item),
         },
+        V::is_inert_stub,
     ) {
         PostSsaBoundaryAudit::Complete(audit) => audit,
         PostSsaBoundaryAudit::OpaqueItem { item, reason } => {
@@ -539,7 +920,15 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
 
     // 2e. Audit live vtables before per-function auditing so `RCallee::Virtual` &
     //     `DropGlue::Dynamic` only ever dispatch into audited SoA-lowered bodies.
-    let direct_ok_fns: HashSet<&str> = fn_items.iter().map(|&(name, ..)| name.as_str()).collect();
+    //     Inert `repr_bodies` stubs execute zero reads/writes of arguments, so calling or
+    //     dispatching to them through a vtable is also safe.
+    let mut direct_ok_fns: HashSet<&str> =
+        fn_items.iter().map(|&(name, ..)| name.as_str()).collect();
+    for (name, body) in repr_bodies {
+        if effective_live.contains(name) && body.is_inert_stub() {
+            direct_ok_fns.insert(name.as_str());
+        }
+    }
     audit_vtable_items(table, effective_live, &direct_ok_fns, debug, state);
     if state.candidates.is_empty() {
         return;
@@ -572,11 +961,116 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V>(
         }
     }
 
+    // Pure dealloc-only helper callees (e.g. `RawVec::deallocate`) reachable ONLY from
+    // `boxed_slice_drop_fns` become dead when `Box<[T]>::drop` lowers to an empty no-op function,
+    // so exclude them from `to_audit` (while still auditing any dealloc helper called by real
+    // non-noop functions, vtables, statics, or roots).
+    let mut dead_dealloc_helpers: HashSet<&str> = HashSet::new();
+    if !boxed_slice_drop_fns.is_empty() {
+        let vtables = build_vtable_ref_map(table);
+        let mut called_by_non_noop: HashSet<&str> = HashSet::new();
+        for name in effective_live {
+            if boxed_slice_drop_fns.contains_key(name) {
+                continue;
+            }
+            if let Some(item) = table.get(name) {
+                if item.linkage.is_root()
+                    || item.linkage.is_exported()
+                    || opts.roots.iter().any(|r| r == name.as_str())
+                {
+                    called_by_non_noop.insert(name.as_str());
+                }
+            }
+            if let Some(repr_body) = repr_bodies.get(name) {
+                if !repr_body.is_inert_stub() {
+                    if let Some(idents) = repr_body.referenced_idents() {
+                        for id in idents {
+                            if let Some(k) = effective_live.get(id.as_str()) {
+                                called_by_non_noop.insert(k.as_str());
+                            }
+                        }
+                    } else if let Some(item) = table.get(name) {
+                        for r in &item.refs {
+                            if let Some(k) = effective_live.get(r.as_str()) {
+                                called_by_non_noop.insert(k.as_str());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            if item.kind == ItemKind::Fn {
+                if let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) {
+                    let mut note = |sym: &str| {
+                        if let Some(k) = effective_live.get(sym) {
+                            called_by_non_noop.insert(k.as_str());
+                        }
+                    };
+                    expand_soa_func_refs(
+                        item,
+                        func.borrow(),
+                        interns,
+                        &vtables,
+                        heap,
+                        op_policy,
+                        &mut note,
+                    );
+                    continue;
+                }
+            }
+            let mut note = |sym: &str| {
+                if let Some(k) = effective_live.get(sym) {
+                    called_by_non_noop.insert(k.as_str());
+                }
+            };
+            expand_soa_non_fn_refs(item, &mut note);
+        }
+        let mut work: Vec<&str> = called_by_non_noop.iter().copied().collect();
+        while let Some(cur) = work.pop() {
+            if boxed_slice_drop_fns.contains_key(cur) {
+                continue;
+            }
+            if let (Some(item), Some(&(func, interns))) = (table.get(cur), fn_lookup.get(cur)) {
+                let mut note = |sym: &str| {
+                    if let Some(k) = effective_live.get(sym) {
+                        if called_by_non_noop.insert(k.as_str()) {
+                            work.push(k.as_str());
+                        }
+                    }
+                };
+                expand_soa_func_refs(item, func, interns, &vtables, heap, op_policy, &mut note);
+            }
+        }
+        for &(name, func, interns, _) in &fn_items {
+            if !boxed_slice_drop_fns.contains_key(name)
+                && !called_by_non_noop.contains(name.as_str())
+            {
+                let mut visiting = BTreeSet::new();
+                if is_pure_dealloc_only_body(
+                    func,
+                    interns,
+                    table,
+                    &fn_lookup,
+                    4,
+                    &mut visiting,
+                    debug,
+                    name.as_str(),
+                ) {
+                    dead_dealloc_helpers.insert(name.as_str());
+                }
+            }
+        }
+    }
+
     let to_audit: Vec<(&JsName, &Func, &Interns, usize)> = fn_items
         .iter()
         .copied()
         .filter(|&(name, func, _, u_idx)| {
             !boxed_slice_drop_fns.contains_key(name)
+                && !dead_dealloc_helpers.contains(name.as_str())
                 && func_may_touch_soa_candidates(func, &universe_touching[u_idx])
         })
         .collect();

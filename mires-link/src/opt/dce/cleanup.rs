@@ -506,6 +506,10 @@ pub(super) fn remove_dead_ops(
                         }
                     }
                     kind if is_dead_nop_call(kind) => initial_dead.push((block_id, op_idx)),
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => initial_dead.push((block_id, op_idx)),
                     OpKind::Call {
                         semantic: semantic @ CallSemantic::Host(_),
                         args,
@@ -555,26 +559,33 @@ pub(super) fn remove_dead_ops(
         }
     }
 
-    // Clear unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
+    // Clears unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
     // `SetInsert`, `Remove`) so Phase C emits void fast paths (`m.set(k, v)`, `s.add(k)`,
     // `m.delete(k)`) without pre-lookups, `Option`/`bool` boxing, or `arguments.length` guards.
-    let mut cleared_results = false;
-    for block in &mut func.blocks {
-        for op in &mut block.plain_ops {
-            if let OpKind::NativeMap(m) = &op.kind {
-                if m.action.produces_value().is_none() {
-                    if let Some(res) = op.result {
-                        if val_uses[res] == 0 {
-                            op.result = None;
-                            cleared_results = true;
+    // Must run AFTER the backward dead-op worklist whenever `initial_dead` is non-empty so results
+    // whose only uses were dead stores/copies/no-op drops are cleared in the same pass.
+    let clear_unused_native_map_results =
+        |func: &mut Func, val_uses: &IndexVec<ValueId, u32>| -> bool {
+            let mut cleared = false;
+            for block in &mut func.blocks {
+                for op in &mut block.plain_ops {
+                    if let OpKind::NativeMap(m) = &op.kind {
+                        if m.action.produces_value().is_none() {
+                            if let Some(res) = op.result {
+                                if val_uses[res] == 0 {
+                                    op.result = None;
+                                    cleared = true;
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
+            cleared
+        };
 
     if initial_dead.is_empty() {
+        let cleared_results = clear_unused_native_map_results(func, val_uses);
         return DeadOpsOutcome {
             changed: cleared_results,
             all_values_alive: !cleared_results && seen_defs == n_values,
@@ -675,7 +686,12 @@ pub(super) fn remove_dead_ops(
                         }
                     }
                 }
-                OpKind::CellStore { cell, .. } => {
+                OpKind::CellStore { cell, .. }
+                | OpKind::Drop {
+                    root: Root::Cell(cell),
+                    glue: DropGlue::None,
+                    ..
+                } => {
                     if let Some(used) = cell_used.get_mut(*cell) {
                         *used -= 1;
                         if *used == 0 {
@@ -712,6 +728,7 @@ pub(super) fn remove_dead_ops(
             keep
         });
     }
+    let _ = clear_unused_native_map_results(func, val_uses);
     DeadOpsOutcome {
         changed: true,
         all_values_alive: false,

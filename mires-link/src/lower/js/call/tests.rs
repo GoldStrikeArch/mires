@@ -987,13 +987,397 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
     // 1-char startsWith/endsWith -> charCodeAt(0) === 60 / charCodeAt(len - 1) === 62.
     assert!(js.contains(".charCodeAt(0) === 60"), "{js}");
     assert!(js.contains("length - 1) === 62"), "{js}");
-    // Constant BstrFindChar / BstrRfindChar / BstrFindStr -> inline indexOf / lastIndexOf.
+    // Constant BstrFindChar / BstrRfindChar / BstrFindStr -> inline bounded indexOf / lastIndexOf.
     assert!(!js.contains("bstr_find_char"), "{js}");
     assert!(!js.contains("bstr_rfind_char"), "{js}");
     assert!(!js.contains("bstr_find_str"), "{js}");
     assert!(js.contains(".indexOf(\"\\n\""), "{js}");
     assert!(js.contains(".lastIndexOf(\"\\xc3\\xa9\""), "{js}");
     assert!(js.contains(".indexOf(\"ab\""), "{js}");
+}
+
+#[test]
+fn bounded_fast_str_find_and_rfind_lowerings_verify_and_execute_in_node() {
+    let mut interns = Interns::new();
+    let sym = interns.intern_str("core$str$pattern$mires_str_find");
+    let lit_ab = interns.intern_str("ab");
+    let lit_x = interns.intern_str("x");
+    let lit_empty = interns.intern_str("");
+
+    let usize_ty = TypeId(1);
+    let char_ty = TypeId(2);
+    let str_ty = TypeId(3);
+    let ref_str_ty = TypeId(4);
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(2, TypeKind::Char, 4, false));
+    let mut str_desc = mk_desc(3, TypeKind::Str, 0, false);
+    str_desc.layout = mires_object::jir::types::LayoutFacts::unknown(false);
+    interns.types.insert(str_desc);
+    let mut ref_str_desc = mk_desc(
+        4,
+        TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_str_desc.js.pointer_form = Some(PointerForm::Str);
+    interns.types.insert(ref_str_desc);
+
+    let heap = HeapPlan::default();
+    let items = host::ItemIndex::new();
+
+    enum NeedleSpec {
+        Param(TypeId),
+        ConstChar(u32),
+        ConstStr(mires_object::jir::interns::StrId),
+    }
+
+    let build_and_lower = |name: &str,
+                           id: u64,
+                           op: StandardOperation,
+                           zero_start: bool,
+                           needle: NeedleSpec|
+     -> String {
+        let mut arg_tys = vec![ref_str_ty];
+        if !zero_start {
+            arg_tys.push(usize_ty);
+        }
+        arg_tys.push(usize_ty);
+        if let NeedleSpec::Param(ty) = needle {
+            arg_tys.push(ty);
+        }
+        let mut values: Vec<ValueDef> = arg_tys
+            .iter()
+            .copied()
+            .map(|ty| ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            })
+            .collect();
+        let params: Vec<ValueId> = (0..arg_tys.len() as u32).map(ValueId).collect();
+        let mut ops = Vec::new();
+        let h_v = ValueId(0);
+        let (s_v, e_v, next_param) = if zero_start {
+            let cz = ValueId(values.len() as u32);
+            values.push(ValueDef {
+                ty: usize_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            ops.push(Op {
+                result: Some(cz),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            });
+            (cz, ValueId(1), 2u32)
+        } else {
+            (ValueId(1), ValueId(2), 3u32)
+        };
+        let n_v = match needle {
+            NeedleSpec::Param(_) => ValueId(next_param),
+            NeedleSpec::ConstChar(cp) => {
+                let v = ValueId(values.len() as u32);
+                values.push(ValueDef {
+                    ty: char_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                });
+                ops.push(Op {
+                    result: Some(v),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(cp),
+                        bytes: 4,
+                    }),
+                });
+                v
+            }
+            NeedleSpec::ConstStr(sid) => {
+                let v = ValueId(values.len() as u32);
+                values.push(ValueDef {
+                    ty: ref_str_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                });
+                ops.push(Op {
+                    result: Some(v),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Str(sid)),
+                });
+                v
+            }
+        };
+        let res = ValueId(values.len() as u32);
+        values.push(ValueDef {
+            ty: usize_ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        ops.push(Op {
+            result: Some(res),
+            origin: OriginId(0),
+            kind: OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: id + 100,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: sym,
+                },
+                args: vec![h_v, s_v, e_v, n_v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(op),
+            },
+        });
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: id,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: arg_tys.clone(),
+                result: usize_ty,
+                abi: AbiSignature {
+                    parameters: arg_tys.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(values),
+            blocks: IndexVec::from(vec![RBlock {
+                params,
+                plain_ops: ops,
+                term: RTerm::Return(Some(res)),
+            }]),
+        };
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let js_name = JsName::new(name.to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(&func),
+            )
+            .expect("valid test func");
+        let lowered = crate::lower::lower_func(&input, &verified).expect("lower");
+        crate::lower::js::verify_ast::verify_decl(
+            &lowered.decl,
+            &crate::lower::js::verify_ast::VerifyConfig::default(),
+        )
+        .unwrap_or_else(|errs| panic!("verify_decl failed for {name}: {errs:?}"));
+        jsast::stmt_to_string(&lowered.decl)
+    };
+
+    let f_ch_z = build_and_lower(
+        "f_ch_z",
+        1,
+        StandardOperation::BstrFindChar,
+        true,
+        NeedleSpec::ConstChar(b'\n' as u32),
+    );
+    let f_ch = build_and_lower(
+        "f_ch",
+        2,
+        StandardOperation::BstrFindChar,
+        false,
+        NeedleSpec::ConstChar(b'\n' as u32),
+    );
+    let r_ch_z = build_and_lower(
+        "r_ch_z",
+        3,
+        StandardOperation::BstrRfindChar,
+        true,
+        NeedleSpec::ConstChar(0xe9),
+    );
+    let r_ch = build_and_lower(
+        "r_ch",
+        4,
+        StandardOperation::BstrRfindChar,
+        false,
+        NeedleSpec::ConstChar(b'x' as u32),
+    );
+    let f_str = build_and_lower(
+        "f_str",
+        5,
+        StandardOperation::BstrFindStr,
+        false,
+        NeedleSpec::ConstStr(lit_ab),
+    );
+    let r_str = build_and_lower(
+        "r_str",
+        6,
+        StandardOperation::BstrRfindStr,
+        false,
+        NeedleSpec::ConstStr(lit_ab),
+    );
+    let f_str1 = build_and_lower(
+        "f_str1",
+        7,
+        StandardOperation::BstrFindStr,
+        false,
+        NeedleSpec::ConstStr(lit_x),
+    );
+    let f_empty = build_and_lower(
+        "f_empty",
+        8,
+        StandardOperation::BstrFindStr,
+        false,
+        NeedleSpec::ConstStr(lit_empty),
+    );
+    let d_f_ch = build_and_lower(
+        "d_f_ch",
+        9,
+        StandardOperation::BstrFindChar,
+        false,
+        NeedleSpec::Param(char_ty),
+    );
+    let d_r_ch = build_and_lower(
+        "d_r_ch",
+        10,
+        StandardOperation::BstrRfindChar,
+        false,
+        NeedleSpec::Param(char_ty),
+    );
+    let d_f_str = build_and_lower(
+        "d_f_str",
+        11,
+        StandardOperation::BstrFindStr,
+        false,
+        NeedleSpec::Param(ref_str_ty),
+    );
+    let d_r_str = build_and_lower(
+        "d_r_str",
+        12,
+        StandardOperation::BstrRfindStr,
+        false,
+        NeedleSpec::Param(ref_str_ty),
+    );
+
+    let shim = mires_runtime::runtime_shim::SHIM;
+    let script = format!(
+        "{shim}\n\
+         {f_ch_z}\n{f_ch}\n{r_ch_z}\n{r_ch}\n{f_str}\n{r_str}\n{f_str1}\n{f_empty}\n\
+         {d_f_ch}\n{d_r_ch}\n{d_f_str}\n{d_r_str}\n\
+         const NF = 4294967295;\n\
+         const eq = (a, b, msg) => {{ if (a !== b) throw new Error(msg + ': got ' + a + ', expected ' + b); }};\n\
+         // 1. Short & long forward/backward char & str searches with matches outside & straddling slice\n\
+         const s1 = 'ab\\nx' + 'z'.repeat(80) + 'ab\\nx';\n\
+         eq(f_ch_z(s1, 2), NF, 'f_ch_z miss before \\n');\n\
+         eq(f_ch_z(s1, 3), 2, 'f_ch_z hit at end-1');\n\
+         eq(f_ch_z(s1, s1.length), 2, 'f_ch_z full');\n\
+         eq(f_ch_z(s1, s1.length + 1), NF, 'f_ch_z oob end');\n\
+         eq(f_ch(s1, 3, 20), NF, 'f_ch short miss');\n\
+         eq(f_ch(s1, 3, 86), NF, 'f_ch long miss before trailing \\n');\n\
+         eq(f_ch(s1, 3, 87), 86, 'f_ch long hit');\n\
+         eq(f_ch(s1, 3, s1.length), 86, 'f_ch suffix hit');\n\
+         eq(f_ch(s1, 50, 10), NF, 'f_ch start > end');\n\
+         eq(r_ch(s1, 4, 20), NF, 'r_ch short miss after leading x');\n\
+         eq(r_ch(s1, 0, 4), 3, 'r_ch prefix hit');\n\
+         eq(r_ch(s1, 4, 87), NF, 'r_ch long miss before trailing x');\n\
+         eq(r_ch(s1, 4, 88), 87, 'r_ch long hit');\n\
+         eq(r_ch(s1, 0, 88), 87, 'r_ch full hit');\n\
+         const eacute = '\\xc3\\xa9';\n\
+         const su = 'a' + eacute + 'b' + eacute + 'c';\n\
+         eq(r_ch_z(su, 2), NF, 'r_ch_z straddling end');\n\
+         eq(r_ch_z(su, 3), 1, 'r_ch_z first eacute');\n\
+         eq(r_ch_z(su, 5), 1, 'r_ch_z straddling second eacute');\n\
+         eq(r_ch_z(su, 6), 4, 'r_ch_z second eacute');\n\
+         eq(r_ch_z(su, su.length + 1), NF, 'r_ch_z oob end');\n\
+         eq(f_str(s1, 1, 85), NF, 'f_str straddling start and end');\n\
+         eq(f_str(s1, 1, 86), 84, 'f_str exact end hit');\n\
+         eq(f_str(s1, 0, 2), 0, 'f_str start hit');\n\
+         eq(r_str(s1, 1, 85), NF, 'r_str straddling start and end');\n\
+         eq(r_str(s1, 0, 85), 0, 'r_str prefix hit');\n\
+         eq(r_str(s1, 1, 86), 84, 'r_str interior hit');\n\
+         eq(f_str1(s1, 4, 20), NF, 'f_str1 short miss');\n\
+         eq(f_str1(s1, 3, 20), 3, 'f_str1 short hit');\n\
+         eq(f_empty(s1, 0, s1.length), NF, 'f_empty always NF');\n\
+         // 2. Dynamic shim helpers match inline behavior\n\
+         eq(d_f_ch(su, 2, 5, 0xe9), NF, 'd_f_ch straddling');\n\
+         eq(d_f_ch(su, 2, 6, 0xe9), 4, 'd_f_ch non-ascii hit');\n\
+         eq(d_r_ch(su, 2, 5, 0xe9), NF, 'd_r_ch straddling');\n\
+         eq(d_r_ch(su, 2, 6, 0xe9), 4, 'd_r_ch non-ascii hit');\n\
+         eq(d_f_str(s1, 1, 85, 'ab'), NF, 'd_f_str straddling');\n\
+         eq(d_f_str(s1, 1, 86, 'ab'), 84, 'd_f_str hit');\n\
+         eq(d_f_str(s1, 0, s1.length, ''), NF, 'd_f_str empty');\n\
+         eq(d_r_str(s1, 1, 85, 'ab'), NF, 'd_r_str straddling');\n\
+         eq(d_r_str(s1, 1, 86, 'ab'), 84, 'd_r_str hit');\n\
+         eq(d_r_str(s1, 0, s1.length, ''), NF, 'd_r_str empty');\n\
+         // 3. Bounded-scan proof on 1 MiB backing string (unbounded would scan 4+ GiB)\n\
+         const huge = 'a'.repeat(1024 * 1024);\n\
+         const t0 = Date.now();\n\
+         for (let k = 0; k < 2000; k++) {{\n\
+           eq(f_ch_z(huge, 16), NF, 'huge f_ch_z short');\n\
+           eq(f_ch(huge, 10, 120), NF, 'huge f_ch long');\n\
+           eq(f_str(huge, 10, 120), NF, 'huge f_str long');\n\
+           eq(r_ch(huge, huge.length - 16, huge.length), NF, 'huge r_ch short');\n\
+           eq(r_str(huge, huge.length - 120, huge.length), NF, 'huge r_str long');\n\
+           eq(d_f_ch(huge, 10, 120, 10), NF, 'huge d_f_ch');\n\
+           eq(d_r_ch(huge, huge.length - 120, huge.length, 10), NF, 'huge d_r_ch');\n\
+           eq(d_f_str(huge, 10, 120, 'ab'), NF, 'huge d_f_str');\n\
+           eq(d_r_str(huge, huge.length - 120, huge.length, 'ab'), NF, 'huge d_r_str');\n\
+         }}\n\
+         const elapsed = Date.now() - t0;\n\
+         if (elapsed > 5000) throw new Error('unbounded scan detected: ' + elapsed + 'ms');\n\
+         console.log('OK');\n"
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
 }
 
 #[test]
@@ -2902,4 +3286,380 @@ fn virtual_call_vtable_pic_filters_by_arity_arg_and_return_signature() {
             "1-arg Fn(&u32) -> bool PIC must exclude {excluded}: {one_arg_js}"
         );
     }
+}
+
+#[test]
+fn known_none_option_drop_elision_and_fail_closed() {
+    use super::Lowered;
+    use mires_jir_ssa::repr::{CellDef, CellId, RBlockId, Root};
+    use mires_object::jir::semantic::{DirectItemRef, DropGlue};
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, BoundaryKind, EnumTagLayout, IntWidth, TransparentField,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        BareValueNone,
+        BareValueSome,
+        BareCellNone,
+        BareCellEscaped,
+        TransparentGuardNone,
+    }
+
+    let run = |case: Case| -> String {
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_guard = interns.intern_str("Guard");
+        let s_drop = interns.intern_str("drop_opt");
+
+        let t_u32 = TypeId(1);
+        let t_unit = TypeId(2);
+        let t_opt = TypeId(3);
+        let t_guard = TypeId(4);
+        let t_ref_opt = TypeId(5);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(2, TypeKind::Tuple(Vec::new()), 0, false));
+        let opt_desc = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![t_u32],
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_u32,
+                                offset: 4,
+                            }],
+                        },
+                    ],
+                },
+                meta: AdtMeta {
+                    boundary_kind: BoundaryKind::Option,
+                    ..AdtMeta::default()
+                },
+            },
+            8,
+            true,
+        );
+        interns.types.insert(opt_desc);
+
+        // Transparent RAII guard `struct Guard(Option<u32>)` whose `peeled(Guard) == Option<u32>`
+        // must NEVER have its direct drop elided when inner `Option` is `None`.
+        let mut guard_desc = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_guard,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_opt,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta {
+                    boundary_kind: BoundaryKind::Option,
+                    ..AdtMeta::default()
+                },
+            },
+            8,
+            true,
+        );
+        guard_desc.js.peeled = t_opt;
+        guard_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: t_opt,
+        });
+        interns.types.insert(guard_desc);
+
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: t_opt,
+            },
+            4,
+            false,
+        ));
+
+        let drop_target = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 99,
+                },
+                instantiation: 1,
+            },
+            link_name: s_drop,
+        };
+
+        let mut values = Vec::new();
+        let mut cells = Vec::new();
+        let mut ops = Vec::new();
+        match case {
+            Case::BareValueNone => {
+                values.push(ValueDef {
+                    ty: t_opt,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                ops.push(Op {
+                    result: Some(ValueId(0)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: t_opt,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                });
+                ops.push(Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Drop {
+                        root: Root::Value(ValueId(0)),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(drop_target),
+                    },
+                });
+            }
+            Case::BareValueSome => {
+                values.push(ValueDef {
+                    ty: t_u32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                values.push(ValueDef {
+                    ty: t_opt,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                ops.push(Op {
+                    result: Some(ValueId(0)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+                });
+                ops.push(Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: t_opt,
+                        variant: 1,
+                        active_field: None,
+                        fields: vec![ValueId(0)],
+                    },
+                });
+                ops.push(Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Drop {
+                        root: Root::Value(ValueId(1)),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(drop_target),
+                    },
+                });
+            }
+            Case::BareCellNone | Case::BareCellEscaped => {
+                cells.push(CellDef {
+                    ty: t_opt,
+                    boxed: true,
+                    origin: OriginId(0),
+                });
+                values.push(ValueDef {
+                    ty: t_opt,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                ops.push(Op {
+                    result: Some(ValueId(0)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: t_opt,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                });
+                ops.push(Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::CellStore {
+                        cell: CellId(0),
+                        v: ValueId(0),
+                    },
+                });
+                if matches!(case, Case::BareCellEscaped) {
+                    values.push(ValueDef {
+                        ty: t_ref_opt,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    });
+                    ops.push(Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Cell(CellId(0)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    });
+                }
+                ops.push(Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Drop {
+                        root: Root::Cell(CellId(0)),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(drop_target),
+                    },
+                });
+            }
+            Case::TransparentGuardNone => {
+                values.push(ValueDef {
+                    ty: t_opt,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                values.push(ValueDef {
+                    ty: t_guard,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                ops.push(Op {
+                    result: Some(ValueId(0)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: t_opt,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                });
+                ops.push(Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Aggregate {
+                        ty: t_guard,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(0)],
+                    },
+                });
+                ops.push(Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Drop {
+                        root: Root::Value(ValueId(1)),
+                        path: Vec::new(),
+                        glue: DropGlue::Direct(drop_target),
+                    },
+                });
+            }
+        }
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::from(values),
+            cells: IndexVec::from(cells),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: ops,
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        let summary = ItemSummary::synthetic_available(JsName::from("drop_test"), None);
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::super::JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        let drop_idx = func.blocks[RBlockId(0)].plain_ops.len() - 1;
+        cx.state.cur_op_loc = Some((RBlockId(0), drop_idx as u32));
+        let drop_op = &func.blocks[RBlockId(0)].plain_ops[drop_idx];
+        let OpKind::Drop { root, path, glue } = &drop_op.kind else {
+            unreachable!();
+        };
+        let Lowered::Done(stmts) = cx.lower_drop(root, path, *glue).expect("lower_drop ok") else {
+            panic!("expected Lowered::Done");
+        };
+        stmts
+            .iter()
+            .map(jsast::stmt_to_string)
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    assert!(
+        !run(Case::BareValueNone).contains("drop_opt"),
+        "known Option::None SSA value drop must be elided"
+    );
+    assert!(
+        !run(Case::BareCellNone).contains("drop_opt"),
+        "known Option::None non-escaping Cell drop must be elided"
+    );
+    assert!(
+        run(Case::BareValueSome).contains("drop_opt"),
+        "Option::Some drop MUST NOT be elided"
+    );
+    assert!(
+        run(Case::BareCellEscaped).contains("drop_opt"),
+        "escaped Cell holding Option::None MUST NOT have drop elided"
+    );
+    assert!(
+        run(Case::TransparentGuardNone).contains("drop_opt"),
+        "transparent wrapper Guard(Option::None) MUST NOT have drop elided"
+    );
 }

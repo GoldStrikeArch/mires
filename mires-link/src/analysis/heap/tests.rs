@@ -14959,3 +14959,703 @@ fn ty_effectively_needs_drop_for_heap_recurses_into_closure_upvars() {
         &committed_rcfree,
     ));
 }
+
+#[test]
+fn tier_a_isolation_transparent_wrapper_read_only_callee_and_fieldless_enum_dangling() {
+    use mires_object::jir::types::{
+        AdtKind, AdtMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntWidth, TransparentField,
+        VariantDescriptor,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        TransparentWrapperAndReadOnlyDrop,
+        MutatingFieldCalleeFailsClosed,
+        EscapingFieldCalleeFailsClosed,
+        FieldlessEnumDanglingPasses,
+        ReexposedFieldlessEnumFailsClosed,
+    }
+
+    let run = |mode: Mode| -> HeapPlan {
+        let mut interns = Interns::new();
+        let s_mask = interns.intern_str("mask");
+        let s_ctrl = interns.intern_str("ctrl");
+        let s_zst = interns.intern_str("hasher");
+        let s_inner = interns.intern_str("inner");
+        let s_map = interns.intern_str("MapWrap");
+        let s_align = interns.intern_str("Alignment");
+        let s_a1 = interns.intern_str("A1");
+        let s_a8 = interns.intern_str("A8");
+        let s_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let s_dealloc = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+        let s_do_alloc = interns.intern_str("app$do_alloc$h2");
+        let s_helper = interns.intern_str("app$ctrl_helper$h3");
+
+        let t_u8 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_ptr_u8 = TypeId(3);
+        let t_raw_table = TypeId(4);
+        let t_unit = TypeId(5);
+        let t_map_wrap = TypeId(6);
+        let t_mut_ptr_u8 = TypeId(7);
+        let t_align = TypeId(8);
+        let t_mut_map_wrap = TypeId(9);
+        let t_mut_raw_table = TypeId(10);
+        let t_mut_u32 = TypeId(11);
+
+        let def_raw = DefinitionId {
+            crate_id: 9,
+            local_hash: 100,
+        };
+        let def_map = DefinitionId {
+            crate_id: 9,
+            local_hash: 101,
+        };
+        let def_align = DefinitionId {
+            crate_id: 9,
+            local_hash: 102,
+        };
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_ptr_desc(3, t_u8, true, true));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::Adt {
+                def: def_raw,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_mask,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_mask),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ctrl),
+                            ty: t_ptr_u8,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns
+            .types
+            .insert(make_desc(5, TypeKind::Tuple(Vec::new()), 0, false));
+        // Transparent wrapper `struct MapWrap { hasher: (), inner: RawTable }` whose `peeled` is
+        // `RawTable`, with `inner` at field index 1 (same numeric index as `RawTable.ctrl`!).
+        let mut map_desc = make_desc(
+            6,
+            TypeKind::Adt {
+                def: def_map,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_map,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_zst),
+                            ty: t_unit,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: t_raw_table,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        );
+        map_desc.js.peeled = t_raw_table;
+        map_desc.js.transparent = Some(TransparentField {
+            field: 1,
+            ty: t_raw_table,
+        });
+        let _ = s_inner;
+        interns.types.insert(map_desc);
+        interns
+            .types
+            .insert(make_ptr_desc(7, t_ptr_u8, true, false));
+        interns.types.insert(make_desc(
+            8,
+            TypeKind::Adt {
+                def: def_align,
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_a1,
+                            logical_discr: 1,
+                            fields: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_a8,
+                            logical_discr: 8,
+                            fields: Vec::new(),
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            false,
+        ));
+        let _ = s_align;
+        interns
+            .types
+            .insert(make_ptr_desc(9, t_map_wrap, true, false));
+        interns
+            .types
+            .insert(make_ptr_desc(10, t_raw_table, true, false));
+        interns.types.insert(make_ptr_desc(11, t_u32, true, false));
+
+        // `do_alloc() -> *mut u8`
+        let mut do_alloc_fn = empty_func(
+            2,
+            vec![Op {
+                result: Some(ValueId(0)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash: 1,
+                        },
+                        symbol: s_alloc,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            }],
+            vec![ValueDef {
+                ty: t_ptr_u8,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            }],
+        );
+        do_alloc_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(0)));
+
+        // `ctrl_helper(p: &mut *mut u8, bad: *mut u8)`:
+        // - read-only: only derefs `*p` (never writes `*p`, never returns `p`)
+        // - mutating: stores `bad` into `*p`
+        // - escaping: returns `p`
+        let helper_fn = match mode {
+            Mode::MutatingFieldCalleeFailsClosed => {
+                let mut f = empty_func(
+                    3,
+                    vec![Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::StoreThrough {
+                            ptr: ValueId(0),
+                            v: ValueId(1),
+                        },
+                    }],
+                    vec![
+                        ValueDef {
+                            ty: t_mut_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                        ValueDef {
+                            ty: t_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                    ],
+                );
+                *f.params_mut() = vec![ValueId(0), ValueId(1)];
+                f
+            }
+            Mode::EscapingFieldCalleeFailsClosed => {
+                let mut f = empty_func(
+                    3,
+                    Vec::new(),
+                    vec![
+                        ValueDef {
+                            ty: t_mut_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                        ValueDef {
+                            ty: t_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                    ],
+                );
+                *f.params_mut() = vec![ValueId(0), ValueId(1)];
+                f.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(0)));
+                f
+            }
+            _ => {
+                let mut f = empty_func(
+                    3,
+                    vec![Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Deref(ValueId(0)),
+                    }],
+                    vec![
+                        ValueDef {
+                            ty: t_mut_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                        ValueDef {
+                            ty: t_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                        ValueDef {
+                            ty: t_ptr_u8,
+                            origin: OriginId(0),
+                            carrier: Carrier::Baseline,
+                        },
+                    ],
+                );
+                *f.params_mut() = vec![ValueId(0), ValueId(1)];
+                f
+            }
+        };
+
+        // Entry `(bad_ptr: *mut u8, align: Alignment)`:
+        let mut values = vec![
+            ValueDef {
+                ty: t_ptr_u8,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_align,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_u32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_ptr_u8,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_raw_table,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_unit,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_map_wrap,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_mut_map_wrap,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_mut_raw_table,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: t_mut_ptr_u8,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ];
+        let mut ops = vec![
+            Op {
+                result: Some(ValueId(2)),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            },
+            Op {
+                result: Some(ValueId(3)),
+                origin: OriginId(0),
+                kind: match mode {
+                    Mode::FieldlessEnumDanglingPasses => OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(1),
+                        from: t_align,
+                        to: t_ptr_u8,
+                    },
+                    _ => OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 9,
+                                    local_hash: 2,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: s_do_alloc,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                },
+            },
+        ];
+        let ctrl_val = if matches!(mode, Mode::ReexposedFieldlessEnumFailsClosed) {
+            values.push(ValueDef {
+                ty: t_ptr_u8,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            values.push(ValueDef {
+                ty: t_u32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            values.push(ValueDef {
+                ty: t_ptr_u8,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            });
+            ops.push(Op {
+                result: Some(ValueId(10)),
+                origin: OriginId(0),
+                kind: OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(1),
+                    from: t_align,
+                    to: t_ptr_u8,
+                },
+            });
+            ops.push(Op {
+                result: Some(ValueId(11)),
+                origin: OriginId(0),
+                kind: OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(10),
+                    from: t_ptr_u8,
+                    to: t_u32,
+                },
+            });
+            ops.push(Op {
+                result: Some(ValueId(12)),
+                origin: OriginId(0),
+                kind: OpKind::Cast {
+                    kind: CastKind::PointerWithExposedProvenance,
+                    v: ValueId(11),
+                    from: t_u32,
+                    to: t_ptr_u8,
+                },
+            });
+            ValueId(12)
+        } else {
+            ValueId(3)
+        };
+        ops.extend([
+            Op {
+                result: Some(ValueId(4)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: t_raw_table,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(2), ctrl_val],
+                },
+            },
+            Op {
+                result: Some(ValueId(5)),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Unit),
+            },
+            // Wrap `RawTable` in transparent `MapWrap { hasher: (), inner: table }` (field 1!).
+            Op {
+                result: Some(ValueId(6)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: t_map_wrap,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(5), ValueId(4)],
+                },
+            },
+            Op {
+                result: Some(ValueId(7)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(6)),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+            },
+            // Borrow `&mut (*map).inner` (MapWrap field 1 — must NOT collide with RawTable.ctrl!).
+            Op {
+                result: Some(ValueId(8)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(7)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: t_raw_table,
+                        },
+                    ],
+                    mutable: true,
+                },
+            },
+            // Borrow `&mut (*raw).ctrl` (isolated field view) and pass to `ctrl_helper`.
+            Op {
+                result: Some(ValueId(9)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(8)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: t_ptr_u8,
+                        },
+                    ],
+                    mutable: true,
+                },
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 3,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: s_helper,
+                    },
+                    args: vec![ValueId(9), ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            },
+        ]);
+        // Mutate `(*raw).mask` through `ValueId(8)` (`&mut (*map).inner`) — if `MapWrap`'s
+        // transparent field `1` were mis-peeled onto `RawTable.ctrl` (also field `1`),
+        // this sub-borrow + store would spuriously trip the isolated-field audit.
+        let mask_ref_idx = values.len() as u32;
+        values.push(ValueDef {
+            ty: t_mut_u32,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        ops.push(Op {
+            result: Some(ValueId(mask_ref_idx)),
+            origin: OriginId(0),
+            kind: OpKind::BorrowView {
+                root: Root::Value(ValueId(8)),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_u32,
+                    },
+                ],
+                mutable: true,
+            },
+        });
+        ops.push(Op {
+            result: None,
+            origin: OriginId(0),
+            kind: OpKind::StoreThrough {
+                ptr: ValueId(mask_ref_idx),
+                v: ValueId(2),
+            },
+        });
+        // Keep `__rust_dealloc` reachable on `RawTable.ctrl` in every mode so `RawTable.ctrl`
+        // enters `required` and is strictly audited.
+        let d_idx = values.len() as u32;
+        values.push(ValueDef {
+            ty: t_ptr_u8,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        ops.push(Op {
+            result: Some(ValueId(d_idx)),
+            origin: OriginId(0),
+            kind: OpKind::Field {
+                base: ValueId(4),
+                variant: None,
+                field: 1,
+            },
+        });
+        ops.push(Op {
+            result: None,
+            origin: OriginId(0),
+            kind: OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: DefinitionId {
+                        crate_id: 3,
+                        local_hash: 2,
+                    },
+                    symbol: s_dealloc,
+                },
+                args: vec![ValueId(d_idx)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        });
+        let mut entry_fn = empty_func(1, ops, values);
+        *entry_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+
+        let entry_name = JsName::new("entry".to_owned());
+        let do_alloc_name = JsName::new("app$do_alloc$h2".to_owned());
+        let helper_name = JsName::new("app$ctrl_helper$h3".to_owned());
+        let alloc_name = JsName::new("_RNvCs1_7___rustc12___rust_alloc".to_owned());
+        let dealloc_name = JsName::new("_RNvCs1_7___rustc14___rust_dealloc".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            entry_name.clone(),
+            make_item(
+                "entry",
+                "app::entry",
+                ItemKind::Fn,
+                true,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            do_alloc_name.clone(),
+            make_item(
+                "app$do_alloc$h2",
+                "app::do_alloc",
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            helper_name.clone(),
+            make_item(
+                "app$ctrl_helper$h3",
+                "app::ctrl_helper",
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            alloc_name,
+            make_item(
+                "_RNvCs1_7___rustc12___rust_alloc",
+                "__rustc::__rust_alloc",
+                ItemKind::Alloc,
+                false,
+                AllocatorProvider::Default,
+                None,
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            dealloc_name,
+            make_item(
+                "_RNvCs1_7___rustc14___rust_dealloc",
+                "__rustc::__rust_dealloc",
+                ItemKind::Alloc,
+                false,
+                AllocatorProvider::Default,
+                None,
+                BodySemantic::Ordinary,
+            ),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(entry_name, Ok(entry_fn));
+        funcs.insert(do_alloc_name, Ok(do_alloc_fn));
+        funcs.insert(helper_name, Ok(helper_fn));
+
+        let speed_opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::Opts::default()
+        };
+        analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &speed_opts,
+            ByteViewPlan::RawByteDerefs,
+        )
+    };
+
+    let ok_wrap = run(Mode::TransparentWrapperAndReadOnlyDrop);
+    assert!(
+        ok_wrap.typed_heap_enabled
+            && ok_wrap.native_vec_enabled
+            && !ok_wrap.non_rc_raw_alloc_reachable,
+        "transparent wrapper MapWrap + read-only Drop helper must preserve Tier-A isolation"
+    );
+
+    let ok_dangling = run(Mode::FieldlessEnumDanglingPasses);
+    assert!(
+        ok_dangling.typed_heap_enabled
+            && ok_dangling.native_vec_enabled
+            && !ok_dangling.non_rc_raw_alloc_reachable,
+        "fieldless enum (Alignment) transmute to thin raw pointer must preserve Tier-A isolation"
+    );
+
+    let bad_mut = run(Mode::MutatingFieldCalleeFailsClosed);
+    assert!(
+        bad_mut.non_rc_raw_alloc_reachable && !bad_mut.typed_heap_enabled,
+        "callee mutating &mut isolated field MUST fail closed"
+    );
+
+    let bad_esc = run(Mode::EscapingFieldCalleeFailsClosed);
+    assert!(
+        bad_esc.non_rc_raw_alloc_reachable && !bad_esc.typed_heap_enabled,
+        "callee returning &mut isolated field MUST fail closed"
+    );
+
+    let bad_reexpose = run(Mode::ReexposedFieldlessEnumFailsClosed);
+    assert!(
+        bad_reexpose.non_rc_raw_alloc_reachable && !bad_reexpose.typed_heap_enabled,
+        "re-exposing a no_prov_dangling pointer via PointerExposeProvenance->PointerWithExposedProvenance MUST fail closed"
+    );
+}

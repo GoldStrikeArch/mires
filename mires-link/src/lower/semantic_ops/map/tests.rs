@@ -2562,3 +2562,705 @@ fn newtype_drop_key_is_declined_and_str_ref_entry_keys_return_slots() {
         "VacantEntry::key for &str under !fat_str must return a slot:\n{vac_key_js}"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds HostHashMap String and u32 fixtures and verifies emitted JS and node execution"
+)]
+fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
+    use crate::jir::types::{
+        AdtKind, AdtMeta, DropKind, EnumTagLayout, IntWidth, PointerForm, WireEnumRepr,
+    };
+
+    let mut interns = Interns::new();
+    let s_host_map = interns.intern_str("HostHashMap");
+    let s_string = interns.intern_str("String");
+    let s_val = interns.intern_str("Val");
+    let s_keys = interns.intern_str("Keys");
+    let s_iter = interns.intern_str("Iter");
+    let s_iter_mut = interns.intern_str("IterMut");
+    let s_values = interns.intern_str("Values");
+    let s_values_mut = interns.intern_str("ValuesMut");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let u32_ty = TypeId(1);
+    let str_owned_ty = TypeId(2);
+    let val_indirect_ty = TypeId(3);
+    let host_str_map_ty = TypeId(4);
+    let ref_host_str_map = TypeId(5);
+    let mut_host_str_map = TypeId(6);
+    let host_u32_map_ty = TypeId(7);
+    let ref_host_u32_map = TypeId(8);
+    let _mut_host_u32_map = TypeId(9);
+    let ref_str_owned = TypeId(10);
+    let ref_u32 = TypeId(11);
+    let ref_val = TypeId(12);
+    let mut_ref_val = TypeId(13);
+    let pair_str_val = TypeId(14);
+    let pair_str_mut_val = TypeId(15);
+    let pair_u32_val = TypeId(16);
+    let keys_str_iter = TypeId(17);
+    let mut_keys_str_iter = TypeId(18);
+    let keys_u32_iter = TypeId(19);
+    let mut_keys_u32_iter = TypeId(20);
+    let host_str_iter = TypeId(21);
+    let mut_host_str_iter = TypeId(22);
+    let host_str_iter_mut = TypeId(23);
+    let mut_host_str_iter_mut = TypeId(24);
+    let host_u32_iter = TypeId(25);
+    let mut_host_u32_iter = TypeId(26);
+    let values_iter = TypeId(27);
+    let values_mut_iter = TypeId(28);
+    let opt_ref_str = TypeId(29);
+    let opt_ref_u32 = TypeId(30);
+    let opt_pair_str_val = TypeId(31);
+    let opt_pair_str_mut_val = TypeId(32);
+    let opt_pair_u32_val = TypeId(33);
+    let opt_val_drop = TypeId(34);
+    let drop_val_ty = TypeId(35);
+    let host_drop_map_ty = TypeId(36);
+    let mut_host_drop_map = TypeId(37);
+    let str_prim_ty = TypeId(38);
+    let rs_ty = TypeId(39);
+
+    let mk_opt = |id: u128, inner: TypeId| {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![inner],
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: inner,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta {
+                    boundary_kind: BoundaryKind::Option,
+                    ..AdtMeta::default()
+                },
+            },
+            8,
+            true,
+        );
+        d.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        d
+    };
+    let mk_ref = |id: u128, pointee: TypeId, mutable: bool| {
+        let mut d = mk_desc(id, TypeKind::Reference { pointee, mutable }, 4, false);
+        d.js.pointer_form = Some(PointerForm::Slot);
+        d
+    };
+
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    let mut str_desc = mk_desc(
+        2,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::String,
+                allocator: AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+        },
+        12,
+        true,
+    );
+    str_desc.layout = str_desc.layout.with_drop(DropKind::Structural);
+    interns.types.insert(str_desc);
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_val,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        true,
+    ));
+    let mk_host_map = |id: u128, k: TypeId, v: TypeId| {
+        mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 4,
+                },
+                args: vec![k, v],
+                kind: AdtKind::Struct {
+                    name: s_host_map,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta {
+                    boundary_kind: BoundaryKind::HostHashMap,
+                    ..AdtMeta::default()
+                },
+            },
+            4,
+            true,
+        )
+    };
+    interns
+        .types
+        .insert(mk_host_map(4, str_owned_ty, val_indirect_ty));
+    interns.types.insert(mk_ref(5, host_str_map_ty, false));
+    interns.types.insert(mk_ref(6, host_str_map_ty, true));
+    interns.types.insert(mk_host_map(7, u32_ty, u32_ty));
+    interns.types.insert(mk_ref(8, host_u32_map_ty, false));
+    interns.types.insert(mk_ref(9, host_u32_map_ty, true));
+    interns.types.insert(mk_desc(38, TypeKind::Str, 0, false));
+    interns.types.insert(mk_ref(10, str_prim_ty, false));
+    interns.types.insert(mk_ref(11, u32_ty, false));
+    interns.types.insert(mk_ref(12, val_indirect_ty, false));
+    interns.types.insert(mk_ref(13, val_indirect_ty, true));
+    interns.types.insert(mk_desc(
+        14,
+        TypeKind::Tuple(vec![ref_str_owned, ref_val]),
+        8,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        15,
+        TypeKind::Tuple(vec![ref_str_owned, mut_ref_val]),
+        8,
+        true,
+    ));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Tuple(vec![ref_u32, ref_u32]),
+        8,
+        true,
+    ));
+
+    let mk_iter_ty = |id: u128, name: mires_object::jir::StrId, args: Vec<TypeId>| {
+        mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: id as u64,
+                },
+                args,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+        )
+    };
+    interns
+        .types
+        .insert(mk_iter_ty(17, s_keys, vec![str_owned_ty, val_indirect_ty]));
+    interns.types.insert(mk_ref(18, keys_str_iter, true));
+    interns
+        .types
+        .insert(mk_iter_ty(19, s_keys, vec![u32_ty, u32_ty]));
+    interns.types.insert(mk_ref(20, keys_u32_iter, true));
+    interns
+        .types
+        .insert(mk_iter_ty(21, s_iter, vec![str_owned_ty, val_indirect_ty]));
+    interns.types.insert(mk_ref(22, host_str_iter, true));
+    interns.types.insert(mk_iter_ty(
+        23,
+        s_iter_mut,
+        vec![str_owned_ty, val_indirect_ty],
+    ));
+    interns.types.insert(mk_ref(24, host_str_iter_mut, true));
+    interns
+        .types
+        .insert(mk_iter_ty(25, s_iter, vec![u32_ty, u32_ty]));
+    interns.types.insert(mk_ref(26, host_u32_iter, true));
+    interns.types.insert(mk_iter_ty(
+        27,
+        s_values,
+        vec![str_owned_ty, val_indirect_ty],
+    ));
+    interns.types.insert(mk_iter_ty(
+        28,
+        s_values_mut,
+        vec![str_owned_ty, val_indirect_ty],
+    ));
+    interns.types.insert(mk_opt(29, ref_str_owned));
+    interns.types.insert(mk_opt(30, ref_u32));
+    interns.types.insert(mk_opt(31, pair_str_val));
+    interns.types.insert(mk_opt(32, pair_str_mut_val));
+    interns.types.insert(mk_opt(33, pair_u32_val));
+
+    let mut drop_val = mk_desc(
+        35,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 35,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_val,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        4,
+        true,
+    );
+    drop_val.layout = drop_val.layout.with_drop(DropKind::Own);
+    interns.types.insert(drop_val);
+    interns.types.insert(mk_opt(34, drop_val_ty));
+    let s_rs = interns.intern_str("RandomState");
+    interns.types.insert(mk_desc(
+        39,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 39,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        16,
+        false,
+    ));
+    let mut std_drop_map = mk_desc(
+        36,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 36,
+            },
+            args: vec![str_owned_ty, drop_val_ty, rs_ty],
+            kind: AdtKind::Struct {
+                name: s_host_map,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta {
+                allocator: AllocatorIdentity::Global,
+                boundary_kind: BoundaryKind::StdHashMap,
+                ..AdtMeta::default()
+            },
+        },
+        24,
+        true,
+    );
+    std_drop_map.js.is_indirect = true;
+    interns.types.insert(std_drop_map);
+    interns.types.insert(mk_ref(37, host_drop_map_ty, true));
+
+    fn mk_cx<'a>(interns: &'a Interns, sig: &'a Signature) -> LowerCx<'a> {
+        LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig,
+            table: &interns.types,
+            interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            fat_str: false,
+            utf16_str_enabled: false,
+        }
+    }
+
+    // 1. HostHashMap<String, Val>::keys() + HostKeys::next() -> direct `map.keys()` with ZERO
+    //    slot or entry-tuple allocation per key.
+    let keys_ctor_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_host_str_map],
+        result: keys_str_iter,
+    };
+    let keys_ctor_js = render_rewrite(
+        "host_keys_str",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &keys_ctor_sig),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Keys,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostHashMap::keys must lower"),
+    );
+    assert!(
+        keys_ctor_js.contains(".keys()"),
+        "HostHashMap::keys must construct native map.keys() iterator:\n{keys_ctor_js}"
+    );
+    let keys_next_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_keys_str_iter],
+        result: opt_ref_str,
+    };
+    let keys_next_js = render_rewrite(
+        "host_keys_str_next",
+        rewrite_hash_aux(
+            &mk_cx(&interns, &keys_next_sig),
+            NativeCollectionKind::HostHashMap,
+            host_str_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::HostKeys),
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostKeys::next must lower"),
+    );
+    assert!(
+        !keys_next_js.contains("$b:") && !keys_next_js.contains("[0]"),
+        "HostKeys::next for String key under !fat_str must return key directly without boxing:\n{keys_next_js}"
+    );
+
+    // 2. HostHashMap<String, Val>::iter().next() without snapshot returns `$ne` directly (0 extra
+    //    allocations!), whereas WITH `iter_snapshot: true` it MUST allocate a fresh pair.
+    let iter_next_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_host_str_iter],
+        result: opt_pair_str_val,
+    };
+    let iter_next_live_js = render_rewrite(
+        "host_iter_str_next",
+        rewrite_hash_aux(
+            &mk_cx(&interns, &iter_next_sig),
+            NativeCollectionKind::HostHashMap,
+            host_str_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::HostIter),
+            MapRewriteOpts {
+                iter_snapshot: false,
+                ..MapRewriteOpts::default()
+            },
+            MapLowerConfig::default(),
+        )
+        .expect("HostIter::next live must lower"),
+    );
+    assert!(
+        !iter_next_live_js.contains("$b:") && !iter_next_live_js.contains("[$ne[0]"),
+        "HostIter::next for String+IndirectV without snapshot must return $ne directly:\n{iter_next_live_js}"
+    );
+    let iter_next_snap_js = render_rewrite(
+        "host_iter_str_next_snap",
+        rewrite_hash_aux(
+            &mk_cx(&interns, &iter_next_sig),
+            NativeCollectionKind::HostHashMap,
+            host_str_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::HostIter),
+            MapRewriteOpts {
+                iter_snapshot: true,
+                ..MapRewriteOpts::default()
+            },
+            MapLowerConfig::default(),
+        )
+        .expect("HostIter::next snapshot must lower"),
+    );
+    assert!(
+        iter_next_snap_js.contains("[$ne[0], $ne[1]]"),
+        "HostIter::next with iter_snapshot MUST allocate a fresh pair rather than exposing shared snapshot array:\n{iter_next_snap_js}"
+    );
+
+    // 3. HostHashMap<u32, u32>::iter().next() reuses `$ne` as `{ $b: $ne, $o: 0 }` instead of
+    //    allocating `[$ne[0]]`.
+    let iter_u32_next_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_host_u32_iter],
+        result: opt_pair_u32_val,
+    };
+    let iter_u32_next_js = render_rewrite(
+        "host_iter_u32_next",
+        rewrite_hash_aux(
+            &mk_cx(&interns, &iter_u32_next_sig),
+            NativeCollectionKind::HostHashMap,
+            host_u32_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::HostIter),
+            MapRewriteOpts {
+                unboxed_values: true,
+                iter_snapshot: false,
+                ..MapRewriteOpts::default()
+            },
+            MapLowerConfig::default(),
+        )
+        .expect("HostIter<u32, u32>::next must lower"),
+    );
+    assert!(
+        iter_u32_next_js.contains("$b: $ne") && !iter_u32_next_js.contains("[$ne[0]]"),
+        "HostIter<u32, u32>::next must reuse $ne as slot buffer instead of allocating [$ne[0]]:\n{iter_u32_next_js}"
+    );
+
+    // 4. HostHashMap::values(), values_mut(), and iter_mut() (+ HostIterMut::next) lower cleanly.
+    let values_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_host_str_map],
+        result: values_iter,
+    };
+    let values_js = render_rewrite(
+        "host_values",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &values_sig),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Values,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostHashMap::values must lower"),
+    );
+    assert!(values_js.contains(".values()"), "{values_js}");
+
+    let values_mut_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_host_str_map],
+        result: values_mut_iter,
+    };
+    let values_mut_js = render_rewrite(
+        "host_values_mut",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &values_mut_sig),
+            NativeCollectionKind::HostHashMap,
+            MapOp::ValuesMut,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostHashMap::values_mut must lower"),
+    );
+    assert!(values_mut_js.contains(".values()"), "{values_mut_js}");
+
+    let iter_mut_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_host_str_map],
+        result: host_str_iter_mut,
+    };
+    let iter_mut_js = render_rewrite(
+        "host_iter_mut",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &iter_mut_sig),
+            NativeCollectionKind::HostHashMap,
+            MapOp::IterMut,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostHashMap::iter_mut must lower"),
+    );
+    assert!(iter_mut_js.contains(".entries()"), "{iter_mut_js}");
+
+    let iter_mut_next_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_host_str_iter_mut],
+        result: opt_pair_str_mut_val,
+    };
+    let iter_mut_next_js = render_rewrite(
+        "host_iter_mut_next",
+        rewrite_hash_aux(
+            &mk_cx(&interns, &iter_mut_next_sig),
+            NativeCollectionKind::HostHashMap,
+            host_str_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::HostIterMut),
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostIterMut::next must lower"),
+    );
+    assert!(
+        !iter_mut_next_js.contains("$b:"),
+        "HostIterMut::next for String+IndirectV should avoid boxing key:\n{iter_mut_next_js}"
+    );
+
+    // 5. Soundness: `preserve_key` Insert with non-trivial Drop MUST NOT emit `arguments.length`
+    //    unused-result shortcut (which would skip returning/dropping the overwritten value).
+    let drop_ins_sig = Signature {
+        abi: AbiSignature {
+            parameters: 3,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_host_drop_map, str_owned_ty, drop_val_ty],
+        result: opt_val_drop,
+    };
+    let drop_ins_js = render_rewrite(
+        "drop_ins_preserve_key",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &drop_ins_sig),
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            MapRewriteOpts::default(),
+            MapLowerConfig {
+                bstr: true,
+                preserve_key: true,
+            },
+        )
+        .expect("preserve_key Insert with Drop val must lower"),
+    );
+    assert!(
+        !drop_ins_js.contains("arguments.length"),
+        "preserve_key Insert on Drop value MUST fail closed and NOT emit unused-result shortcut:\n{drop_ins_js}"
+    );
+
+    // 6. Execute emitted HostHashMap::keys + HostHashMap::iter in Node and verify exact order.
+    let iter_ctor_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_host_str_map],
+        result: host_str_iter,
+    };
+    let iter_ctor_js = render_rewrite(
+        "host_iter_str",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &iter_ctor_sig),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Iter,
+            MapRewriteOpts::default(),
+            MapLowerConfig::default(),
+        )
+        .expect("HostHashMap::iter must lower"),
+    );
+    let keys_u32_ctor_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![ref_host_u32_map],
+        result: keys_u32_iter,
+    };
+    let keys_u32_ctor_js = render_rewrite(
+        "host_keys_u32",
+        rewrite_collection_with_config(
+            &mk_cx(&interns, &keys_u32_ctor_sig),
+            NativeCollectionKind::HostHashMap,
+            MapOp::Keys,
+            MapRewriteOpts {
+                iter_snapshot: true,
+                ..MapRewriteOpts::default()
+            },
+            MapLowerConfig::default(),
+        )
+        .expect("HostHashMap<u32, u32>::keys must lower"),
+    );
+    let keys_u32_next_sig = Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![mut_keys_u32_iter],
+        result: opt_ref_u32,
+    };
+    let keys_u32_next_js = render_rewrite(
+        "host_keys_u32_next",
+        rewrite_hash_aux(
+            &mk_cx(&interns, &keys_u32_next_sig),
+            NativeCollectionKind::HostHashMap,
+            host_u32_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::HostKeys),
+            MapRewriteOpts {
+                iter_snapshot: true,
+                ..MapRewriteOpts::default()
+            },
+            MapLowerConfig::default(),
+        )
+        .expect("HostKeys<u32>::next snapshot must lower"),
+    );
+    let program = format!(
+        "{keys_ctor_js}\n{keys_next_js}\n{iter_ctor_js}\n{iter_next_live_js}\n\
+         {keys_u32_ctor_js}\n{keys_u32_next_js}\n\
+         const m = new Map([['alpha', {{ _0: 1 }}], ['beta', {{ _0: 2 }}]]);\n\
+         const ki = host_keys_str(m);\n\
+         const gotK = [];\n\
+         for (;;) {{ const x = host_keys_str_next(ki); if (x.TAG === 'None') break; gotK.push(x._0); }}\n\
+         if (gotK.join(',') !== 'alpha,beta') throw new Error('bad keys: ' + gotK);\n\
+         const ii = host_iter_str(m);\n\
+         const gotI = [];\n\
+         for (;;) {{ const x = host_iter_str_next(ii); if (x.TAG === 'None') break; gotI.push(x._0[0] + '=' + x._0[1]._0); }}\n\
+         if (gotI.join(',') !== 'alpha=1,beta=2') throw new Error('bad iter: ' + gotI);\n\
+         const mu = new Map([[10, 100], [20, 200]]);\n\
+         const ku = host_keys_u32(mu);\n\
+         const gotU = [];\n\
+         for (;;) {{ const x = host_keys_u32_next(ku); if (x.TAG === 'None') break; gotU.push(x._0.$b[x._0.$o]); }}\n\
+         if (gotU.join(',') !== '10,20') throw new Error('bad u32 keys: ' + gotU);\n\
+         console.log('HOST_MAP_ITER_OK');\n"
+    );
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("HOST_MAP_ITER_OK"),
+        "node execution failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        program
+    );
+}

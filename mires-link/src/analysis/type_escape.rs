@@ -455,6 +455,30 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
     opts: &Opts,
     is_synthesized_opaque: impl Fn(&str, &LinkItem) -> bool,
 ) -> PostSsaBoundaryAudit {
+    audit_post_ssa_boundaries_with_repr(
+        table,
+        funcs,
+        repr_bodies,
+        effective_live,
+        opts,
+        is_synthesized_opaque,
+        |_| false,
+    )
+}
+
+/// Variant of [`audit_post_ssa_boundaries`] that skips `UNLOWERED_REF` taint on `repr_bodies`
+/// entries proven inert by `is_inert_repr_body` (e.g. empty no-op drop stubs or unconditional
+/// constant-Error unreachable fallback traps that never read/write any parameter, global, or
+/// Rust value representation).
+pub(crate) fn audit_post_ssa_boundaries_with_repr<F: std::borrow::Borrow<Func>, V>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    repr_bodies: &BTreeMap<JsName, V>,
+    effective_live: &BTreeSet<JsName>,
+    opts: &Opts,
+    is_synthesized_opaque: impl Fn(&str, &LinkItem) -> bool,
+    is_inert_repr_body: impl Fn(&V) -> bool,
+) -> PostSsaBoundaryAudit {
     let mut audit = TypeEscapeAudit::default();
 
     for name in effective_live {
@@ -462,7 +486,10 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
             continue;
         };
 
-        if repr_bodies.contains_key(name) {
+        if let Some(repr_body) = repr_bodies.get(name) {
+            if is_inert_repr_body(repr_body) {
+                continue;
+            }
             if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
                 audit.mark_closure_local(
                     body_mentioned_types(body),

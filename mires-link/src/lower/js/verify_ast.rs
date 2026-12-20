@@ -1988,9 +1988,15 @@ fn is_pure_leaf_rt_helper(member: &str) -> bool {
             | ShimHelper::HstrCharsNext
             | ShimHelper::HstrCharsNextBack
             | ShimHelper::HstrCharsCount
+            | ShimHelper::BstrFindChar
+            | ShimHelper::BstrRfindChar
+            | ShimHelper::BstrFindStr
+            | ShimHelper::BstrRfindStr
+            | ShimHelper::BstrSliceIndexOf
             | ShimHelper::BstrSliceContains
             | ShimHelper::BstrSliceStartsWith
             | ShimHelper::BstrSliceEndsWith
+            | ShimHelper::SliceIndexOfU8
             | ShimHelper::HstrToU16Vec
             | ShimHelper::BstrToU16Vec
             | ShimHelper::HstrExtendU16Vec

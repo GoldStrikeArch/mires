@@ -830,6 +830,12 @@ impl<'a> JsCx<'a> {
         let was_transparent_object =
             matches!(key, FieldKey::Transparent) && prev_meta.is_object_value();
         if matches!(state.current, JsPlace::SoaElem { .. }) {
+            if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
+                state.meta = PlaceMeta::Plain;
+                state.ty = field_ty;
+                state.variant = None;
+                return Ok(());
+            }
             return self.step_soa_field(field, field_ty, field_offset, is_smi, state);
         }
         if matches!(state.current, JsPlace::Unit(_)) {
@@ -1106,11 +1112,11 @@ impl<'a> JsCx<'a> {
                 .and_then(|d| d.layout.size())
                 .unwrap_or(0);
             let mut total_offset = field_offset;
-            let mut cur_t = elem_ty;
+            let mut cur_t = table.peeled(elem_ty);
             for &fi in &sub_path {
                 if let Some(fd) = table.field(cur_t, None, fi) {
                     total_offset = total_offset.saturating_add(fd.offset);
-                    cur_t = fd.ty;
+                    cur_t = table.peeled(fd.ty);
                 }
             }
             let addr = if preserve_zst_addr && parent_size > 0 {
@@ -2639,15 +2645,16 @@ impl<'a> JsCx<'a> {
             JsPlace::Slot { pointer, access } => {
                 let indirect = matches!(access, SlotAccess::IndirectAggregate);
                 if !indirect {
-                    if let Some(stmts) = self.try_emit_world2_scalar_write(ty, &pointer, &value) {
-                        return Ok(stmts);
-                    }
                     if self.opts.is_optimized() {
                         if let Some(stmts) =
                             self.try_inline_unscale_scalar_write(ty, &pointer, &value)
                         {
                             return Ok(stmts);
                         }
+                    } else if let Some(stmts) =
+                        self.try_emit_world2_scalar_write(ty, &pointer, &value)
+                    {
+                        return Ok(stmts);
                     }
                 }
                 let mut target = self.slot_element(pointer);
@@ -2978,10 +2985,20 @@ impl<'a> JsCx<'a> {
             ));
         }
         if self.table.is_indirect(walk.ty) {
+            let elide_pod_init = self.opts.is_optimized()
+                && super::ptr::is_deeply_freeze_and_uninit_free(self.table, self.interns, walk.ty)
+                && !self.path_crosses_union(root, path)
+                && ((!mutable && !track_addr)
+                    || self.is_initialized_container_slot_origin(root, path));
             if track_addr && !self.is_byte_slice_ref_ty(walk.ty) {
-                return Ok(self.track_indirect_addr_place(walk.place, walk.ty, walk.meta));
+                return Ok(self.track_indirect_addr_place(
+                    walk.place,
+                    walk.ty,
+                    walk.meta,
+                    elide_pod_init,
+                ));
             }
-            let value = self.read_indirect_borrow_place(&walk.place, walk.ty);
+            let value = self.read_indirect_borrow_place(&walk.place, walk.ty, elide_pod_init);
             if self.needs_byte_slice_ref() {
                 if let Some(TypeKind::Slice(element)) =
                     value::kind(self.table, self.table.peeled(walk.ty))
@@ -3027,112 +3044,205 @@ impl<'a> JsCx<'a> {
             )
     }
 
-    fn read_indirect_borrow_place(&mut self, place: &JsPlace, ty: TypeId) -> Expr {
-        if let JsPlace::Slot {
-            pointer,
-            access: SlotAccess::IndirectAggregate,
-        } = place
-        {
-            if let Some(dag) = self.pod_init_dag(ty) {
-                return match super::ptr::unwrap_rt_box(super::ptr::unwrap_offset_cond(
-                    pointer.clone(),
-                )) {
-                    Ok((prefix, inner)) => super::ptr::sequenced_vec(prefix, inner),
-                    Err(raw) => {
-                        if self.opts.is_optimized()
-                            && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
-                        {
-                            let (mut prefix, target) =
-                                super::ptr::slot_element_target_parts(self, raw);
-                            if let jsast::AssignTarget::Index(buf_box, off_box) = target {
-                                let buf = if matches!(buf_box.as_ref(), Expr::Ident(_)) {
-                                    *buf_box
-                                } else {
-                                    let tmp = self.alloc_temp();
-                                    prefix.push(jsast::assign(
-                                        jsast::AssignTarget::Ident(tmp.clone()),
-                                        *buf_box,
-                                    ));
-                                    jsast::id(tmp)
-                                };
-                                let off_is_numeric = matches!(
-                                    off_box.as_ref(),
-                                    Expr::Num(_)
-                                        | Expr::Binary(
-                                            jsast::BinOp::Add
-                                                | jsast::BinOp::Sub
-                                                | jsast::BinOp::BitOr
-                                                | jsast::BinOp::UShr,
-                                            _,
-                                            _
-                                        )
-                                );
-                                let off =
-                                    if matches!(off_box.as_ref(), Expr::Ident(_) | Expr::Num(_)) {
-                                        *off_box
-                                    } else {
-                                        let tmp = self.alloc_temp();
-                                        prefix.push(jsast::assign(
-                                            jsast::AssignTarget::Ident(tmp.clone()),
-                                            *off_box,
-                                        ));
-                                        jsast::id(tmp)
-                                    };
-                                let val_tmp = self.alloc_temp();
-                                let read_assign = jsast::assign(
-                                    jsast::AssignTarget::Ident(val_tmp.clone()),
-                                    jsast::index(buf.clone(), off.clone()),
-                                );
-                                let defined = jsast::binary(
-                                    jsast::BinOp::StrictNe,
-                                    read_assign,
-                                    jsast::undefined(),
-                                );
-                                let cond = if off_is_numeric {
-                                    defined
-                                } else {
-                                    jsast::binary(
-                                        jsast::BinOp::And,
-                                        jsast::binary(
-                                            jsast::BinOp::StrictNe,
-                                            jsast::unary(jsast::UnOp::TypeOf, off.clone()),
-                                            jsast::string("string"),
-                                        ),
-                                        defined,
-                                    )
-                                };
-                                let slow = shim_call(
-                                    ShimHelper::PodInitRef,
-                                    vec![ptr::slot(buf, off), dag],
-                                );
-                                return super::ptr::sequenced_vec(
-                                    prefix,
-                                    jsast::cond(cond, jsast::id(val_tmp), slow),
-                                );
-                            }
-                            return super::ptr::sequenced_vec(prefix, target.into_expr());
-                        }
-                        shim_call(ShimHelper::PodInitRef, vec![raw, dag])
+    fn path_crosses_union(&self, root: &Root, path: &[Proj]) -> bool {
+        let Some(mut cur_ty) = self.func.root_ty(*root) else {
+            return true;
+        };
+        for step in path {
+            if self.table.crosses_transparent_union(cur_ty)
+                || matches!(
+                    value::kind(self.table, self.table.peeled(cur_ty)),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Union { .. },
+                        ..
+                    })
+                )
+            {
+                return true;
+            }
+            match step {
+                Proj::Deref => {
+                    let Some(pt) = value::pointee_of(self.table, self.table.peeled(cur_ty)) else {
+                        return true;
+                    };
+                    cur_ty = pt;
+                }
+                Proj::Field { ty, .. } => {
+                    cur_ty = *ty;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Ok(elem) = self.element_ty(self.table.peeled(cur_ty)) else {
+                        return true;
+                    };
+                    cur_ty = elem;
+                }
+                Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+            }
+        }
+        self.table.crosses_transparent_union(cur_ty)
+            || matches!(
+                value::kind(self.table, self.table.peeled(cur_ty)),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            )
+    }
+
+    /// True iff `root` + `path` provably originates from an already-initialized container
+    /// (`Static`, `Box::new`, `Const`, initialized `[T; N]`, `Vec::from_elem`/`from_array`, or a
+    /// slice of a `packed_arr_vec_types` `Vec<T>` where `set_len`/`as_mut_ptr` are disqualified
+    /// program-wide), so even mutable or address-tracked borrows of deeply-`Freeze`,
+    /// `MaybeUninit`-free elements never encounter an `undefined` slot.
+    fn is_initialized_container_slot_origin(&self, root: &Root, path: &[Proj]) -> bool {
+        use mires_object::jir::semantic::{BinaryOp, CallSemantic, StandardOperation as SO};
+
+        if self.path_crosses_union(root, path) {
+            return false;
+        }
+        let mut cur_root = *root;
+        let mut seen = BTreeSet::new();
+        for _ in 0..16 {
+            match cur_root {
+                Root::Cell(_) => return false,
+                Root::Value(v) => {
+                    if !seen.insert(v) {
+                        return false;
                     }
-                };
+                    let Some(def) = self.def_of(v) else {
+                        return false;
+                    };
+                    match &def.kind {
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: src,
+                            ..
+                        }
+                        | OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: src,
+                            ..
+                        }
+                        | OpKind::SliceView { ptr: src, .. }
+                        | OpKind::Field { base: src, .. } => {
+                            cur_root = Root::Value(*src);
+                        }
+                        OpKind::BorrowView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        } => {
+                            if self.path_crosses_union(inner_root, inner_path) {
+                                return false;
+                            }
+                            cur_root = *inner_root;
+                        }
+                        OpKind::Const(_) | OpKind::Repeat { .. } => {
+                            return true;
+                        }
+                        OpKind::Aggregate { ty, fields, .. } => {
+                            if matches!(
+                                value::kind(self.table, self.table.peeled(*ty)),
+                                Some(TypeKind::Array { .. })
+                            ) {
+                                return true;
+                            }
+                            let mut non_zst = fields.iter().copied().filter(|&f| {
+                                self.func.ty(f).is_some_and(|t| !self.table.is_zst(t))
+                            });
+                            let Some(sole) = non_zst.next() else {
+                                return false;
+                            };
+                            if non_zst.next().is_some() {
+                                return false;
+                            }
+                            cur_root = Root::Value(sole);
+                        }
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(std_op),
+                            args,
+                            ..
+                        } => match std_op {
+                            SO::BoxNew
+                            | SO::NativeVecFromElemZeroed
+                            | SO::NativeVecFromArray
+                            | SO::VecFromElem
+                            | SO::VecFromBoxArray
+                            | SO::SliceToVec => return true,
+                            SO::NativeVecAsSlice
+                            | SO::NativeVecAsMutSlice
+                            | SO::VecAsSlice
+                            | SO::VecAsMutSlice => {
+                                let Some(&vec_arg) = args.first() else {
+                                    return false;
+                                };
+                                let Some(arg_ty) = self.func.ty(vec_arg) else {
+                                    return false;
+                                };
+                                let vec_ty =
+                                    value::pointee_of(self.table, self.table.peeled(arg_ty))
+                                        .unwrap_or(arg_ty);
+                                return self
+                                    .heap()
+                                    .packed_arr_vec_types
+                                    .contains(&self.table.peeled(vec_ty));
+                            }
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn read_indirect_borrow_place(
+        &mut self,
+        place: &JsPlace,
+        ty: TypeId,
+        elide_pod_init: bool,
+    ) -> Expr {
+        if !elide_pod_init {
+            if let JsPlace::Slot {
+                pointer,
+                access: SlotAccess::IndirectAggregate,
+            } = place
+            {
+                if let Some(dag) = self.pod_init_dag(ty) {
+                    return match super::ptr::unwrap_rt_box(super::ptr::unwrap_offset_cond(
+                        pointer.clone(),
+                    )) {
+                        Ok((prefix, inner)) => super::ptr::sequenced_vec(prefix, inner),
+                        Err(raw) => self.emit_pod_init_ref_guarded(raw, dag),
+                    };
+                }
             }
         }
         self.read_place(place)
     }
 
-    fn track_indirect_addr_place(&mut self, place: JsPlace, ty: TypeId, meta: PlaceMeta) -> Expr {
+    fn track_indirect_addr_place(
+        &mut self,
+        place: JsPlace,
+        ty: TypeId,
+        meta: PlaceMeta,
+        elide_pod_init: bool,
+    ) -> Expr {
         if self.flat_i64_array_info(ty).is_some() {
             return self.read_place(&place);
         }
         match meta {
             PlaceMeta::Field(f) => {
                 if !self.heap().ty_needs_field_box_tracking(self.table, ty) {
-                    return self.read_indirect_borrow_place(&place, ty);
+                    return self.read_indirect_borrow_place(&place, ty, elide_pod_init);
                 }
                 let (base, key) = match place {
                     JsPlace::Var(Expr::Member(base, name)) => (*base, jsast::string(name)),
                     JsPlace::Var(Expr::Index(base, key)) => (*base, *key),
-                    other => return self.read_indirect_borrow_place(&other, ty),
+                    other => return self.read_indirect_borrow_place(&other, ty, elide_pod_init),
                 };
                 let mut args = vec![
                     base,
@@ -3150,7 +3260,7 @@ impl<'a> JsCx<'a> {
             }
             PlaceMeta::Plain => {
                 if !self.heap().ty_needs_field_box_tracking(self.table, ty) {
-                    return self.read_indirect_borrow_place(&place, ty);
+                    return self.read_indirect_borrow_place(&place, ty, elide_pod_init);
                 }
                 match place {
                     JsPlace::Var(Expr::Index(base, idx)) => {
@@ -3170,8 +3280,38 @@ impl<'a> JsCx<'a> {
                         if let Some(s) = setup {
                             seq.push(s);
                         }
-                        if let Some(dag) = self.pod_init_dag(ty) {
-                            seq.push(shim_call(ShimHelper::PodInitSlot, vec![slot.clone(), dag]));
+                        if !elide_pod_init {
+                            if let Some(dag) = self.pod_init_dag(ty) {
+                                let init_call =
+                                    shim_call(ShimHelper::PodInitSlot, vec![slot.clone(), dag]);
+                                if self.opts.is_optimized()
+                                    && self.opts.profile
+                                        != Some(mires_object::opts::Profile::ReleaseSize)
+                                {
+                                    let needs_init = jsast::binary(
+                                        BinOp::Or,
+                                        jsast::binary(
+                                            BinOp::StrictEq,
+                                            jsast::unary(
+                                                jsast::UnOp::TypeOf,
+                                                ptr::slot_off(slot.clone()),
+                                            ),
+                                            jsast::string("string"),
+                                        ),
+                                        jsast::binary(
+                                            BinOp::StrictEq,
+                                            jsast::index(
+                                                ptr::slot_buf(slot.clone()),
+                                                ptr::slot_off(slot.clone()),
+                                            ),
+                                            jsast::undefined(),
+                                        ),
+                                    );
+                                    seq.push(jsast::binary(BinOp::And, needs_init, init_call));
+                                } else {
+                                    seq.push(init_call);
+                                }
+                            }
                         }
                         super::ptr::sequenced_vec(
                             seq,
@@ -3185,10 +3325,10 @@ impl<'a> JsCx<'a> {
                             ),
                         )
                     }
-                    other => self.read_indirect_borrow_place(&other, ty),
+                    other => self.read_indirect_borrow_place(&other, ty, elide_pod_init),
                 }
             }
-            _ => self.read_indirect_borrow_place(&place, ty),
+            _ => self.read_indirect_borrow_place(&place, ty, elide_pod_init),
         }
     }
 
@@ -3593,6 +3733,16 @@ impl<'a> JsCx<'a> {
                     owned_slot: true, ..
                 },
             ) if self.table.is_indirect(walk.ty) => {
+                if !track_addr
+                    && result.is_some_and(|r| {
+                        self.raw_view_is_proven_init_offset0_cast(r, root, path, walk.ty)
+                    })
+                {
+                    return Ok(shim_call(
+                        ShimHelper::Box,
+                        vec![self.read_place(&walk.place)],
+                    ));
+                }
                 let slot = match walk.place {
                     JsPlace::Var(Expr::Member(base, name)) => {
                         ptr::owned_field_slot(*base, jsast::string(name))
@@ -6664,6 +6814,1394 @@ mod tests {
                 && js_tracked.contains("_boxes.has(")
                 && !js_tracked.contains("$f: 1"),
             "tail_place_dynamic with track_addr && any_boxed must route !$d through _track_field without fresh fslot allocs: {js_tracked}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test constructs JIR fixtures for positive and fail-closed atomic single-field unboxing"
+    )]
+    fn raw_view_atomic_single_field_unboxing_positive_and_fail_closed() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::{host, unsize};
+        use crate::lower::{LowerInput, NestedClone};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, Proj, RBlock, RTerm, Root, ValueDef};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CastKind, DefinitionId, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            PointerForm, TransparentField, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::jir::OriginId;
+        use mires_object::opts::{Opts, Profile};
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let s_align = interns.intern_str("Align4");
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_atomic = interns.intern_str("AtomicUsize");
+        let s_arc = interns.intern_str("ArcInner");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let s_v = interns.intern_str("v");
+        let s_strong = interns.intern_str("strong");
+        let s_weak = interns.intern_str("weak");
+        let s_xsub = interns.intern_str("atomic_xsub_release");
+        let s_store = interns.intern_str("atomic_store_release");
+
+        let t_usize = TypeId(1);
+        let t_unit = TypeId(2);
+        let t_align4 = TypeId(3);
+        let t_uc_align4 = TypeId(4);
+        let t_atomic = TypeId(5);
+        let t_arc = TypeId(6);
+        let t_ref_atomic = TypeId(7);
+        let t_ptr_arc = TypeId(8);
+        let t_ptr_uc = TypeId(9);
+        let t_ptr_align4 = TypeId(10);
+        let t_ptr_usize = TypeId(11);
+        let t_mu_atomic = TypeId(12);
+        let t_ptr_mu_atomic = TypeId(13);
+
+        let sized = |sz: u64, al: u64| LayoutFacts::sized(sz, NonZeroU64::new(al).unwrap());
+        let plain_js = |peeled: TypeId, is_indirect: bool| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: is_indirect,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        interns.intern_type(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..plain_js(t_usize, false)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: plain_js(t_unit, false),
+        });
+
+        let align_fields = vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: t_usize,
+            offset: 0,
+        }];
+        interns.intern_type(TypeDescriptor {
+            id: t_align4,
+            name: Some(s_align),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: vec![t_usize],
+                kind: AdtKind::Struct {
+                    name: s_align,
+                    fields: align_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                fields: align_fields,
+                ..plain_js(t_align4, true)
+            },
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_uc_align4,
+            name: Some(s_uc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: vec![t_align4],
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_align4,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: t_align4,
+                }),
+                ..plain_js(t_align4, true)
+            },
+        });
+
+        let atomic_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_v),
+            ty: t_uc_align4,
+            offset: 0,
+        }];
+        interns.intern_type(TypeDescriptor {
+            id: t_atomic,
+            name: Some(s_atomic),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_atomic,
+                    fields: atomic_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                fields: atomic_fields,
+                ..plain_js(t_atomic, true)
+            },
+        });
+
+        let arc_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_strong),
+                ty: t_atomic,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_weak),
+                ty: t_atomic,
+                offset: 4,
+            },
+        ];
+        interns.intern_type(TypeDescriptor {
+            id: t_arc,
+            name: Some(s_arc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 4,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_arc,
+                    fields: arc_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                fields: arc_fields,
+                ..plain_js(t_arc, true)
+            },
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_atomic,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 5,
+                },
+                args: vec![t_atomic],
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_atomic,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: t_atomic,
+                }),
+                ..plain_js(t_atomic, true)
+            },
+        });
+
+        for (id, kind, pf) in [
+            (
+                t_ref_atomic,
+                TypeKind::Reference {
+                    pointee: t_atomic,
+                    mutable: false,
+                },
+                PointerForm::Thin,
+            ),
+            (
+                t_ptr_arc,
+                TypeKind::RawPointer {
+                    pointee: t_arc,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                t_ptr_uc,
+                TypeKind::RawPointer {
+                    pointee: t_uc_align4,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                t_ptr_align4,
+                TypeKind::RawPointer {
+                    pointee: t_align4,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                t_ptr_usize,
+                TypeKind::RawPointer {
+                    pointee: t_usize,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+            (
+                t_ptr_mu_atomic,
+                TypeKind::RawPointer {
+                    pointee: t_mu_atomic,
+                    mutable: true,
+                },
+                PointerForm::Slot,
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: sized(4, 4),
+                js: JsFacts {
+                    pointer_form: Some(pf),
+                    ..plain_js(id, false)
+                },
+            });
+        }
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |res: Option<u32>, kind: OpKind| Op {
+            result: res.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let heap = HeapPlan {
+            any_boxed: true,
+            all_adts_boxed: true,
+            ..HeapPlan::default()
+        };
+
+        let lower_atomic = |name: &str,
+                            arg_ty: TypeId,
+                            path: Vec<Proj>,
+                            intr_name: mires_object::jir::interns::StrId,
+                            is_store: bool,
+                            extra_use: bool| {
+            let mut values = vec![
+                vdef(arg_ty),       // 0: ptr/ref
+                vdef(t_usize),      // 1: val
+                vdef(t_ptr_uc),     // 2: RawView
+                vdef(t_ptr_align4), // 3: Cast(UnsafeCell -> Align4)
+                vdef(t_ptr_usize),  // 4: Cast(Align4 -> usize)
+            ];
+            let mut ops = vec![
+                mk_op(
+                    Some(2),
+                    OpKind::RawView {
+                        root: Root::Value(ValueId(0)),
+                        path,
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: t_ptr_uc,
+                        to: t_ptr_align4,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: t_ptr_align4,
+                        to: t_ptr_usize,
+                    },
+                ),
+            ];
+            if extra_use {
+                values.push(vdef(t_ptr_align4)); // 5: duplicate cast making RawView multi-use
+                ops.push(mk_op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: t_ptr_uc,
+                        to: t_ptr_align4,
+                    },
+                ));
+            }
+            let ret_val = if is_store {
+                ops.push(mk_op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: intr_name,
+                        types: vec![t_usize],
+                        fallback: None,
+                        args: vec![ValueId(4), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                    },
+                ));
+                None
+            } else {
+                let r_idx = values.len() as u32;
+                values.push(vdef(t_usize));
+                ops.push(mk_op(
+                    Some(r_idx),
+                    OpKind::Intrinsic {
+                        name: intr_name,
+                        types: vec![t_usize],
+                        fallback: None,
+                        args: vec![ValueId(4), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                    },
+                ));
+                Some(ValueId(r_idx))
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                sig: Signature {
+                    arguments: vec![arg_ty, t_usize],
+                    result: if is_store { t_unit } else { t_usize },
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(values),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: ops,
+                    term: RTerm::Return(ret_val),
+                }]),
+            };
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                byte_views: ByteViewPlan::RawByteDerefs,
+                heap: Some(&heap),
+                nested_clone: NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(&func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        // Positive 1: `&AtomicUsize` -> `(*self).v` -> `atomic_store_release` (safe Reference root!)
+        let js_ref_store = lower_atomic(
+            "atomic_ref_store",
+            t_ref_atomic,
+            vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t_uc_align4,
+                },
+            ],
+            s_store,
+            true,
+            false,
+        );
+        assert!(
+            !js_ref_store.contains("_track_field")
+                && !js_ref_store.contains("pod_elem_view")
+                && !js_ref_store.contains("$bo")
+                && !js_ref_store.contains("$pr")
+                && !js_ref_store.contains("typeof")
+                && !js_ref_store.contains("__rt.box(")
+                && js_ref_store.contains("[0]"),
+            "&AtomicUsize store must lower directly to .v[0] without tracking, checks, or proxies:\n{js_ref_store}"
+        );
+
+        // Positive 2: `*mut ArcInner` -> `(*ptr).weak.v` -> `atomic_xsub_release` (RMW on raw ptr!)
+        let js_arc_sub = lower_atomic(
+            "weak_drop_sub",
+            t_ptr_arc,
+            vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 1,
+                    ty: t_atomic,
+                },
+                Proj::Field {
+                    field: 0,
+                    ty: t_uc_align4,
+                },
+            ],
+            s_xsub,
+            false,
+            false,
+        );
+        assert!(
+            !js_arc_sub.contains("_track_field")
+                && !js_arc_sub.contains("pod_elem_view")
+                && !js_arc_sub.contains("$bo")
+                && !js_arc_sub.contains("$pr")
+                && !js_arc_sub.contains("typeof")
+                && !js_arc_sub.contains("__rt.box(")
+                && js_arc_sub.contains("[0]"),
+            "(*arc_inner).weak.v RMW atomic_xsub must lower directly to .weak.v[0]:\n{js_arc_sub}"
+        );
+
+        // Negative 1: `*mut ArcInner` -> `(*ptr).weak.v` -> pure `atomic_store_release` on raw ptr
+        // MUST fail closed (could initialize an uninit allocation shell).
+        let js_raw_store = lower_atomic(
+            "raw_arc_store",
+            t_ptr_arc,
+            vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 1,
+                    ty: t_atomic,
+                },
+                Proj::Field {
+                    field: 0,
+                    ty: t_uc_align4,
+                },
+            ],
+            s_store,
+            true,
+            false,
+        );
+        assert!(
+            js_raw_store.contains("typeof") && js_raw_store.contains("$f: 1"),
+            "pure atomic_store through raw pointer MUST fail closed and retain is_obj + owned_field_slot fallback:\n{js_raw_store}"
+        );
+
+        // Negative 2: `*mut MaybeUninit<AtomicUsize>` path crosses transparent union -> MUST fail closed!
+        let js_mu_sub = lower_atomic(
+            "mu_sub",
+            t_ptr_mu_atomic,
+            vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t_uc_align4,
+                },
+            ],
+            s_xsub,
+            false,
+            false,
+        );
+        assert!(
+            js_mu_sub.contains("typeof"),
+            "RawView crossing MaybeUninit transparent union MUST fail closed:\n{js_mu_sub}"
+        );
+
+        // Negative 3: multi-use `RawView` -> MUST fail closed (never emit runtime `__rt.box`)!
+        let js_multi = lower_atomic(
+            "multi_use_atomic",
+            t_ref_atomic,
+            vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: t_uc_align4,
+                },
+            ],
+            s_xsub,
+            false,
+            true,
+        );
+        assert!(
+            !js_multi.contains("__rt.box("),
+            "multi-use RawView MUST NOT emit runtime __rt.box:\n{js_multi}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds JIR fixtures covering Freeze/UnsafeCell/MaybeUninit/packed-Vec pod_init elision and Node execution"
+    )]
+    fn pod_init_elision_and_fail_closed_on_freeze_uninit_and_unsafe_cell() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::ptr::is_deeply_freeze_and_uninit_free;
+        use crate::lower::js::{host, unsize};
+        use crate::lower::{LowerInput, NestedClone};
+        use mires_jir_ssa::repr::{
+            Carrier, Func, Op, OpKind, Proj, RBlock, RCallee, RTerm, Root, ValueDef,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, CastKind, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            PointerForm, TransparentField, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::jir::OriginId;
+        use mires_object::opts::{Opts, Profile};
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let s_uc = interns.intern_str("UnsafeCell");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let s_uc_pair = interns.intern_str("AtomicPair");
+        let s_mu_pair = interns.intern_str("UninitPair");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        let s_vec = interns.intern_str("Vec");
+        let s_as_mut_slice = interns.intern_str("vec_as_mut_slice");
+        let s_consume = interns.intern_str("consume_addr_free");
+
+        let t_u32 = TypeId(1);
+        let t_usize = TypeId(2);
+        let t_pair = TypeId(3);
+        let t_ptr_pair = TypeId(4);
+        let t_ref_pair = TypeId(5);
+        let t_ref_mut_pair = TypeId(6);
+        let t_uc_u32 = TypeId(7);
+        let t_uc_pair = TypeId(8);
+        let t_ptr_uc_pair = TypeId(9);
+        let t_ref_uc_pair = TypeId(10);
+        let t_mu_u32 = TypeId(11);
+        let t_mu_pair = TypeId(12);
+        let t_ptr_mu_pair = TypeId(13);
+        let t_ref_mu_pair = TypeId(14);
+        let t_mu_whole_pair = TypeId(15);
+        let t_ptr_mu_whole = TypeId(16);
+        let t_vec_pair = TypeId(17);
+        let t_ref_mut_vec = TypeId(18);
+        let t_slice_pair = TypeId(19);
+        let t_ref_mut_slice = TypeId(20);
+
+        let sized = |sz: u64, al: u64| LayoutFacts::sized(sz, NonZeroU64::new(al).unwrap());
+        let plain_js = |peeled: TypeId, is_indirect: bool| JsFacts {
+            int: None,
+            is_indirect,
+            needs_clone: is_indirect,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        for (id, w) in [(t_u32, IntWidth::W32), (t_usize, IntWidth::W32)] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: w,
+                },
+                layout: sized(4, 4),
+                js: JsFacts {
+                    int: Some(IntFacts {
+                        signed: false,
+                        width: w,
+                    }),
+                    ..plain_js(id, false)
+                },
+            });
+        }
+
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: t_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: t_u32,
+                offset: 4,
+            },
+        ];
+        interns.intern_type(TypeDescriptor {
+            id: t_pair,
+            name: None,
+            kind: TypeKind::Tuple(vec![t_u32, t_u32]),
+            layout: sized(8, 4),
+            js: JsFacts {
+                fields: pair_fields,
+                ..plain_js(t_pair, true)
+            },
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_uc_u32,
+            name: Some(s_uc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: vec![t_u32],
+                kind: AdtKind::Struct {
+                    name: s_uc,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_u32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: t_u32,
+                }),
+                ..plain_js(t_u32, false)
+            },
+        });
+
+        let uc_pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_a),
+                ty: t_uc_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_b),
+                ty: t_u32,
+                offset: 4,
+            },
+        ];
+        interns.intern_type(TypeDescriptor {
+            id: t_uc_pair,
+            name: Some(s_uc_pair),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_uc_pair,
+                    fields: uc_pair_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                fields: uc_pair_fields,
+                ..plain_js(t_uc_pair, true)
+            },
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_u32,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: vec![t_u32],
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_u32,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(4, 4),
+            js: JsFacts {
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: t_u32,
+                }),
+                ..plain_js(t_u32, false)
+            },
+        });
+
+        let mu_pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_a),
+                ty: t_mu_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_b),
+                ty: t_mu_u32,
+                offset: 4,
+            },
+        ];
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_pair,
+            name: Some(s_mu_pair),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_mu_pair,
+                    fields: mu_pair_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                fields: mu_pair_fields,
+                ..plain_js(t_mu_pair, true)
+            },
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_whole_pair,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 14,
+                },
+                args: vec![t_pair],
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_pair,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(8, 4),
+            js: JsFacts {
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: t_pair,
+                }),
+                ..plain_js(t_pair, true)
+            },
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_vec_pair,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 20,
+                },
+                args: vec![t_pair],
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: sized(12, 4),
+            js: plain_js(t_vec_pair, true),
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_slice_pair,
+            name: None,
+            kind: TypeKind::Slice(t_pair),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: plain_js(t_slice_pair, true),
+        });
+
+        for (id, kind, sz, pf) in [
+            (
+                t_ptr_pair,
+                TypeKind::RawPointer {
+                    pointee: t_pair,
+                    mutable: true,
+                },
+                4,
+                PointerForm::Slot,
+            ),
+            (
+                t_ref_pair,
+                TypeKind::Reference {
+                    pointee: t_pair,
+                    mutable: false,
+                },
+                4,
+                PointerForm::Thin,
+            ),
+            (
+                t_ref_mut_pair,
+                TypeKind::Reference {
+                    pointee: t_pair,
+                    mutable: true,
+                },
+                4,
+                PointerForm::Thin,
+            ),
+            (
+                t_ptr_uc_pair,
+                TypeKind::RawPointer {
+                    pointee: t_uc_pair,
+                    mutable: true,
+                },
+                4,
+                PointerForm::Slot,
+            ),
+            (
+                t_ref_uc_pair,
+                TypeKind::Reference {
+                    pointee: t_uc_pair,
+                    mutable: false,
+                },
+                4,
+                PointerForm::Thin,
+            ),
+            (
+                t_ptr_mu_pair,
+                TypeKind::RawPointer {
+                    pointee: t_mu_pair,
+                    mutable: true,
+                },
+                4,
+                PointerForm::Slot,
+            ),
+            (
+                t_ref_mu_pair,
+                TypeKind::Reference {
+                    pointee: t_mu_pair,
+                    mutable: false,
+                },
+                4,
+                PointerForm::Thin,
+            ),
+            (
+                t_ptr_mu_whole,
+                TypeKind::RawPointer {
+                    pointee: t_mu_whole_pair,
+                    mutable: false,
+                },
+                4,
+                PointerForm::Slot,
+            ),
+            (
+                t_ref_mut_vec,
+                TypeKind::Reference {
+                    pointee: t_vec_pair,
+                    mutable: true,
+                },
+                4,
+                PointerForm::Thin,
+            ),
+            (
+                t_ref_mut_slice,
+                TypeKind::Reference {
+                    pointee: t_slice_pair,
+                    mutable: true,
+                },
+                8,
+                PointerForm::FatSlice,
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: sized(sz, 4),
+                js: JsFacts {
+                    pointer_form: Some(pf),
+                    ..plain_js(id, false)
+                },
+            });
+        }
+
+        // Direct predicate checks for `is_deeply_freeze_and_uninit_free`.
+        assert!(is_deeply_freeze_and_uninit_free(
+            &interns.types,
+            &interns,
+            t_pair
+        ));
+        assert!(!is_deeply_freeze_and_uninit_free(
+            &interns.types,
+            &interns,
+            t_uc_pair
+        ));
+        assert!(!is_deeply_freeze_and_uninit_free(
+            &interns.types,
+            &interns,
+            t_mu_pair
+        ));
+        assert!(!is_deeply_freeze_and_uninit_free(
+            &interns.types,
+            &interns,
+            t_mu_whole_pair
+        ));
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |res: Option<u32>, kind: OpKind| Op {
+            result: res.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let mut heap = HeapPlan {
+            any_boxed: true,
+            all_adts_boxed: true,
+            all_non_adt_boxed: true,
+            packed_arr_vec_types: BTreeSet::from([t_vec_pair]),
+            ..HeapPlan::default()
+        };
+        heap.addr_free_ref_params
+            .no_addr_no_ret
+            .insert(JsName::from("consume_addr_free"), 1);
+
+        let run_lower = |name: &str, func: &Func| -> String {
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let js_name = JsName::new(name.to_owned());
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                phase: crate::lower::LoweringPhase::BuildOnly,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                byte_views: ByteViewPlan::RawByteDerefs,
+                heap: Some(&heap),
+                nested_clone: NestedClone::default(),
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                track_panic_unwind: false,
+            };
+            let verified = func
+                .clone()
+                .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                    input.table,
+                    crate::opt::observed_carriers(func),
+                )
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let lower_deref_borrow = |name: &str,
+                                  ptr_ty: TypeId,
+                                  elem_ty: TypeId,
+                                  ref_ty: TypeId,
+                                  mutable: bool,
+                                  observe_addr: bool| {
+            let mut values = vec![vdef(ptr_ty), vdef(ref_ty)];
+            let mut ops = vec![mk_op(
+                Some(1),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![Proj::Deref],
+                    mutable,
+                },
+            )];
+            let (ret_ty, ret_v) = if observe_addr {
+                values.push(vdef(t_usize));
+                ops.push(mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(1),
+                        from: ref_ty,
+                        to: t_usize,
+                    },
+                ));
+                (t_usize, ValueId(2))
+            } else {
+                // Pass `&T` / `&mut T` to an address-free callee so `borrow_view_for` runs with
+                // `track_addr == false` (hitting `read_indirect_borrow_place` without being fused
+                // away into a field `Read`).
+                let _ = elem_ty;
+                values.push(vdef(t_u32));
+                ops.push(mk_op(
+                    Some(2),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 8,
+                                    local_hash: 90,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: s_consume,
+                        },
+                        args: vec![ValueId(1)],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                ));
+                (t_u32, ValueId(2))
+            };
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 8,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                sig: Signature {
+                    arguments: vec![ptr_ty],
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(values),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: ops,
+                    term: RTerm::Return(Some(ret_v)),
+                }]),
+            };
+            run_lower(name, &func)
+        };
+
+        // Positive 1: `&*raw_ptr` (`mutable: false`, `!track_addr`) on deeply-Freeze, uninit-free
+        // `(u32, u32)` elides `PodInitRef` and `!== undefined` guard completely!
+        let js_shared_pair =
+            lower_deref_borrow("read_pair", t_ptr_pair, t_pair, t_ref_pair, false, false);
+        assert!(
+            !js_shared_pair.contains("pod_init_ref") && !js_shared_pair.contains("undefined"),
+            "shared non-addr-tracked borrow of (u32, u32) must elide pod_init_ref and undefined check:\n{js_shared_pair}"
+        );
+
+        // Negative 1 (`bitvec` soundness): `&*raw_ptr` on `AtomicPair` (`UnsafeCell<u32>`) MUST keep `pod_init_ref`!
+        let js_uc_pair = lower_deref_borrow(
+            "read_uc_pair",
+            t_ptr_uc_pair,
+            t_uc_pair,
+            t_ref_uc_pair,
+            false,
+            false,
+        );
+        assert!(
+            js_uc_pair.contains("pod_init_ref"),
+            "shared borrow of UnsafeCell-containing struct MUST keep pod_init_ref:\n{js_uc_pair}"
+        );
+
+        // Negative 2 (`MaybeUninit` field soundness): `&*raw_ptr` on `UninitPair` MUST keep `pod_init_ref`!
+        let js_mu_pair = lower_deref_borrow(
+            "read_mu_pair",
+            t_ptr_mu_pair,
+            t_mu_pair,
+            t_ref_mu_pair,
+            false,
+            false,
+        );
+        assert!(
+            js_mu_pair.contains("pod_init_ref"),
+            "shared borrow of struct containing MaybeUninit fields MUST keep pod_init_ref:\n{js_mu_pair}"
+        );
+
+        // Negative 3 (`generic-array` soundness): `&mut *raw_ptr` (`mutable: true`) on unknown raw
+        // pointer MUST keep `pod_init_ref`!
+        let js_mut_pair =
+            lower_deref_borrow("mut_pair", t_ptr_pair, t_pair, t_ref_mut_pair, true, false);
+        assert!(
+            js_mut_pair.contains("pod_init_ref"),
+            "mutable borrow of unknown raw pointer MUST keep pod_init_ref:\n{js_mut_pair}"
+        );
+
+        // Positive 2: `track_addr == true` on unknown raw pointer in ReleaseSpeed guards `pod_init_slot`
+        // with inline `=== undefined` check instead of calling unconditionally.
+        let js_addr_pair =
+            lower_deref_borrow("addr_pair", t_ptr_pair, t_pair, t_ref_pair, false, true);
+        assert!(
+            js_addr_pair.contains("pod_init_slot") && js_addr_pair.contains("undefined"),
+            "addr-tracked borrow of unknown raw pointer must inline-guard pod_init_slot in ReleaseSpeed:\n{js_addr_pair}"
+        );
+
+        // Positive 3: mutable borrow of an element from a `packed_arr_vec_types` `Vec<(u32, u32)>`
+        // (`NativeVecAsMutSlice`) elides `pod_init_ref` completely!
+        let func_packed_mut = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_mut_vec, t_usize],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ref_mut_vec),   // 0: &mut Vec<(u32, u32)>
+                vdef(t_usize),         // 1: idx
+                vdef(t_ref_mut_slice), // 2: NativeVecAsMutSlice(v0)
+                vdef(t_ref_mut_pair),  // 3: &mut (*v2)[v1]
+                vdef(t_u32),           // 4: consume_addr_free(v3)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 99,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_as_mut_slice,
+                            },
+                            args: vec![ValueId(0)],
+                            semantic: CallSemantic::Standard(
+                                StandardOperation::NativeVecAsMutSlice,
+                            ),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 8,
+                                        local_hash: 90,
+                                    },
+                                    instantiation: 0,
+                                },
+                                link_name: s_consume,
+                            },
+                            args: vec![ValueId(3)],
+                            semantic: CallSemantic::Ordinary,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+        let js_pm = run_lower("packed_mut_elem", &func_packed_mut);
+        assert!(
+            !js_pm.contains("pod_init_ref") && !js_pm.contains("pod_init_slot"),
+            "mutable borrow from packed_arr_vec_types NativeVecAsMutSlice must elide pod_init_ref/slot:\n{js_pm}"
+        );
+
+        // Positive 4 & Soundness (in Node): `*const MaybeUninit<(u32, u32)> -> *const (u32, u32)`
+        // cast in `cast.rs` emits inline fast-path guard skipping `pod_init_slot` on initialized
+        // numeric slots & null `0`, while initializing `undefined` slots & string keys on polluted
+        // prototypes!
+        let func_mu_cast = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 3,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_mu_whole],
+                result: t_ptr_pair,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(t_ptr_mu_whole), vdef(t_ptr_pair)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![mk_op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: t_ptr_mu_whole,
+                        to: t_ptr_pair,
+                    },
+                )],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let js_mc = run_lower("mu_to_pair_ptr", &func_mu_cast);
+        assert!(
+            js_mc.contains("pod_init_slot") && js_mc.contains("undefined"),
+            "MaybeUninit->T cast in ReleaseSpeed must inline-guard pod_init_slot:\n{js_mc}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             let initCalls = 0;\n\
+             const origInit = __rt.pod_init_slot;\n\
+             __rt.pod_init_slot = (...a) => {{ initCalls++; return origInit(...a); }};\n\
+             {js_mc}\n\
+             // 1. Initialized numeric slot skips pod_init_slot.\n\
+             const initSlot = {{ $b: [{{ _0: 7, _1: 9 }}], $o: 0 }};\n\
+             initCalls = 0;\n\
+             const r1 = mu_to_pair_ptr(initSlot);\n\
+             if (r1 !== initSlot || initCalls !== 0) throw new Error('initialized slot called pod_init_slot: ' + initCalls);\n\
+             // 2. Null/dangling numeric pointer skips pod_init_slot.\n\
+             if (mu_to_pair_ptr(0) !== 0 || initCalls !== 0) throw new Error('null ptr called pod_init_slot: ' + initCalls);\n\
+             // 3. Uninitialized numeric slot calls pod_init_slot and materializes [0, 0].\n\
+             const uninitSlot = {{ $b: [undefined], $o: 0 }};\n\
+             const r3 = mu_to_pair_ptr(uninitSlot);\n\
+             if (r3 !== uninitSlot || initCalls !== 1 || uninitSlot.$b[0][0] !== 0 || uninitSlot.$b[0][1] !== 0) throw new Error('uninit slot not materialized');\n\
+             // 4. Polluted prototype string-keyed slot STILL calls pod_init_slot and sets own property!\n\
+             Object.prototype.leakField = [99, 99];\n\
+             try {{\n\
+               const obj = {{}};\n\
+               const strSlot = {{ $b: obj, $o: 'leakField' }};\n\
+               initCalls = 0;\n\
+               mu_to_pair_ptr(strSlot);\n\
+               if (initCalls !== 1 || !Object.prototype.hasOwnProperty.call(obj, 'leakField') || obj.leakField[0] !== 0) {{\n\
+                 throw new Error('polluted-proto string slot was not initialized');\n\
+               }}\n\
+             }} finally {{\n\
+               delete Object.prototype.leakField;\n\
+             }}\n\
+             console.log('OK');\n",
+            shim = mires_runtime::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
         );
     }
 }

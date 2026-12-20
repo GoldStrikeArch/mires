@@ -176,9 +176,12 @@ pub enum FlatParamKind {
     },
     /// A read-only closure parameter expanded at JIR level through nested `Closure`s and
     /// immutable `&Scalar` captures (depth `<= 3`). Never written or copied back.
+    /// `i64_pair_lanes` marks which expanded JIR sub-lanes (`bit k` for `lanes[k]`) carry
+    /// 64-bit integers split into `(lo, hi)` `Int32` lanes in Phase C.
     ClosureFlat {
         node: ClosureNode,
         lanes: Vec<TypeId>,
+        i64_pair_lanes: u64,
     },
     /// A 1-lane scalar reference (`&Scalar` / `&mut Scalar`) passed by value (and copied back iff
     /// [`ScalarRefAccess::MutWritten`]).
@@ -256,10 +259,19 @@ impl FlatParam {
         }
     }
 
-    pub(crate) fn closure_flat(ty: TypeId, node: ClosureNode, lanes: Vec<TypeId>) -> Self {
+    pub(crate) fn closure_flat(
+        ty: TypeId,
+        node: ClosureNode,
+        lanes: Vec<TypeId>,
+        i64_pair_lanes: u64,
+    ) -> Self {
         Self {
             ty,
-            kind: FlatParamKind::ClosureFlat { node, lanes },
+            kind: FlatParamKind::ClosureFlat {
+                node,
+                lanes,
+                i64_pair_lanes,
+            },
         }
     }
 
@@ -458,6 +470,19 @@ impl FlatParam {
         matches!(self.kind, FlatParamKind::I64Pair)
     }
 
+    /// Whether this parameter carries any `i64`/`u64` `(lo, hi)` pair lanes (either directly as
+    /// [`FlatParamKind::I64Pair`] or via expanded sub-lanes of [`FlatParamKind::ClosureFlat`]).
+    pub fn has_i64_pair_lanes(&self) -> bool {
+        matches!(
+            self.kind,
+            FlatParamKind::I64Pair
+                | FlatParamKind::ClosureFlat {
+                    i64_pair_lanes: 1..,
+                    ..
+                }
+        )
+    }
+
     /// The tagged-product shape when this is a `Tagged` parameter.
     pub fn tagged(&self) -> Option<&TaggedShape> {
         match &self.kind {
@@ -487,7 +512,11 @@ impl FlatParam {
             FlatParamKind::Aggregate { passed, .. } | FlatParamKind::MutEnum { passed, .. } => {
                 passed.len() as u32
             }
-            FlatParamKind::ClosureFlat { lanes, .. } => lanes.len() as u32,
+            FlatParamKind::ClosureFlat {
+                lanes,
+                i64_pair_lanes,
+                ..
+            } => lanes.len() as u32 + i64_pair_lanes.count_ones(),
             FlatParamKind::ScalarRef { .. } => 1,
             FlatParamKind::Slice { zero_offset, .. } => {
                 if *zero_offset {
@@ -1332,7 +1361,16 @@ impl FlatSig {
                             access: ParamAccess::ByValue,
                             ..
                         } => true,
-                        FlatParamKind::ClosureFlat { node, .. } => closure_node_pure_by_value(node),
+                        FlatParamKind::ClosureFlat {
+                            node,
+                            i64_pair_lanes,
+                            ..
+                        } => {
+                            let sub_idx = post_idx - cursor;
+                            let is_i64_lane =
+                                sub_idx < 64 && (*i64_pair_lanes & (1u64 << sub_idx)) != 0;
+                            !is_i64_lane && closure_node_pure_by_value(node)
+                        }
                         FlatParamKind::Aggregate { .. }
                         | FlatParamKind::ScalarRef { .. }
                         | FlatParamKind::MutEnum { .. }
@@ -1428,11 +1466,29 @@ impl FlatSig {
             .collect()
     }
 
-    /// Positions of 64-bit integer `(lo, hi)` pair parameters in JIR parameter numbering.
+    /// Positions of 64-bit integer `(lo, hi)` pair parameters in JIR parameter numbering
+    /// (both top-level [`FlatParamKind::I64Pair`] parameters and `i64`/`u64` sub-lanes expanded
+    /// from [`FlatParamKind::ClosureFlat`]).
     pub(crate) fn i64_pair_jir_positions(&self) -> Vec<usize> {
-        self.jir_param_positions()
-            .filter_map(|(pos, param)| matches!(param.kind, FlatParamKind::I64Pair).then_some(pos))
-            .collect()
+        let mut out = Vec::new();
+        for (pos, param) in self.jir_param_positions() {
+            match &param.kind {
+                FlatParamKind::I64Pair => out.push(pos),
+                FlatParamKind::ClosureFlat {
+                    lanes,
+                    i64_pair_lanes,
+                    ..
+                } if *i64_pair_lanes != 0 => {
+                    for lane_idx in 0..lanes.len().min(64) {
+                        if (*i64_pair_lanes & (1u64 << lane_idx)) != 0 {
+                            out.push(pos + lane_idx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The out-fields the callee copies back, as `(parameter position, field index)`, in the order
@@ -1614,7 +1670,8 @@ pub(super) fn flat_param_with_opaque(
         }
         if matches!(agg_desc.kind, TypeKind::Closure { .. }) {
             if let Some((node, lanes)) = closure_flat_shape_with_opaque(table, ty, opaque_types) {
-                return Some(FlatParam::closure_flat(aggregate, node, lanes));
+                let i64_lanes = closure_flat_i64_lane_mask(table, &lanes);
+                return Some(FlatParam::closure_flat(aggregate, node, lanes, i64_lanes));
             }
         }
         let (field_tys, passed) = flat_shape_with_opaque(table, aggregate, opaque_types)?;
@@ -1653,7 +1710,8 @@ pub(super) fn flat_param_with_opaque(
             if matches!(unpeeled_desc.kind, TypeKind::Closure { .. }) {
                 if let Some((node, lanes)) = closure_flat_shape_with_opaque(table, ty, opaque_types)
                 {
-                    return Some(FlatParam::closure_flat(aggregate, node, lanes));
+                    let i64_lanes = closure_flat_i64_lane_mask(table, &lanes);
+                    return Some(FlatParam::closure_flat(aggregate, node, lanes, i64_lanes));
                 }
             }
             if let Some(recursive) = recursive_shape_with_opaque(table, aggregate, opaque_types) {
@@ -2845,6 +2903,18 @@ fn build_closure_node(
     Some(ClosureNode::Value { ty })
 }
 
+fn closure_flat_i64_lane_mask(table: &TypeTable, lanes: &[TypeId]) -> u64 {
+    let mut mask = 0u64;
+    let mut js_lanes = lanes.len();
+    for (idx, &lane_ty) in lanes.iter().enumerate().take(64) {
+        if js_lanes < MAX_CLOSURE_FLAT_LANES && crate::lower::js::i64_pair::is_i64(table, lane_ty) {
+            mask |= 1u64 << idx;
+            js_lanes += 1;
+        }
+    }
+    mask
+}
+
 /// Builds a recursive read-only `ClosureFlat` capture tree for a `Closure`, `&Closure`, or
 /// `&mut Closure` parameter when it contains at least one nested `Closure` (depth `<= 3`) or
 /// immutable `Freeze` `&Scalar` capture.
@@ -3098,11 +3168,20 @@ pub(super) fn shape_agrees_with_ref_check(
         FlatParamKind::Recursive(recursive) => {
             recursive_shape_with_opaque(types, shape.ty, opaque_types).as_ref() == Some(recursive)
         }
-        FlatParamKind::ClosureFlat { node, lanes } => {
-            closure_flat_shape_with_opaque(types, node.outer_ty(), opaque_types).is_some_and(
-                |(other_node, other_lanes)| other_node == *node && other_lanes == *lanes,
-            )
-        }
+        FlatParamKind::ClosureFlat {
+            node,
+            lanes,
+            i64_pair_lanes,
+        } => closure_flat_shape_with_opaque(types, node.outer_ty(), opaque_types).is_some_and(
+            |(other_node, other_lanes)| {
+                other_node == *node
+                    && other_lanes == *lanes
+                    && (0..other_lanes.len().min(64)).all(|idx| {
+                        (*i64_pair_lanes & (1u64 << idx)) == 0
+                            || crate::lower::js::i64_pair::is_i64(types, other_lanes[idx])
+                    })
+            },
+        ),
         FlatParamKind::Aggregate {
             field_tys,
             passed,
@@ -3703,7 +3782,7 @@ mod v6_2d_tests {
         let flat = flat_param(&table, mut_ref_outer, true)
             .expect("&mut OuterClosure(InnerClosure(&bool, &u32, &mut u32)) must flatten");
         match flat.kind {
-            FlatParamKind::ClosureFlat { node, lanes } => {
+            FlatParamKind::ClosureFlat { node, lanes, .. } => {
                 // `&bool` -> `bool`, `&u32` -> `u32`, `&mut u32` -> kept as `&mut u32` Value!
                 assert_eq!(lanes, vec![bool_ty, u32_ty, mut_ref_u32_ty]);
                 assert!(matches!(

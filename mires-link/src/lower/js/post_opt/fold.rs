@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use mires_jsast::jsast::{
-    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -312,26 +312,122 @@ pub(super) fn is_guaranteed_int_expr(expr: &Expr) -> bool {
     }
 }
 
+fn is_proven_number_expr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool {
+    if is_proven_number_expr(expr) {
+        return true;
+    }
+    if int_locals.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Ident(id) => int_locals.contains(id),
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => {
+            is_proven_number_expr_with(inner, int_locals)
+        }
+        Expr::Binary(
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem,
+            l,
+            r,
+        ) => is_proven_number_expr_with(l, int_locals) || is_proven_number_expr_with(r, int_locals),
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_proven_number_expr_with(l, int_locals) && is_proven_number_expr_with(r, int_locals)
+        }
+        Expr::Cond(_, t, e) => {
+            is_proven_number_expr_with(t, int_locals) && is_proven_number_expr_with(e, int_locals)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to an exact integer (or a proven non-`-0.0`
+/// numeric local / arithmetic over proven non-`-0.0` numbers, never a string, bool, `-0.0`,
+/// BigInt, or object), so `0 + expr`, `expr + 0`, and `expr - 0` are `Object.is`-identical to
+/// `expr`.
+fn is_guaranteed_int_expr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool {
+    if is_guaranteed_int_expr(expr) {
+        return true;
+    }
+    if int_locals.is_empty() {
+        return false;
+    }
+    match expr {
+        Expr::Ident(id) => int_locals.contains(id),
+        Expr::Unary(UnOp::BitNot, inner) => is_proven_number_expr_with(inner, int_locals),
+        Expr::Binary(
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            l,
+            r,
+        ) => is_proven_number_expr_with(l, int_locals) || is_proven_number_expr_with(r, int_locals),
+        Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
+            is_guaranteed_int_expr_with(l, int_locals) && is_guaranteed_int_expr_with(r, int_locals)
+        }
+        Expr::Cond(_, t, e) => {
+            is_guaranteed_int_expr_with(t, int_locals) && is_guaranteed_int_expr_with(e, int_locals)
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` iff `expr` inside `arr[0 + expr]` / `arr[expr + 0]` (or `(0 + expr) >>> 0` /
 /// `(0 + expr) | 0`) is proven to be a non-`-0.0` JS `Number` expression (rejecting arbitrary
 /// `Ident`/`Member`/string/BigInt/bool/object expressions where `0 + expr` coerces differently).
-fn is_numeric_index_subexpr(expr: &Expr) -> bool {
-    if is_guaranteed_int_expr(expr) {
+fn is_numeric_index_subexpr_with(expr: &Expr, int_locals: &HashSet<String>) -> bool {
+    if is_guaranteed_int_expr_with(expr, int_locals) {
         return true;
     }
     match expr {
         Expr::Num(n) => n.is_finite() && !(*n == 0.0 && n.is_sign_negative()),
-        Expr::Unary(UnOp::Neg, inner) => is_numeric_index_subexpr(inner),
+        Expr::Unary(UnOp::Neg, inner) => is_numeric_index_subexpr_with(inner, int_locals),
         Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, l, r) => {
-            is_numeric_index_subexpr(l) && is_numeric_index_subexpr(r)
+            is_numeric_index_subexpr_with(l, int_locals)
+                && is_numeric_index_subexpr_with(r, int_locals)
         }
-        Expr::Cond(_, t, e) => is_numeric_index_subexpr(t) && is_numeric_index_subexpr(e),
+        Expr::Cond(_, t, e) => {
+            is_numeric_index_subexpr_with(t, int_locals)
+                && is_numeric_index_subexpr_with(e, int_locals)
+        }
         Expr::Call(callee, args) => {
             math_member(callee).is_some()
                 || (matches!(args.as_slice(), [ArgOrElem::Value(_)])
                     && matches!(callee.as_ref(), Expr::Member(_, m) if m == "charCodeAt"))
         }
         _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` is a pure, side-effect-free, repeatable operand safe to evaluate once
+/// instead of twice in strict-equality folding (`if (E1 === E2) { p = true } else { p = E1 === E2 }`).
+pub(super) fn is_pure_repeatable_eq_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_)
+        | Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined => true,
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => is_pure_repeatable_eq_expr(obj),
+        Expr::Index(obj, idx) | Expr::Binary(_, obj, idx) => {
+            is_pure_repeatable_eq_expr(obj) && is_pure_repeatable_eq_expr(idx)
+        }
+        Expr::Call(..)
+        | Expr::New(..)
+        | Expr::Assign(..)
+        | Expr::CompoundAssign(..)
+        | Expr::Cond(..)
+        | Expr::Object(..)
+        | Expr::Array(..)
+        | Expr::Seq(..)
+        | Expr::Arrow(..)
+        | Expr::Raw(_) => false,
     }
 }
 
@@ -388,14 +484,19 @@ fn is_pos_zero_or_zero_local(expr: &Expr, zero_locals: &HashSet<String>) -> bool
         || (!zero_locals.is_empty() && matches!(expr, Expr::Ident(id) if zero_locals.contains(id)))
 }
 
-fn strip_zero_add_index(idx: &mut Expr, zero_locals: &HashSet<String>) -> bool {
+fn strip_zero_add_index(
+    idx: &mut Expr,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> bool {
     match idx {
         Expr::Ident(id) if !zero_locals.is_empty() && zero_locals.contains(id) => {
             *idx = Expr::Num(0.0);
             true
         }
         Expr::Binary(BinOp::Add, il, ir)
-            if is_pos_zero_or_zero_local(il, zero_locals) && is_numeric_index_subexpr(ir) =>
+            if is_pos_zero_or_zero_local(il, zero_locals)
+                && is_numeric_index_subexpr_with(ir, int_locals) =>
         {
             let taken = std::mem::replace(idx, Expr::Undefined);
             let Expr::Binary(BinOp::Add, _, ir) = taken else {
@@ -405,7 +506,8 @@ fn strip_zero_add_index(idx: &mut Expr, zero_locals: &HashSet<String>) -> bool {
             true
         }
         Expr::Binary(BinOp::Add, il, ir)
-            if is_pos_zero_or_zero_local(ir, zero_locals) && is_numeric_index_subexpr(il) =>
+            if is_pos_zero_or_zero_local(ir, zero_locals)
+                && is_numeric_index_subexpr_with(il, int_locals) =>
         {
             let taken = std::mem::replace(idx, Expr::Undefined);
             let Expr::Binary(BinOp::Add, il, _) = taken else {
@@ -420,14 +522,18 @@ fn strip_zero_add_index(idx: &mut Expr, zero_locals: &HashSet<String>) -> bool {
 
 /// Folds subexpressions of an assignment target without turning the LHS itself into a non-lvalue
 /// (enforced structurally by [`AssignTarget`]).
-fn fold_assign_target(lhs: &mut AssignTarget, zero_locals: &HashSet<String>) -> bool {
+fn fold_assign_target(
+    lhs: &mut AssignTarget,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> bool {
     match lhs {
         AssignTarget::Ident(_) => false,
-        AssignTarget::Member(obj, _) => fold_expr_with_zeros(obj, zero_locals),
+        AssignTarget::Member(obj, _) => fold_expr_with_locals(obj, zero_locals, int_locals),
         AssignTarget::Index(arr, idx) => {
-            let mut changed = fold_expr_with_zeros(arr, zero_locals);
-            changed |= fold_expr_with_zeros(idx, zero_locals);
-            changed |= strip_zero_add_index(idx, zero_locals);
+            let mut changed = fold_expr_with_locals(arr, zero_locals, int_locals);
+            changed |= fold_expr_with_locals(idx, zero_locals, int_locals);
+            changed |= strip_zero_add_index(idx, zero_locals, int_locals);
             changed
         }
     }
@@ -516,8 +622,9 @@ fn fold_index(
     idx: &mut Expr,
     changed: &mut bool,
     zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
 ) -> Option<Expr> {
-    *changed |= strip_zero_add_index(idx, zero_locals);
+    *changed |= strip_zero_add_index(idx, zero_locals, int_locals);
     let k = exact_u32(idx)? as usize;
     match arr {
         Expr::Array(items) => take_pure_array_elem(items, k),
@@ -836,25 +943,121 @@ fn fold_unary(op: UnOp, inner: &mut Expr) -> Option<Expr> {
     }
 }
 
-/// Folds `true ? a : b`, `false ? a : b`, and `!bool_expr ? 0 : 1` (keeping Smi ternary `bool ? 1 : 0`
-/// rather than Oddball `bool | 0`).
-fn fold_cond(cond: &mut Expr, then_e: &mut Expr, else_e: &mut Expr) -> Option<Expr> {
+fn is_pure_non_neg_zero_num(
+    expr: &Expr,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::Num(n) => n.is_finite() && !(*n == 0.0 && n.is_sign_negative()),
+        Expr::Unary(UnOp::Neg, inner) => {
+            matches!(inner.as_ref(), Expr::Num(n) if n.is_finite() && *n > 0.0)
+        }
+        Expr::Ident(id) => zero_locals.contains(id) || int_locals.contains(id),
+        _ => false,
+    }
+}
+
+/// Folds `true ? a : b`, `false ? a : b`, `!bool_expr ? 0 : 1` (keeping Smi ternary
+/// `bool ? 1 : 0` rather than Oddball `bool | 0`), and zero-offset ternaries:
+/// - `x === 0 ? base : base + x` -> `base + x` (or `x` when `base` is `+0` and `x` is proven
+///   non-`-0.0` numeric/integer), and `!== 0` / commuted variants.
+/// - `x === 0 ? 0 : x` -> `x` when `x` is proven non-`-0.0` numeric/integer.
+/// - `x === 0 ? base : (base + x) >>> 0` / `x === 0 ? 0 : x >>> 0` -> `(base + x) >>> 0` / `x >>> 0`.
+fn fold_cond(
+    cond: &mut Expr,
+    then_e: &mut Expr,
+    else_e: &mut Expr,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> Option<Expr> {
     match cond {
-        Expr::Bool(true) => Some(std::mem::replace(then_e, Expr::Undefined)),
-        Expr::Bool(false) => Some(std::mem::replace(else_e, Expr::Undefined)),
+        Expr::Bool(true) => return Some(std::mem::replace(then_e, Expr::Undefined)),
+        Expr::Bool(false) => return Some(std::mem::replace(else_e, Expr::Undefined)),
         Expr::Unary(UnOp::Not, inner)
             if is_bool_expr(inner)
                 && exact_i32(then_e) == Some(0)
                 && exact_i32(else_e) == Some(1) =>
         {
-            Some(jsast::cond(
+            return Some(jsast::cond(
                 std::mem::replace(inner.as_mut(), Expr::Undefined),
                 Expr::Num(1.0),
                 Expr::Num(0.0),
-            ))
+            ));
         }
-        _ => None,
+        _ => {}
     }
+
+    let (x, is_eq) = match &*cond {
+        Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) => {
+            let is_eq = *op == BinOp::StrictEq;
+            if exact_f64_lit(r).is_some_and(|v| v == 0.0)
+                || is_pos_zero_or_zero_local(r, zero_locals)
+            {
+                (l.as_ref(), is_eq)
+            } else if exact_f64_lit(l).is_some_and(|v| v == 0.0)
+                || is_pos_zero_or_zero_local(l, zero_locals)
+            {
+                (r.as_ref(), is_eq)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    if !is_pure_index_expr(x) {
+        return None;
+    }
+    let (zero_arm, nonzero_arm) = if is_eq {
+        (then_e, else_e)
+    } else {
+        (else_e, then_e)
+    };
+
+    // `x === 0 ? 0 : x` -> `x` when `x` is proven non-`-0.0` numeric/integer (note: inner `0 + x`
+    // may already have folded to `x` bottom-up before `fold_cond` sees the ternary).
+    if is_pos_zero_or_zero_local(zero_arm, zero_locals)
+        && nonzero_arm == x
+        && is_guaranteed_int_expr_with(x, int_locals)
+    {
+        return Some(std::mem::replace(nonzero_arm, Expr::Undefined));
+    }
+
+    // `x === 0 ? base : base + x` (or `x + base`) -> `base + x` (or `x` when `base == 0` and
+    // `x` is proven non-`-0.0` numeric/integer). Sound for every JS value of `x` (including
+    // `-0.0`, `NaN`, strings, BigInt, objects) because `base` is a pure finite non-`-0.0` number.
+    if is_pure_non_neg_zero_num(zero_arm, zero_locals, int_locals) {
+        if let Expr::Binary(BinOp::Add, nl, nr) = nonzero_arm {
+            let matches_add = (nl.as_ref() == &*zero_arm && nr.as_ref() == x)
+                || (nl.as_ref() == x && nr.as_ref() == &*zero_arm);
+            if matches_add {
+                if let Some(folded) = fold_add_sub(BinOp::Add, nl, nr, zero_locals, int_locals) {
+                    return Some(folded);
+                }
+                return Some(std::mem::replace(nonzero_arm, Expr::Undefined));
+            }
+        }
+    }
+
+    // `x === 0 ? 0 : x >>> 0` and `x === 0 ? base : (base + x) >>> 0` (for exact `u32` `base`).
+    if let Expr::Binary(BinOp::UShr, inner, sh) = nonzero_arm {
+        if exact_i32(sh) == Some(0) {
+            if is_pos_zero_or_zero_local(zero_arm, zero_locals) && inner.as_ref() == x {
+                return Some(std::mem::replace(nonzero_arm, Expr::Undefined));
+            }
+            if is_pos_zero_or_zero_local(zero_arm, zero_locals) || exact_u32(zero_arm).is_some() {
+                if let Expr::Binary(BinOp::Add, nl, nr) = inner.as_ref() {
+                    let matches_add = (nl.as_ref() == &*zero_arm && nr.as_ref() == x)
+                        || (nl.as_ref() == x && nr.as_ref() == &*zero_arm);
+                    if matches_add {
+                        return Some(std::mem::replace(nonzero_arm, Expr::Undefined));
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn fold_strict_eq_ne(is_eq: bool, l: &mut Expr, r: &mut Expr) -> Option<Expr> {
@@ -891,6 +1094,7 @@ fn fold_add_sub(
     l: &mut Expr,
     r: &mut Expr,
     zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
 ) -> Option<Expr> {
     match op {
         BinOp::Add => match (exact_i32(l), exact_i32(r)) {
@@ -904,10 +1108,14 @@ fn fold_add_sub(
                     None
                 }
             }
-            _ if is_pos_zero_or_zero_local(l, zero_locals) && is_guaranteed_int_expr(r) => {
+            _ if is_pos_zero_or_zero_local(l, zero_locals)
+                && is_guaranteed_int_expr_with(r, int_locals) =>
+            {
                 Some(std::mem::replace(r, Expr::Undefined))
             }
-            _ if is_pos_zero_or_zero_local(r, zero_locals) && is_guaranteed_int_expr(l) => {
+            _ if is_pos_zero_or_zero_local(r, zero_locals)
+                && is_guaranteed_int_expr_with(l, int_locals) =>
+            {
                 Some(std::mem::replace(l, Expr::Undefined))
             }
             _ => None,
@@ -921,7 +1129,9 @@ fn fold_add_sub(
                     None
                 }
             }
-            _ if is_pos_zero_or_zero_local(r, zero_locals) && is_guaranteed_int_expr(l) => {
+            _ if is_pos_zero_or_zero_local(r, zero_locals)
+                && is_guaranteed_int_expr_with(l, int_locals) =>
+            {
                 Some(std::mem::replace(l, Expr::Undefined))
             }
             _ => None,
@@ -930,12 +1140,16 @@ fn fold_add_sub(
     }
 }
 
-fn fold_bit_or_zero(other: &Expr, zero_locals: &HashSet<String>) -> Option<Expr> {
+fn fold_bit_or_zero(
+    other: &Expr,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> Option<Expr> {
     if is_already_i32_expr(other) {
         return Some(other.clone());
     }
     let wrap_i32 = |inner: &Expr| {
-        fold_bit_or_zero(inner, zero_locals).unwrap_or_else(|| {
+        fold_bit_or_zero(inner, zero_locals, int_locals).unwrap_or_else(|| {
             Expr::Binary(
                 BinOp::BitOr,
                 Box::new(inner.clone()),
@@ -965,12 +1179,14 @@ fn fold_bit_or_zero(other: &Expr, zero_locals: &HashSet<String>) -> Option<Expr>
             Some(wrap_i32(lhs))
         }
         Expr::Binary(BinOp::Add, zero, rhs)
-            if is_pos_zero_or_zero_local(zero, zero_locals) && is_numeric_index_subexpr(rhs) =>
+            if is_pos_zero_or_zero_local(zero, zero_locals)
+                && is_numeric_index_subexpr_with(rhs, int_locals) =>
         {
             Some(wrap_i32(rhs))
         }
         Expr::Binary(BinOp::Add, lhs, zero)
-            if is_pos_zero_or_zero_local(zero, zero_locals) && is_numeric_index_subexpr(lhs) =>
+            if is_pos_zero_or_zero_local(zero, zero_locals)
+                && is_numeric_index_subexpr_with(lhs, int_locals) =>
         {
             Some(wrap_i32(lhs))
         }
@@ -999,7 +1215,12 @@ fn fold_nested_bit_and(other: &Expr, outer_mask: i32) -> Option<Expr> {
     }
 }
 
-fn fold_ushr(l: &Expr, r: &Expr, zero_locals: &HashSet<String>) -> Option<Expr> {
+fn fold_ushr(
+    l: &Expr,
+    r: &Expr,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> Option<Expr> {
     if let (Some(a), Some(b)) = (to_i32_bits(l), to_i32_bits(r)) {
         return Some(Expr::Num(((a as u32).wrapping_shr(b as u32)) as f64));
     }
@@ -1022,7 +1243,7 @@ fn fold_ushr(l: &Expr, r: &Expr, zero_locals: &HashSet<String>) -> Option<Expr> 
         return Some(l.clone());
     }
     let wrap_u32 = |inner: &Expr| {
-        fold_ushr(inner, r, zero_locals).unwrap_or_else(|| {
+        fold_ushr(inner, r, zero_locals, int_locals).unwrap_or_else(|| {
             Expr::Binary(
                 BinOp::UShr,
                 Box::new(inner.clone()),
@@ -1038,12 +1259,14 @@ fn fold_ushr(l: &Expr, r: &Expr, zero_locals: &HashSet<String>) -> Option<Expr> 
             return Some(wrap_u32(lhs));
         }
         Expr::Binary(BinOp::Add, zero, rhs)
-            if is_pos_zero_or_zero_local(zero, zero_locals) && is_numeric_index_subexpr(rhs) =>
+            if is_pos_zero_or_zero_local(zero, zero_locals)
+                && is_numeric_index_subexpr_with(rhs, int_locals) =>
         {
             return Some(wrap_u32(rhs));
         }
         Expr::Binary(BinOp::Add, lhs, zero)
-            if is_pos_zero_or_zero_local(zero, zero_locals) && is_numeric_index_subexpr(lhs) =>
+            if is_pos_zero_or_zero_local(zero, zero_locals)
+                && is_numeric_index_subexpr_with(lhs, int_locals) =>
         {
             return Some(wrap_u32(lhs));
         }
@@ -1362,11 +1585,12 @@ fn fold_binary(
     l: &mut Expr,
     r: &mut Expr,
     zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
 ) -> Option<Expr> {
     match op {
         BinOp::StrictEq => fold_strict_eq_ne(true, l, r),
         BinOp::StrictNe => fold_strict_eq_ne(false, l, r),
-        BinOp::Add | BinOp::Sub => fold_add_sub(op, l, r, zero_locals),
+        BinOp::Add | BinOp::Sub => fold_add_sub(op, l, r, zero_locals, int_locals),
         BinOp::And => match (&*l, &*r) {
             (Expr::Bool(true), _) => Some(std::mem::replace(r, Expr::Undefined)),
             (Expr::Bool(false), _) => Some(Expr::Bool(false)),
@@ -1386,8 +1610,8 @@ fn fold_binary(
         },
         BinOp::BitOr => match (to_i32_bits(l), to_i32_bits(r)) {
             (Some(a), Some(b)) => Some(num_expr_i32(a | b)),
-            (None, Some(0)) => fold_bit_or_zero(l, zero_locals),
-            (Some(0), None) => fold_bit_or_zero(r, zero_locals),
+            (None, Some(0)) => fold_bit_or_zero(l, zero_locals, int_locals),
+            (Some(0), None) => fold_bit_or_zero(r, zero_locals, int_locals),
             _ => exact_bigint_lit(l)
                 .zip(exact_bigint_lit(r))
                 .map(|(a, b)| jsast::bigint(a | b)),
@@ -1414,7 +1638,7 @@ fn fold_binary(
             (Some(a), Some(b)) => Some(num_expr_i32(a.wrapping_shr(b as u32))),
             _ => None,
         },
-        BinOp::UShr => fold_ushr(l, r, zero_locals),
+        BinOp::UShr => fold_ushr(l, r, zero_locals, int_locals),
         BinOp::Rem => match (exact_u32(l), exact_u32(r)) {
             (Some(a), Some(b)) if b > 0 => Some(Expr::Num((a % b) as f64)),
             (_, Some(c)) if c >= 2 && c.is_power_of_two() && is_proven_u32_int(l) => {
@@ -1431,7 +1655,11 @@ fn fold_binary(
     }
 }
 
-fn fold_expr_with_zeros(expr: &mut Expr, zero_locals: &HashSet<String>) -> bool {
+fn fold_expr_with_locals(
+    expr: &mut Expr,
+    zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
+) -> bool {
     let mut changed = false;
     let replacement: Option<Expr> = match expr {
         Expr::Ident(_)
@@ -1443,70 +1671,70 @@ fn fold_expr_with_zeros(expr: &mut Expr, zero_locals: &HashSet<String>) -> bool 
         | Expr::BigInt(_)
         | Expr::Raw(_) => return false,
         Expr::Member(obj, prop) => {
-            changed |= fold_expr_with_zeros(obj, zero_locals);
+            changed |= fold_expr_with_locals(obj, zero_locals, int_locals);
             fold_member(obj, prop)
         }
         Expr::Index(arr, idx) => {
-            changed |= fold_expr_with_zeros(arr, zero_locals);
-            changed |= fold_expr_with_zeros(idx, zero_locals);
-            fold_index(arr, idx, &mut changed, zero_locals)
+            changed |= fold_expr_with_locals(arr, zero_locals, int_locals);
+            changed |= fold_expr_with_locals(idx, zero_locals, int_locals);
+            fold_index(arr, idx, &mut changed, zero_locals, int_locals)
         }
         Expr::Call(callee, args) => {
-            changed |= fold_expr_with_zeros(callee, zero_locals);
+            changed |= fold_expr_with_locals(callee, zero_locals, int_locals);
             for a in args.iter_mut() {
-                changed |= fold_expr_with_zeros(a.expr_mut(), zero_locals);
+                changed |= fold_expr_with_locals(a.expr_mut(), zero_locals, int_locals);
             }
             fold_call(callee, args)
         }
         Expr::New(c, args) => {
-            changed |= fold_expr_with_zeros(c, zero_locals);
+            changed |= fold_expr_with_locals(c, zero_locals, int_locals);
             for a in args.iter_mut() {
-                changed |= fold_expr_with_zeros(a.expr_mut(), zero_locals);
+                changed |= fold_expr_with_locals(a.expr_mut(), zero_locals, int_locals);
             }
             None
         }
         Expr::Unary(op, inner) => {
-            changed |= fold_expr_with_zeros(inner, zero_locals);
+            changed |= fold_expr_with_locals(inner, zero_locals, int_locals);
             fold_unary(*op, inner)
         }
         Expr::Binary(op, l, r) => {
-            changed |= fold_expr_with_zeros(l, zero_locals);
-            changed |= fold_expr_with_zeros(r, zero_locals);
-            fold_binary(*op, l, r, zero_locals)
+            changed |= fold_expr_with_locals(l, zero_locals, int_locals);
+            changed |= fold_expr_with_locals(r, zero_locals, int_locals);
+            fold_binary(*op, l, r, zero_locals, int_locals)
         }
         Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
-            changed |= fold_assign_target(l, zero_locals);
-            changed |= fold_expr_with_zeros(r, zero_locals);
+            changed |= fold_assign_target(l, zero_locals, int_locals);
+            changed |= fold_expr_with_locals(r, zero_locals, int_locals);
             None
         }
         Expr::Cond(c, t, e) => {
-            changed |= fold_expr_with_zeros(c, zero_locals);
+            changed |= fold_expr_with_locals(c, zero_locals, int_locals);
             changed |= unwrap_double_not_cond(c);
-            changed |= fold_expr_with_zeros(t, zero_locals);
-            changed |= fold_expr_with_zeros(e, zero_locals);
-            fold_cond(c, t, e)
+            changed |= fold_expr_with_locals(t, zero_locals, int_locals);
+            changed |= fold_expr_with_locals(e, zero_locals, int_locals);
+            fold_cond(c, t, e, zero_locals, int_locals)
         }
         Expr::Object(entries) => {
             for (_, v) in entries.iter_mut() {
-                changed |= fold_expr_with_zeros(v, zero_locals);
+                changed |= fold_expr_with_locals(v, zero_locals, int_locals);
             }
             None
         }
         Expr::Array(items) => {
             for item in items.iter_mut() {
-                changed |= fold_expr_with_zeros(item.expr_mut(), zero_locals);
+                changed |= fold_expr_with_locals(item.expr_mut(), zero_locals, int_locals);
             }
             None
         }
         Expr::Seq(items) => {
             for item in items.iter_mut() {
-                changed |= fold_expr_with_zeros(item, zero_locals);
+                changed |= fold_expr_with_locals(item, zero_locals, int_locals);
             }
             None
         }
         Expr::Arrow(_, ArrowBody::Expr(b)) => {
             let empty = HashSet::new();
-            changed |= fold_expr_with_zeros(b, &empty);
+            changed |= fold_expr_with_locals(b, &empty, &empty);
             None
         }
         Expr::Arrow(_, ArrowBody::Block(stmts)) => {
@@ -1527,7 +1755,7 @@ fn fold_expr_with_zeros(expr: &mut Expr, zero_locals: &HashSet<String>) -> bool 
 #[cfg(test)]
 pub(super) fn fold_expr(expr: &mut Expr) -> bool {
     let empty = HashSet::new();
-    fold_expr_with_zeros(expr, &empty)
+    fold_expr_with_locals(expr, &empty, &empty)
 }
 
 fn stmt_definitely_exits_switch(stmt: &Stmt) -> bool {
@@ -1977,6 +2205,338 @@ fn collect_const_zero_locals(stmts: &[Stmt], local_names: &HashSet<String>) -> H
         .collect()
 }
 
+/// Collects non-parameter local variables with a dominating top-level initialization whose EVERY
+/// write in `stmts` produces a proven non-`-0.0` JS `Number` (typically loop counters and integer
+/// indices initialized to `0` and updated by `+`/`-`/`+=`/`-=`/bitwise ops).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass AST write/read collector paired with greatest-fixed-point numeric pruning"
+)]
+fn collect_proven_int_locals(stmts: &[Stmt], local_names: &HashSet<String>) -> HashSet<String> {
+    if local_names.is_empty() || stmts.len() < 2 {
+        return HashSet::new();
+    }
+    enum IntWrite<'a> {
+        Assign(&'a Expr),
+        CompoundAddSub(&'a Expr),
+    }
+    struct IntCandInfo<'a> {
+        def_stmt_idx: usize,
+        writes: Vec<IntWrite<'a>>,
+        has_invalid_write: bool,
+        reads: usize,
+        decls: usize,
+        first_read_stmt_idx: usize,
+        in_closure: bool,
+        shadowed: bool,
+    }
+    let mut cands: HashMap<&str, IntCandInfo<'_>> = HashMap::new();
+    for (i, stmt) in stmts[..stmts.len() - 1].iter().enumerate() {
+        let mut add = |name: &str| {
+            if let Some(key) = local_names.get(name) {
+                cands.entry(key.as_str()).or_insert(IntCandInfo {
+                    def_stmt_idx: i,
+                    writes: Vec::new(),
+                    has_invalid_write: false,
+                    reads: 0,
+                    decls: 0,
+                    first_read_stmt_idx: usize::MAX,
+                    in_closure: false,
+                    shadowed: false,
+                });
+            }
+        };
+        match stmt {
+            Stmt::Let(name, Some(_)) | Stmt::Const(name, _) => add(name),
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if init.is_some() {
+                        add(name);
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), _)) => add(name),
+            _ => {}
+        }
+    }
+    if cands.is_empty() {
+        return HashSet::new();
+    }
+
+    struct IntScan<'a> {
+        cands: HashMap<&'a str, IntCandInfo<'a>>,
+        cur_stmt_idx: usize,
+        in_closure: bool,
+        has_raw: bool,
+    }
+    impl<'a> IntScan<'a> {
+        fn note_assign(&mut self, name: &str, rhs: &'a Expr) {
+            if let Some(u) = self.cands.get_mut(name) {
+                u.writes.push(IntWrite::Assign(rhs));
+                u.in_closure |= self.in_closure;
+            }
+        }
+        fn note_compound(&mut self, name: &str, op: CompoundOp, rhs: &'a Expr) {
+            if let Some(u) = self.cands.get_mut(name) {
+                if matches!(op, CompoundOp::Add | CompoundOp::Sub) {
+                    u.writes.push(IntWrite::CompoundAddSub(rhs));
+                } else {
+                    u.has_invalid_write = true;
+                }
+                u.in_closure |= self.in_closure;
+            }
+        }
+        fn note_read(&mut self, name: &str) {
+            if let Some(u) = self.cands.get_mut(name) {
+                u.reads += 1;
+                if self.cur_stmt_idx < u.first_read_stmt_idx {
+                    u.first_read_stmt_idx = self.cur_stmt_idx;
+                }
+                u.in_closure |= self.in_closure;
+            }
+        }
+        fn note_decl(&mut self, name: &str) {
+            if !self.in_closure {
+                if let Some(u) = self.cands.get_mut(name) {
+                    u.decls += 1;
+                }
+            }
+        }
+        fn note_shadow(&mut self, name: &str, in_cl: bool) {
+            if let Some(u) = self.cands.get_mut(name) {
+                u.shadowed = true;
+                u.in_closure |= in_cl;
+            }
+        }
+        fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
+            for p in params {
+                self.note_shadow(p, true);
+            }
+            let prev = self.in_closure;
+            self.in_closure = true;
+            body(self);
+            self.in_closure = prev;
+        }
+        fn scan_stmt(&mut self, stmt: &'a Stmt) {
+            if self.has_raw {
+                return;
+            }
+            match stmt {
+                Stmt::Let(n, None) => self.note_decl(n),
+                Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
+                    self.note_decl(n);
+                    self.note_assign(n, e);
+                    self.scan_expr(e);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        self.note_decl(n);
+                        if let Some(e) = init {
+                            self.note_assign(n, e);
+                            self.scan_expr(e);
+                        }
+                    }
+                }
+                Stmt::ExprStmt(e) | Stmt::Throw(e) => self.scan_expr(e),
+                Stmt::Return(Some(e)) => self.scan_expr(e),
+                Stmt::Return(None)
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Import { .. }
+                | Stmt::Comment(_)
+                | Stmt::Loc(_) => {}
+                Stmt::If(c, t, e) => {
+                    self.scan_expr(c);
+                    for s in t {
+                        self.scan_stmt(s);
+                    }
+                    if let Some(eb) = e {
+                        for s in eb {
+                            self.scan_stmt(s);
+                        }
+                    }
+                }
+                Stmt::While(c, b) => {
+                    self.scan_expr(c);
+                    for s in b {
+                        self.scan_stmt(s);
+                    }
+                }
+                Stmt::LoopForever(b) | Stmt::Block(b) => {
+                    for s in b {
+                        self.scan_stmt(s);
+                    }
+                }
+                Stmt::Labeled(_, inner) => self.scan_stmt(inner),
+                Stmt::Switch(disc, cases) => {
+                    self.scan_expr(disc);
+                    for case in cases {
+                        for t in case.tests() {
+                            self.scan_expr(t);
+                        }
+                        for s in case.body() {
+                            self.scan_stmt(s);
+                        }
+                    }
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    self.note_shadow(binding, self.in_closure);
+                    for s in body {
+                        self.scan_stmt(s);
+                    }
+                    for s in handler {
+                        self.scan_stmt(s);
+                    }
+                }
+                Stmt::FunctionDecl { name, params, body } => {
+                    self.note_shadow(name, self.in_closure);
+                    self.enter_closure(params, |s| {
+                        for st in body {
+                            s.scan_stmt(st);
+                        }
+                    });
+                }
+            }
+        }
+        fn scan_target(&mut self, lhs: &'a AssignTarget) {
+            match lhs {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member(obj, _) => self.scan_expr(obj),
+                AssignTarget::Index(arr, idx) => {
+                    self.scan_expr(arr);
+                    self.scan_expr(idx);
+                }
+            }
+        }
+        fn scan_expr(&mut self, expr: &'a Expr) {
+            if self.has_raw {
+                return;
+            }
+            match expr {
+                Expr::Raw(_) => self.has_raw = true,
+                Expr::Ident(n) => self.note_read(n),
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined => {}
+                Expr::Member(obj, _) | Expr::Unary(_, obj) => self.scan_expr(obj),
+                Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                    self.scan_expr(a);
+                    self.scan_expr(b);
+                }
+                Expr::Cond(c, t, e) => {
+                    self.scan_expr(c);
+                    self.scan_expr(t);
+                    self.scan_expr(e);
+                }
+                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                    self.scan_expr(callee);
+                    for a in args {
+                        self.scan_expr(a.expr());
+                    }
+                }
+                Expr::Array(items) => {
+                    for it in items {
+                        self.scan_expr(it.expr());
+                    }
+                }
+                Expr::Object(entries) => {
+                    for (_, v) in entries {
+                        self.scan_expr(v);
+                    }
+                }
+                Expr::Seq(items) => {
+                    for it in items {
+                        self.scan_expr(it);
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if let AssignTarget::Ident(n) = lhs {
+                        self.note_assign(n, rhs);
+                    } else {
+                        self.scan_target(lhs);
+                    }
+                    self.scan_expr(rhs);
+                }
+                Expr::CompoundAssign(op, lhs, rhs) => {
+                    if let AssignTarget::Ident(n) = lhs {
+                        self.note_compound(n, *op, rhs);
+                        self.note_read(n);
+                    } else {
+                        self.scan_target(lhs);
+                    }
+                    self.scan_expr(rhs);
+                }
+                Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
+                    ArrowBody::Expr(e) => s.scan_expr(e),
+                    ArrowBody::Block(stmts) => {
+                        for st in stmts {
+                            s.scan_stmt(st);
+                        }
+                    }
+                }),
+            }
+        }
+    }
+
+    let mut scan = IntScan {
+        cands,
+        cur_stmt_idx: 0,
+        in_closure: false,
+        has_raw: false,
+    };
+    for (i, stmt) in stmts.iter().enumerate() {
+        scan.cur_stmt_idx = i;
+        scan.scan_stmt(stmt);
+        if scan.has_raw {
+            return HashSet::new();
+        }
+    }
+
+    // Greatest fixed point over dominating-initialized candidates: because every candidate has
+    // `first_read_stmt_idx > def_stmt_idx`, the initial-value dependency graph is acyclic.
+    let mut active: Vec<(&str, Vec<IntWrite<'_>>)> = scan
+        .cands
+        .into_iter()
+        .filter_map(|(name, u)| {
+            (!u.writes.is_empty()
+                && !u.has_invalid_write
+                && u.reads >= 1
+                && u.decls <= 1
+                && !u.in_closure
+                && !u.shadowed
+                && u.first_read_stmt_idx > u.def_stmt_idx)
+                .then_some((name, u.writes))
+        })
+        .collect();
+    let mut proven: HashSet<String> = active.iter().map(|(n, _)| (*n).to_owned()).collect();
+    loop {
+        let mut removed = false;
+        active.retain(|(name, writes)| {
+            let ok = writes.iter().all(|w| match w {
+                IntWrite::Assign(rhs) | IntWrite::CompoundAddSub(rhs) => {
+                    is_guaranteed_int_expr_with(rhs, &proven)
+                }
+            });
+            if !ok {
+                proven.remove(*name);
+                removed = true;
+            }
+            ok
+        });
+        if !removed {
+            break;
+        }
+    }
+    proven
+}
+
 /// Simplifies discarded-result stores into a proven modular integer TypedArray (`Uint32Array`,
 /// `Int32Array`, `Uint16Array`, `Int16Array`, `Uint8Array`, `Int8Array`), since
 /// `IntegerIndexedElementSet` implicitly performs modular `ToUintN`/`ToIntN` truncation:
@@ -1987,6 +2547,7 @@ fn simplify_typed_array_store_ushr(
     expr: &mut Expr,
     int_typed_arrays: &HashMap<String, u8>,
     zero_locals: &HashSet<String>,
+    int_locals: &HashSet<String>,
 ) -> bool {
     let Expr::Assign(AssignTarget::Index(arr, _), rhs) = expr else {
         return false;
@@ -2056,7 +2617,7 @@ fn simplify_typed_array_store_ushr(
             **rhs = (**inner).clone();
         } else {
             let mut coerced = Expr::Binary(BinOp::BitOr, inner.clone(), Box::new(Expr::Num(0.0)));
-            fold_expr_with_zeros(&mut coerced, zero_locals);
+            fold_expr_with_locals(&mut coerced, zero_locals, int_locals);
             **rhs = coerced;
         }
         changed = true;
@@ -2065,9 +2626,62 @@ fn simplify_typed_array_store_ushr(
     changed
 }
 
+/// Folds redundant strict-equality `if/else` diamonds such as
+/// `if (E1 === E2) { p = true; } else { p = E1 === E2; }` into `p = E1 === E2;`
+/// (plus `!==` and swapped-branch duals) when `E1` and `E2` are pure repeatable expressions.
+fn try_fold_duplicate_strict_eq_if(stmt: &Stmt, local_names: &HashSet<String>) -> Option<Stmt> {
+    let Stmt::If(cond, then_b, Some(else_b)) = stmt else {
+        return None;
+    };
+    let Expr::Binary(cond_op @ (BinOp::StrictEq | BinOp::StrictNe), c1, c2) = cond else {
+        return None;
+    };
+    if !is_pure_repeatable_eq_expr(c1) || !is_pure_repeatable_eq_expr(c2) {
+        return None;
+    }
+    let match_arms =
+        |bool_arm: &[Stmt], cmp_arm: &[Stmt], effective_cond_op: BinOp| -> Option<Stmt> {
+            let [Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(p1), then_rhs))] = bool_arm else {
+                return None;
+            };
+            let Expr::Bool(then_bool) = then_rhs.as_ref() else {
+                return None;
+            };
+            let [Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(p2), else_rhs))] = cmp_arm else {
+                return None;
+            };
+            if p1 != p2 || !local_names.contains(p1) {
+                return None;
+            }
+            let Expr::Binary(else_op @ (BinOp::StrictEq | BinOp::StrictNe), e1, e2) =
+                else_rhs.as_ref()
+            else {
+                return None;
+            };
+            if *then_bool != (effective_cond_op == *else_op) {
+                return None;
+            }
+            let same_operands = (e1 == c1 && e2 == c2) || (e1 == c2 && e2 == c1);
+            if !same_operands {
+                return None;
+            }
+            Some(Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::Ident(p1.clone()),
+                Box::new(Expr::Binary(*else_op, c1.clone(), c2.clone())),
+            )))
+        };
+    let flipped_cond = if *cond_op == BinOp::StrictEq {
+        BinOp::StrictNe
+    } else {
+        BinOp::StrictEq
+    };
+    match_arms(then_b, else_b, *cond_op).or_else(|| match_arms(else_b, then_b, flipped_cond))
+}
+
 struct StmtFolder<'a> {
     local_names: &'a HashSet<String>,
     zero_locals: &'a HashSet<String>,
+    int_locals: &'a HashSet<String>,
     int_typed_arrays: &'a HashMap<String, u8>,
     changed: bool,
 }
@@ -2134,7 +2748,7 @@ impl VisitMut for StmtFolder<'_> {
                         unreachable!()
                     };
                     let mut neg = negate_bool_expr(&cond);
-                    fold_expr_with_zeros(&mut neg, self.zero_locals);
+                    fold_expr_with_locals(&mut neg, self.zero_locals, self.int_locals);
                     unwrap_double_not_cond(&mut neg);
                     stmts[i] = Stmt::If(neg, else_b, None);
                     self.changed = true;
@@ -2146,6 +2760,15 @@ impl VisitMut for StmtFolder<'_> {
                     }
                     self.changed = true;
                     continue;
+                }
+                Stmt::If(_, _, Some(_)) => {
+                    if let Some(folded) =
+                        try_fold_duplicate_strict_eq_if(&stmts[i], self.local_names)
+                    {
+                        stmts[i] = folded;
+                        self.changed = true;
+                        continue;
+                    }
                 }
                 // Merge adjacent identical early-exit `if` guards:
                 // `if (c1) { throw/return ... } if (c2) { throw/return ... }` -> `if (c1 || c2) { ... }`.
@@ -2161,7 +2784,7 @@ impl VisitMut for StmtFolder<'_> {
                     if let Stmt::If(c1, _, None) = &mut stmts[i] {
                         let prev_c1 = std::mem::replace(c1, Expr::Undefined);
                         let mut combined = jsast::binary(BinOp::Or, prev_c1, c2);
-                        fold_expr_with_zeros(&mut combined, self.zero_locals);
+                        fold_expr_with_locals(&mut combined, self.zero_locals, self.int_locals);
                         *c1 = combined;
                     }
                     self.changed = true;
@@ -2189,6 +2812,7 @@ impl VisitMut for StmtFolder<'_> {
                             expr,
                             self.int_typed_arrays,
                             self.zero_locals,
+                            self.int_locals,
                         );
                     }
                     Expr::Seq(items) => {
@@ -2197,6 +2821,7 @@ impl VisitMut for StmtFolder<'_> {
                                 item,
                                 self.int_typed_arrays,
                                 self.zero_locals,
+                                self.int_locals,
                             );
                         }
                     }
@@ -2207,7 +2832,7 @@ impl VisitMut for StmtFolder<'_> {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        self.changed |= fold_expr_with_zeros(expr, self.zero_locals);
+        self.changed |= fold_expr_with_locals(expr, self.zero_locals, self.int_locals);
     }
 }
 
@@ -2217,6 +2842,7 @@ fn fold_stmt(stmt: &mut Stmt, local_names: &HashSet<String>) -> bool {
     let mut folder = StmtFolder {
         local_names,
         zero_locals: &empty,
+        int_locals: &empty,
         int_typed_arrays: &empty_ta,
         changed: false,
     };
@@ -2230,11 +2856,13 @@ pub(super) fn fold_stmt_list_with_hint(
     known_has_int_typed_array_new: Option<bool>,
 ) -> bool {
     let zero_locals = collect_const_zero_locals(stmts, local_names);
+    let int_locals = collect_proven_int_locals(stmts, local_names);
     let int_typed_arrays =
         collect_modular_int_typed_arrays(stmts, local_names, known_has_int_typed_array_new);
     let mut folder = StmtFolder {
         local_names,
         zero_locals: &zero_locals,
+        int_locals: &int_locals,
         int_typed_arrays: &int_typed_arrays,
         changed: false,
     };
@@ -3015,5 +3643,271 @@ for (const v of samples) {{
             "node equivalence failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn folds_zero_offset_index_ternary_and_preserves_js_semantics() {
+        // 1. Unknown param `t`: `t === 0 ? 0 : 0 + t` folds to `0 + t` (branch eliminated,
+        //    preserving string/BigInt/NaN semantics without stripping `0 +`).
+        let unk_tern = jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+            Expr::Num(0.0),
+            jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("t")),
+        );
+        assert_eq!(fold_str(unk_tern), "0 + t");
+
+        // 2. Non-zero finite base `4` and `!== 0` / `>>> 0` variants.
+        assert_eq!(
+            fold_str(jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+                Expr::Num(4.0),
+                jsast::binary(BinOp::Add, Expr::Num(4.0), jsast::id("t")),
+            )),
+            "4 + t"
+        );
+        assert_eq!(
+            fold_str(jsast::cond(
+                jsast::binary(BinOp::StrictNe, Expr::Num(0.0), jsast::id("t")),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("t")),
+                Expr::Num(0.0),
+            )),
+            "0 + t"
+        );
+        assert_eq!(
+            fold_str(jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+                Expr::Num(0.0),
+                jsast::binary(BinOp::UShr, jsast::id("t"), Expr::Num(0.0)),
+            )),
+            "t >>> 0"
+        );
+        assert_eq!(
+            fold_str(jsast::cond(
+                jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+                Expr::Num(4.0),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, Expr::Num(4.0), jsast::id("t")),
+                    Expr::Num(0.0),
+                ),
+            )),
+            "4 + t >>> 0"
+        );
+
+        // 3. Proven integer local loop counter `t`: `i[t === 0 ? 0 : 0 + t]` folds all the way to `i[t]`.
+        let mut loop_stmts = vec![
+            Stmt::Let("t".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::Let("s".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("t"), jsast::id("n")),
+                vec![
+                    Stmt::ExprStmt(Expr::CompoundAssign(
+                        CompoundOp::Add,
+                        AssignTarget::ident("s"),
+                        Box::new(jsast::index(
+                            jsast::id("i"),
+                            jsast::cond(
+                                jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+                                Expr::Num(0.0),
+                                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("t")),
+                            ),
+                        )),
+                    )),
+                    Stmt::ExprStmt(Expr::CompoundAssign(
+                        CompoundOp::Add,
+                        AssignTarget::ident("t"),
+                        Box::new(Expr::Num(1.0)),
+                    )),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("s"))),
+        ];
+        let locals: HashSet<String> = ["t".to_owned(), "s".to_owned()].into_iter().collect();
+        assert!(fold_stmt_list_with_hint(
+            &mut loop_stmts,
+            &locals,
+            Some(false)
+        ));
+        let printed = jsast::stmt_to_string(&jsast::function(
+            "f",
+            vec!["i".to_owned(), "n".to_owned()],
+            loop_stmts,
+        ));
+        assert!(
+            printed.contains("i[t]") && !printed.contains("?"),
+            "proven int loop index ternary must fold to i[t]:\n{printed}"
+        );
+
+        // 4. Negative (soundness): `-0.0` base, impure call `f()`, unknown base `s`, non-dominating
+        //    local init, and local overwritten by unknown param MUST fail closed.
+        let neg_zero_base = jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+            Expr::Num(-0.0),
+            jsast::binary(BinOp::Add, Expr::Num(-0.0), jsast::id("t")),
+        );
+        assert!(
+            fold_str(neg_zero_base).contains("?"),
+            "-0.0 base must NOT fold because -0 + +0 === +0 !== -0"
+        );
+        let impure_x = jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::call(jsast::id("f"), Vec::new()),
+                Expr::Num(0.0),
+            ),
+            Expr::Num(0.0),
+            jsast::binary(
+                BinOp::Add,
+                Expr::Num(0.0),
+                jsast::call(jsast::id("f"), Vec::new()),
+            ),
+        );
+        assert!(
+            fold_str(impure_x).contains("?"),
+            "impure call in zero-offset ternary must NOT fold"
+        );
+        let unknown_base = jsast::cond(
+            jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Num(0.0)),
+            jsast::id("s"),
+            jsast::binary(BinOp::Add, jsast::id("s"), jsast::id("t")),
+        );
+        assert!(
+            fold_str(unknown_base).contains("?"),
+            "unknown (possibly string) base `s` must NOT fold"
+        );
+
+        // Non-dominating local init `let t; if (c) { t = 0; } return i[0 + t];` MUST NOT strip `0 +`.
+        let mut non_dom = vec![
+            Stmt::Let("t".to_owned(), None),
+            Stmt::If(
+                jsast::id("c"),
+                vec![jsast::assign_stmt(AssignTarget::ident("t"), Expr::Num(0.0))],
+                None,
+            ),
+            Stmt::Return(Some(jsast::index(
+                jsast::id("i"),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("t")),
+            ))),
+        ];
+        let locals_t: HashSet<String> = ["t".to_owned()].into_iter().collect();
+        fold_stmt_list_with_hint(&mut non_dom, &locals_t, Some(false));
+        let printed_nd = jsast::stmt_to_string(&jsast::function(
+            "nd",
+            vec!["c".to_owned(), "i".to_owned()],
+            non_dom,
+        ));
+        assert!(
+            printed_nd.contains("i[0 + t]"),
+            "non-dominating local init must NOT strip `0 +`:\n{printed_nd}"
+        );
+
+        // Local overwritten by unknown param `t = p` MUST NOT strip `0 +`.
+        let mut poisoned = vec![
+            Stmt::Let("t".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::If(
+                jsast::id("c"),
+                vec![jsast::assign_stmt(AssignTarget::ident("t"), jsast::id("p"))],
+                None,
+            ),
+            Stmt::Return(Some(jsast::index(
+                jsast::id("i"),
+                jsast::binary(BinOp::Add, Expr::Num(0.0), jsast::id("t")),
+            ))),
+        ];
+        fold_stmt_list_with_hint(&mut poisoned, &locals_t, Some(false));
+        let printed_p = jsast::stmt_to_string(&jsast::function(
+            "po",
+            vec!["c".to_owned(), "p".to_owned(), "i".to_owned()],
+            poisoned,
+        ));
+        assert!(
+            printed_p.contains("i[0 + t]"),
+            "local overwritten with unknown param must NOT strip `0 +`:\n{printed_p}"
+        );
+    }
+
+    #[test]
+    fn folds_duplicate_strict_eq_if_and_preserves_side_effects() {
+        let locals: HashSet<String> = ["p".to_owned()].into_iter().collect();
+        let e1 = jsast::member(jsast::id("a"), "x");
+        let e2 = jsast::index(jsast::id("b"), Expr::Num(0.0));
+
+        // Positive 1: `if (a.x === b[0]) { p = true; } else { p = b[0] === a.x; }` -> `p = a.x === b[0];`
+        let mut stmts = vec![Stmt::If(
+            jsast::binary(BinOp::StrictEq, e1.clone(), e2.clone()),
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                Expr::Bool(true),
+            )],
+            Some(vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                jsast::binary(BinOp::StrictEq, e2.clone(), e1.clone()),
+            )]),
+        )];
+        assert!(fold_stmt_list_with_hint(&mut stmts, &locals, Some(false)));
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(jsast::stmt_to_string(&stmts[0]).trim(), "p = a.x === b[0];");
+
+        // Positive 2: `!==` swapped arms: `if (a.x !== b[0]) { p = a.x === b[0]; } else { p = true; }` -> `p = a.x === b[0];`
+        let mut stmts_ne = vec![Stmt::If(
+            jsast::binary(BinOp::StrictNe, e1.clone(), e2.clone()),
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                jsast::binary(BinOp::StrictEq, e1, e2),
+            )],
+            Some(vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                Expr::Bool(true),
+            )]),
+        )];
+        assert!(fold_stmt_list_with_hint(
+            &mut stmts_ne,
+            &locals,
+            Some(false)
+        ));
+        assert_eq!(stmts_ne.len(), 1);
+        assert_eq!(
+            jsast::stmt_to_string(&stmts_ne[0]).trim(),
+            "p = a.x === b[0];"
+        );
+
+        // Negative 1: impure call `f() === b` MUST NOT fold.
+        let f_call = jsast::call(jsast::id("f"), Vec::new());
+        let mut stmts_impure = vec![Stmt::If(
+            jsast::binary(BinOp::StrictEq, f_call.clone(), jsast::id("b")),
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                Expr::Bool(true),
+            )],
+            Some(vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                jsast::binary(BinOp::StrictEq, f_call, jsast::id("b")),
+            )]),
+        )];
+        assert!(!fold_stmt_list_with_hint(
+            &mut stmts_impure,
+            &locals,
+            Some(false)
+        ));
+        assert!(matches!(stmts_impure[0], Stmt::If(..)));
+
+        // Negative 2: wrong polarity (`if (a === b) { p = false; } else { p = a === b; }`) MUST NOT fold to `p = a === b`.
+        let mut stmts_wrong = vec![Stmt::If(
+            jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
+            vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                Expr::Bool(false),
+            )],
+            Some(vec![jsast::assign_stmt(
+                AssignTarget::ident("p"),
+                jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
+            )]),
+        )];
+        assert!(!fold_stmt_list_with_hint(
+            &mut stmts_wrong,
+            &locals,
+            Some(false)
+        ));
+        assert!(matches!(stmts_wrong[0], Stmt::If(..)));
     }
 }

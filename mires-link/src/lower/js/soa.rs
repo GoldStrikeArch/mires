@@ -3226,4 +3226,323 @@ mod tests {
         assert_eq!(s_phi.len(), 1, "edge-copy dst PHI must be snapshotted");
         assert_ne!(jsast::expr_to_string(&e_phi), "i_phi");
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained JIR fixture verifying SoA transparent-newtype field projection"
+    )]
+    fn soa_transparent_newtype_wrapper_projects_inner_fields_soundly() {
+        use crate::jir::interns::Interns;
+        use crate::jir::repr::{
+            Carrier, Func, Op, OpKind, Proj, RBlock, RTerm, Root, ValueDef, ValueId,
+        };
+        use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use crate::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            TransparentField, TypeDescriptor, TypeKind,
+        };
+        use crate::jir::OriginId;
+        use crate::lower::fuse;
+        use crate::plan::soa_vec::{SoaField, SoaFields, SoaLayout, SoaPlan, SoaScalar};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+
+        let mut interns = Interns::new();
+        let s_key_data = interns.intern_str("KeyData");
+        let s_default_key = interns.intern_str("DefaultKey");
+        let s_idx = interns.intern_str("idx");
+        let s_ver = interns.intern_str("version");
+
+        let t_u32 = TypeId(1);
+        let t_key_data = TypeId(2);
+        let t_default_key = TypeId(3);
+        let t_ref_default_key = TypeId(4);
+
+        let mk_desc = |id: u128, kind: TypeKind, size: u64, is_indirect: bool| {
+            let int = match kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+                _ => None,
+            };
+            TypeDescriptor {
+                id: TypeId(id),
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect,
+                    needs_clone: is_indirect,
+                    peeled: TypeId(id),
+                    transparent: None,
+                    crosses_transparent_union: false,
+                    pointer_form: None,
+                    byte_element: false,
+                    enum_repr: None,
+                    unsized_tail: None,
+                    fields: Vec::new(),
+                },
+            }
+        };
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_key_data,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_idx),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ver),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        let mut wrap_desc = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_default_key,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: t_key_data,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        );
+        wrap_desc.js.peeled = t_key_data;
+        wrap_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: t_key_data,
+        });
+        interns.types.insert(wrap_desc);
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: t_default_key,
+            },
+            4,
+            false,
+        ));
+
+        let layout = SoaLayout {
+            elem_ty: t_key_data,
+            root: flat_root(t_key_data, &[("idx", t_u32), ("version", t_u32)]),
+            fields: SoaFields::from(vec![
+                SoaField {
+                    field_path: vec![0],
+                    col_name: "f0".to_owned(),
+                    ty: t_u32,
+                    scalar: SoaScalar::U32,
+                    non_zero_zeroed: None,
+                },
+                SoaField {
+                    field_path: vec![1],
+                    col_name: "f1".to_owned(),
+                    ty: t_u32,
+                    scalar: SoaScalar::U32,
+                    non_zero_zeroed: None,
+                },
+            ]),
+            elem_size: NonZeroU64::new(8).expect("non-zero"),
+            min_cap: 4,
+            max_elems: 1_000_000,
+            id: 0,
+            empty_name: JsName::new("$__mires_soa_e0".to_owned()),
+            alloc_name: JsName::new("$__mires_soa_alloc_0".to_owned()),
+            zeroed_name: JsName::new("$__mires_soa_zero_0".to_owned()),
+            grow_name: JsName::new("$__mires_soa_grow_0".to_owned()),
+            reserve_name: JsName::new("$__mires_soa_res_0".to_owned()),
+            try_reserve_name: JsName::new("$__mires_soa_try_0".to_owned()),
+            shrink_name: JsName::new("$__mires_soa_shr_0".to_owned()),
+            copy_name: JsName::new("$__mires_soa_copy_0".to_owned()),
+        };
+        let mut layouts = std::collections::BTreeMap::new();
+        layouts.insert(t_key_data, layout);
+        let soa_plan = SoaPlan::from_layouts_for_test(layouts);
+
+        // `fn read_key(p: &DefaultKey) -> u32`:
+        //   v1 = Deref(p)           // DefaultKey
+        //   v2 = Field(v1, 0)       // KeyData (transparent unwrap — MUST NOT read `f0`!)
+        //   v3 = Field(v2, 1)       // version: u32 (MUST read `f1`!)
+        //   v4 = Field(v2, 0)       // idx: u32 (second use of v2 prevents inlining v2!)
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_ref_default_key],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..Default::default()
+                },
+            },
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: t_ref_default_key,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: t_default_key,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: t_key_data,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: t_u32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: t_u32,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Deref(ValueId(0)),
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(1),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 1,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(3))),
+            }]),
+        };
+
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::new("read_key".to_owned()),
+            None,
+        );
+        let plan = fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut cx = super::JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::ProgramPlans {
+                soa: Some(&soa_plan),
+                ..crate::lower::js::ProgramPlans::default()
+            },
+        );
+        cx.state.bind_soa(
+            ValueId(0),
+            super::SoaBinding::Elem(super::SoaElemRef {
+                buf: jsast::id("K"),
+                off: jsast::id("L"),
+            }),
+        );
+
+        // Lowering `v2 = Field(Deref(p), 0)` (transparent unwrap of SoA newtype `DefaultKey`)
+        // MUST materialize the full inner `KeyData` struct `{ idx: K.f0[L], version: K.f1[L] }`,
+        // NEVER the scalar `K.f0[L]`.
+        let stmts_v2 = cx
+            .op_stmts(&func.blocks[mires_jir_ssa::repr::RBlockId(0)].plain_ops[1])
+            .expect("lower v2 ok");
+        let js_v2: String = stmts_v2.iter().map(jsast::stmt_to_string).collect();
+        assert!(
+            js_v2.contains("K.f0[L]") && js_v2.contains("K.f1[L]"),
+            "transparent unwrap (*p).0 on SoA newtype must materialize full inner struct, got: {js_v2}"
+        );
+
+        // Place walk `[Deref, Field(0: KeyData), Field(1: version)]` must also land on `K.f1[L]`.
+        let walk = cx
+            .walk_place(
+                &Root::Value(ValueId(0)),
+                &[
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t_key_data,
+                    },
+                    Proj::Field {
+                        field: 1,
+                        ty: t_u32,
+                    },
+                ],
+            )
+            .expect("walk_place succeeds");
+        assert_eq!(
+            jsast::expr_to_string(&cx.read_place(&walk.place)),
+            "K.f1[L]",
+            "walk_place across transparent SoA newtype must project f1"
+        );
+    }
 }

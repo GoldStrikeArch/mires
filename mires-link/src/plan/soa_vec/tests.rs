@@ -5003,3 +5003,252 @@ fn lower_soa_vec_from_array_writes_directly_without_temp_arrays_or_set_and_prese
         program
     );
 }
+
+#[test]
+fn inert_repr_body_stub_does_not_poison_soa_while_live_repr_body_does() {
+    use crate::plan::native_types::NativeBody;
+    use mires_jsast::jsast::{self, Expr, Stmt};
+
+    let build_with_repr_body = |repr_body: NativeBody| -> SoaPlan {
+        let mut f = build_node_fixture();
+        let s_stub = f.interns.intern_str("noop_drop_stub");
+        let mut main_fn = build_clean_func(&mut f);
+        // Make `main` call `noop_drop_stub` so `noop_drop_stub` is live in the post-SSA call graph.
+        let stub_item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 901,
+            },
+            instantiation: 0,
+        };
+        let stub_call = Op {
+            result: None,
+            kind: OpKind::Call {
+                callee: RCallee::Direct {
+                    item: stub_item_id,
+                    link_name: s_stub,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            origin: OriginId(0),
+        };
+        main_fn.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .insert(0, stub_call);
+
+        // Stub's original pre-rewrite JIR mentions `f.t_vec` / `f.t_node` in its signature.
+        let mut sb = FuncBuilder::new(
+            stub_item_id,
+            Signature {
+                arguments: vec![f.t_ref_node],
+                result: f.t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _p = sb.param(f.t_ref_node, OriginId(0));
+        let u = sb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: f.t_unit,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            f.t_unit,
+            OriginId(0),
+        );
+        sb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(u)));
+        let stub_fn = sb.finish();
+
+        let main_name = JsName::new("main".to_owned());
+        let stub_name = JsName::new("noop_drop_stub".to_owned());
+        let mut main_item = make_link_item("main", f.interns.clone(), true);
+        main_item.refs.insert(stub_name.clone());
+        let stub_item = make_link_item("noop_drop_stub", f.interns.clone(), false);
+
+        let mut table = BTreeMap::new();
+        table.insert(main_name.clone(), main_item);
+        table.insert(stub_name.clone(), stub_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(main_name.clone(), Ok(main_fn));
+        funcs.insert(stub_name.clone(), Ok(stub_fn));
+
+        let mut repr_bodies = BTreeMap::new();
+        repr_bodies.insert(stub_name.clone(), repr_body);
+
+        let live = BTreeSet::from([main_name, stub_name]);
+        let heap = enabled_heap(Some(f.t_node));
+        plan(&table, &funcs, &repr_bodies, &live, &speed_opts(), &heap)
+    };
+
+    // Positive 1: empty no-op NativeBody stub (e.g. Utf16Str `noop_u16_drops`) must NOT disqualify.
+    let empty_stub = NativeBody {
+        parameters: vec!["a".to_owned()],
+        statements: Vec::new(),
+    };
+    let soa_empty = build_with_repr_body(empty_stub);
+    assert!(
+        soa_empty.layouts.contains_key(&TypeId(6)),
+        "empty inert NativeBody stub must NOT taint Node with UNLOWERED_REF"
+    );
+
+    // Positive 2: unreachable trap `throw new Error("...")` stub must NOT disqualify.
+    let trap_stub = NativeBody {
+        parameters: vec!["a".to_owned()],
+        statements: vec![Stmt::Throw(jsast::new(
+            jsast::id("Error"),
+            vec![Expr::Str("mires: unreachable Utf16Str fallback".to_owned())],
+        ))],
+    };
+    let soa_trap = build_with_repr_body(trap_stub);
+    assert!(
+        soa_trap.layouts.contains_key(&TypeId(6)),
+        "unreachable throw-new-Error NativeBody stub must NOT taint Node with UNLOWERED_REF"
+    );
+
+    // Negative (soundness): a real non-inert NativeBody reading/returning its param MUST disqualify!
+    let live_body = NativeBody {
+        parameters: vec!["a".to_owned()],
+        statements: vec![Stmt::Return(Some(jsast::id("a")))],
+    };
+    let soa_live = build_with_repr_body(live_body);
+    assert!(
+        !soa_live.layouts.contains_key(&TypeId(6)),
+        "non-inert NativeBody reading Node MUST taint Node with UNLOWERED_REF and disqualify SoA"
+    );
+}
+
+#[test]
+fn stale_item_refs_dealloc_does_not_disqualify_soa_while_live_dealloc_call_does() {
+    let run_case = |call_dealloc_in_ir: bool| -> SoaPlan {
+        let mut f = build_node_fixture();
+        let s_dealloc = f.interns.intern_str("raw_vec_deallocate");
+        let s_typed_dealloc = f.interns.intern_str("__mires_typed_dealloc");
+        let mut main_fn = build_clean_func(&mut f);
+
+        let dealloc_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 950,
+            },
+            instantiation: 0,
+        };
+        let mut db = FuncBuilder::new(
+            dealloc_id,
+            Signature {
+                arguments: vec![f.t_mut_ptr_node],
+                result: f.t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p = db.param(f.t_mut_ptr_node, OriginId(0));
+        let _ = db.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 951,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_typed_dealloc,
+                },
+                args: vec![p],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::TypedDealloc),
+            },
+            f.t_unit,
+            OriginId(0),
+        );
+        let u = db.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: f.t_unit,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            f.t_unit,
+            OriginId(0),
+        );
+        db.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(u)));
+        let dealloc_fn = db.finish();
+
+        if call_dealloc_in_ir {
+            let null_ptr = main_fn.values.push(crate::jir::repr::ValueDef {
+                ty: f.t_mut_ptr_node,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            main_fn.blocks[FuncBuilder::ENTRY].plain_ops.insert(
+                0,
+                Op {
+                    result: Some(null_ptr),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    origin: OriginId(0),
+                },
+            );
+            main_fn.blocks[FuncBuilder::ENTRY].plain_ops.insert(
+                1,
+                Op {
+                    result: None,
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dealloc_id,
+                            link_name: s_dealloc,
+                        },
+                        args: vec![null_ptr],
+                        track_caller: crate::jir::origin::CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    origin: OriginId(0),
+                },
+            );
+        }
+
+        let main_name = JsName::new("main".to_owned());
+        let dealloc_name = JsName::new("raw_vec_deallocate".to_owned());
+        let mut main_item = make_link_item("main", f.interns.clone(), true);
+        // Simulate stale pre-inlining `item.refs` pointing to `RawVec::deallocate`.
+        main_item.refs.insert(dealloc_name.clone());
+        let dealloc_item = make_link_item("raw_vec_deallocate", f.interns.clone(), false);
+
+        let mut table = BTreeMap::new();
+        table.insert(main_name.clone(), main_item);
+        table.insert(dealloc_name.clone(), dealloc_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(main_name.clone(), Ok(main_fn));
+        funcs.insert(dealloc_name.clone(), Ok(dealloc_fn));
+
+        let repr_bodies: BTreeMap<JsName, ()> = BTreeMap::new();
+        let live = BTreeSet::from([main_name, dealloc_name]);
+        let heap = enabled_heap(Some(f.t_node));
+        plan(&table, &funcs, &repr_bodies, &live, &speed_opts(), &heap)
+    };
+
+    // Positive: stale `item.refs` to `RawVec::deallocate` (not called in post-SSA IR) must NOT
+    // disqualify `Node` from SoA.
+    assert!(
+        run_case(false).layouts.contains_key(&TypeId(6)),
+        "stale pre-inlining ref to RawVec::deallocate must NOT disqualify Node from SoA"
+    );
+
+    // Negative (soundness): a genuine live post-SSA call to `RawVec::deallocate` calling
+    // `TypedDealloc` on `*mut Node` MUST disqualify `Node`.
+    assert!(
+        !run_case(true).layouts.contains_key(&TypeId(6)),
+        "live post-SSA call to RawVec::deallocate MUST disqualify Node from SoA"
+    );
+}

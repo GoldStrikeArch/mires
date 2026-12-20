@@ -290,6 +290,7 @@ impl OpPresence {
     const INTRINSIC: u32 = 1 << 25;
     const BYTE_SLICE_STR_CAST: u32 = 1 << 26;
     const HOST_CALL: u32 = 1 << 27;
+    const NATIVE_MAP: u32 = 1 << 28;
 
     #[inline]
     pub(super) const fn has(self, flag: u32) -> bool {
@@ -478,6 +479,7 @@ impl OpPresence {
                     } => bits |= Self::VARIANT_FIELD,
                     OpKind::CellLoad(_) => bits |= Self::CELL_LOAD,
                     OpKind::CellStore { .. } => bits |= Self::CELL_STORE,
+                    OpKind::NativeMap(_) => bits |= Self::NATIVE_MAP,
                     OpKind::Unary {
                         op: UnaryOp::PtrMetadata,
                         ..
@@ -982,11 +984,19 @@ fn run_pre_comparison_folds(
     func: &mut Func,
     table: &TypeTable,
     interns: Option<&Interns>,
+    pure_call: Option<&dyn Fn(&RCallee) -> bool>,
     cfg: &mut CfgCache,
     cache: &mut RoundCache,
     scratch: &mut DceScratch,
 ) -> bool {
     let mut round = false;
+    let p = cache.presence(func, table);
+    if p.has(OpPresence::NATIVE_MAP) && p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
+        round |= cache.record_ops(
+            const_fold::fold_dominating_absent_map_inserts(func, table, pure_call, cfg),
+            OpPresence::AGGREGATE | OpPresence::ENUM_CTOR | OpPresence::PLAIN_OPS,
+        );
+    }
     let p = cache.presence(func, table);
     if p.has(OpPresence::CONST_COMPOUND)
         && (p.has(OpPresence::DEREF) || (interns.is_some() && p.has(OpPresence::INTRINSIC)))
@@ -1061,6 +1071,10 @@ fn run_pre_comparison_folds(
     clippy::too_many_arguments,
     reason = "internal DCE driver threads func, type table, optional interns, options, scope, fresh-type cache, witness log, and scratch workspace"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixed-point DCE orchestration loop across pre-comparison folds, jump threading, and cleanup"
+)]
 pub(crate) fn run_scoped_with_workspace_and_interns(
     func: &mut Func,
     table: &TypeTable,
@@ -1109,7 +1123,15 @@ pub(crate) fn run_scoped_with_workspace_and_interns(
                     );
                 }
             }
-            round |= run_pre_comparison_folds(func, table, interns, &mut cfg, cache, scratch);
+            round |= run_pre_comparison_folds(
+                func,
+                table,
+                interns,
+                policy.pure_call,
+                &mut cfg,
+                cache,
+                scratch,
+            );
         }
         if !prev_only_dead_ops || round {
             let p = cache.presence(func, table);

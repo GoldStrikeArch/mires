@@ -127,28 +127,35 @@ fn unwrap_addr_ptr_for_mask(expr: &Expr, mask: u32) -> Option<(Expr, Expr)> {
 const UNMINTABLE_HIGH_ADDR: u32 = 0xFFFF_0001;
 const HIGH_ADDR_NEXT_GUARD: f64 = 2_147_483_648.0;
 
+/// Rejects bare non-view objects and offset-0 non-view object slots (`{ $b: obj|arr|ta, $o: 0 }`)
+/// in O(1) without `Array.isArray`/`ArrayBuffer.isView` calls, while forcing any pointer carrying
+/// provenance (`$pr`), a runtime view tag (`__rt._view_sym` — including `new Proxy([], ...)` views
+/// where `Array.isArray` is true!), a non-zero offset, `$bo`, or a non-object `$b` onto the exact
+/// slow path.
 fn may_hold_unmintable_high_addr(ptr: &Expr) -> Expr {
-    let is_num_buf = jsast::binary(
-        BinOp::StrictEq,
-        jsast::unary(UnOp::TypeOf, ptr::slot_buf(ptr.clone())),
-        jsast::string("number"),
-    );
+    let view_sym = || jsast::member(jsast::id("__rt"), "_view_sym");
     let non_zero_off = jsast::binary(BinOp::StrictNe, ptr::slot_off(ptr.clone()), jsast::num(0.0));
     let has_byte_off = jsast::binary(
         BinOp::StrictNe,
         ptr::prop(ptr.clone(), PtrProp::ByteOff),
         jsast::undefined(),
     );
-    let not_arr_or_view = jsast::binary(
-        BinOp::And,
-        jsast::not(jsast::call(
-            jsast::member(jsast::id("Array"), "isArray"),
-            vec![ptr::slot_buf(ptr.clone())],
-        )),
-        jsast::not(jsast::call(
-            jsast::member(jsast::id("ArrayBuffer"), "isView"),
-            vec![ptr::slot_buf(ptr.clone())],
-        )),
+    let buf_non_obj_or_view = jsast::binary(
+        BinOp::Or,
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::StrictEq, ptr::slot_buf(ptr.clone()), jsast::null()),
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::unary(UnOp::TypeOf, ptr::slot_buf(ptr.clone())),
+                jsast::string("object"),
+            ),
+        ),
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::index(ptr::slot_buf(ptr.clone()), view_sym()),
+            jsast::undefined(),
+        ),
     );
     let slot_slow = jsast::binary(
         BinOp::And,
@@ -159,16 +166,24 @@ fn may_hold_unmintable_high_addr(ptr: &Expr) -> Expr {
         ),
         jsast::binary(
             BinOp::Or,
-            jsast::binary(BinOp::Or, is_num_buf, non_zero_off),
-            jsast::binary(BinOp::Or, has_byte_off, not_arr_or_view),
+            jsast::binary(BinOp::Or, non_zero_off, has_byte_off),
+            buf_non_obj_or_view,
         ),
     );
     jsast::binary(
         BinOp::Or,
         jsast::binary(
-            BinOp::StrictNe,
-            ptr::prop(ptr.clone(), PtrProp::Provenance),
-            jsast::undefined(),
+            BinOp::Or,
+            jsast::binary(
+                BinOp::StrictNe,
+                ptr::prop(ptr.clone(), PtrProp::Provenance),
+                jsast::undefined(),
+            ),
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::index(ptr.clone(), view_sym()),
+                jsast::undefined(),
+            ),
         ),
         slot_slow,
     )
@@ -2185,8 +2200,9 @@ impl<'a> JsCx<'a> {
     )]
     pub(in super::super) fn view_may_observe_addr(&mut self, seeds: &[ValueId]) -> bool {
         use crate::analysis::heap::addr_free::{
-            aggregate_track_state, is_addr_free_intrinsic, is_addr_free_same_raw_ptr_cast,
-            is_array_to_slice_coercion, is_ever_intercepted_std_op, is_ref_or_raw_ptr,
+            aggregate_track_state, collect_fmt_placeholder_formatters_for_val,
+            is_addr_free_intrinsic, is_addr_free_same_raw_ptr_cast, is_array_to_slice_coercion,
+            is_ever_intercepted_std_op, is_raw_ptr_or_non_null, is_ref_or_raw_ptr,
             is_select_unpredictable_branch, is_shared_dyn_ref_ty, path_uses_value,
             peel_single_field_struct, projected_place_ty, same_repr_pointee,
             shared_dyn_unsize_target, single_field_ref_to_raw_wrapper, std_op_addr_free_arg_mode,
@@ -2209,6 +2225,7 @@ impl<'a> JsCx<'a> {
         let mut seen_cells_direct: BTreeSet<CellId> = BTreeSet::new();
         let mut seen_cells_wrapped: BTreeSet<CellId> = BTreeSet::new();
         let mut seen_cells_ref_wrapped: BTreeSet<CellId> = BTreeSet::new();
+        let mut verified_dyn_vals: BTreeSet<ValueId> = BTreeSet::new();
         for &seed in seeds {
             worklist.push((seed, AddrTrackState::DirectRef));
         }
@@ -2274,6 +2291,7 @@ impl<'a> JsCx<'a> {
         let check_call = |op: &Op,
                           cur: ValueId,
                           input_state: AddrTrackState,
+                          verified_dyn_vals: &BTreeSet<ValueId>,
                           worklist: &mut Vec<(ValueId, AddrTrackState)>|
          -> bool {
             let OpKind::Call {
@@ -2293,10 +2311,8 @@ impl<'a> JsCx<'a> {
                 && input_state == AddrTrackState::DirectRef
                 && args.first() == Some(&cur)
                 && !args[1..].contains(&cur)
+                && verified_dyn_vals.contains(&cur)
                 && func.ty(cur).is_some_and(|t| is_shared_dyn_ref_ty(table, t))
-                && op
-                    .result
-                    .is_none_or(|r| func.ty(r).is_some_and(|t| !ty_may_contain_ptr(table, t)))
             {
                 return true;
             }
@@ -2497,6 +2513,9 @@ impl<'a> JsCx<'a> {
             for site in idx.uses_of(func, cur) {
                 match site {
                     super::use_index::PtrUseSite::EdgeArg(param) => {
+                        if state == AddrTrackState::DirectRef && verified_dyn_vals.contains(&cur) {
+                            verified_dyn_vals.insert(param);
+                        }
                         worklist.push((param, state));
                     }
                     super::use_index::PtrUseSite::Escape => return true,
@@ -2613,8 +2632,13 @@ impl<'a> JsCx<'a> {
                                 }
                             }
                             OpKind::Call { .. } => {
-                                if !check_call(op, cur, AddrTrackState::WrappedInAgg, &mut worklist)
-                                {
+                                if !check_call(
+                                    op,
+                                    cur,
+                                    AddrTrackState::WrappedInAgg,
+                                    &verified_dyn_vals,
+                                    &mut worklist,
+                                ) {
                                     return true;
                                 }
                             }
@@ -2719,6 +2743,9 @@ impl<'a> JsCx<'a> {
                             }
                             OpKind::Copy(u) | OpKind::Move(u) if *u == cur => {
                                 if let Some(res) = op.result {
+                                    if verified_dyn_vals.contains(&cur) {
+                                        verified_dyn_vals.insert(res);
+                                    }
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
@@ -2738,6 +2765,9 @@ impl<'a> JsCx<'a> {
                                 if path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
                                     // Dereferences an inner loaded pointer (separate allocation).
                                 } else if let Some(res) = op.result {
+                                    if path.len() == 1 && verified_dyn_vals.contains(&cur) {
+                                        verified_dyn_vals.insert(res);
+                                    }
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
@@ -2797,6 +2827,9 @@ impl<'a> JsCx<'a> {
                                 ..
                             } if *v == cur => {
                                 if let Some(res) = op.result {
+                                    if verified_dyn_vals.contains(&cur) {
+                                        verified_dyn_vals.insert(res);
+                                    }
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
@@ -2846,6 +2879,16 @@ impl<'a> JsCx<'a> {
                                                     OpKind::Copy(u) | OpKind::Move(u)
                                                         if *u == pv =>
                                                     {
+                                                        let Some(pr) = pop.result else {
+                                                            return true;
+                                                        };
+                                                        peel_stack.push(pr);
+                                                    }
+                                                    OpKind::Cast {
+                                                        kind: CastKind::Subtype,
+                                                        v: u,
+                                                        ..
+                                                    } if *u == pv => {
                                                         let Some(pr) = pop.result else {
                                                             return true;
                                                         };
@@ -2923,6 +2966,7 @@ impl<'a> JsCx<'a> {
                                     return true;
                                 }
                                 if let Some(res) = op.result {
+                                    verified_dyn_vals.insert(res);
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
@@ -2936,17 +2980,57 @@ impl<'a> JsCx<'a> {
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
+                            OpKind::Cast {
+                                kind:
+                                    CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                                v,
+                                to,
+                                ..
+                            } if *v == cur
+                                && !target_is_dynamic(table, *to)
+                                && is_raw_ptr_or_non_null(table, *to) =>
+                            {
+                                let Some(res) = op.result else {
+                                    return true;
+                                };
+                                let mut fmts = Vec::new();
+                                if !collect_fmt_placeholder_formatters_for_val(
+                                    func,
+                                    table,
+                                    interns,
+                                    env.heap().addr_free_ref_params.std_crate_ids(),
+                                    res,
+                                    &mut fmts,
+                                ) {
+                                    return true;
+                                }
+                                if fmts.iter().any(|callee| {
+                                    env.heap().addr_free_ref_params.lookup(callee.as_str(), 0)
+                                        != StdOpArgAddrMode::NoAddrNoRet
+                                }) {
+                                    return true;
+                                }
+                            }
                             OpKind::Intrinsic { name, args, .. }
                                 if is_select_unpredictable_branch(interns, *name, args, cur) =>
                             {
                                 if let Some(res) = op.result {
+                                    if verified_dyn_vals.contains(&cur) {
+                                        verified_dyn_vals.insert(res);
+                                    }
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
                             OpKind::Intrinsic { name, args, .. }
                                 if is_addr_free_intrinsic(interns, *name, args, cur) => {}
                             OpKind::Call { .. } => {
-                                if !check_call(op, cur, AddrTrackState::DirectRef, &mut worklist) {
+                                if !check_call(
+                                    op,
+                                    cur,
+                                    AddrTrackState::DirectRef,
+                                    &verified_dyn_vals,
+                                    &mut worklist,
+                                ) {
                                     return true;
                                 }
                             }
@@ -3080,6 +3164,7 @@ impl<'a> JsCx<'a> {
                                     return true;
                                 }
                                 if let Some(res) = op.result {
+                                    verified_dyn_vals.insert(res);
                                     worklist.push((res, AddrTrackState::DirectRef));
                                 }
                             }
@@ -3099,6 +3184,39 @@ impl<'a> JsCx<'a> {
                             {
                                 if let Some(res) = op.result {
                                     worklist.push((res, AddrTrackState::RefToWrappedAgg));
+                                }
+                            }
+                            OpKind::Cast {
+                                kind:
+                                    CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                                v,
+                                to,
+                                ..
+                            } if *v == cur
+                                && !target_is_dynamic(table, *to)
+                                && is_raw_ptr_or_non_null(table, *to) =>
+                            {
+                                let Some(res) = op.result else {
+                                    return true;
+                                };
+                                let mut fmts = Vec::new();
+                                if !collect_fmt_placeholder_formatters_for_val(
+                                    func,
+                                    table,
+                                    interns,
+                                    env.heap().addr_free_ref_params.std_crate_ids(),
+                                    res,
+                                    &mut fmts,
+                                ) {
+                                    return true;
+                                }
+                                if fmts.iter().any(|callee| {
+                                    env.heap()
+                                        .addr_free_ref_params
+                                        .lookup(callee.as_str(), DEEP_PARAM0_SLOT)
+                                        != StdOpArgAddrMode::NoAddrNoRet
+                                }) {
+                                    return true;
                                 }
                             }
                             OpKind::Intrinsic { name, args, .. }
@@ -3146,6 +3264,7 @@ impl<'a> JsCx<'a> {
                                     op,
                                     cur,
                                     AddrTrackState::RefToWrappedAgg,
+                                    &verified_dyn_vals,
                                     &mut worklist,
                                 ) {
                                     return true;
@@ -3234,6 +3353,10 @@ mod tests {
             eq_max_js.contains("__rt.ptr_align_mask(p, 1, 15) === 15"),
             "fallback mask check must remain present for slow-path pointers: {eq_max_js}"
         );
+        assert!(
+            !eq_max_js.contains("Array.isArray") && !eq_max_js.contains("ArrayBuffer.isView"),
+            "live plain-object slots must fast-path without Array.isArray/ArrayBuffer.isView: {eq_max_js}"
+        );
 
         let eq_high_aligned =
             simplify_addr_zero_eq(&addr_u32, &jsast::num(f64::from(0xFFFF_0010u32)))
@@ -3264,15 +3387,18 @@ const checkHighAligned = (p) => ({eq_high_aligned_js});
 const checkSmall = (p) => ({eq_small_js});
 
 const liveObj = {{ strong: 1, weak: 1, value: 42 }};
+const plainObjSlot = {{ $b: liveObj, $o: 0 }};
 const boxedSlot = __rt.box(liveObj);
 const vecSlot = {{ $b: [liveObj], $o: 0 }};
 const taSlot = {{ $b: new Uint8Array(16), $o: 0 }};
 
 if (checkMax(liveObj) !== false) throw new Error("liveObj must not match MAX");
+if (checkMax(plainObjSlot) !== false) throw new Error("plainObjSlot must not match MAX");
 if (checkMax(boxedSlot) !== false) throw new Error("boxedSlot must not match MAX");
 if (checkMax(vecSlot) !== false) throw new Error("vecSlot must not match MAX");
 if (checkMax(taSlot) !== false) throw new Error("taSlot must not match MAX");
 if (checkHighAligned(liveObj) !== false) throw new Error("liveObj must not match 0xFFFF0010");
+if (checkHighAligned(plainObjSlot) !== false) throw new Error("plainObjSlot must not match 0xFFFF0010");
 if (checkHighAligned(taSlot) !== false) throw new Error("taSlot must not match 0xFFFF0010");
 if (checkSmall(liveObj) !== false) throw new Error("liveObj must not match 8");
 if (maskCalls !== 0 || addrCalls !== 0) {{
@@ -3290,11 +3416,20 @@ if (checkHighAligned({{ $b: 0xFFFF0010, $o: 0 }}) !== true) throw new Error("0xF
 if (checkSmall(__rt._dangling(8)) !== true) throw new Error("dangling(8) failed");
 if (checkSmall(__rt._dangling(8).$b) !== true) throw new Error("dangling(8).$b failed");
 
+// Tagged Proxy/accessor views carrying numeric base or negative offset MUST hit slow path even
+// when `Array.isArray(p.$b) === true` and `p.$o === 0`!
+const podProxyMax = __rt.pod_view({{ $b: 4294967295, $o: 0 }}, (x) => x, (x) => x);
+if (checkMax(podProxyMax) !== true) throw new Error("pod_view Proxy over MAX failed");
+
 // Wrapping negative offset / negative byte offset to 0xFFFF_FFFF must stay exact.
 const buf = new Uint8Array(16);
 const base = origAddr({{ $b: buf, $o: 0 }}, 1) >>> 0;
 if (checkMax({{ $b: buf, $o: -base - 1 }}) !== true) throw new Error("negative-offset wrap failed");
 if (checkMax({{ $b: buf, $o: 0, $bo: -base - 1 }}) !== true) throw new Error("negative-$bo wrap failed");
+const refuseMax = {{ $b: __rt._unscale_refuse_view(buf, -base - 1, 1), $o: 0 }};
+if (checkMax(refuseMax) !== true) throw new Error("unscale_refuse_view wrap failed");
+const fieldViewMax = __rt.pod_view({{ $b: buf, $o: "f", $bo: -base - 1 }}, (x) => x, (x) => x);
+if (checkMax(fieldViewMax) !== true) throw new Error("pod_view field_view negative $bo wrap failed");
 
 // Verify sound fallback when `_addrNext >= 2^31` reaches high addresses (`0xFFFF_0010`).
 __rt._addrNext = 0xFFFF0010;

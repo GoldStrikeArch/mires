@@ -440,6 +440,9 @@ pub(crate) struct HeapPlanExt {
 pub struct AddrFreeRefParams {
     inner: addr_free::AddrFreeRefParams,
     pub(crate) unsize_vtables: BTreeMap<(TypeId, Option<DefinitionId>), u8>,
+    pub(crate) offset0_only_read: BTreeMap<JsName, u64>,
+    pub(crate) offset0_only_rw: BTreeMap<JsName, u64>,
+    pub(crate) std_crate_ids: BTreeSet<u64>,
     pub(crate) ext: Option<Arc<HeapPlanExt>>,
 }
 
@@ -468,18 +471,47 @@ impl AddrFreeRefParams {
                 no_addr_may_ret: BTreeMap::new(),
             },
             unsize_vtables: BTreeMap::new(),
+            offset0_only_read: BTreeMap::new(),
+            offset0_only_rw: BTreeMap::new(),
+            std_crate_ids: BTreeSet::new(),
             ext: None,
         }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty() && self.unsize_vtables.is_empty()
+        self.inner.is_empty()
+            && self.unsize_vtables.is_empty()
+            && self.offset0_only_read.is_empty()
+            && self.offset0_only_rw.is_empty()
+            && self.std_crate_ids.is_empty()
     }
 
     #[inline]
     pub(crate) fn lookup(&self, callee: &str, arg_idx: usize) -> addr_free::StdOpArgAddrMode {
         self.inner.lookup(callee, arg_idx)
+    }
+
+    /// Queries whether `(callee, arg_idx)` is proven to perform only offset-0 single-element
+    /// accesses (`Some(false)` = read-only, `Some(true)` = read/write, `None` = fail closed).
+    #[inline]
+    pub(crate) fn lookup_offset0_only(&self, callee: &str, arg_idx: usize) -> Option<bool> {
+        if arg_idx >= 64 {
+            return None;
+        }
+        let bit = 1u64 << arg_idx;
+        if (self.offset0_only_read.get(callee).copied().unwrap_or(0) & bit) != 0 {
+            Some(false)
+        } else if (self.offset0_only_rw.get(callee).copied().unwrap_or(0) & bit) != 0 {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn std_crate_ids(&self) -> &BTreeSet<u64> {
+        &self.std_crate_ids
     }
 
     /// True iff every method in the concrete vtable for `(concrete | peeled, Some(principal))`
@@ -515,6 +547,9 @@ impl From<addr_free::AddrFreeRefParams> for AddrFreeRefParams {
         Self {
             inner: raw,
             unsize_vtables: BTreeMap::new(),
+            offset0_only_read: BTreeMap::new(),
+            offset0_only_rw: BTreeMap::new(),
+            std_crate_ids: BTreeSet::new(),
             ext: None,
         }
     }
@@ -525,6 +560,9 @@ impl From<addr_free::SolvedAddrFreeRefParams> for AddrFreeRefParams {
         Self {
             inner: solved.params,
             unsize_vtables: solved.unsize_vtables,
+            offset0_only_read: solved.offset0_only_read,
+            offset0_only_rw: solved.offset0_only_rw,
+            std_crate_ids: solved.std_crate_ids,
             ext: None,
         }
     }
@@ -788,13 +826,20 @@ impl HeapPlan {
         self.addr_free_ref_params.ext = Some(Arc::new(ext));
     }
 
-    /// Copies only the `no_addr_no_ret`/`no_addr_may_ret` maps from `other` without clobbering
-    /// `self`'s attached [`HeapPlanExt`].
+    /// Copies the solved address-free, unsize-vtable, offset-0-only, and std-crate maps from
+    /// `other` without clobbering `self`'s attached [`HeapPlanExt`].
     pub fn copy_addr_free_maps_from(&mut self, other: &HeapPlan) {
         self.addr_free_ref_params.no_addr_no_ret =
             other.addr_free_ref_params.no_addr_no_ret.clone();
         self.addr_free_ref_params.no_addr_may_ret =
             other.addr_free_ref_params.no_addr_may_ret.clone();
+        self.addr_free_ref_params.unsize_vtables =
+            other.addr_free_ref_params.unsize_vtables.clone();
+        self.addr_free_ref_params.offset0_only_read =
+            other.addr_free_ref_params.offset0_only_read.clone();
+        self.addr_free_ref_params.offset0_only_rw =
+            other.addr_free_ref_params.offset0_only_rw.clone();
+        self.addr_free_ref_params.std_crate_ids = other.addr_free_ref_params.std_crate_ids.clone();
     }
 
     /// Per-`TypeId` `NativeVec` gate: `true` when `native_vec_enabled` is active and `vec_ty`
@@ -999,12 +1044,13 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
             .map(std::borrow::Borrow::borrow);
         if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
             let dead_fallbacks = dead_inline_intrinsic_fallbacks(func, interns);
+            let vec_drop_is_native = self.op_policy.native_vec
+                && is_global_vec_drop_glue(Some(item))
+                && containers::vec_item_ty(Some(item))
+                    .is_some_and(|vt| self.heap.is_native_vec_ty(&interns.types, vt));
             for callee in jir_callees(func, interns, self.op_policy) {
                 let target_item = self.table.get(callee);
-                if self.op_policy.native_vec
-                    && is_global_vec_drop_glue(Some(item))
-                    && is_raw_vec_drop_glue(target_item)
-                {
+                if vec_drop_is_native && is_raw_vec_drop_glue(target_item) {
                     continue;
                 }
                 if !self.heap.skips_hook(target_item) {
@@ -1020,10 +1066,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
                 if !self.live.contains(r) || self.heap.skips_hook(self.table.get(r)) {
                     continue;
                 }
-                if self.op_policy.native_vec
-                    && is_global_vec_drop_glue(Some(item))
-                    && is_raw_vec_drop_glue(self.table.get(r))
-                {
+                if vec_drop_is_native && is_raw_vec_drop_glue(self.table.get(r)) {
                     continue;
                 }
                 if self.op_policy.typed_heap

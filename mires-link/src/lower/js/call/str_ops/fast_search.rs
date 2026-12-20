@@ -11,6 +11,12 @@ use crate::lower::js::{shim_call, value, ByteView, JsCx, Res};
 
 use super::{guarded_str_affix, match_bstr_char_arg};
 
+struct ConstFindPat {
+    pat: Expr,
+    plen: usize,
+    single_code: Option<u32>,
+}
+
 impl JsCx<'_> {
     /// Lowers `core::str` fast comparison/search hooks.
     pub(in super::super) fn lower_fast_str_call(
@@ -240,46 +246,31 @@ impl JsCx<'_> {
             let h = self.hold_str_atom(h, &mut prelude);
             let s = self.hold_str_atom(s, &mut prelude);
             let e = self.hold_str_atom(e, &mut prelude);
+            let single_code: Option<u32> = (plen == 1)
+                .then(|| match &pat {
+                    Expr::Str(lit) => lit
+                        .chars()
+                        .next()
+                        .map(u32::from)
+                        .filter(|&code| code <= 0xFFFF),
+                    _ => None,
+                })
+                .flatten();
+            let pat_spec = ConstFindPat {
+                pat,
+                plen,
+                single_code,
+            };
             let is_forward = matches!(
                 operation,
                 StandardOperation::BstrFindChar | StandardOperation::BstrFindStr
             );
-            if is_forward {
-                let search_args = if matches!(s, Expr::Num(v) if v == 0.0) {
-                    vec![pat]
-                } else {
-                    vec![pat, s]
-                };
-                let (bi, i) = self.temp(jsast::method_call(h, "indexOf", search_args));
-                prelude.push(bi);
-                let end_pos = jsast::binary(jsast::BinOp::Add, i.clone(), jsast::num(plen as f64));
-                let cond = jsast::binary(
-                    jsast::BinOp::And,
-                    jsast::binary(jsast::BinOp::StrictNe, i.clone(), jsast::num(-1.0)),
-                    jsast::binary(jsast::BinOp::Le, end_pos, e),
-                );
-                return Ok(Some(Lowered::Value(
-                    prelude,
-                    jsast::cond(cond, i, jsast::num(4_294_967_295.0)),
-                )));
-            }
-            let (blim, lim) =
-                self.temp(jsast::binary(jsast::BinOp::Sub, e, jsast::num(plen as f64)));
-            prelude.push(blim);
-            let (bi, i) = self.temp(jsast::cond(
-                jsast::binary(jsast::BinOp::Lt, lim.clone(), s.clone()),
-                jsast::num(-1.0),
-                jsast::method_call(h, "lastIndexOf", vec![pat, lim]),
-            ));
-            prelude.push(bi);
-            return Ok(Some(Lowered::Value(
-                prelude,
-                jsast::cond(
-                    jsast::binary(jsast::BinOp::Ge, i.clone(), s),
-                    i,
-                    jsast::num(4_294_967_295.0),
-                ),
-            )));
+            let result = if is_forward {
+                self.emit_bounded_bstr_find_forward(h, s, e, pat_spec, &mut prelude)
+            } else {
+                self.emit_bounded_bstr_find_backward(h, s, e, pat_spec, &mut prelude)
+            };
+            return Ok(Some(Lowered::Value(prelude, result)));
         }
         let helper = match operation {
             StandardOperation::BstrFindChar => ShimHelper::BstrFindChar,
@@ -289,6 +280,247 @@ impl JsCx<'_> {
             _ => unreachable!(),
         };
         Ok(Some(Lowered::value(shim_call(helper, vec![h, s, e, n]))))
+    }
+
+    fn emit_bounded_bstr_find_forward(
+        &mut self,
+        h: Expr,
+        s: Expr,
+        e: Expr,
+        spec: ConstFindPat,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        let ConstFindPat {
+            pat,
+            plen,
+            single_code,
+        } = spec;
+        let s_is_zero = matches!(s, Expr::Num(v) if v == 0.0);
+        let (bi, i_name) = self.temp_var(jsast::num(-1.0));
+        prelude.push(bi);
+        let i_id = jsast::id(i_name.clone());
+        let h_len = jsast::member(h.clone(), "length");
+        let win_len = if s_is_zero {
+            e.clone()
+        } else {
+            jsast::binary(jsast::BinOp::Sub, e.clone(), s.clone())
+        };
+        let valid_range = {
+            let end_ok = jsast::binary(jsast::BinOp::Le, e.clone(), h_len.clone());
+            let len_ok = jsast::binary(jsast::BinOp::Ge, win_len.clone(), jsast::num(plen as f64));
+            if s_is_zero {
+                jsast::binary(jsast::BinOp::And, len_ok, end_ok)
+            } else {
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(
+                        jsast::BinOp::And,
+                        jsast::binary(jsast::BinOp::Ge, s.clone(), jsast::num(0.0)),
+                        end_ok,
+                    ),
+                    len_ok,
+                )
+            }
+        };
+        let suffix_args = if s_is_zero {
+            vec![pat.clone()]
+        } else {
+            vec![pat.clone(), s.clone()]
+        };
+        let suffix_stmt = jsast::assign_stmt(
+            jsast::AssignTarget::ident(i_name.clone()),
+            jsast::method_call(h.clone(), "indexOf", suffix_args),
+        );
+        let mut sliced_stmts = vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(i_name.clone()),
+            jsast::method_call(
+                jsast::method_call(h.clone(), "slice", vec![s.clone(), e.clone()]),
+                "indexOf",
+                vec![pat],
+            ),
+        )];
+        if !s_is_zero {
+            sliced_stmts.push(jsast::if_(
+                jsast::binary(jsast::BinOp::StrictNe, i_id.clone(), jsast::num(-1.0)),
+                vec![jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::ident(i_name.clone()),
+                    s.clone(),
+                ))],
+            ));
+        }
+        let partial_else = if let Some(code) = single_code {
+            let (bk, k_name) = self.temp_var(s);
+            let k_id = jsast::id(k_name.clone());
+            let scan_stmts = vec![
+                bk,
+                jsast::while_(
+                    jsast::binary(jsast::BinOp::Lt, k_id.clone(), e.clone()),
+                    vec![
+                        jsast::if_(
+                            jsast::binary(
+                                jsast::BinOp::StrictEq,
+                                jsast::method_call(h, "charCodeAt", vec![k_id.clone()]),
+                                jsast::num(f64::from(code)),
+                            ),
+                            vec![
+                                jsast::assign_stmt(jsast::AssignTarget::ident(i_name), k_id),
+                                Stmt::Break(None),
+                            ],
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            jsast::AssignTarget::ident(k_name),
+                            jsast::num(1.0),
+                        )),
+                    ],
+                ),
+            ];
+            vec![jsast::if_else(
+                jsast::binary(jsast::BinOp::Le, win_len, jsast::num(64.0)),
+                scan_stmts,
+                sliced_stmts,
+            )]
+        } else {
+            sliced_stmts
+        };
+        prelude.push(jsast::if_(
+            valid_range,
+            vec![jsast::if_else(
+                jsast::binary(jsast::BinOp::StrictEq, e, h_len),
+                vec![suffix_stmt],
+                partial_else,
+            )],
+        ));
+        jsast::cond(
+            jsast::binary(jsast::BinOp::StrictNe, i_id.clone(), jsast::num(-1.0)),
+            i_id,
+            jsast::num(4_294_967_295.0),
+        )
+    }
+
+    fn emit_bounded_bstr_find_backward(
+        &mut self,
+        h: Expr,
+        s: Expr,
+        e: Expr,
+        spec: ConstFindPat,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        let ConstFindPat {
+            pat,
+            plen,
+            single_code,
+        } = spec;
+        let s_is_zero = matches!(s, Expr::Num(v) if v == 0.0);
+        let (blim, lim) = self.temp(jsast::binary(
+            jsast::BinOp::Sub,
+            e.clone(),
+            jsast::num(plen as f64),
+        ));
+        prelude.push(blim);
+        let h_len = jsast::member(h.clone(), "length");
+        if s_is_zero {
+            let out_of_range = jsast::binary(
+                jsast::BinOp::Or,
+                jsast::binary(jsast::BinOp::Lt, lim.clone(), jsast::num(0.0)),
+                jsast::binary(jsast::BinOp::Gt, e, h_len),
+            );
+            let (bi, i) = self.temp(jsast::cond(
+                out_of_range,
+                jsast::num(-1.0),
+                jsast::method_call(h, "lastIndexOf", vec![pat, lim]),
+            ));
+            prelude.push(bi);
+            return jsast::cond(
+                jsast::binary(jsast::BinOp::StrictNe, i.clone(), jsast::num(-1.0)),
+                i,
+                jsast::num(4_294_967_295.0),
+            );
+        }
+        let (bi, i_name) = self.temp_var(jsast::num(-1.0));
+        prelude.push(bi);
+        let i_id = jsast::id(i_name.clone());
+        let valid_range = jsast::binary(
+            jsast::BinOp::And,
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(jsast::BinOp::Ge, s.clone(), jsast::num(0.0)),
+                jsast::binary(jsast::BinOp::Le, e.clone(), h_len),
+            ),
+            jsast::binary(jsast::BinOp::Ge, lim.clone(), s.clone()),
+        );
+        let prefix_stmt = jsast::assign_stmt(
+            jsast::AssignTarget::ident(i_name.clone()),
+            jsast::method_call(h.clone(), "lastIndexOf", vec![pat.clone(), lim]),
+        );
+        let sliced_stmts = vec![
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident(i_name.clone()),
+                jsast::method_call(
+                    jsast::method_call(h.clone(), "slice", vec![s.clone(), e.clone()]),
+                    "lastIndexOf",
+                    vec![pat],
+                ),
+            ),
+            jsast::if_(
+                jsast::binary(jsast::BinOp::StrictNe, i_id.clone(), jsast::num(-1.0)),
+                vec![jsast::expr_stmt(jsast::compound_assign(
+                    jsast::CompoundOp::Add,
+                    jsast::AssignTarget::ident(i_name.clone()),
+                    s.clone(),
+                ))],
+            ),
+        ];
+        let partial_else = if let Some(code) = single_code {
+            let win_len = jsast::binary(jsast::BinOp::Sub, e.clone(), s.clone());
+            let (bk, k_name) = self.temp_var(jsast::binary(jsast::BinOp::Sub, e, jsast::num(1.0)));
+            let k_id = jsast::id(k_name.clone());
+            let scan_stmts = vec![
+                bk,
+                jsast::while_(
+                    jsast::binary(jsast::BinOp::Ge, k_id.clone(), s.clone()),
+                    vec![
+                        jsast::if_(
+                            jsast::binary(
+                                jsast::BinOp::StrictEq,
+                                jsast::method_call(h, "charCodeAt", vec![k_id.clone()]),
+                                jsast::num(f64::from(code)),
+                            ),
+                            vec![
+                                jsast::assign_stmt(jsast::AssignTarget::ident(i_name), k_id),
+                                Stmt::Break(None),
+                            ],
+                        ),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Sub,
+                            jsast::AssignTarget::ident(k_name),
+                            jsast::num(1.0),
+                        )),
+                    ],
+                ),
+            ];
+            vec![jsast::if_else(
+                jsast::binary(jsast::BinOp::Le, win_len, jsast::num(64.0)),
+                scan_stmts,
+                sliced_stmts,
+            )]
+        } else {
+            sliced_stmts
+        };
+        prelude.push(jsast::if_(
+            valid_range,
+            vec![jsast::if_else(
+                jsast::binary(jsast::BinOp::StrictEq, s, jsast::num(0.0)),
+                vec![prefix_stmt],
+                partial_else,
+            )],
+        ));
+        jsast::cond(
+            jsast::binary(jsast::BinOp::StrictNe, i_id.clone(), jsast::num(-1.0)),
+            i_id,
+            jsast::num(4_294_967_295.0),
+        )
     }
 
     /// Extracts `(base, off, len)` for a `VarSlice` byte-view while evaluating non-atomic

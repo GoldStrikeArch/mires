@@ -121,6 +121,8 @@ pub(crate) enum HashIterFamily {
     SetIter,
     SetIntoIter,
     HostIter,
+    HostIterMut,
+    HostKeys,
 }
 
 /// Operations on auxiliary `HashMap` / `HashSet` / `HostHashMap` `Entry` and iterator types.

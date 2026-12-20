@@ -591,8 +591,8 @@ function _bsub_promote(k, v) {
   _bsub_k0 = k; _bsub_v0 = v;
 }
 function _bsub_set(k, v, child) {
-  if (k === _bsub_miss0) _bsub_miss0 = "";
-  if (k === _bsub_miss1) _bsub_miss1 = "";
+  if (_bsub_miss0.length === k.length) _bsub_miss0 = "";
+  if (_bsub_miss1.length === k.length) _bsub_miss1 = "";
   if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length >= (_bsub_k0.length >>> 2))) {
     _bsub_promote(k, v);
     return;
@@ -604,14 +604,19 @@ function _bsub_set(k, v, child) {
   }
   _bsub_ring(k, v);
 }
-function _bsub_put(k, v, child) {
-  if (k === _bsub_k0) { _bsub_k0 = k; _bsub_v0 = v; return; }
-  if (k === _bsub_k1) { _bsub_k1 = k; _bsub_v1 = v; return; }
-  if (k === _bsub_k2) { _bsub_k2 = k; _bsub_v2 = v; return; }
-  if (k === _bsub_k3) { _bsub_k3 = k; _bsub_v3 = v; return; }
-  if (k === _bsub_k4) { _bsub_k4 = k; _bsub_v4 = v; return; }
-  if (k === _bsub_k5) { _bsub_k5 = k; _bsub_v5 = v; return; }
-  _bsub_set(k, v, child);
+// Match existing slots by O(1) immutable-view provenance ($b, $o, $l) rather than
+// string `===`, because `k` is a fresh SlicedString whose `===` against an equal-length
+// cached slice performs an O(N) byte-by-byte memcmp.
+function _bsub_put(k, b, o, l, child) {
+  if (_bsub_v0 !== undefined) {
+    if (_bsub_v0.$o === o && _bsub_v0.$l === l && _bsub_v0.$b === b) { _bsub_k0 = k; return; }
+    if (_bsub_v1 !== undefined && _bsub_v1.$o === o && _bsub_v1.$l === l && _bsub_v1.$b === b) { _bsub_k1 = k; return; }
+    if (_bsub_v2 !== undefined && _bsub_v2.$o === o && _bsub_v2.$l === l && _bsub_v2.$b === b) { _bsub_k2 = k; return; }
+    if (_bsub_v3 !== undefined && _bsub_v3.$o === o && _bsub_v3.$l === l && _bsub_v3.$b === b) { _bsub_k3 = k; return; }
+    if (_bsub_v4 !== undefined && _bsub_v4.$o === o && _bsub_v4.$l === l && _bsub_v4.$b === b) { _bsub_k4 = k; return; }
+    if (_bsub_v5 !== undefined && _bsub_v5.$o === o && _bsub_v5.$l === l && _bsub_v5.$b === b) { _bsub_k5 = k; return; }
+  }
+  _bsub_set(k, { $b: b, $o: o, $l: l }, child);
 }
 
 // bstr_bytes(s): `str::as_bytes` of a byte string, `{ $b, $o, $l }` over a
@@ -787,11 +792,12 @@ function _bstr_sub_propagate(s, start, sub, buf) {
   }
   if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
   if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
-  const slot = { $b: parent_b, $o: parent_o + start, $l: sub.length };
-  if (sub.length <= 64) {
-    _bshort_put(sub, slot);
+  const off = parent_o + start;
+  const len = sub.length;
+  if (len <= 64) {
+    _bshort_put(sub, { $b: parent_b, $o: off, $l: len });
   } else {
-    _bsub_put(sub, slot, true);
+    _bsub_put(sub, parent_b, off, len, true);
   }
 }
 
@@ -2029,11 +2035,24 @@ globalThis.__rt.hstr_chars_count = (c) => {
   return n;
 };
 
-globalThis.__rt.bstr_slice_contains = (s, off, len, byte) => {
-  if (len <= 0) return false;
-  const pos = s.indexOf(String.fromCharCode(byte & 255), off);
-  return pos !== -1 && pos < off + len;
+globalThis.__rt.bstr_slice_index_of = (s, off, len, byte) => {
+  if (len <= 0) return -1;
+  const b = byte & 255;
+  const end = off + len;
+  if (len <= 64) {
+    for (let i = off; i < end; i++) if (s.charCodeAt(i) === b) return i - off;
+    return -1;
+  }
+  const pat = String.fromCharCode(b);
+  if (end === s.length) {
+    const i = s.indexOf(pat, off);
+    return i === -1 ? -1 : i - off;
+  }
+  return s.slice(off, end).indexOf(pat);
 };
+
+globalThis.__rt.bstr_slice_contains = (s, off, len, byte) =>
+  globalThis.__rt.bstr_slice_index_of(s, off, len, byte) !== -1;
 
 globalThis.__rt.bstr_slice_starts_with = (s, off, len, nbuf, noff, nlen) => {
   if (nlen > len) return false;

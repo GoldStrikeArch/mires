@@ -3622,3 +3622,430 @@ fn typed_array_store_strips_narrow_bitmasks_and_ushr_collapses_zero_wrap() {
     )
     .expect("folded function must pass verify_ast");
 }
+
+#[test]
+fn strips_dead_write_only_cell_arrays_and_fails_closed_on_reads_or_escapes() {
+    // Positive 1: dead `H = []; H[0] = n;` removed completely.
+    let mut dead_decl = Stmt::FunctionDecl {
+        name: "dead_cell".to_owned(),
+        params: vec!["n".to_owned()],
+        body: vec![
+            Stmt::Let("H".to_owned(), None),
+            jsast::assign_stmt(jsast::AssignTarget::ident("H"), jsast::array(Vec::new())),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("H"), Expr::Num(0.0)),
+                jsast::id("n"),
+            ),
+            Stmt::Return(Some(Expr::Num(1.0))),
+        ],
+    };
+    run_speed_post_opts(&mut dead_decl);
+    let printed = jsast::stmt_to_string(&dead_decl);
+    assert!(
+        !printed.contains("[]") && !printed.contains("H[0]"),
+        "dead write-only cell array must be removed:\n{printed}"
+    );
+
+    // Positive 2: side-effecting RHS `H[0] = side_effect()` keeps `side_effect()` while stripping `H`.
+    let mut eff_decl = Stmt::FunctionDecl {
+        name: "dead_cell_eff".to_owned(),
+        params: Vec::new(),
+        body: vec![
+            Stmt::Let("H".to_owned(), Some(jsast::array(Vec::new()))),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("H"), Expr::Num(0.0)),
+                jsast::call(jsast::id("side_effect"), Vec::new()),
+            ),
+            Stmt::Return(Some(Expr::Num(0.0))),
+        ],
+    };
+    run_speed_post_opts(&mut eff_decl);
+    let printed_eff = jsast::stmt_to_string(&eff_decl);
+    assert!(
+        !printed_eff.contains("H[0]")
+            && !printed_eff.contains("[]")
+            && printed_eff.contains("side_effect();"),
+        "dead cell store must drop H while preserving side-effecting RHS:\n{printed_eff}"
+    );
+
+    // Negative 1: live read `H[0]` MUST preserve `H`.
+    let mut live_read = Stmt::FunctionDecl {
+        name: "live_cell".to_owned(),
+        params: vec!["n".to_owned()],
+        body: vec![
+            Stmt::Let("H".to_owned(), Some(jsast::array(Vec::new()))),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("H"), Expr::Num(0.0)),
+                jsast::id("n"),
+            ),
+            Stmt::Return(Some(jsast::index(jsast::id("H"), Expr::Num(0.0)))),
+        ],
+    };
+    run_speed_post_opts(&mut live_read);
+    let printed_live = jsast::stmt_to_string(&live_read);
+    assert!(
+        printed_live.contains("H[0] = n;"),
+        "cell array with live read must NOT be stripped:\n{printed_live}"
+    );
+
+    // Negative 2: escaping `sink(H)` MUST preserve `H`.
+    let mut escaped = Stmt::FunctionDecl {
+        name: "escaped_cell".to_owned(),
+        params: vec!["n".to_owned()],
+        body: vec![
+            Stmt::Let("H".to_owned(), Some(jsast::array(Vec::new()))),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("H"), Expr::Num(0.0)),
+                jsast::id("n"),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("H")])),
+            Stmt::Return(None),
+        ],
+    };
+    run_speed_post_opts(&mut escaped);
+    let printed_esc = jsast::stmt_to_string(&escaped);
+    assert!(
+        printed_esc.contains("H[0] = n;"),
+        "escaping cell array must NOT be stripped:\n{printed_esc}"
+    );
+
+    // Negative 3: non-dominating conditional `H = []` MUST NOT strip `H[0] = n` (could throw TypeError).
+    let mut non_dom = Stmt::FunctionDecl {
+        name: "nondom_cell".to_owned(),
+        params: vec!["c".to_owned(), "n".to_owned()],
+        body: vec![
+            Stmt::Let("H".to_owned(), None),
+            Stmt::If(
+                jsast::id("c"),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("H"),
+                    jsast::array(Vec::new()),
+                )],
+                None,
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("H"), Expr::Num(0.0)),
+                jsast::id("n"),
+            ),
+            Stmt::Return(None),
+        ],
+    };
+    run_speed_post_opts(&mut non_dom);
+    let printed_nd = jsast::stmt_to_string(&non_dom);
+    assert!(
+        printed_nd.contains("H[0] = n;"),
+        "non-dominating cell array init must NOT be stripped:\n{printed_nd}"
+    );
+}
+
+#[test]
+fn elides_redundant_native_vec_rewraps_and_preserves_aliases_and_loops() {
+    let vec_lit = |b: Expr, l: Expr| jsast::object_of(vec![("buf", b), ("len", l)]);
+    let rewrap_of = |name: &str| {
+        vec_lit(
+            jsast::member(jsast::id(name), "buf"),
+            jsast::member(jsast::id(name), "len"),
+        )
+    };
+
+    // Positive 1: self-rewrap `j = { buf: j.buf, len: j.len };` before any escape is deleted.
+    let mut self_rewrap = Stmt::FunctionDecl {
+        name: "self_rw".to_owned(),
+        params: vec!["b".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "j".to_owned(),
+                Some(vec_lit(jsast::id("b"), Expr::Num(1.0))),
+            ),
+            jsast::assign_stmt(jsast::AssignTarget::ident("j"), rewrap_of("j")),
+            Stmt::Return(Some(jsast::id("j"))),
+        ],
+    };
+    run_speed_post_opts(&mut self_rewrap);
+    let printed_sr = jsast::stmt_to_string(&self_rewrap);
+    assert!(
+        !printed_sr.contains("j.buf"),
+        "unaliased self-rewrap must be deleted:\n{printed_sr}"
+    );
+
+    // Positive 2: move-rewrap `{ query_terms: { buf: g.buf, len: g.len } }` after `.buf`/`.len`
+    // loop mutation collapses to `{ query_terms: g }`.
+    let mut move_rewrap = Stmt::FunctionDecl {
+        name: "move_rw".to_owned(),
+        params: vec!["b".to_owned(), "n".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "g".to_owned(),
+                Some(vec_lit(jsast::id("b"), Expr::Num(0.0))),
+            ),
+            Stmt::While(
+                jsast::binary(
+                    BinOp::Lt,
+                    jsast::member(jsast::id("g"), "len"),
+                    jsast::id("n"),
+                ),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(
+                            jsast::member(jsast::id("g"), "buf"),
+                            jsast::member(jsast::id("g"), "len"),
+                        ),
+                        Expr::Num(1.0),
+                    ),
+                    Stmt::ExprStmt(Expr::CompoundAssign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(jsast::id("g"), "len"),
+                        Box::new(Expr::Num(1.0)),
+                    )),
+                ],
+            ),
+            Stmt::Return(Some(jsast::object_of(vec![(
+                "query_terms",
+                rewrap_of("g"),
+            )]))),
+        ],
+    };
+    run_speed_post_opts(&mut move_rewrap);
+    let printed_mr = jsast::stmt_to_string(&move_rewrap);
+    assert!(
+        printed_mr.contains("query_terms: g"),
+        "terminal move-rewrap of unaliased NativeVec must elide wrapper object:\n{printed_mr}"
+    );
+
+    // Negative 1: aliased `let a = j; j = { buf: j.buf, len: j.len }; j.len = 0; return a;` MUST
+    // keep the self-rewrap so mutating `j.len` does not mutate `a.len`.
+    let mut aliased = Stmt::FunctionDecl {
+        name: "aliased_rw".to_owned(),
+        params: vec!["b".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "j".to_owned(),
+                Some(vec_lit(jsast::id("b"), Expr::Num(1.0))),
+            ),
+            Stmt::Let("a".to_owned(), Some(jsast::id("j"))),
+            jsast::assign_stmt(jsast::AssignTarget::ident("j"), rewrap_of("j")),
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("j"), "len"),
+                Expr::Num(0.0),
+            ),
+            Stmt::Return(Some(jsast::array(vec![jsast::id("a"), jsast::id("j")]))),
+        ],
+    };
+    run_speed_post_opts(&mut aliased);
+    let printed_al = jsast::stmt_to_string(&aliased);
+    assert!(
+        printed_al.contains("j.buf") && printed_al.contains("j.len"),
+        "aliased self-rewrap MUST be preserved:\n{printed_al}"
+    );
+
+    // Negative 2: move-rewrap inside a loop MUST stay (otherwise loop iterations alias `g`).
+    let mut loop_rw = Stmt::FunctionDecl {
+        name: "loop_rw".to_owned(),
+        params: vec!["b".to_owned(), "out".to_owned(), "c".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "g".to_owned(),
+                Some(vec_lit(jsast::id("b"), Expr::Num(1.0))),
+            ),
+            Stmt::While(
+                jsast::id("c"),
+                vec![Stmt::ExprStmt(jsast::method_call(
+                    jsast::id("out"),
+                    "push",
+                    vec![rewrap_of("g")],
+                ))],
+            ),
+            Stmt::Return(None),
+        ],
+    };
+    run_speed_post_opts(&mut loop_rw);
+    let printed_lr = jsast::stmt_to_string(&loop_rw);
+    assert!(
+        printed_lr.contains("out.push({ buf:") && !printed_lr.contains("out.push(g)"),
+        "move-rewrap inside a loop MUST allocate a fresh wrapper per iteration:\n{printed_lr}"
+    );
+
+    // Negative 3: `g` mutated after rewrap MUST keep rewrap.
+    let mut post_mut = Stmt::FunctionDecl {
+        name: "post_mut_rw".to_owned(),
+        params: vec!["b".to_owned(), "out".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "g".to_owned(),
+                Some(vec_lit(jsast::id("b"), Expr::Num(1.0))),
+            ),
+            Stmt::ExprStmt(jsast::method_call(
+                jsast::id("out"),
+                "push",
+                vec![rewrap_of("g")],
+            )),
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("g"), "len"),
+                Expr::Num(0.0),
+            ),
+            Stmt::Return(Some(jsast::id("g"))),
+        ],
+    };
+    run_speed_post_opts(&mut post_mut);
+    let printed_pm = jsast::stmt_to_string(&post_mut);
+    assert!(
+        printed_pm.contains("buf: g.buf"),
+        "rewrap followed by mutation of g MUST be preserved:\n{printed_pm}"
+    );
+
+    // Negative 4: extra property added to `g` MUST keep rewrap (rewrap drops `extra`).
+    let mut extra_prop = Stmt::FunctionDecl {
+        name: "extra_prop_rw".to_owned(),
+        params: vec!["b".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "g".to_owned(),
+                Some(vec_lit(jsast::id("b"), Expr::Num(1.0))),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("g"), "extra"),
+                Expr::Num(9.0),
+            ),
+            Stmt::Return(Some(rewrap_of("g"))),
+        ],
+    };
+    run_speed_post_opts(&mut extra_prop);
+    let printed_ep = jsast::stmt_to_string(&extra_prop);
+    assert!(
+        printed_ep.contains("buf: g.buf"),
+        "NativeVec with extra property written MUST keep rewrap:\n{printed_ep}"
+    );
+}
+
+#[test]
+fn folds_duplicate_strict_eq_with_dead_temp_and_preserves_live_temp() {
+    // Positive: `if (a === b) { p = true; } else { n = a; p = n === b; }` -> `p = a === b;`
+    let mut dead_temp = Stmt::FunctionDecl {
+        name: "eq_dead_temp".to_owned(),
+        params: vec!["a".to_owned(), "b".to_owned()],
+        body: vec![
+            jsast::lets(vec![("n".to_owned(), None), ("p".to_owned(), None)]),
+            Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("p"),
+                    Expr::Bool(true),
+                )],
+                Some(vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident("n"), jsast::id("a")),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("p"),
+                        jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::id("b")),
+                    ),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("p"))),
+        ],
+    };
+    run_speed_post_opts(&mut dead_temp);
+    let printed_ok = jsast::stmt_to_string(&dead_temp);
+    assert!(
+        !printed_ok.contains("if (") && printed_ok.contains("p = a === b;"),
+        "duplicate === with dead temp must fold to `p = a === b;`:\n{printed_ok}"
+    );
+
+    // Negative 1: live `n` read after `if/else` MUST NOT fold.
+    let mut live_temp = Stmt::FunctionDecl {
+        name: "eq_live_temp".to_owned(),
+        params: vec!["a".to_owned(), "b".to_owned()],
+        body: vec![
+            jsast::lets(vec![("n".to_owned(), None), ("p".to_owned(), None)]),
+            Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("p"),
+                    Expr::Bool(true),
+                )],
+                Some(vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident("n"), jsast::id("a")),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("p"),
+                        jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::id("b")),
+                    ),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::array(vec![jsast::id("p"), jsast::id("n")]))),
+        ],
+    };
+    run_speed_post_opts(&mut live_temp);
+    let printed_live = jsast::stmt_to_string(&live_temp);
+    assert!(
+        printed_live.contains("if ("),
+        "duplicate === with live temp read after if/else MUST NOT fold:\n{printed_live}"
+    );
+
+    // Negative 2: `E2` reads `n` (`if (a === n) { p = true; } else { n = a; p = n === n; }`) MUST NOT fold.
+    let mut aliased_temp = Stmt::FunctionDecl {
+        name: "eq_aliased_temp".to_owned(),
+        params: vec!["a".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("n".to_owned(), Some(Expr::Num(1.0))),
+                ("p".to_owned(), None),
+            ]),
+            Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("n")),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("p"),
+                    Expr::Bool(true),
+                )],
+                Some(vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident("n"), jsast::id("a")),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("p"),
+                        jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::id("n")),
+                    ),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("p"))),
+        ],
+    };
+    run_speed_post_opts(&mut aliased_temp);
+    let printed_al = jsast::stmt_to_string(&aliased_temp);
+    assert!(
+        printed_al.contains("if ("),
+        "temp overwritten while read by E2 MUST NOT fold:\n{printed_al}"
+    );
+
+    // Negative 3: impure `f()` operand MUST NOT fold.
+    let mut impure_temp = Stmt::FunctionDecl {
+        name: "eq_impure_temp".to_owned(),
+        params: vec!["b".to_owned()],
+        body: vec![
+            jsast::lets(vec![("n".to_owned(), None), ("p".to_owned(), None)]),
+            Stmt::If(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::call(jsast::id("f"), Vec::new()),
+                    jsast::id("b"),
+                ),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("p"),
+                    Expr::Bool(true),
+                )],
+                Some(vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("n"),
+                        jsast::call(jsast::id("f"), Vec::new()),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("p"),
+                        jsast::binary(BinOp::StrictEq, jsast::id("n"), jsast::id("b")),
+                    ),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("p"))),
+        ],
+    };
+    run_speed_post_opts(&mut impure_temp);
+    let printed_imp = jsast::stmt_to_string(&impure_temp);
+    assert!(
+        printed_imp.contains("if ("),
+        "impure call in temp-copy === MUST NOT fold:\n{printed_imp}"
+    );
+}

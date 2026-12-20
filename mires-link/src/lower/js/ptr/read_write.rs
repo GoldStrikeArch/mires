@@ -313,19 +313,26 @@ impl<'a> JsCx<'a> {
         }
         if is_slot_pointee(table, pointee) {
             let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, pointer.as_expr());
-            if ptr_summary.world.is_world2_linear() || ptr_summary.world.needs_w2_guard() {
-                if let Some(inlined) = self.try_emit_world2_scalar_read_val(
-                    pointee,
-                    pointer.as_expr(),
-                    ptr_val,
-                    ptr_summary.world.is_world2_linear(),
-                ) {
+            if ptr_summary.world.is_world2_linear() {
+                if let Some(inlined) =
+                    self.try_emit_world2_scalar_read_val(pointee, pointer.as_expr(), ptr_val, true)
+                {
                     return inlined;
                 }
             }
             if self.opts.is_optimized() {
+                if let Some(inlined) = self.try_inline_unscale_scalar_read_with_w2(
+                    pointee,
+                    pointer.as_expr(),
+                    ptr_val,
+                    ptr_summary.world.needs_w2_guard(),
+                ) {
+                    return inlined;
+                }
+            }
+            if ptr_summary.world.needs_w2_guard() {
                 if let Some(inlined) =
-                    self.try_inline_unscale_scalar_read(pointee, pointer.as_expr())
+                    self.try_emit_world2_scalar_read_val(pointee, pointer.as_expr(), ptr_val, false)
                 {
                     return inlined;
                 }
@@ -574,15 +581,35 @@ impl<'a> JsCx<'a> {
                     .write_array(value, indirect, direct_plain),
             )]);
         }
-        if (ptr_summary.world.is_world2_linear() || ptr_summary.world.needs_w2_guard())
-            && !table.is_indirect(pointee)
-        {
+        if ptr_summary.world.is_world2_linear() && !table.is_indirect(pointee) {
             if let Some(stmts) = self.try_emit_world2_scalar_write_val(
                 pointee,
                 pointer.as_expr(),
                 ptr_val,
                 &value,
-                ptr_summary.world.is_world2_linear(),
+                true,
+            ) {
+                return Ok(stmts);
+            }
+        }
+        if !table.is_indirect(pointee) && self.opts.is_optimized() {
+            if let Some(stmts) = self.try_inline_unscale_scalar_write_with_w2(
+                pointee,
+                pointer.as_expr(),
+                ptr_val,
+                &value,
+                ptr_summary.world.needs_w2_guard(),
+            ) {
+                return Ok(stmts);
+            }
+        }
+        if ptr_summary.world.needs_w2_guard() && !table.is_indirect(pointee) {
+            if let Some(stmts) = self.try_emit_world2_scalar_write_val(
+                pointee,
+                pointer.as_expr(),
+                ptr_val,
+                &value,
+                false,
             ) {
                 return Ok(stmts);
             }
@@ -618,13 +645,6 @@ impl<'a> JsCx<'a> {
                     stmts.extend(self.write_indirect(pointee, element, value)?);
                     return Ok(stmts);
                 }
-            }
-        }
-        if !table.is_indirect(pointee) && self.opts.is_optimized() {
-            if let Some(stmts) =
-                self.try_inline_unscale_scalar_write(pointee, slot.as_expr(), &value)
-            {
-                return Ok(stmts);
             }
         }
         let (mut stmts, target) = slot.element_target(self);
@@ -2030,8 +2050,9 @@ impl<'a> JsCx<'a> {
     }
 
     /// Typed scalar deref read entry point for `place.rs::read_place` (`SlotAccess::DirectScalar`):
-    /// dispatches `World2Linear` and `needs_w2_guard` pointers directly to `_w2_*` views with exact
-    /// `pointee: TypeId` even when `pointer` is a fused non-identifier expression.
+    /// dispatches `World2Linear` directly to `_w2_*`, inlines `unscale_scalar` (including deferred
+    /// casts under `MixedStraddling` with inline World-2 guards) BEFORE generic `needs_w2_guard`
+    /// fallback so deferred byte slots are never read raw.
     pub(in super::super) fn slot_element_read_scalar_typed(
         &mut self,
         pointee: TypeId,
@@ -2039,13 +2060,27 @@ impl<'a> JsCx<'a> {
         ptr_val: Option<ValueId>,
     ) -> Expr {
         let ptr_summary = self.ptr_summary_of_val_or_expr(ptr_val, &pointer);
-        if ptr_summary.world.is_world2_linear() || ptr_summary.world.needs_w2_guard() {
-            if let Some(inlined) = self.try_emit_world2_scalar_read_val(
+        if ptr_summary.world.is_world2_linear() {
+            if let Some(inlined) =
+                self.try_emit_world2_scalar_read_val(pointee, &pointer, ptr_val, true)
+            {
+                return inlined;
+            }
+        }
+        if self.opts.is_optimized() {
+            if let Some(inlined) = self.try_inline_unscale_scalar_read_with_w2(
                 pointee,
                 &pointer,
                 ptr_val,
-                ptr_summary.world.is_world2_linear(),
+                ptr_summary.world.needs_w2_guard(),
             ) {
+                return inlined;
+            }
+        }
+        if ptr_summary.world.needs_w2_guard() {
+            if let Some(inlined) =
+                self.try_emit_world2_scalar_read_val(pointee, &pointer, ptr_val, false)
+            {
                 return inlined;
             }
         }
@@ -2058,24 +2093,41 @@ impl<'a> JsCx<'a> {
     /// reads to guarded bitwise LE loads on flat byte buffers before falling back to
     /// [`slot_element_unwrapped`].
     pub(in super::super) fn slot_element_read_scalar(&mut self, pointer: Expr) -> Expr {
-        if let Expr::Ident(ref name) = pointer {
-            if let Some(val) = self.unique_ssa_ident_value(name) {
+        let ident_info = if let Expr::Ident(ref name) = pointer {
+            self.unique_ssa_ident_value(name).and_then(|val| {
                 let ptr_summary = self.ptr_summary_of_val(Some(val));
-                if ptr_summary.world.is_world2_linear() || ptr_summary.world.needs_w2_guard() {
-                    if let Some(pointee) = self
-                        .ty_of(val)
-                        .ok()
-                        .and_then(|t| value::pointee_of(self.table, t))
-                    {
-                        if let Some(inlined) = self.try_emit_world2_scalar_read_val(
-                            pointee,
-                            &pointer,
-                            Some(val),
-                            ptr_summary.world.is_world2_linear(),
-                        ) {
-                            return inlined;
-                        }
-                    }
+                let pointee = self
+                    .ty_of(val)
+                    .ok()
+                    .and_then(|t| value::pointee_of(self.table, t))?;
+                Some((val, pointee, ptr_summary))
+            })
+        } else {
+            None
+        };
+        if let Some((val, pointee, ptr_summary)) = ident_info {
+            if ptr_summary.world.is_world2_linear() {
+                if let Some(inlined) =
+                    self.try_emit_world2_scalar_read_val(pointee, &pointer, Some(val), true)
+                {
+                    return inlined;
+                }
+            }
+            if self.opts.is_optimized() {
+                if let Some(inlined) = self.try_inline_unscale_scalar_read_with_w2(
+                    pointee,
+                    &pointer,
+                    Some(val),
+                    ptr_summary.world.needs_w2_guard(),
+                ) {
+                    return inlined;
+                }
+            }
+            if ptr_summary.world.needs_w2_guard() {
+                if let Some(inlined) =
+                    self.try_emit_world2_scalar_read_val(pointee, &pointer, Some(val), false)
+                {
+                    return inlined;
                 }
             }
         }
@@ -2211,10 +2263,12 @@ impl<'a> JsCx<'a> {
         let interns = env.interns;
         let mut may_raw_alloc = false;
         let mut elide_scale = true;
+        let mut needs_w2_guard = false;
         for &(_, src) in &candidates {
             let summary = env.ptr_summary_of_val(Some(src));
             may_raw_alloc |= summary.may_be_raw_alloc;
             elide_scale &= summary.byte_view.elide_scale_scalar();
+            needs_w2_guard |= summary.world.needs_w2_guard();
         }
         let _ = self.state.ptr_use_index(func, table, interns);
         let direct_ref_copy_set = self.state.direct_ref_copy_casts.as_ref();
@@ -2297,12 +2351,12 @@ impl<'a> JsCx<'a> {
                     let cur_world = env.ptr_world_of_val(Some(cur));
                     if env.byte_view(cur).is_some()
                         || cur_world.is_world2_linear()
-                        || cur_world.needs_w2_guard()
                         || env.is_split_i64_ptr(cur)
                         || direct_ref_copy_set.is_some_and(|set| set.contains(&cur))
                     {
                         return None;
                     }
+                    needs_w2_guard |= cur_world.needs_w2_guard();
                     if !env.is_inline(cur) {
                         let cur_name = env.plan.names.get(&cur)?;
                         if env.plan.names.values().filter(|n| *n == cur_name).count() != 1 {
@@ -2841,6 +2895,7 @@ impl<'a> JsCx<'a> {
             offset_vals,
             may_raw_alloc,
             elide_scale,
+            needs_w2_guard,
         })
     }
 
@@ -2902,6 +2957,7 @@ impl<'a> JsCx<'a> {
                         has_offset: set.offset_vals.contains(&start),
                         may_raw_alloc: set.may_raw_alloc,
                         elide_scale: set.elide_scale,
+                        needs_w2_guard: set.needs_w2_guard,
                     });
                 }
             }
@@ -2949,7 +3005,16 @@ impl<'a> JsCx<'a> {
             break;
         }
 
-        let (src_expr, src_val, force_may_raw_alloc, tail_args, signed, bits, width) = match cur {
+        let (
+            src_expr,
+            src_val,
+            force_may_raw_alloc,
+            force_w2_guard,
+            tail_args,
+            signed,
+            bits,
+            width,
+        ) = match cur {
             Expr::Call(callee, args)
                 if match_shim_member(callee) == Some(ShimHelper::UnscaleScalar)
                     && (4..=5).contains(&args.len()) =>
@@ -2989,7 +3054,9 @@ impl<'a> JsCx<'a> {
                     Expr::Ident(name) => self.unique_ssa_ident_value(name),
                     _ => None,
                 };
-                (src_expr, src_val, None, all_args, signed, bits, width)
+                (
+                    src_expr, src_val, None, false, all_args, signed, bits, width,
+                )
             }
             Expr::Ident(name) => {
                 let ptr_val = self.unique_ssa_ident_value(name)?;
@@ -3019,6 +3086,7 @@ impl<'a> JsCx<'a> {
                     src_expr,
                     None,
                     Some(info.may_raw_alloc),
+                    info.needs_w2_guard,
                     tail_args,
                     signed,
                     bits,
@@ -3040,6 +3108,7 @@ impl<'a> JsCx<'a> {
             src_expr,
             src_val,
             force_may_raw_alloc,
+            force_w2_guard,
             tail_args,
             signed,
             bits,
@@ -3056,16 +3125,26 @@ impl<'a> JsCx<'a> {
         pointer: &Expr,
     ) -> Option<Expr> {
         let access = self.extract_unscale_scalar_access(None, pointer)?;
-        self.emit_inline_unscale_scalar_read_access(access)
+        if access.force_w2_guard {
+            return None;
+        }
+        self.emit_inline_unscale_scalar_read_access_with_w2(access, None, None, false)
     }
 
     /// Rewrites a single-access deref read of `__rt.unscale_scalar(src, size, mk, kind[, tfp])`
     /// (optionally wrapped in `PtrOffset` chains, or referencing an elided non-inline cast)
     /// on `u16|i16|u32|i32|u64|i64` to an inline bitwise LE load on flat byte buffers, falling
-    /// back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
-    fn try_inline_unscale_scalar_read(&mut self, pointee: TypeId, pointer: &Expr) -> Option<Expr> {
+    /// back to World-2 inline loads (when `needs_w2_guard`) or `__rt.unscale_scalar`.
+    fn try_inline_unscale_scalar_read_with_w2(
+        &mut self,
+        pointee: TypeId,
+        pointer: &Expr,
+        ptr_val: Option<ValueId>,
+        needs_w2_guard: bool,
+    ) -> Option<Expr> {
         let access = self.extract_unscale_scalar_access(Some(pointee), pointer)?;
-        self.emit_inline_unscale_scalar_read_access(access)
+        let eff_w2 = needs_w2_guard || access.force_w2_guard;
+        self.emit_inline_unscale_scalar_read_access_with_w2(access, Some(pointee), ptr_val, eff_w2)
     }
 
     /// Materializes `access` left-to-right (prefixes -> `p` -> offset setups -> materialized
@@ -3240,9 +3319,12 @@ impl<'a> JsCx<'a> {
         cur
     }
 
-    fn emit_inline_unscale_scalar_read_access(
+    fn emit_inline_unscale_scalar_read_access_with_w2(
         &mut self,
         access: UnscaleScalarAccess,
+        pointee: Option<TypeId>,
+        ptr_val: Option<ValueId>,
+        needs_w2_guard: bool,
     ) -> Option<Expr> {
         let signed = access.signed;
         let bits = access.bits;
@@ -3252,6 +3334,20 @@ impl<'a> JsCx<'a> {
         let mut seq = Vec::new();
         let (p, byte_delta, slow_steps, may_raw_alloc) =
             self.materialize_unscale_scalar_access(access, &mut seq);
+        let w2_load_opt = if needs_w2_guard {
+            let pt = pointee?;
+            let w2_ptr = match &byte_delta {
+                Some(bd) => jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, p.clone(), bd.clone()),
+                    jsast::num(0),
+                ),
+                None => p.clone(),
+            };
+            Some(self.try_emit_world2_scalar_read_val(pt, &w2_ptr, ptr_val, true)?)
+        } else {
+            None
+        };
         fb_args.push(p.clone());
         fb_args.extend(tail_args);
         let buf_var = self.alloc_temp();
@@ -3281,14 +3377,18 @@ impl<'a> JsCx<'a> {
             slow_steps,
             width,
         );
-        let slow = SlotExpr::from_expr(slow_slot).read(self);
+        let w1_slow = SlotExpr::from_expr(slow_slot).read(self);
+        let slow = match w2_load_opt {
+            Some(w2_load) => jsast::cond(Self::world2_ptr_guard(&p), w2_load, w1_slow),
+            None => w1_slow,
+        };
         Some(sequenced_vec(seq, jsast::cond(guard, fast, slow)))
     }
 
     /// Rewrites a single-access deref write through `__rt.unscale_scalar(src, size, mk, kind[, tfp])`
     /// (optionally wrapped in `PtrOffset` chains, or referencing an elided non-inline cast)
     /// on `u16|i16|u32|i32|u64|i64` to inline bitwise LE byte stores on flat byte buffers, falling
-    /// back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
+    /// back to World-2 inline stores or `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
     pub(in super::super) fn try_inline_unscale_scalar_write(
         &mut self,
         pointee: TypeId,
@@ -3296,18 +3396,34 @@ impl<'a> JsCx<'a> {
         value: &Expr,
     ) -> Option<Vec<Stmt>> {
         let ptr_world = self.ptr_world_of_expr(pointer);
-        if ptr_world.is_world2_linear() || ptr_world.needs_w2_guard() {
-            if let Some(stmts) = self.try_emit_world2_scalar_write_val(
-                pointee,
-                pointer,
-                None,
-                value,
-                ptr_world.is_world2_linear(),
-            ) {
-                return Some(stmts);
-            }
+        if ptr_world.is_world2_linear() {
+            return self.try_emit_world2_scalar_write_val(pointee, pointer, None, value, true);
         }
+        if let Some(stmts) = self.try_inline_unscale_scalar_write_with_w2(
+            pointee,
+            pointer,
+            None,
+            value,
+            ptr_world.needs_w2_guard(),
+        ) {
+            return Some(stmts);
+        }
+        if ptr_world.needs_w2_guard() {
+            return self.try_emit_world2_scalar_write_val(pointee, pointer, None, value, false);
+        }
+        None
+    }
+
+    fn try_inline_unscale_scalar_write_with_w2(
+        &mut self,
+        pointee: TypeId,
+        pointer: &Expr,
+        ptr_val: Option<ValueId>,
+        value: &Expr,
+        needs_w2_guard: bool,
+    ) -> Option<Vec<Stmt>> {
         let access = self.extract_unscale_scalar_access(Some(pointee), pointer)?;
+        let eff_w2 = needs_w2_guard || access.force_w2_guard;
         let bits = access.bits;
         let width = access.width;
         let tail_args = access.tail_args.clone();
@@ -3321,6 +3437,19 @@ impl<'a> JsCx<'a> {
             let (bv, id_v) = self.temp(value.clone());
             stmts.push(bv);
             id_v
+        };
+        let w2_store_opt = if eff_w2 {
+            let w2_ptr = match &byte_delta {
+                Some(bd) => jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, p.clone(), bd.clone()),
+                    jsast::num(0),
+                ),
+                None => p.clone(),
+            };
+            Some(self.try_emit_world2_scalar_write_val(pointee, &w2_ptr, ptr_val, &v, true)?)
+        } else {
+            None
         };
         let mut fb_args = Vec::with_capacity(1 + tail_args.len());
         fb_args.push(p.clone());
@@ -3362,8 +3491,12 @@ impl<'a> JsCx<'a> {
             slow_steps,
             width,
         );
-        let (mut slow, target) = SlotExpr::from_expr(slow_slot).element_target(self);
-        slow.push(jsast::assign_stmt(target, v));
+        let (mut w1_slow, target) = SlotExpr::from_expr(slow_slot).element_target(self);
+        w1_slow.push(jsast::assign_stmt(target, v));
+        let slow = match w2_store_opt {
+            Some(w2_body) => vec![jsast::if_else(Self::world2_ptr_guard(&p), w2_body, w1_slow)],
+            None => w1_slow,
+        };
         stmts.push(jsast::if_else(guard, fast, slow));
         Some(stmts)
     }
@@ -3374,6 +3507,7 @@ struct DeferredUnscaleScalarSet {
     offset_vals: BTreeSet<ValueId>,
     may_raw_alloc: bool,
     elide_scale: bool,
+    needs_w2_guard: bool,
 }
 
 struct DeferredUnscaleScalarInfo {
@@ -3385,6 +3519,7 @@ struct DeferredUnscaleScalarInfo {
     has_offset: bool,
     may_raw_alloc: bool,
     elide_scale: bool,
+    needs_w2_guard: bool,
 }
 
 struct PeeledOffsetStep {
@@ -3398,6 +3533,7 @@ struct UnscaleScalarAccess {
     src_expr: Expr,
     src_val: Option<ValueId>,
     force_may_raw_alloc: Option<bool>,
+    force_w2_guard: bool,
     tail_args: Vec<Expr>,
     signed: bool,
     bits: u32,
@@ -3865,6 +4001,10 @@ fn peel_member_off_adds(expr: &Expr, base_obj: &Expr) -> Option<Vec<Expr>> {
                 deltas.push((**rhs).clone());
                 cur = lhs;
             }
+            Expr::Binary(BinOp::Sub, lhs, rhs) => {
+                deltas.push(jsast::unary(UnOp::Neg, (**rhs).clone()));
+                cur = lhs;
+            }
             Expr::Member(obj, prop) if prop == OFF && obj.as_ref() == base_obj => {
                 if deltas.is_empty() {
                     return None;
@@ -3909,6 +4049,85 @@ fn match_ident_binding_in_prefix<'a>(
     ))
 }
 
+fn match_world2_ptr_guard(expr: &Expr) -> Option<&Expr> {
+    let Expr::Binary(BinOp::And, lhs, rhs) = expr else {
+        return None;
+    };
+    let Expr::Binary(BinOp::StrictEq, ty_e, str_e) = lhs.as_ref() else {
+        return None;
+    };
+    let Expr::Unary(UnOp::TypeOf, p1) = ty_e.as_ref() else {
+        return None;
+    };
+    if !matches!(str_e.as_ref(), Expr::Str(s) if s == "number") {
+        return None;
+    }
+    let Expr::Binary(BinOp::Lt, or_e, zero_e) = rhs.as_ref() else {
+        return None;
+    };
+    if !is_zero_num(zero_e) {
+        return None;
+    }
+    let Expr::Binary(BinOp::BitOr, p2, zero2) = or_e.as_ref() else {
+        return None;
+    };
+    if !is_zero_num(zero2) || p1.as_ref() != p2.as_ref() {
+        return None;
+    }
+    Some(p1.as_ref())
+}
+
+fn match_world2_offset_expr(
+    expr: &Expr,
+    base: &Expr,
+    delta: &Expr,
+    expected_width: Option<u64>,
+) -> bool {
+    let Expr::Binary(BinOp::UShr, add_e, zero_e) = expr else {
+        return false;
+    };
+    if !is_zero_num(zero_e) {
+        return false;
+    }
+    let Expr::Binary(BinOp::Add, p_in, scaled_e) = add_e.as_ref() else {
+        return false;
+    };
+    if p_in.as_ref() != base {
+        return false;
+    }
+    let width_ok = |w: f64| {
+        let wi = w as u64;
+        matches!(wi, 2 | 4 | 8) && w == wi as f64 && expected_width.is_none_or(|ew| ew == wi)
+    };
+    match scaled_e.as_ref() {
+        Expr::Call(callee, args) if args.len() == 2 => {
+            if !matches!(
+                callee.as_ref(),
+                Expr::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(m) if m == "Math") && prop == "imul"
+            ) {
+                return false;
+            }
+            let (Some(a0), Some(a1)) = (args[0].as_value(), args[1].as_value()) else {
+                return false;
+            };
+            a0 == delta && matches!(a1, Expr::Num(w) if width_ok(*w))
+        }
+        Expr::Num(scaled) => {
+            let Some(d) = const_int_f64(delta) else {
+                return false;
+            };
+            if d == 0.0 {
+                *scaled == 0.0
+            } else if let Some(ew) = expected_width {
+                *scaled == d * (ew as f64)
+            } else {
+                [2.0, 4.0, 8.0].iter().any(|w| *scaled == d * w)
+            }
+        }
+        _ => false,
+    }
+}
+
 fn peel_unscale_offset_step<'a>(
     expr: &'a Expr,
     expected_width: Option<u64>,
@@ -3941,6 +4160,43 @@ fn peel_unscale_offset_step<'a>(
     }
 
     let (prefix, tail) = peel_seq_ref(expr);
+
+    // 1.5. World-2 guarded offset from `ptr_add_raw`:
+    //      `(prefix..., typeof p === "number" && (p | 0) < 0 ? ((p + delta) >>> 0) : w1_offset)`.
+    if let Expr::Cond(cond, then_e, else_e) = tail {
+        if let Some(w2_base) = match_world2_ptr_guard(cond) {
+            if let Some(inner) = peel_unscale_offset_step(else_e, expected_width) {
+                if inner.before_base.is_empty()
+                    && inner.after_base.is_empty()
+                    && inner.wrapping_width.is_none()
+                    && inner.base == w2_base
+                    && inner.deltas.len() == 1
+                    && match_world2_offset_expr(then_e, w2_base, &inner.deltas[0], expected_width)
+                {
+                    if let Expr::Ident(base_var) = w2_base {
+                        if let Some((before_base, base_rhs, after_base)) =
+                            match_ident_binding_in_prefix(prefix, base_var, &inner.deltas)
+                        {
+                            return Some(PeeledStepRef {
+                                before_base,
+                                base: base_rhs,
+                                after_base,
+                                deltas: inner.deltas,
+                                wrapping_width: None,
+                            });
+                        }
+                    }
+                    return Some(PeeledStepRef {
+                        before_base: Vec::new(),
+                        base: w2_base,
+                        after_base: prefix.to_vec(),
+                        deltas: inner.deltas,
+                        wrapping_width: None,
+                    });
+                }
+            }
+        }
+    }
 
     // 2. Zero-guarded offset: `(prefix..., c === 0 ? base : { $b: base.$b, $o: base.$o + c })`.
     if let Expr::Cond(cond, then_e, else_e) = tail {
@@ -4912,7 +5168,7 @@ mod tests {
                 vtables: &vtables,
                 phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                byte_views: ByteViewPlan::RawByteDerefs,
                 heap: None,
                 nested_clone: NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
@@ -5712,7 +5968,7 @@ mod tests {
                 vtables: &vtables,
                 phase: crate::lower::LoweringPhase::BuildOnly,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                byte_views: ByteViewPlan::RawByteDerefs,
                 heap: None,
                 nested_clone: NestedClone::default(),
                 str_repr: crate::lower::StrWireRepr::Bytes,
@@ -6455,6 +6711,301 @@ mod tests {
              const diffRes = diff_origin(t0, t1);\n\
              if (diffRes !== ((0xddeeff00 | 0) + 2 | 0)) throw new Error('diff_origin: ' + diffRes);\n\
              if (polluted_store({{ $b: srcBuf, $o: 0 }}, rawU32) !== ((0xabcdef01 + 0xabcdef01) >>> 0)) throw new Error('polluted_store');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds MixedStraddling JIR fixture and executes World-1, World-2, and scaled fallback paths in Node"
+    )]
+    fn mixed_straddling_unscale_scalar_read_write_and_deferred_execute_in_node() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::{HeapPlan, World2Mode};
+        use crate::lower::js::{host, unsize};
+        use crate::lower::{LowerInput, NestedClone};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef, ValueId};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CastKind, DefinitionId, FnBody, ItemId,
+            Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::jir::OriginId;
+        use mires_object::opts::{Opts, Profile};
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let t_u8 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_isize = TypeId(3);
+        let t_ptr_u8 = TypeId(4);
+        let t_ptr_u32 = TypeId(5);
+        let mk_ty = |id: TypeId, kind: TypeKind, size: u64, align: u64, pf: Option<PointerForm>| {
+            let int = match &kind {
+                TypeKind::Integer { signed, width } => Some(IntFacts {
+                    signed: *signed,
+                    width: *width,
+                }),
+                _ => None,
+            };
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(size, NonZeroU64::new(align).unwrap()),
+                js: JsFacts {
+                    int,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: pf,
+                    byte_element: id == t_u8,
+                    fields: Vec::new(),
+                },
+            }
+        };
+        interns.intern_type(mk_ty(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            1,
+            None,
+        ));
+        interns.intern_type(mk_ty(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            None,
+        ));
+        interns.intern_type(mk_ty(
+            t_isize,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+            4,
+            None,
+        ));
+        interns.intern_type(mk_ty(
+            t_ptr_u8,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            4,
+            4,
+            Some(PointerForm::Slot),
+        ));
+        interns.intern_type(mk_ty(
+            t_ptr_u32,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: true,
+            },
+            4,
+            4,
+            Some(PointerForm::Slot),
+        ));
+
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |res: Option<u32>, kind: OpKind| Op {
+            result: res.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_ptr_u8, t_isize, t_u32],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                vdef(t_ptr_u8),  // 0: ctrl
+                vdef(t_isize),   // 1: idx (negative bucket offset)
+                vdef(t_u32),     // 2: new_val
+                vdef(t_ptr_u32), // 3: ctrl as *mut u32 (deferred cast, used twice -> non-inline)
+                vdef(t_ptr_u32), // 4: p32.offset(idx)
+                vdef(t_u32),     // 5: *v4
+                vdef(t_ptr_u32), // 6: p32.offset(idx)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_ptr_u8,
+                            to: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(1),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(Some(5), OpKind::Deref(ValueId(4))),
+                    mk_op(
+                        Some(6),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(3),
+                            r: ValueId(1),
+                            ty: t_ptr_u32,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(6),
+                            v: ValueId(2),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        };
+
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let heap = HeapPlan {
+            world2_mode: World2Mode::Active { all_raw: true },
+            ..HeapPlan::default()
+        };
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("swap_bucket_w2"), None);
+        let js_name = JsName::new("swap_bucket_w2".to_owned());
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::BuildOnly,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::RawByteDerefs,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(&func),
+            )
+            .expect("valid test func");
+        let js_src = jsast::stmt_to_string(
+            &crate::lower::lower_func(&input, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert!(
+            js_src.contains("<< 24") && js_src.contains(">>> 24"),
+            "MixedStraddling deferred unscale_scalar must inline LE read & write:\n{js_src}"
+        );
+        assert!(
+            js_src.contains("typeof") && js_src.contains("\"number\""),
+            "MixedStraddling must emit World-2 number guard on slow path:\n{js_src}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             let unscaleCalls = 0;\n\
+             const origUnscale = __rt.unscale_scalar;\n\
+             __rt.unscale_scalar = (...args) => {{ unscaleCalls++; return origUnscale(...args); }};\n\
+             // Provide minimal World-2 backing memory for number-pointer dispatch test.\n\
+             const w2Mem = new ArrayBuffer(256);\n\
+             __rt._w2_u32 = new Uint32Array(w2Mem);\n\
+             __rt._w2_i32 = new Int32Array(w2Mem);\n\
+             __rt._w2_u8 = new Uint8Array(w2Mem);\n\
+             __rt._w2_dv = new DataView(w2Mem);\n\
+             {js_src}\n\
+             // 1. World-1 Uint8Array with negative bucket offsets (-1, -2): 0 unscale_scalar calls.\n\
+             const buf = new Uint8Array(24);\n\
+             const dv = new DataView(buf.buffer);\n\
+             dv.setUint32(8, 0x11223344, true);  // bucket -2 from ctrl=16\n\
+             dv.setUint32(12, 0x55667788, true); // bucket -1 from ctrl=16\n\
+             const ctrl = {{ $b: buf, $o: 16 }};\n\
+             unscaleCalls = 0;\n\
+             const old1 = swap_bucket_w2(ctrl, -1, 0xaabbccdd);\n\
+             const old2 = swap_bucket_w2(ctrl, -2, 0xdeadbeef);\n\
+             if (old1 !== 0x55667788 || dv.getUint32(12, true) !== 0xaabbccdd) throw new Error('W1 -1 mismatch');\n\
+             if (old2 !== 0x11223344 || dv.getUint32(8, true) !== 0xdeadbeef) throw new Error('W1 -2 mismatch');\n\
+             if (unscaleCalls !== 0) throw new Error('expected 0 unscale_scalar calls on W1 Uint8Array, got ' + unscaleCalls);\n\
+             // 2. World-2 linear memory pointer (bit 31 set: 0x8000_0040) with negative offset (-1): dispatches to _w2_u32.\n\
+             __rt._w2_u32[15] = 0x13579bdf; // byte offset 60 = 64 - 4\n\
+             unscaleCalls = 0;\n\
+             const oldW2 = swap_bucket_w2(0x80000040, -1, 0x2468ace0);\n\
+             if (oldW2 !== 0x13579bdf || __rt._w2_u32[15] !== 0x2468ace0) throw new Error('W2 -1 mismatch: ' + oldW2.toString(16));\n\
+             if (unscaleCalls !== 0) throw new Error('expected 0 unscale_scalar calls on W2 number ptr, got ' + unscaleCalls);\n\
+             // 3. Exotic scaled JS array falls back cleanly to __rt.unscale_scalar.\n\
+             const arr = [0x10, 0x20, 0x30, 0x40];\n\
+             const scaledCtrl = __rt.scale({{ $b: arr, $o: 4 }}, 4);\n\
+             const oldScaled = swap_bucket_w2(scaledCtrl, -1, 0x99);\n\
+             if (oldScaled !== 0x40 || arr[3] !== 0x99) throw new Error('scaled fallback mismatch');\n\
+             if (unscaleCalls === 0) throw new Error('expected scaled fallback to invoke unscale_scalar');\n\
              console.log('OK');\n",
             shim = crate::runtime_shim::SHIM,
         );

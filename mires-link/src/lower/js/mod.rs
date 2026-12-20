@@ -870,6 +870,13 @@ pub(super) struct SplitI64ViewBinding {
     pub(super) signed: bool,
 }
 
+/// Lazily computed cell summary for eliding known-`Option::None` drops during JS lowering.
+#[derive(Default)]
+pub(super) struct KnownNoneOptionCells {
+    pub(super) escaped: IndexVec<CellId, bool>,
+    pub(super) all_stores_none: IndexVec<CellId, bool>,
+}
+
 /// Mutable per-function emission state accumulated while lowering a body.
 #[derive(Default)]
 pub(super) struct EmitState {
@@ -940,6 +947,10 @@ pub(super) struct EmitState {
     /// Set when `payload_into` skips an eliminated trivial sentinel return block so the
     /// immediately following `Region::Return` emits nothing.
     pub(super) skip_next_return: bool,
+    /// Block and op index currently being lowered by `payload_into`, if any.
+    pub(super) cur_op_loc: Option<(RBlockId, u32)>,
+    /// Lazily-built non-escaping cell summary for known-`Option::None` drop elision.
+    pub(super) known_none_option_cells: Option<KnownNoneOptionCells>,
 }
 
 impl EmitState {

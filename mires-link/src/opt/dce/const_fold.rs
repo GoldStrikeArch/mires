@@ -9,11 +9,16 @@ use mires_object::index_vec::IndexVec;
 use crate::descriptor::{BindingRoot, Descriptor, JsOp, ReturnKind};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
+    Carrier, CellId, Func, NativeMapAction, NativeMapKey, NativeMapKeyKind, Op, OpKind, Proj,
+    RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, HostPayload, TypeId, UnaryOp};
-use crate::jir::types::{AdtKind, EnumRepr, FloatWidth, IntWidth, TypeKind};
+use crate::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId,
+    UnaryOp,
+};
+use crate::jir::types::{AdtKind, BoundaryKind, EnumRepr, FloatWidth, IntWidth, TypeKind};
 use crate::jir::TypeTable;
+use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::{mask, mask_bits};
 use super::super::witness::{CmpOp, ConstArithOp, IntBytes, ScalarBits, Witness};
@@ -4606,6 +4611,603 @@ pub(super) fn fold_tautological_host_predicates(
         }
     }
     changed
+}
+
+/// Canonical identity of a `NativeMap` receiver for dominating-absent `Insert` folding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MapRecvIdentity {
+    Value(ValueId),
+    DerefOf(ValueId),
+    CellDeref(CellId),
+}
+
+/// Canonical identity of a `NativeMap` key for dominating-absent `Insert` folding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MapKeyIdentity {
+    Direct {
+        is_bool: bool,
+        val: ValueId,
+    },
+    PackedPair {
+        a_bits: u8,
+        b_bits: u8,
+        a_bool: bool,
+        b_bool: bool,
+        a: ValueId,
+        b: ValueId,
+    },
+    StrRef(ValueId),
+}
+
+fn bare_option_none_variant(table: &TypeTable, ty: TypeId) -> Option<u32> {
+    // Never peel transparent wrappers (e.g. `struct ResetOnDrop(Option<T>)` with a custom `Drop`).
+    if table.peeled(ty) != ty {
+        return None;
+    }
+    let desc = table.get(ty)?;
+    if desc.boundary_kind() != BoundaryKind::Option {
+        return None;
+    }
+    let variants = table.variants(ty);
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut none_var = None;
+    let mut some_var = None;
+    for (idx, v) in variants.iter().enumerate() {
+        match v.fields.as_slice() {
+            [] => none_var = Some(idx as u32),
+            [_] => some_var = Some(idx as u32),
+            _ => return None,
+        }
+    }
+    some_var?;
+    none_var
+}
+
+fn peel_copy_move_val(
+    func: &Func,
+    def_loc: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    mut v: ValueId,
+) -> ValueId {
+    for _ in 0..16 {
+        let Some((bb, idx)) = def_loc.get(v).copied().flatten() else {
+            break;
+        };
+        match &func.blocks[bb].plain_ops[idx].kind {
+            OpKind::Copy(src) | OpKind::Move(src) if *src != v => v = *src,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn peel_scalar_key_val(
+    func: &Func,
+    def_loc: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    mut v: ValueId,
+) -> ValueId {
+    for _ in 0..16 {
+        v = peel_copy_move_val(func, def_loc, v);
+        let Some((bb, idx)) = def_loc.get(v).copied().flatten() else {
+            break;
+        };
+        if let OpKind::Deref(ptr) = &func.blocks[bb].plain_ops[idx].kind {
+            let p = peel_copy_move_val(func, def_loc, *ptr);
+            if let Some((pbb, pidx)) = def_loc.get(p).copied().flatten() {
+                if let OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                } = &func.blocks[pbb].plain_ops[pidx].kind
+                {
+                    if path.is_empty() && *inner != v {
+                        v = *inner;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    v
+}
+
+fn resolve_map_recv(
+    func: &Func,
+    def_loc: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    map: ValueId,
+) -> MapRecvIdentity {
+    let m = peel_copy_move_val(func, def_loc, map);
+    if let Some((bb, idx)) = def_loc.get(m).copied().flatten() {
+        if let OpKind::Deref(ptr) = &func.blocks[bb].plain_ops[idx].kind {
+            let p = peel_copy_move_val(func, def_loc, *ptr);
+            if let Some((pbb, pidx)) = def_loc.get(p).copied().flatten() {
+                if let OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                } = &func.blocks[pbb].plain_ops[pidx].kind
+                {
+                    if path.is_empty() {
+                        return MapRecvIdentity::CellDeref(*cell);
+                    }
+                }
+            }
+            return MapRecvIdentity::DerefOf(p);
+        }
+    }
+    MapRecvIdentity::Value(m)
+}
+
+fn resolve_map_key(
+    func: &Func,
+    def_loc: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    key: &NativeMapKey,
+) -> Option<MapKeyIdentity> {
+    match key.kind {
+        NativeMapKeyKind::Direct { is_bool } => Some(MapKeyIdentity::Direct {
+            is_bool,
+            val: peel_scalar_key_val(func, def_loc, key.primary),
+        }),
+        NativeMapKeyKind::PackedPair {
+            a_bits,
+            b_bits,
+            a_bool,
+            b_bool,
+        } => {
+            let sec = key.secondary?;
+            Some(MapKeyIdentity::PackedPair {
+                a_bits,
+                b_bits,
+                a_bool,
+                b_bool,
+                a: peel_scalar_key_val(func, def_loc, key.primary),
+                b: peel_scalar_key_val(func, def_loc, sec),
+            })
+        }
+        NativeMapKeyKind::StrRef => Some(MapKeyIdentity::StrRef(peel_copy_move_val(
+            func,
+            def_loc,
+            key.primary,
+        ))),
+        _ => None,
+    }
+}
+
+fn is_fresh_non_map_alloc_ptr(
+    func: &Func,
+    table: &TypeTable,
+    def_loc: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    mut ptr: ValueId,
+    map_ty: TypeId,
+) -> bool {
+    for _ in 0..16 {
+        ptr = peel_copy_move_val(func, def_loc, ptr);
+        let Some((bb, idx)) = def_loc.get(ptr).copied().flatten() else {
+            return false;
+        };
+        match &func.blocks[bb].plain_ops[idx].kind {
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(cell),
+                ..
+            } => {
+                let cty = func.cells[*cell].ty;
+                return table.peeled(cty) != table.peeled(map_ty);
+            }
+            OpKind::BorrowView {
+                root: Root::Value(base),
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(base),
+                ..
+            }
+            | OpKind::Cast { v: base, .. }
+            | OpKind::Field { base, .. } => {
+                ptr = *base;
+            }
+            OpKind::Call {
+                semantic:
+                    CallSemantic::Standard(StandardOperation::TypedAlloc | StandardOperation::BoxNew),
+                ..
+            } => {
+                return table.pointee(func.values[ptr].ty) != Some(map_ty);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "barrier predicate checks op against func, type table, def map, purity oracle, and target map identity"
+)]
+fn op_is_absent_map_barrier(
+    op: &Op,
+    func: &Func,
+    table: &TypeTable,
+    def_loc: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    pure_call: Option<&dyn Fn(&RCallee) -> bool>,
+    map_ty: TypeId,
+    recv_id: MapRecvIdentity,
+    str_ref_key: bool,
+) -> bool {
+    match &op.kind {
+        OpKind::NativeMap(m) => !matches!(
+            m.action,
+            NativeMapAction::New
+                | NativeMapAction::WithCapacity { .. }
+                | NativeMapAction::Len { .. }
+                | NativeMapAction::IsEmpty { .. }
+                | NativeMapAction::Has { .. }
+                | NativeMapAction::Probe { .. }
+                | NativeMapAction::SlotIsHit { .. }
+                | NativeMapAction::SlotReadVal { .. }
+                | NativeMapAction::SlotReadRef { mutable: false, .. }
+                | NativeMapAction::Tier1Field { .. }
+        ),
+        OpKind::Assert { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => false,
+        OpKind::CellStore { cell, .. } => {
+            if matches!(recv_id, MapRecvIdentity::CellDeref(c) if c == *cell) {
+                return true;
+            }
+            let cty = func.cells[*cell].ty;
+            table.peeled(cty) == table.peeled(map_ty) || table.pointee(cty) == Some(map_ty)
+        }
+        OpKind::StoreThrough { ptr, .. } => {
+            str_ref_key || !is_fresh_non_map_alloc_ptr(func, table, def_loc, *ptr, map_ty)
+        }
+        OpKind::Call {
+            callee, semantic, ..
+        } => {
+            if pure_call.is_some_and(|f| f(callee)) {
+                return false;
+            }
+            !matches!(
+                semantic,
+                CallSemantic::Standard(
+                    StandardOperation::NativeVecNew
+                        | StandardOperation::NativeVecWithCapacity
+                        | StandardOperation::NativeVecFromArray
+                        | StandardOperation::NativeVecFromElemZeroed
+                        | StandardOperation::BoxNew
+                        | StandardOperation::TypedAlloc
+                        | StandardOperation::NativeStrNew
+                        | StandardOperation::NativeStrWithCapacity
+                        | StandardOperation::NativeStrFromStr
+                        | StandardOperation::RcClone
+                        | StandardOperation::VecNew
+                        | StandardOperation::VecWithCapacity
+                        | StandardOperation::VecFromBoxArray
+                        | StandardOperation::StringNew
+                        | StandardOperation::StringWithCapacity
+                )
+            )
+        }
+        kind => op_purity(kind) == Purity::Effect,
+    }
+}
+
+/// Folds `res = NativeMap::Insert { map, key, val }` into void `NativeMap::Insert` plus
+/// `res = Option::None` when strictly dominated by a `Probe { map, key }` -> `SlotIsHit == 0`
+/// miss branch with no intervening mutation of `map` and no inner cycle re-executing the insert.
+///
+/// This eliminates the redundant pre-insert `map.get(k)` lookup and `Option<V>` drop glue on
+/// `match map.get_mut(&k) { Some(v) => ..., None => { map.insert(k, v); } }` and
+/// `if !map.contains_key(&k) { map.insert(k, v); }` even when `V` has a non-trivial `Drop`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single pass pairing dominating Probe miss branches with guarded NativeMap::Insert sites"
+)]
+pub(super) fn fold_dominating_absent_map_inserts(
+    func: &mut Func,
+    table: &TypeTable,
+    pure_call: Option<&dyn Fn(&RCallee) -> bool>,
+    cfg: &mut CfgCache,
+) -> bool {
+    if func.blocks.len() <= 1 {
+        return false;
+    }
+
+    let mut has_probe = false;
+    let mut inserts: Vec<(RBlockId, usize)> = Vec::new();
+    let mut def_loc: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, func.values.len());
+
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                def_loc[res] = Some((bb, oi));
+            }
+            if let OpKind::NativeMap(m) = &op.kind {
+                match &m.action {
+                    NativeMapAction::Probe { .. } => has_probe = true,
+                    NativeMapAction::Insert { .. } if op.result.is_some() => {
+                        inserts.push((bb, oi));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !has_probe || inserts.is_empty() {
+        return false;
+    }
+
+    let n_blocks = func.blocks.len();
+    let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n_blocks];
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (target, _) in block.term.edges() {
+            preds[target.0 as usize].push(bb);
+        }
+    }
+
+    struct AbsentGuard {
+        probe_bb: RBlockId,
+        probe_idx: usize,
+        miss_bb: RBlockId,
+        map_ty: TypeId,
+        key_ty: TypeId,
+        kind: crate::jir::repr::NativeMapKind,
+        recv_id: MapRecvIdentity,
+        key_id: MapKeyIdentity,
+    }
+
+    let mut guards: Vec<AbsentGuard> = Vec::new();
+    for (probe_bb, block) in func.blocks.iter_enumerated() {
+        let RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let mut cur = peel_copy_move_val(func, &def_loc, *scrut);
+        let mut negated = false;
+        while let Some((db, di)) = def_loc.get(cur).copied().flatten() {
+            if let OpKind::Unary {
+                op: UnaryOp::Not,
+                v,
+                ..
+            } = &func.blocks[db].plain_ops[di].kind
+            {
+                negated = !negated;
+                cur = peel_copy_move_val(func, &def_loc, *v);
+            } else {
+                break;
+            }
+        }
+        let Some((hit_bb, hit_idx)) = def_loc.get(cur).copied().flatten() else {
+            continue;
+        };
+        let OpKind::NativeMap(hit_nm) = &func.blocks[hit_bb].plain_ops[hit_idx].kind else {
+            continue;
+        };
+        let NativeMapAction::SlotIsHit { slot } = hit_nm.action else {
+            continue;
+        };
+        let slot_val = peel_copy_move_val(func, &def_loc, slot);
+        let Some((p_bb, p_idx)) = def_loc.get(slot_val).copied().flatten() else {
+            continue;
+        };
+        if p_bb != probe_bb {
+            continue;
+        }
+        let OpKind::NativeMap(probe_nm) = &func.blocks[p_bb].plain_ops[p_idx].kind else {
+            continue;
+        };
+        let NativeMapAction::Probe { map, key } = &probe_nm.action else {
+            continue;
+        };
+        let Some(key_id) = resolve_map_key(func, &def_loc, key) else {
+            continue;
+        };
+        let recv_id = resolve_map_recv(func, &def_loc, *map);
+
+        let miss_bb = if !negated {
+            let has_zero_case = cases.iter().any(|c| c.value == 0);
+            if !has_zero_case
+                && cases
+                    .iter()
+                    .all(|c| c.value == 1 && c.target.block != default.block)
+            {
+                Some(default.block)
+            } else if cases.len() == 1
+                && cases[0].value == 0
+                && cases[0].target.block != default.block
+            {
+                Some(cases[0].target.block)
+            } else {
+                None
+            }
+        } else if cases.len() == 1 && cases[0].value == 1 && cases[0].target.block != default.block
+        {
+            Some(cases[0].target.block)
+        } else {
+            None
+        };
+        let Some(miss_bb) = miss_bb else {
+            continue;
+        };
+        if preds[miss_bb.0 as usize].as_slice() != [probe_bb] {
+            continue;
+        }
+        guards.push(AbsentGuard {
+            probe_bb,
+            probe_idx: p_idx,
+            miss_bb,
+            map_ty: probe_nm.meta.map_ty,
+            key_ty: probe_nm.meta.key_ty,
+            kind: probe_nm.meta.kind,
+            recv_id,
+            key_id,
+        });
+    }
+    if guards.is_empty() {
+        return false;
+    }
+
+    let doms = cfg.doms(func);
+    let mut rewrites: Vec<(RBlockId, usize, ValueId, TypeId, u32)> = Vec::new();
+
+    for (ins_bb, ins_idx) in inserts {
+        if !doms.is_reachable(ins_bb) {
+            continue;
+        }
+        let op = &func.blocks[ins_bb].plain_ops[ins_idx];
+        let Some(res) = op.result else { continue };
+        let res_def = func.values[res];
+        if res_def.carrier != Carrier::Baseline {
+            continue;
+        }
+        let Some(none_var) = bare_option_none_variant(table, res_def.ty) else {
+            continue;
+        };
+        let OpKind::NativeMap(ins_nm) = &op.kind else {
+            continue;
+        };
+        let NativeMapAction::Insert { map, key, .. } = &ins_nm.action else {
+            continue;
+        };
+        let Some(ins_key_id) = resolve_map_key(func, &def_loc, key) else {
+            continue;
+        };
+        let ins_recv_id = resolve_map_recv(func, &def_loc, *map);
+        let str_ref_key = matches!(ins_key_id, MapKeyIdentity::StrRef(_));
+
+        let matched = guards.iter().any(|g| {
+            if g.map_ty != ins_nm.meta.map_ty
+                || g.key_ty != ins_nm.meta.key_ty
+                || g.kind != ins_nm.meta.kind
+                || g.recv_id != ins_recv_id
+                || g.key_id != ins_key_id
+                || !doms.dominates(g.miss_bb, ins_bb)
+            {
+                return false;
+            }
+            let p_block = &func.blocks[g.probe_bb];
+            for post_op in &p_block.plain_ops[g.probe_idx + 1..] {
+                if op_is_absent_map_barrier(
+                    post_op,
+                    func,
+                    table,
+                    &def_loc,
+                    pure_call,
+                    g.map_ty,
+                    g.recv_id,
+                    str_ref_key,
+                ) {
+                    return false;
+                }
+            }
+            if let Some(inv) = p_block.invoke_op() {
+                if op_is_absent_map_barrier(
+                    inv,
+                    func,
+                    table,
+                    &def_loc,
+                    pure_call,
+                    g.map_ty,
+                    g.recv_id,
+                    str_ref_key,
+                ) {
+                    return false;
+                }
+            }
+            for pre_op in &func.blocks[ins_bb].plain_ops[..ins_idx] {
+                if op_is_absent_map_barrier(
+                    pre_op,
+                    func,
+                    table,
+                    &def_loc,
+                    pure_call,
+                    g.map_ty,
+                    g.recv_id,
+                    str_ref_key,
+                ) {
+                    return false;
+                }
+            }
+            let mut visited = vec![false; n_blocks];
+            let mut stack: Vec<RBlockId> = Vec::new();
+            for &pred in &preds[ins_bb.0 as usize] {
+                if pred != g.probe_bb && !visited[pred.0 as usize] {
+                    visited[pred.0 as usize] = true;
+                    stack.push(pred);
+                }
+            }
+            while let Some(b) = stack.pop() {
+                if b == ins_bb {
+                    return false;
+                }
+                if !doms.dominates(g.miss_bb, b) {
+                    return false;
+                }
+                for mid_op in func.blocks[b].all_ops() {
+                    if op_is_absent_map_barrier(
+                        mid_op,
+                        func,
+                        table,
+                        &def_loc,
+                        pure_call,
+                        g.map_ty,
+                        g.recv_id,
+                        str_ref_key,
+                    ) {
+                        return false;
+                    }
+                }
+                for &pred in &preds[b.0 as usize] {
+                    if pred != g.probe_bb && !visited[pred.0 as usize] {
+                        visited[pred.0 as usize] = true;
+                        stack.push(pred);
+                    }
+                }
+            }
+            true
+        });
+
+        if matched {
+            rewrites.push((ins_bb, ins_idx, res, res_def.ty, none_var));
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+
+    rewrites.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    for (bb, ins_idx, res, res_ty, none_var) in rewrites {
+        let origin = func.blocks[bb].plain_ops[ins_idx].origin;
+        func.blocks[bb].plain_ops[ins_idx].result = None;
+        func.blocks[bb].plain_ops.insert(
+            ins_idx + 1,
+            Op {
+                result: Some(res),
+                kind: OpKind::Aggregate {
+                    ty: res_ty,
+                    variant: none_var,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                origin,
+            },
+        );
+    }
+    true
 }
 
 #[cfg(test)]

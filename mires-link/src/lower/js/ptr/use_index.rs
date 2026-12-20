@@ -146,6 +146,238 @@ impl<'a> JsCx<'a> {
         idx.raw_view_modes.insert(result, mode);
         mode
     }
+
+    /// True iff `result` (an inline `OpKind::RawView` yielding a pointer to an indirect owned
+    /// field `field_ty`, e.g. `(&raw const (*self).v)` on `AtomicUsize` / `(*arc_inner).weak.v`)
+    /// flows strictly through a single-use inline chain directly into a non-arithmetic offset-0
+    /// struct-field cast (`cast_aggregate.rs::emit_non_arithmetic_offset0_cast`) whose target
+    /// storage is guaranteed initialized and non-union.
+    ///
+    /// When true, `place.rs::raw_view_for` emits `__rt.box(base.field)` instead of
+    /// `owned_field_slot(base, "field")`: `emit_non_arithmetic_offset0_cast` immediately strips
+    /// `__rt.box(...)` via `unwrap_rt_box` into an unconditional `{ $b: base.field, $o: "_0" }`
+    /// with zero `is_obj` check and zero `pod_elem_view` fallback, allowing downstream scalar
+    /// dereferences / atomics to read/write `base.field._0` with zero allocations.
+    pub(in super::super) fn raw_view_is_proven_init_offset0_cast(
+        &mut self,
+        result: ValueId,
+        root: &Root,
+        path: &[Proj],
+        field_ty: TypeId,
+    ) -> bool {
+        if !self.opts.is_optimized()
+            || !self.is_inline(result)
+            || self.table.crosses_transparent_union(field_ty)
+            || self.pod_flat_layout(field_ty).is_some()
+        {
+            return false;
+        }
+        // Step 1: verify `root` + `path` crosses no union/MaybeUninit/index step, and check
+        // whether the root guarantees initialized non-null object storage.
+        let Some(mut cur_ty) = self.func.root_ty(*root) else {
+            return false;
+        };
+        let mut saw_raw_ptr_deref = false;
+        let mut always_init = matches!(root, Root::Value(_));
+        let mut field_steps = 0usize;
+        for step in path {
+            if self.table.crosses_transparent_union(cur_ty)
+                || matches!(
+                    value::kind(self.table, self.table.peeled(cur_ty)),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Union { .. },
+                        ..
+                    })
+                )
+            {
+                return false;
+            }
+            match step {
+                Proj::Deref => {
+                    let peeled = self.table.peeled(cur_ty);
+                    match value::kind(self.table, peeled) {
+                        Some(TypeKind::RawPointer { pointee, .. }) => {
+                            saw_raw_ptr_deref = true;
+                            always_init = false;
+                            cur_ty = *pointee;
+                        }
+                        Some(TypeKind::Reference { pointee, .. }) => {
+                            cur_ty = *pointee;
+                        }
+                        _ => {
+                            let Some(pointee) = value::pointee_of(self.table, peeled) else {
+                                return false;
+                            };
+                            if self.table.get(peeled).is_none_or(|d| {
+                                d.candidate()
+                                    != mires_object::jir::types::RepresentationCandidate::Box
+                            }) {
+                                always_init = false;
+                            }
+                            cur_ty = pointee;
+                        }
+                    }
+                }
+                Proj::Downcast { .. } => {}
+                Proj::Field { ty, .. } => {
+                    field_steps += 1;
+                    cur_ty = *ty;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
+                    return false;
+                }
+            }
+        }
+        if self.table.crosses_transparent_union(cur_ty)
+            || matches!(
+                value::kind(self.table, self.table.peeled(cur_ty)),
+                Some(TypeKind::Adt {
+                    kind: AdtKind::Union { .. },
+                    ..
+                })
+            )
+        {
+            return false;
+        }
+        if saw_raw_ptr_deref && field_steps == 0 {
+            return false;
+        }
+
+        // Step 2: trace `result` through a single-use inline chain to the offset-0 pointer cast.
+        let target_cast = {
+            let env = &self.env;
+            let table = env.table;
+            let func = env.func;
+            let idx = self.state.ptr_use_index(func, table, env.interns);
+            let mut cur = result;
+            let mut found = None;
+            for _ in 0..16 {
+                if !env.is_inline(cur) {
+                    return false;
+                }
+                let mut uses = idx.uses_of(func, cur);
+                let Some(PtrUseSite::Op(op)) = uses.next() else {
+                    return false;
+                };
+                if uses.next().is_some() {
+                    return false;
+                }
+                match &op.kind {
+                    OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                        let Some(next) = op.result else {
+                            return false;
+                        };
+                        cur = next;
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v,
+                        ..
+                    } if *v == cur => {
+                        let Some(next) = op.result else {
+                            return false;
+                        };
+                        cur = next;
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        v,
+                        to,
+                        ..
+                    } if *v == cur => {
+                        let from_ty = func.values[cur].ty;
+                        let Some(from_pt) = value::pointee_of(table, table.peeled(from_ty)) else {
+                            return false;
+                        };
+                        let Some(to_pt) = value::pointee_of(table, table.peeled(*to)) else {
+                            return false;
+                        };
+                        if table.crosses_transparent_union(from_pt)
+                            || table.crosses_transparent_union(to_pt)
+                            || !is_thin_sized_pointee(table, from_pt)
+                            || !is_thin_sized_pointee(table, to_pt)
+                        {
+                            return false;
+                        }
+                        let from_peeled = table.peeled(from_pt);
+                        let to_peeled = table.peeled(to_pt);
+                        let Some(next) = op.result else {
+                            return false;
+                        };
+                        if from_peeled == to_peeled {
+                            // No-op transparent cast (`cast.rs::cast_pointer_at` returns `Ok(value)`
+                            // unchanged, e.g. `UnsafeCell::get`), so keep tracing.
+                            cur = next;
+                            continue;
+                        }
+                        found = Some((from_peeled, to_peeled, next));
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            found
+        };
+
+        let Some((from_peeled, to_peeled, cast_res)) = target_cast else {
+            return false;
+        };
+
+        // Step 3: mirror `cast_aggregate.rs::cast_initialized_aggregate_ptr` preconditions so we
+        // only return `true` when `emit_non_arithmetic_offset0_cast` is guaranteed to consume
+        // `__rt.box(...)` via `unwrap_rt_box`.
+        let Some(from_size) = value::size_of(self.table, from_peeled).filter(|&s| s > 0) else {
+            return false;
+        };
+        let Some(to_size) = value::size_of(self.table, to_peeled).filter(|&s| s > 0) else {
+            return false;
+        };
+        if self.pod_flat_layout(from_peeled).is_some()
+            || self.pod_flat_layout(to_peeled).is_some()
+            || !(to_size > 1
+                || self.table.is_indirect(to_peeled)
+                || (from_size == 1 && to_size == 1))
+        {
+            return false;
+        }
+        if to_size == 1
+            && !self.table.is_indirect(to_peeled)
+            && self.all_scale_casts_flow_only_to_dealloc(from_peeled, to_peeled)
+        {
+            return false;
+        }
+        if !self.byte_views.elide_scale_scalar()
+            && self.table.is_indirect(to_peeled)
+            && matches!(
+                self.classify_pod_byte_dag(from_peeled),
+                Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, ..))
+            )
+            && matches!(
+                self.classify_pod_byte_dag(to_peeled),
+                Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, ..))
+            )
+        {
+            return false;
+        }
+        if self
+            .offset0_struct_field_chain(from_peeled, to_peeled)
+            .is_none()
+        {
+            return false;
+        }
+        let mode = self.offset0_cast_mode(from_peeled, to_peeled);
+        if mode == Offset0CastMode::None {
+            return false;
+        }
+        if !always_init && mode != Offset0CastMode::ReadOnly {
+            let env = &self.env;
+            let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+            if !env.cast_result_only_reads_or_rmw_atomics(idx, cast_res) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Result of per-function local use analysis on an `OpKind::RawView` result.
@@ -1855,6 +2087,22 @@ impl<'a> LowerEnv<'a> {
                                 return Offset0CastMode::None;
                             }
                         }
+                        OpKind::Call {
+                            callee: RCallee::Direct { item, link_name },
+                            args,
+                            semantic: CallSemantic::Ordinary,
+                            ..
+                        } => {
+                            let Some(writes) =
+                                self.check_direct_call_offset0_only(*item, *link_name, args, cur)
+                            else {
+                                return Offset0CastMode::None;
+                            };
+                            saw_deref = true;
+                            if writes {
+                                saw_write = true;
+                            }
+                        }
                         OpKind::Drop {
                             glue: DropGlue::None,
                             ..
@@ -1871,6 +2119,201 @@ impl<'a> LowerEnv<'a> {
         } else {
             Offset0CastMode::ReadOnly
         }
+    }
+
+    /// True iff `cast_res` (the result of an offset-0 pointer cast) flows solely into consumers
+    /// that read the existing value (loads, derefs, read-modify-write atomics, or read-only
+    /// `offset0_only` direct callees) — rejecting pure stores (`atomic_store*`, `write_via_move`,
+    /// `StoreThrough`, read-write callees) that could lawfully initialize an uninitialized raw
+    /// allocation.
+    fn cast_result_only_reads_or_rmw_atomics(
+        &self,
+        index: &PtrUseIndex,
+        cast_res: ValueId,
+    ) -> bool {
+        let table = self.table;
+        let func = self.func;
+        let Some(seed_pt) = value::pointee_of(table, table.peeled(func.values[cast_res].ty))
+            .map(|p| table.peeled(p))
+        else {
+            return false;
+        };
+        let mut queue = vec![cast_res];
+        let mut seen = BTreeSet::new();
+        let mut saw_read_or_rmw = false;
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for site in index.uses_of(func, cur) {
+                match site {
+                    PtrUseSite::EdgeArg(param) => queue.push(param),
+                    PtrUseSite::Escape => return false,
+                    PtrUseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            ..
+                        } => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                            to,
+                            ..
+                        } => {
+                            let Some(next_pt_raw) = value::pointee_of(table, table.peeled(*to))
+                            else {
+                                return false;
+                            };
+                            if !Self::is_thin_sized_pointee(table, next_pt_raw)
+                                || table.peeled(next_pt_raw) != seed_pt
+                            {
+                                return false;
+                            }
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Aggregate {
+                            variant: 0,
+                            active_field: None,
+                            fields,
+                            ..
+                        } => {
+                            let non_zst_count = fields
+                                .iter()
+                                .filter(|&&f| !table.is_zst(func.values[f].ty))
+                                .count();
+                            if non_zst_count != 1 {
+                                return false;
+                            }
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Field { base, .. } if *base == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Deref(p) if *p == cur => {
+                            saw_read_or_rmw = true;
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        } if *r == cur && path.as_slice() == [Proj::Deref] => {
+                            if table.is_indirect(seed_pt) {
+                                saw_read_or_rmw = true;
+                            } else {
+                                let Some(res) = op.result else { return false };
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::RawView {
+                            root: Root::Value(r),
+                            path,
+                            ..
+                        } if *r == cur && path.as_slice() == [Proj::Deref] => {
+                            let Some(res) = op.result else { return false };
+                            queue.push(res);
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if args.first() == Some(&cur) && !args[1..].contains(&cur) =>
+                        {
+                            let Some(n) = self.interns.str(*name) else {
+                                return false;
+                            };
+                            if matches!(
+                                n,
+                                "read_via_copy" | "volatile_load" | "unaligned_volatile_load"
+                            ) || (n.starts_with("atomic_") && !n.starts_with("atomic_store"))
+                            {
+                                saw_read_or_rmw = true;
+                            } else {
+                                return false;
+                            }
+                        }
+                        OpKind::Call {
+                            callee: RCallee::Direct { item, link_name },
+                            args,
+                            semantic: CallSemantic::Ordinary,
+                            ..
+                        } => {
+                            // Only read-only (`writes == false`) callees prove existing
+                            // initialization without knowing whether a write-capable callee
+                            // does a pure store vs RMW.
+                            if self.check_direct_call_offset0_only(*item, *link_name, args, cur)
+                                != Some(false)
+                            {
+                                return false;
+                            }
+                            saw_read_or_rmw = true;
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    },
+                }
+            }
+        }
+        saw_read_or_rmw
+    }
+
+    /// Checks every argument slot passing `cur` into an ordinary direct call against the
+    /// whole-program `offset0_only` table (accounting for `abi_flat` call retargets and clones),
+    /// returning `Some(any_writes)` iff `cur` appears at least once and every slot is proven
+    /// offset-0-only.
+    fn check_direct_call_offset0_only(
+        &self,
+        item: ItemId,
+        link_name: mires_object::jir::interns::StrId,
+        args: &[ValueId],
+        cur: ValueId,
+    ) -> Option<bool> {
+        let lookup_off0 = |slot_idx: usize| -> Option<bool> {
+            let primary = match self.call_retargets.get(&item) {
+                Some(r) => r.as_str(),
+                None => self.interns.str(link_name)?,
+            };
+            if let Some(writes) = self
+                .heap()
+                .addr_free_ref_params
+                .lookup_offset0_only(primary, slot_idx)
+            {
+                return Some(writes);
+            }
+            if let Some(retarget) = self.call_retargets.get(&item) {
+                if let Some(source) = self.abi_plan().and_then(|abi| abi.clones().get(retarget)) {
+                    return self
+                        .heap()
+                        .addr_free_ref_params
+                        .lookup_offset0_only(source.as_str(), slot_idx);
+                }
+            }
+            None
+        };
+        let mut matched = false;
+        let mut any_writes = false;
+        for (arg_idx, &arg) in args.iter().enumerate() {
+            if arg != cur {
+                continue;
+            }
+            matched = true;
+            let pre_idx = match self.abi_plan().and_then(|abi| abi.call_signature(item)) {
+                Some(sig) => sig.pre_abi_param_index(arg_idx)?,
+                None => arg_idx,
+            };
+            let writes = lookup_off0(pre_idx)?;
+            any_writes |= writes;
+        }
+        matched.then_some(any_writes)
     }
 }
 

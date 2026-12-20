@@ -18,7 +18,7 @@ use super::super::ast_util::{
 };
 use super::fold::{
     fold_stmt_list_with_hint, is_already_i32_expr, is_guaranteed_int_expr,
-    is_modular_int_typed_array_ctor, SimpleLit,
+    is_modular_int_typed_array_ctor, is_pure_repeatable_eq_expr, SimpleLit,
 };
 
 // =============================================================================================
@@ -424,6 +424,7 @@ struct FoldPreScan {
     has_int_typed_array_new: bool,
     has_uninit_lit_assign: bool,
     has_local_obj_lit: bool,
+    has_local_array_lit: bool,
     has_loop: bool,
 }
 
@@ -487,38 +488,50 @@ fn prescan_fold_targets(
                     Stmt::If(_, _, Some(_)) => self.out.has_if_else = true,
                     Stmt::While(..) | Stmt::LoopForever(..) => self.out.has_loop = true,
                     Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs)
-                        if !self.out.has_local_obj_lit
-                            && matches!(rhs, Expr::Object(_))
-                            && self.local_names.contains(name) =>
+                        if self.local_names.contains(name) =>
                     {
-                        self.out.has_local_obj_lit = true;
+                        match rhs {
+                            Expr::Object(_) => self.out.has_local_obj_lit = true,
+                            Expr::Array(_) => self.out.has_local_array_lit = true,
+                            _ => {}
+                        }
                     }
-                    Stmt::Lets(decls) if !self.out.has_local_obj_lit => {
-                        if decls.iter().any(|(name, init)| {
-                            self.local_names.contains(name) && matches!(init, Some(Expr::Object(_)))
-                        }) {
-                            self.out.has_local_obj_lit = true;
+                    Stmt::Lets(decls)
+                        if !self.out.has_local_obj_lit || !self.out.has_local_array_lit =>
+                    {
+                        for (name, init) in decls {
+                            if self.local_names.contains(name) {
+                                match init {
+                                    Some(Expr::Object(_)) => self.out.has_local_obj_lit = true,
+                                    Some(Expr::Array(_)) => self.out.has_local_array_lit = true,
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs))
-                        if !self.out.has_local_obj_lit
-                            && matches!(rhs.as_ref(), Expr::Object(_))
-                            && self.local_names.contains(name) =>
+                        if self.local_names.contains(name) =>
                     {
-                        self.out.has_local_obj_lit = true;
+                        match rhs.as_ref() {
+                            Expr::Object(_) => self.out.has_local_obj_lit = true,
+                            Expr::Array(_) => self.out.has_local_array_lit = true,
+                            _ => {}
+                        }
                     }
                     Stmt::ExprStmt(Expr::Seq(items))
-                        if !self.out.has_local_obj_lit
-                            && items.iter().any(|item| {
-                                matches!(
-                                    item,
-                                    Expr::Assign(AssignTarget::Ident(name), rhs)
-                                        if self.local_names.contains(name)
-                                            && matches!(rhs.as_ref(), Expr::Object(_))
-                                )
-                            }) =>
+                        if !self.out.has_local_obj_lit || !self.out.has_local_array_lit =>
                     {
-                        self.out.has_local_obj_lit = true;
+                        for item in items {
+                            if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
+                                if self.local_names.contains(name) {
+                                    match rhs.as_ref() {
+                                        Expr::Object(_) => self.out.has_local_obj_lit = true,
+                                        Expr::Array(_) => self.out.has_local_array_lit = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -624,6 +637,9 @@ pub(super) fn fold_constants_and_switches(
         if !local_names.is_empty() && pre.has_local_obj_lit {
             changed |= remove_dead_write_only_obj_fields(body, local_names);
         }
+        if !local_names.is_empty() && pre.has_local_array_lit {
+            changed |= remove_dead_write_only_cell_arrays(body, local_names);
+        }
         if !local_names.is_empty() && pre.has_loop && pre.has_int_typed_array_new {
             changed |= elide_fresh_typed_array_zero_fill_loops(body, local_names);
         }
@@ -632,6 +648,10 @@ pub(super) fn fold_constants_and_switches(
         }
         if !local_names.is_empty() && pre.has_local_obj_lit {
             changed |= unwrap_single_field_read_obj_lits(body, local_names);
+            changed |= elide_redundant_native_vec_rewraps(body, local_names);
+        }
+        if !local_names.is_empty() && pre.has_if_else {
+            changed |= fold_duplicate_strict_eq_with_temp(body, local_names);
         }
         changed |= fold_stmt_list_with_hint(body, local_names, Some(pre.has_int_typed_array_new));
         if pre.has_if_else {
@@ -2065,6 +2085,956 @@ fn unwrap_single_field_read_obj_lits(body: &mut [Stmt], local_names: &HashSet<St
         unwrapper.visit_stmt_mut(stmt);
     }
     unwrapper.changed
+}
+
+// =============================================================================================
+// Dead write-only local cell arrays (`H = []; H[0] = n;`)
+// =============================================================================================
+
+fn is_pure_array_lit(items: &[ArgOrElem]) -> bool {
+    items
+        .iter()
+        .all(|it| it.as_value().is_some_and(|e| !expr_has_side_effect(e)))
+}
+
+/// Removes non-escaping, write-only local cell arrays initialized by a single dominating pure
+/// array literal (`H = []` / `let H = []`) whose only other occurrences are standalone constant
+/// index stores `H[0] = rhs` (preserving `rhs` whenever it may have side effects).
+#[expect(
+    clippy::too_many_lines,
+    reason = "dominance check, escape audit, and write-only cell stripping share local state"
+)]
+fn remove_dead_write_only_cell_arrays(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return false;
+    }
+    let mut total_decls: HashMap<String, usize> = HashMap::new();
+    let mut raw_cands: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !ctx.scope.is_direct() {
+            return;
+        }
+        if matches!(
+            kind,
+            LocalWrite::LetUninit | LocalWrite::LetInit(_) | LocalWrite::ConstInit(_)
+        ) {
+            *total_decls.entry(name.to_owned()).or_default() += 1;
+        }
+        if !local_names.contains(name) {
+            return;
+        }
+        let Some(u) = rw.usage.get(name) else {
+            return;
+        };
+        if u.writes != 1 || u.reads == 0 || u.in_closure || u.shadowed {
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => e,
+            _ => return,
+        };
+        if let Expr::Array(items) = rhs {
+            if is_pure_array_lit(items) {
+                raw_cands.insert(name.to_owned());
+            }
+        }
+    });
+    raw_cands.retain(|n| total_decls.get(n).copied() == Some(1));
+    if raw_cands.is_empty() {
+        return false;
+    }
+
+    // Prove the sole `H = [...]` definition dominates every read of `H` in the function.
+    let mut cands: BTreeSet<String> = BTreeSet::new();
+    visit_local_blocks(body, |stmts| {
+        for (i, stmt) in stmts.iter().enumerate() {
+            let check_def = |name: &str, items: &[ArgOrElem], reads_after_in_stmt: usize| -> bool {
+                if !raw_cands.contains(name) || !is_pure_array_lit(items) {
+                    return false;
+                }
+                let mut reads_in_def = 0usize;
+                for it in items {
+                    visit_ident_reads_expr(it.expr(), |id| {
+                        if id == name {
+                            reads_in_def += 1;
+                        }
+                    });
+                }
+                if reads_in_def != 0 {
+                    return false;
+                }
+                let mut reads_after = reads_after_in_stmt;
+                for trailing in &stmts[i + 1..] {
+                    visit_ident_reads_stmt(trailing, |id| {
+                        if id == name {
+                            reads_after += 1;
+                        }
+                    });
+                }
+                let total_reads = rw.usage.get(name).map_or(0, |u| u.reads);
+                reads_after == total_reads
+            };
+            match stmt {
+                Stmt::Let(name, Some(Expr::Array(items)))
+                | Stmt::Const(name, Expr::Array(items)) => {
+                    if check_def(name, items, 0) {
+                        cands.insert(name.clone());
+                    }
+                }
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                    if let Expr::Array(items) = rhs.as_ref() {
+                        if check_def(name, items, 0) {
+                            cands.insert(name.clone());
+                        }
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (idx, (name, init)) in decls.iter().enumerate() {
+                        if let Some(Expr::Array(items)) = init {
+                            let mut reads_before = 0usize;
+                            for (_, prev_init) in &decls[..idx] {
+                                if let Some(e) = prev_init {
+                                    visit_ident_reads_expr(e, |id| {
+                                        if id == name {
+                                            reads_before += 1;
+                                        }
+                                    });
+                                }
+                            }
+                            if reads_before != 0 {
+                                continue;
+                            }
+                            let mut reads_after_decl = 0usize;
+                            for (_, next_init) in &decls[idx + 1..] {
+                                if let Some(e) = next_init {
+                                    visit_ident_reads_expr(e, |id| {
+                                        if id == name {
+                                            reads_after_decl += 1;
+                                        }
+                                    });
+                                }
+                            }
+                            if check_def(name, items, reads_after_decl) {
+                                cands.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                Stmt::ExprStmt(Expr::Seq(arms)) => {
+                    for (arm_idx, arm) in arms.iter().enumerate() {
+                        let Expr::Assign(AssignTarget::Ident(name), rhs) = arm else {
+                            continue;
+                        };
+                        let Expr::Array(items) = rhs.as_ref() else {
+                            continue;
+                        };
+                        let mut reads_before = 0usize;
+                        for prefix in &arms[..=arm_idx] {
+                            visit_ident_reads_expr(prefix, |id| {
+                                if id == name {
+                                    reads_before += 1;
+                                }
+                            });
+                        }
+                        if reads_before != 0 {
+                            continue;
+                        }
+                        let mut reads_after_arm = 0usize;
+                        for trailing_arm in &arms[arm_idx + 1..] {
+                            visit_ident_reads_expr(trailing_arm, |id| {
+                                if id == name {
+                                    reads_after_arm += 1;
+                                }
+                            });
+                        }
+                        if check_def(name, items, reads_after_arm) {
+                            cands.insert(name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    if cands.is_empty() {
+        return false;
+    }
+
+    // Audit every reference: only standalone `H[u32_lit] = rhs` stores are allowed.
+    struct CellAudit<'a> {
+        cands: &'a mut BTreeSet<String>,
+    }
+    impl CellAudit<'_> {
+        fn check_standalone_store(&mut self, expr: &Expr) -> bool {
+            let Expr::Assign(AssignTarget::Index(arr, idx), rhs) = expr else {
+                return false;
+            };
+            let Expr::Ident(name) = arr.as_ref() else {
+                return false;
+            };
+            if !self.cands.contains(name) {
+                return false;
+            }
+            if exact_u32(idx).is_none() {
+                self.cands.remove(name);
+                self.visit_expr(idx);
+                self.visit_expr(rhs);
+                return true;
+            }
+            // Visit RHS so any mention/escape of `name` inside `rhs` disqualifies it.
+            self.visit_expr(rhs);
+            true
+        }
+    }
+    impl Visit for CellAudit<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::ExprStmt(Expr::Seq(arms)) => {
+                    for arm in arms {
+                        if !self.check_standalone_store(arm) {
+                            self.visit_expr(arm);
+                        }
+                    }
+                }
+                Stmt::ExprStmt(expr) => {
+                    if !self.check_standalone_store(expr) {
+                        self.visit_expr(expr);
+                    }
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Assign(AssignTarget::Ident(_), rhs) => self.visit_expr(rhs),
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        self.cands.remove(id);
+                    } else {
+                        self.visit_assign_target(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Ident(id) => {
+                    self.cands.remove(id);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut audit = CellAudit { cands: &mut cands };
+    audit.visit_stmts(body);
+    if cands.is_empty() {
+        return false;
+    }
+
+    // Rewrite surviving dead cell arrays: drop `H = [...]` and strip `H[k] = rhs` (keeping
+    // side-effecting `rhs` expressions).
+    let mut changed = false;
+    let rewrite_arm = |arm: &mut Expr, cands: &BTreeSet<String>| -> Option<bool> {
+        match arm {
+            Expr::Assign(AssignTarget::Ident(name), _) if cands.contains(name) => Some(true),
+            Expr::Assign(AssignTarget::Index(arr, _), rhs) if matches!(arr.as_ref(), Expr::Ident(name) if cands.contains(name)) => {
+                if expr_has_side_effect(rhs) {
+                    let taken = std::mem::replace(rhs.as_mut(), Expr::Undefined);
+                    *arm = taken;
+                    Some(false)
+                } else {
+                    Some(true)
+                }
+            }
+            _ => None,
+        }
+    };
+    visit_local_blocks_mut(body, false, |stmts| {
+        let mut write_idx = 0usize;
+        for read_idx in 0..stmts.len() {
+            let mut drop_stmt = false;
+            match &mut stmts[read_idx] {
+                Stmt::Let(name, init) if cands.contains(name) && init.is_some() => {
+                    *init = None;
+                    changed = true;
+                }
+                Stmt::Const(name, _) if cands.contains(name) => {
+                    drop_stmt = true;
+                    changed = true;
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls.iter_mut() {
+                        if cands.contains(name) && init.is_some() {
+                            *init = None;
+                            changed = true;
+                        }
+                    }
+                }
+                Stmt::ExprStmt(Expr::Seq(arms)) => {
+                    let mut arm_write = 0usize;
+                    let orig_len = arms.len();
+                    for arm_read in 0..orig_len {
+                        let mut drop_arm = false;
+                        if let Some(should_drop) = rewrite_arm(&mut arms[arm_read], &cands) {
+                            changed = true;
+                            drop_arm = should_drop;
+                        }
+                        if !drop_arm {
+                            if arm_write != arm_read {
+                                arms.swap(arm_write, arm_read);
+                            }
+                            arm_write += 1;
+                        }
+                    }
+                    arms.truncate(arm_write);
+                    if arms.is_empty() {
+                        drop_stmt = true;
+                    } else if arms.len() == 1 && orig_len != 1 {
+                        let sole = arms.pop().expect("single arm");
+                        stmts[read_idx] = Stmt::ExprStmt(sole);
+                    }
+                }
+                Stmt::ExprStmt(expr) => {
+                    if let Some(should_drop) = rewrite_arm(expr, &cands) {
+                        changed = true;
+                        drop_stmt = should_drop;
+                    }
+                }
+                _ => {}
+            }
+            if !drop_stmt {
+                if write_idx != read_idx {
+                    stmts.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        stmts.truncate(write_idx);
+    });
+    changed
+}
+
+// =============================================================================================
+// Redundant unaliased `{ buf: v.buf, len: v.len }` NativeVec wrapper elision
+// =============================================================================================
+
+fn is_native_vec_obj_lit(entries: &[(String, Expr)]) -> bool {
+    entries.len() == 2 && entries[0].0 == "buf" && entries[1].0 == "len"
+}
+
+fn match_native_vec_rewrap(expr: &Expr) -> Option<&str> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    if !is_native_vec_obj_lit(entries) {
+        return None;
+    }
+    let Expr::Member(b_obj, b_prop) = &entries[0].1 else {
+        return None;
+    };
+    let Expr::Member(l_obj, l_prop) = &entries[1].1 else {
+        return None;
+    };
+    if b_prop != "buf" || l_prop != "len" {
+        return None;
+    }
+    match (b_obj.as_ref(), l_obj.as_ref()) {
+        (Expr::Ident(a), Expr::Ident(b)) if a == b => Some(a.as_str()),
+        _ => None,
+    }
+}
+
+fn match_self_rewrap_stmt(stmt: &Stmt) -> Option<&str> {
+    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) = stmt else {
+        return None;
+    };
+    (match_native_vec_rewrap(rhs) == Some(name.as_str())).then_some(name.as_str())
+}
+
+fn extract_native_vec_def_name(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::Let(name, Some(Expr::Object(entries))) | Stmt::Const(name, Expr::Object(entries))
+            if is_native_vec_obj_lit(entries) =>
+        {
+            Some(name.as_str())
+        }
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+            if let Expr::Object(entries) = rhs.as_ref() {
+                if is_native_vec_obj_lit(entries) {
+                    return Some(name.as_str());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `stmt` uses `target` in any way that could alias/escape the `{ buf, len }`
+/// wrapper object itself (i.e. anything other than reading/writing `.buf` or `.len` properties).
+fn stmt_escapes_native_vec_ident(stmt: &Stmt, target: &str) -> bool {
+    struct EscapeScan<'a> {
+        target: &'a str,
+        escaped: bool,
+    }
+    impl Visit for EscapeScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.escaped || matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.escaped || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                    if let Expr::Member(obj, _) = callee.as_ref() {
+                        if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) {
+                            self.escaped = true;
+                            return;
+                        }
+                    }
+                    self.visit_expr(callee);
+                    for a in args {
+                        self.visit_expr(a.expr());
+                    }
+                }
+                Expr::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) => {
+                    if prop != "buf" && prop != "len" {
+                        self.escaped = true;
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    match lhs {
+                        AssignTarget::Ident(_) => {}
+                        AssignTarget::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) => {
+                            if prop != "buf" && prop != "len" {
+                                self.escaped = true;
+                                return;
+                            }
+                        }
+                        _ => self.visit_assign_target(lhs),
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    match lhs {
+                        AssignTarget::Ident(id) if id == self.target => {
+                            self.escaped = true;
+                            return;
+                        }
+                        AssignTarget::Ident(_) => {}
+                        AssignTarget::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) => {
+                            if prop != "buf" && prop != "len" {
+                                self.escaped = true;
+                                return;
+                            }
+                        }
+                        _ => self.visit_assign_target(lhs),
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Ident(id) if id == self.target => {
+                    self.escaped = true;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = EscapeScan {
+        target,
+        escaped: false,
+    };
+    scan.visit_stmt(stmt);
+    scan.escaped
+}
+
+/// Counts `{ buf: target.buf, len: target.len }` literals in `stmt` outside loops/closures,
+/// reporting `None` if any occurrence appears inside a loop or closure (where replacing with
+/// `target` could alias across iterations/invocations) or if `stmt` writes to `target` or its
+/// properties.
+fn count_non_loop_rewraps_in_stmt(stmt: &Stmt, target: &str) -> Option<(usize, usize)> {
+    struct Scan<'a> {
+        target: &'a str,
+        in_loop_or_closure: bool,
+        rewraps: usize,
+        total_reads: usize,
+        invalid: bool,
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.invalid {
+                return;
+            }
+            match stmt {
+                Stmt::FunctionDecl { .. } => {
+                    self.in_loop_or_closure = true;
+                    jsast::walk_stmt(self, stmt);
+                    self.in_loop_or_closure = false;
+                }
+                Stmt::While(..) | Stmt::LoopForever(..) => {
+                    let prev = self.in_loop_or_closure;
+                    self.in_loop_or_closure = true;
+                    jsast::walk_stmt(self, stmt);
+                    self.in_loop_or_closure = prev;
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.invalid {
+                return;
+            }
+            match expr {
+                Expr::Arrow(..) => {
+                    let prev = self.in_loop_or_closure;
+                    self.in_loop_or_closure = true;
+                    jsast::walk_expr(self, expr);
+                    self.in_loop_or_closure = prev;
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    match lhs {
+                        AssignTarget::Ident(id) if id == self.target => {
+                            self.invalid = true;
+                            return;
+                        }
+                        AssignTarget::Member(obj, _) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) =>
+                        {
+                            self.invalid = true;
+                            return;
+                        }
+                        AssignTarget::Index(obj, _) if matches!(obj.as_ref(), Expr::Ident(id) if id == self.target) =>
+                        {
+                            self.invalid = true;
+                            return;
+                        }
+                        _ => self.visit_assign_target(lhs),
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Object(_) if match_native_vec_rewrap(expr) == Some(self.target) => {
+                    if self.in_loop_or_closure {
+                        self.invalid = true;
+                        return;
+                    }
+                    self.rewraps += 1;
+                    self.total_reads += 2;
+                }
+                Expr::Ident(id) if id == self.target => {
+                    self.total_reads += 1;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = Scan {
+        target,
+        in_loop_or_closure: false,
+        rewraps: 0,
+        total_reads: 0,
+        invalid: false,
+    };
+    scan.visit_stmt(stmt);
+    (!scan.invalid).then_some((scan.rewraps, scan.total_reads))
+}
+
+fn replace_native_vec_rewrap_in_stmt(stmt: &mut Stmt, target: &str) -> bool {
+    struct Replacer<'a> {
+        target: &'a str,
+        replaced: bool,
+    }
+    impl VisitMut for Replacer<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if matches!(
+                stmt,
+                Stmt::FunctionDecl { .. } | Stmt::While(..) | Stmt::LoopForever(..)
+            ) {
+                return;
+            }
+            jsast::walk_stmt_mut(self, stmt);
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if match_native_vec_rewrap(expr) == Some(self.target) {
+                *expr = Expr::Ident(self.target.to_owned());
+                self.replaced = true;
+                return;
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    let mut repl = Replacer {
+        target,
+        replaced: false,
+    };
+    repl.visit_stmt_mut(stmt);
+    repl.replaced
+}
+
+/// Eliminates redundant `{ buf: v.buf, len: v.len }` NativeVec wrapper allocations when `v` is a
+/// fresh, uniquely-owned local `{ buf, len }` object that has not yet escaped:
+/// 1. Deletes self-rewrap `v = { buf: v.buf, len: v.len };` before any escape of `v`.
+/// 2. Replaces a terminal move-rewrap `{ buf: v.buf, len: v.len }` (e.g. `terms: { buf: g.buf,
+///    len: g.len }`) with `v` when `v` has no remaining uses afterwards and the rewrap is not
+///    inside a loop or closure.
+fn elide_redundant_native_vec_rewraps(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return false;
+    }
+    let mut total_decls: HashMap<String, usize> = HashMap::new();
+    let mut fresh_defs: HashMap<String, usize> = HashMap::new();
+    let mut invalid_writes: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !ctx.scope.is_direct() {
+            return;
+        }
+        if matches!(
+            kind,
+            LocalWrite::LetUninit | LocalWrite::LetInit(_) | LocalWrite::ConstInit(_)
+        ) {
+            *total_decls.entry(name.to_owned()).or_default() += 1;
+        }
+        if !local_names.contains(name) {
+            return;
+        }
+        match kind {
+            LocalWrite::LetUninit => {}
+            LocalWrite::Assign(rhs) if match_native_vec_rewrap(rhs) == Some(name) => {}
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) => {
+                if let Expr::Object(entries) = rhs {
+                    if is_native_vec_obj_lit(entries) && !expr_reads_ident(rhs, name) {
+                        *fresh_defs.entry(name.to_owned()).or_default() += 1;
+                        return;
+                    }
+                }
+                invalid_writes.insert(name.to_owned());
+            }
+            _ => {
+                invalid_writes.insert(name.to_owned());
+            }
+        }
+    });
+
+    let mut cands: HashSet<String> = fresh_defs
+        .into_iter()
+        .filter_map(|(name, defs)| {
+            let u = rw.usage.get(&name)?;
+            (defs == 1
+                && !invalid_writes.contains(&name)
+                && total_decls.get(&name).copied() == Some(1)
+                && !u.in_closure
+                && !u.shadowed
+                && u.reads >= 2)
+                .then_some(name)
+        })
+        .collect();
+    if cands.is_empty() {
+        return false;
+    }
+
+    // Disqualify any candidate that receives a non-`buf`/`len` property write or dynamic index
+    // write anywhere in the function (which would mean `{ buf: v.buf, len: v.len }` drops keys).
+    struct PropWriteAudit<'a> {
+        cands: &'a mut HashSet<String>,
+    }
+    impl Visit for PropWriteAudit<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
+                match lhs {
+                    AssignTarget::Member(obj, prop) if prop != "buf" && prop != "len" => {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            self.cands.remove(id);
+                        }
+                    }
+                    AssignTarget::Index(obj, _) => {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            self.cands.remove(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut prop_audit = PropWriteAudit { cands: &mut cands };
+    prop_audit.visit_stmts(body);
+    if cands.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    visit_local_blocks_mut(body, false, |stmts| {
+        let mut drop_indices: BTreeSet<usize> = BTreeSet::new();
+        for def_idx in 0..stmts.len() {
+            if drop_indices.contains(&def_idx) {
+                continue;
+            }
+            let Some(cand_name) = extract_native_vec_def_name(&stmts[def_idx]).map(str::to_owned)
+            else {
+                continue;
+            };
+            if !cands.contains(&cand_name) {
+                continue;
+            }
+            let Some(u) = rw.usage.get(&cand_name) else {
+                continue;
+            };
+            // Verify every read and every remaining write of `cand_name` lies strictly inside
+            // `stmts[def_idx + 1..]` (proving dominance and zero uses outside this block tail).
+            let mut reads_after = 0usize;
+            for trailing in &stmts[def_idx + 1..] {
+                visit_ident_reads_stmt(trailing, |id| {
+                    if id == cand_name {
+                        reads_after += 1;
+                    }
+                });
+            }
+            if reads_after != u.reads {
+                continue;
+            }
+            let mut writes_after = 0usize;
+            visit_local_writes_stmts(&stmts[def_idx + 1..], |w_name, kind, ctx| {
+                if ctx.scope.is_direct()
+                    && w_name == cand_name
+                    && !matches!(kind, LocalWrite::LetUninit)
+                {
+                    writes_after += 1;
+                }
+            });
+            if writes_after + 1 != u.writes {
+                continue;
+            }
+
+            let mut escaped = false;
+            for k in (def_idx + 1)..stmts.len() {
+                if drop_indices.contains(&k) {
+                    continue;
+                }
+                if !escaped {
+                    if match_self_rewrap_stmt(&stmts[k]) == Some(cand_name.as_str()) {
+                        drop_indices.insert(k);
+                        changed = true;
+                        continue;
+                    }
+                    if let Some((1, 2)) = count_non_loop_rewraps_in_stmt(&stmts[k], &cand_name) {
+                        let mut uses_after_k = 0usize;
+                        for after in &stmts[k + 1..] {
+                            visit_ident_reads_stmt(after, |id| {
+                                if id == cand_name {
+                                    uses_after_k += 1;
+                                }
+                            });
+                        }
+                        if uses_after_k == 0 {
+                            let mut writes_after_k = 0usize;
+                            visit_local_writes_stmts(&stmts[k + 1..], |w_name, kind, ctx| {
+                                if ctx.scope.is_direct()
+                                    && w_name == cand_name
+                                    && !matches!(kind, LocalWrite::LetUninit)
+                                {
+                                    writes_after_k += 1;
+                                }
+                            });
+                            if writes_after_k == 0
+                                && replace_native_vec_rewrap_in_stmt(&mut stmts[k], &cand_name)
+                            {
+                                escaped = true;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if stmt_escapes_native_vec_ident(&stmts[k], &cand_name) {
+                    escaped = true;
+                }
+            }
+        }
+        if !drop_indices.is_empty() {
+            let mut idx = 0usize;
+            stmts.retain(|_| {
+                let keep = !drop_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+    });
+    changed
+}
+
+// =============================================================================================
+// Duplicate strict-equality `if/else` folding with dead temporary copy
+// =============================================================================================
+
+type TempCmpArm<'a> = (&'a str, &'a Expr, bool, &'a str, BinOp, &'a Expr, &'a Expr);
+
+fn extract_temp_cmp_arm(arm: &[Stmt]) -> Option<TempCmpArm<'_>> {
+    let (temp_name, init_expr, is_block_local, p_name, cmp_rhs) = match arm {
+        [def_stmt, Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(p), cmp_rhs))] => {
+            let (n, init, block_local) = match def_stmt {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), init)) => {
+                    (n.as_str(), init.as_ref(), false)
+                }
+                Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => (n.as_str(), init, true),
+                _ => return None,
+            };
+            (n, init, block_local, p.as_str(), cmp_rhs.as_ref())
+        }
+        [Stmt::ExprStmt(Expr::Seq(seq))] => {
+            let [Expr::Assign(AssignTarget::Ident(n), init), Expr::Assign(AssignTarget::Ident(p), cmp_rhs)] =
+                seq.as_slice()
+            else {
+                return None;
+            };
+            (
+                n.as_str(),
+                init.as_ref(),
+                false,
+                p.as_str(),
+                cmp_rhs.as_ref(),
+            )
+        }
+        _ => return None,
+    };
+    let Expr::Binary(else_op @ (BinOp::StrictEq | BinOp::StrictNe), e1, e2) = cmp_rhs else {
+        return None;
+    };
+    Some((
+        temp_name,
+        init_expr,
+        is_block_local,
+        p_name,
+        *else_op,
+        e1.as_ref(),
+        e2.as_ref(),
+    ))
+}
+
+fn try_match_temp_strict_eq_if(
+    stmt: &Stmt,
+    local_names: &HashSet<String>,
+    dead_temp_locals: Option<&HashSet<String>>,
+) -> Option<Stmt> {
+    let Stmt::If(cond, then_b, Some(else_b)) = stmt else {
+        return None;
+    };
+    let Expr::Binary(cond_op @ (BinOp::StrictEq | BinOp::StrictNe), c1, c2) = cond else {
+        return None;
+    };
+    if !is_pure_repeatable_eq_expr(c1) || !is_pure_repeatable_eq_expr(c2) {
+        return None;
+    }
+    let check_arms =
+        |bool_arm: &[Stmt], cmp_arm: &[Stmt], effective_cond_op: BinOp| -> Option<Stmt> {
+            let [Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(p1), then_rhs))] = bool_arm else {
+                return None;
+            };
+            let Expr::Bool(then_bool) = then_rhs.as_ref() else {
+                return None;
+            };
+            let (temp_name, init_expr, is_block_local, p2, else_op, e1, e2) =
+                extract_temp_cmp_arm(cmp_arm)?;
+            if p1 != p2 || !local_names.contains(p1) || temp_name == p1 {
+                return None;
+            }
+            if *then_bool != (effective_cond_op == else_op) {
+                return None;
+            }
+            if expr_reads_ident(c1, temp_name) || expr_reads_ident(c2, temp_name) {
+                return None;
+            }
+            let matches_temp_cmp = |other: &Expr| -> bool {
+                (matches!(e1, Expr::Ident(id) if id == temp_name) && e2 == other)
+                    || (matches!(e2, Expr::Ident(id) if id == temp_name) && e1 == other)
+            };
+            let operands_ok = (init_expr == c1.as_ref() && matches_temp_cmp(c2.as_ref()))
+                || (init_expr == c2.as_ref() && matches_temp_cmp(c1.as_ref()));
+            if !operands_ok {
+                return None;
+            }
+            if !is_block_local {
+                if !local_names.contains(temp_name) {
+                    return None;
+                }
+                if let Some(dead) = dead_temp_locals {
+                    if !dead.contains(temp_name) {
+                        return None;
+                    }
+                }
+            }
+            Some(Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::Ident(p1.clone()),
+                Box::new(Expr::Binary(else_op, c1.clone(), c2.clone())),
+            )))
+        };
+    let flipped_cond = if *cond_op == BinOp::StrictEq {
+        BinOp::StrictNe
+    } else {
+        BinOp::StrictEq
+    };
+    check_arms(then_b, else_b, *cond_op).or_else(|| check_arms(else_b, then_b, flipped_cond))
+}
+
+/// Folds `if (E1 === E2) { p = true; } else { n = E1; p = n === E2; }` (and `!==`/commuted/swapped
+/// variants) into `p = E1 === E2;` when `E1`/`E2` are pure repeatable expressions and `n` is dead
+/// outside that single comparison.
+fn fold_duplicate_strict_eq_with_temp(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
+    let mut has_cand = false;
+    visit_local_blocks(body, |stmts| {
+        if has_cand {
+            return;
+        }
+        for stmt in stmts {
+            if try_match_temp_strict_eq_if(stmt, local_names, None).is_some() {
+                has_cand = true;
+                return;
+            }
+        }
+    });
+    if !has_cand {
+        return false;
+    }
+
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return false;
+    }
+    let dead_temp_locals: HashSet<String> = rw
+        .usage
+        .into_iter()
+        .filter(|(name, u)| {
+            local_names.contains(name) && u.reads == 1 && !u.in_closure && !u.shadowed
+        })
+        .map(|(name, _)| name)
+        .collect();
+
+    let mut changed = false;
+    visit_local_blocks_mut(body, false, |stmts| {
+        for stmt in stmts.iter_mut() {
+            if let Some(folded) =
+                try_match_temp_strict_eq_if(stmt, local_names, Some(&dead_temp_locals))
+            {
+                *stmt = folded;
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 fn is_ident_plus_one(expr: &Expr, var: &str) -> bool {

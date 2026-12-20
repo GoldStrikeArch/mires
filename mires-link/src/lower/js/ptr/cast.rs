@@ -4331,10 +4331,10 @@ impl<'a> JsCx<'a> {
                 if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, dag)) =
                     self.classify_pod_byte_dag(to)
                 {
-                    return Ok(shim_call(ShimHelper::PodInitSlot, vec![value, dag]));
+                    return Ok(self.emit_pod_init_slot_value_guarded(value, dag));
                 }
                 if let Some((_, _, dag)) = self.classify_pod_elem_dag_auto(to) {
-                    return Ok(shim_call(ShimHelper::PodInitSlot, vec![value, dag]));
+                    return Ok(self.emit_pod_init_slot_value_guarded(value, dag));
                 }
             }
             return Ok(value);

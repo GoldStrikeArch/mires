@@ -44,6 +44,30 @@ pub(crate) struct NativeBody {
     pub statements: Vec<jsast::Stmt>,
 }
 
+impl NativeBody {
+    /// Returns `true` when this replacement body executes zero reads or writes of any parameter,
+    /// global, or Rust representation (an empty no-op body or an unconditional constant-Error
+    /// trap such as `Utf16StrPlan`'s unreachable fallback stub).
+    pub(crate) fn is_inert_stub(&self) -> bool {
+        self.statements.is_empty()
+            || matches!(
+                self.statements.as_slice(),
+                [jsast::Stmt::Throw(jsast::Expr::New(callee, args))]
+                    if matches!(callee.as_ref(), jsast::Expr::Ident(c) if c == "Error")
+                        && args.iter().all(|a| matches!(
+                            a,
+                            jsast::ArgOrElem::Value(
+                                jsast::Expr::Str(_)
+                                    | jsast::Expr::Num(_)
+                                    | jsast::Expr::Bool(_)
+                                    | jsast::Expr::Null
+                                    | jsast::Expr::Undefined
+                            )
+                        ))
+            )
+    }
+}
+
 /// Everything the whole-type planner decided. `bodies` and `touched` are empty unless applied.
 #[derive(Debug, Default)]
 pub(crate) struct ReprOutcome {
@@ -281,6 +305,10 @@ struct CollectionIndex {
 fn hash_iter_family_for(kind: NativeCollectionKind, op: MapOp) -> Option<HashIterFamily> {
     match (kind, op) {
         (NativeCollectionKind::HostHashMap, MapOp::Iter) => Some(HashIterFamily::HostIter),
+        (NativeCollectionKind::HostHashMap, MapOp::IterMut) => Some(HashIterFamily::HostIterMut),
+        (NativeCollectionKind::HostHashMap, MapOp::Keys) => Some(HashIterFamily::HostKeys),
+        (NativeCollectionKind::HostHashMap, MapOp::Values) => Some(HashIterFamily::MapValues),
+        (NativeCollectionKind::HostHashMap, MapOp::ValuesMut) => Some(HashIterFamily::MapValuesMut),
         (NativeCollectionKind::StdHashSet, MapOp::Iter) => Some(HashIterFamily::SetIter),
         (NativeCollectionKind::StdHashSet, MapOp::IntoIter) => Some(HashIterFamily::SetIntoIter),
         (NativeCollectionKind::StdHashMap, MapOp::Iter) => Some(HashIterFamily::MapIter),
@@ -1615,6 +1643,10 @@ fn classify_collection_item(
                                 | MapOp::Insert
                                 | MapOp::Remove
                                 | MapOp::Iter
+                                | MapOp::IterMut
+                                | MapOp::Keys
+                                | MapOp::Values
+                                | MapOp::ValuesMut
                                 | MapOp::Drop
                         )
                         && match op {
@@ -5593,6 +5625,7 @@ fn audit_func(
                                     | "needs_drop"
                                     | "type_id"
                                     | "type_name"
+                                    | "assert_inhabited"
                             )
                         ))
                         || (matches!(
@@ -6667,7 +6700,8 @@ fn validate_collection_group_items(
                         | HashIterFamily::MapIterMut
                         | HashIterFamily::MapValues
                         | HashIterFamily::MapValuesMut
-                        | HashIterFamily::HostIter,
+                        | HashIterFamily::HostIter
+                        | HashIterFamily::HostIterMut,
                     ),
                 ) => true,
                 _ => false,
@@ -6685,6 +6719,11 @@ fn validate_collection_group_items(
                                 | HashAuxOp::OccupiedInsert
                                 | HashAuxOp::VacantInsert
                                 | HashAuxOp::VacantInsertEntry
+                                | HashAuxOp::IterNext(
+                                    HashIterFamily::MapIterMut
+                                        | HashIterFamily::MapValuesMut
+                                        | HashIterFamily::HostIterMut
+                                )
                         )
                 )
             })
@@ -6700,8 +6739,19 @@ fn validate_collection_group_items(
             supported_map_items.get(name).is_some_and(|info| {
                 matches!(
                     info.op,
-                    CollectionItemOp::Basic(MapOp::Iter)
-                        | CollectionItemOp::HashAux(HashAuxOp::IterNext(HashIterFamily::HostIter))
+                    CollectionItemOp::Basic(
+                        MapOp::Iter
+                            | MapOp::IterMut
+                            | MapOp::Keys
+                            | MapOp::Values
+                            | MapOp::ValuesMut
+                    ) | CollectionItemOp::HashAux(HashAuxOp::IterNext(
+                        HashIterFamily::HostIter
+                            | HashIterFamily::HostIterMut
+                            | HashIterFamily::HostKeys
+                            | HashIterFamily::MapValues
+                            | HashIterFamily::MapValuesMut
+                    ))
                 )
             })
         });
@@ -15031,5 +15081,526 @@ mod tests {
                 "adversarial case {bad:?} MUST disqualify HashMap"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds synthetic HashMap and HostHashMap fixtures to test assert_inhabited and HostHashMap iterators"
+    )]
+    fn assert_inhabited_allows_native_map_and_host_hashmap_keys_values_tier_and_boxing() {
+        use crate::jir::types::{AdtMeta, IntWidth};
+        use mires_jir_ssa::repr::NativeMapKind;
+
+        let mut interns = Interns::new();
+        let std_crate: u64 = 10;
+        let mires_crate: u64 = 11;
+        let s_rs = interns.intern_str("RandomState");
+        let s_hm = interns.intern_str("HashMap");
+        let s_host_hm = interns.intern_str("HostHashMap");
+        let s_keys = interns.intern_str("Keys");
+        let s_values_mut = interns.intern_str("ValuesMut");
+        let s_assert_inhabited = interns.intern_str("assert_inhabited");
+        let s_unknown_intr = interns.intern_str("unknown_stateful_intrinsic");
+        let s_new = interns.intern_str("hm_new");
+        let s_keys_fn = interns.intern_str("host_keys");
+        let s_vmut_fn = interns.intern_str("host_values_mut");
+        let p_new = interns.intern_str("std::collections::hash::map::HashMap::new");
+        let p_host_new = interns.intern_str("mires::collections::map::HostHashMap::new");
+        let p_host_keys = interns.intern_str("mires::collections::map::HostHashMap::keys");
+        let p_host_vmut = interns.intern_str("mires::collections::map::HostHashMap::values_mut");
+
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let rs_ty = TypeId(3);
+        let hm_ty = TypeId(4);
+        let host_hm_ty = TypeId(5);
+        let ref_host_hm = TypeId(6);
+        let mut_host_hm = TypeId(7);
+        let host_keys_ty = TypeId(8);
+        let host_vmut_ty = TypeId(9);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_rs,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 4,
+                },
+                args: vec![u32_ty, u32_ty, rs_ty],
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta {
+                    allocator: AllocatorIdentity::Global,
+                    boundary_kind: BoundaryKind::StdHashMap,
+                    ..AdtMeta::default()
+                },
+            },
+            24,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 5,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: s_host_hm,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta {
+                    boundary_kind: BoundaryKind::HostHashMap,
+                    ..AdtMeta::default()
+                },
+            },
+            4,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: host_hm_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            7,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: host_hm_ty,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            8,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 8,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: s_keys,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+        ));
+        interns.types.insert(mk_desc(
+            9,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 9,
+                },
+                args: vec![u32_ty, u32_ty],
+                kind: AdtKind::Struct {
+                    name: s_values_mut,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            16,
+            true,
+        ));
+
+        // Part 1: `assert_inhabited` (0-arg no-op intrinsic) must NOT disqualify HashMap, whereas
+        // an unknown intrinsic taking HashMap MUST disqualify it.
+        let run_intrinsic = |use_unknown: bool| {
+            let id_entry = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 701,
+                },
+                instantiation: 701,
+            };
+            let id_new = ItemId {
+                definition: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 702,
+                },
+                instantiation: 702,
+            };
+            let mut eb = FuncBuilder::new(id_entry, mk_sig(vec![], unit));
+            let m = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_new,
+                        link_name: s_new,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                hm_ty,
+                OriginId(0),
+            );
+            if use_unknown {
+                let _ = eb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Intrinsic {
+                        name: s_unknown_intr,
+                        types: vec![hm_ty],
+                        args: vec![m],
+                        track_caller: CallerLocation::None,
+                        fallback: None,
+                    },
+                    unit,
+                    OriginId(0),
+                );
+            } else {
+                let _ = eb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Intrinsic {
+                        name: s_assert_inhabited,
+                        types: vec![hm_ty],
+                        args: Vec::new(),
+                        track_caller: CallerLocation::None,
+                        fallback: None,
+                    },
+                    unit,
+                    OriginId(0),
+                );
+                let _ = m;
+            }
+            let u = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: unit,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                unit,
+                OriginId(0),
+            );
+            eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(u)));
+
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            let item_entry = mk_item(
+                "entry",
+                701,
+                &interns,
+                BodySemantic::Ordinary,
+                mk_sig(vec![], unit),
+                vec!["hm_new"],
+                true,
+            );
+            let item_new = mk_item_with_path(
+                "hm_new",
+                std_crate,
+                702,
+                "std::collections::hash::map::HashMap::new",
+                p_new,
+                &interns,
+                BodySemantic::Ordinary,
+                mk_sig(vec![], hm_ty),
+                vec![],
+                false,
+            );
+            for it in [item_entry, item_new] {
+                live.insert(it.name.clone());
+                table.insert(it.name.clone(), it);
+            }
+            let mut funcs = BTreeMap::new();
+            funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+            let drop_glue = DropGlueIndex::default();
+            let opts = Opts::default();
+            let heap = HeapPlan::default();
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap,
+                drop_glue: &drop_glue,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        assert!(
+            run_intrinsic(false).committed_native_types.contains(&hm_ty),
+            "assert_inhabited zero-arg intrinsic must NOT disqualify native HashMap"
+        );
+        assert!(
+            !run_intrinsic(true).committed_native_types.contains(&hm_ty),
+            "unknown intrinsic consuming HashMap MUST disqualify native HashMap"
+        );
+
+        // Part 2: `HostHashMap::keys()` commits as Tier-2 JS `Map` (preserving insertion order)
+        // with `unboxed_values == true`, while adding `values_mut()` disables `unboxed_values`.
+        let run_host_map = |with_values_mut: bool| {
+            let id_entry = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 710,
+                },
+                instantiation: 710,
+            };
+            let id_hnew = ItemId {
+                definition: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 711,
+                },
+                instantiation: 711,
+            };
+            let id_hkeys = ItemId {
+                definition: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 712,
+                },
+                instantiation: 712,
+            };
+            let id_hvmut = ItemId {
+                definition: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 713,
+                },
+                instantiation: 713,
+            };
+
+            let mut eb = FuncBuilder::new(id_entry, mk_sig(vec![], unit));
+            let cell = eb.cell(host_hm_ty, false, OriginId(0));
+            eb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), OriginId(0));
+            let m = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_hnew,
+                        link_name: s_new,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                host_hm_ty,
+                OriginId(0),
+            );
+            eb.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore { cell, v: m },
+                OriginId(0),
+            );
+            let mref = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_host_hm,
+                OriginId(0),
+            );
+            let _k = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_hkeys,
+                        link_name: s_keys_fn,
+                    },
+                    args: vec![mref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                host_keys_ty,
+                OriginId(0),
+            );
+            if with_values_mut {
+                let mmut = eb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: Vec::new(),
+                        mutable: true,
+                    },
+                    mut_host_hm,
+                    OriginId(0),
+                );
+                let _vm = eb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: id_hvmut,
+                            link_name: s_vmut_fn,
+                        },
+                        args: vec![mmut],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    host_vmut_ty,
+                    OriginId(0),
+                );
+            }
+            let u = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: unit,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                unit,
+                OriginId(0),
+            );
+            eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(u)));
+
+            let mut refs = vec!["hm_new", "host_keys"];
+            if with_values_mut {
+                refs.push("host_values_mut");
+            }
+            let mut items = vec![
+                mk_item(
+                    "entry",
+                    710,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], unit),
+                    refs,
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    mires_crate,
+                    711,
+                    "mires::collections::map::HostHashMap::new",
+                    p_host_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], host_hm_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "host_keys",
+                    mires_crate,
+                    712,
+                    "mires::collections::map::HostHashMap::keys",
+                    p_host_keys,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![ref_host_hm], host_keys_ty),
+                    vec![],
+                    false,
+                ),
+            ];
+            if with_values_mut {
+                items.push(mk_item_with_path(
+                    "host_values_mut",
+                    mires_crate,
+                    713,
+                    "mires::collections::map::HostHashMap::values_mut",
+                    p_host_vmut,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![mut_host_hm], host_vmut_ty),
+                    vec![],
+                    false,
+                ));
+            }
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            for it in items {
+                live.insert(it.name.clone());
+                table.insert(it.name.clone(), it);
+            }
+            let mut funcs = BTreeMap::new();
+            funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+            let drop_glue = DropGlueIndex::default();
+            let opts = Opts::default();
+            let heap = HeapPlan::default();
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap,
+                drop_glue: &drop_glue,
+            };
+            plan_and_commit(&table, &funcs, &live, &cx)
+        };
+
+        let find_new_meta = |out: &ReprOutcome| {
+            let func = out
+                .ssa_bodies
+                .get(&JsName::new("hm_new".to_owned()))
+                .expect("HostHashMap::new must emit SSA body");
+            func.blocks
+                .iter()
+                .flat_map(|b| b.plain_ops.iter())
+                .find_map(|op| match &op.kind {
+                    OpKind::NativeMap(m) => Some(m.meta),
+                    _ => None,
+                })
+                .expect("HostHashMap::new SSA body must contain NativeMap op")
+        };
+
+        let out_keys = run_host_map(false);
+        assert!(
+            out_keys.committed_native_types.contains(&host_hm_ty),
+            "HostHashMap::keys must commit as native map: {:?}",
+            out_keys.block.decisions
+        );
+        let keys_meta = find_new_meta(&out_keys);
+        assert_eq!(
+            keys_meta.kind,
+            NativeMapKind::JsMap,
+            "HostHashMap with keys() must stay Tier-2 JS Map to preserve insertion order"
+        );
+        assert!(
+            keys_meta.unboxed_values,
+            "HostHashMap with only read-only keys() should allow unboxed_values"
+        );
+        assert!(
+            out_keys
+                .bodies
+                .contains_key(&JsName::new("host_keys".to_owned())),
+            "HostHashMap::keys must emit a native body"
+        );
+
+        let out_vmut = run_host_map(true);
+        assert!(
+            out_vmut.committed_native_types.contains(&host_hm_ty),
+            "HostHashMap with values_mut() must commit as native map"
+        );
+        let vmut_meta = find_new_meta(&out_vmut);
+        assert!(
+            !vmut_meta.unboxed_values,
+            "HostHashMap with values_mut() MUST disable unboxed_values"
+        );
     }
 }

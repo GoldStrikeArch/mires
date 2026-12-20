@@ -6631,6 +6631,7 @@ fn pre_abi_param_index_maps_unsplit_and_by_value_lanes_and_fails_closed_on_by_re
                         upvars: vec![ClosureNode::Value { ty: t }, ClosureNode::Value { ty: t }],
                     },
                     lanes: vec![t, t],
+                    i64_pair_lanes: 0,
                 },
             }),
             // orig 5: ClosureFlat containing ScalarRef (1 lane -> post 8) => None (fail closed!)
@@ -6646,6 +6647,7 @@ fn pre_abi_param_index_maps_unsplit_and_by_value_lanes_and_fails_closed_on_by_re
                         }],
                     },
                     lanes: vec![t],
+                    i64_pair_lanes: 0,
                 },
             }),
             // orig 6: ScalarRef (1 lane -> post 9) => None
@@ -7404,4 +7406,466 @@ fn multi_lane_sentinel_result_decomposes_small_enum_and_product_ok_payloads() {
     assert_eq!(sh_opaque.ok_lanes(), 1);
     assert!(!sh_opaque.shares_err_slot());
     assert!(sh_opaque.payload_needs_clone(&interns.types));
+}
+
+#[test]
+fn track_caller_non_tracked_callee_i64_pair_strip_disagreeing_and_closure_flat_i64_lanes() {
+    use mires_object::jir::semantic::{BinaryOp, CallSemantic};
+    use mires_object::jir::types::IntWidth;
+    use mires_object::opts::{Opts, Profile};
+
+    const U64: TypeId = TypeId(401);
+    const CLOSURE_U64: TypeId = TypeId(402);
+    const CLOSURE_U32: TypeId = TypeId(403);
+    const REF_CLOSURE_U64: TypeId = TypeId(404);
+    const REF_CLOSURE_U32: TypeId = TypeId(405);
+    const REF_IMM_U32: TypeId = TypeId(406);
+    const REF_IMM_U64: TypeId = TypeId(407);
+
+    let mk_u64 = || {
+        let mut d = descriptor(
+            U64,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+        );
+        d.js.is_indirect = false;
+        d.js.needs_clone = false;
+        d
+    };
+
+    // 1. `ClosureFlat` `i64_pair_lanes` + `FlatParam::fields()` + `FlatSig::i64_pair_jir_positions()`.
+    //    `ClosureFlat` fires on read-only closures capturing an immutable `&Scalar` ref (`(&u32, u64)`).
+    let mut cl_interns = interns();
+    cl_interns.types.insert(mk_u64());
+    let mut r_u32 = descriptor(
+        REF_IMM_U32,
+        TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+    );
+    r_u32.js.pointer_form = Some(PointerForm::Slot);
+    cl_interns.types.insert(r_u32);
+    let _ = REF_IMM_U64;
+    let mut cl_u64_desc = descriptor(
+        CLOSURE_U64,
+        TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 901,
+            },
+            upvars: vec![REF_IMM_U32, U64],
+            fn_pointer_shim: None,
+        },
+    );
+    cl_u64_desc.js.is_indirect = true;
+    cl_u64_desc.js.fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: REF_IMM_U32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: U64,
+            offset: 8,
+        },
+    ];
+    cl_interns.types.insert(cl_u64_desc);
+    let mut cl_u32_desc = descriptor(
+        CLOSURE_U32,
+        TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 902,
+            },
+            upvars: vec![REF_IMM_U32],
+            fn_pointer_shim: None,
+        },
+    );
+    cl_u32_desc.js.is_indirect = true;
+    cl_u32_desc.js.fields = vec![FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: REF_IMM_U32,
+        offset: 0,
+    }];
+    cl_interns.types.insert(cl_u32_desc);
+    cl_interns.types.insert(descriptor(
+        REF_CLOSURE_U64,
+        TypeKind::Reference {
+            pointee: CLOSURE_U64,
+            mutable: false,
+        },
+    ));
+    cl_interns.types.insert(descriptor(
+        REF_CLOSURE_U32,
+        TypeKind::Reference {
+            pointee: CLOSURE_U32,
+            mutable: false,
+        },
+    ));
+
+    let fp_u64 = flat_param(&cl_interns.types, REF_CLOSURE_U64, true)
+        .expect("closure capturing (u32, u64) must flatten to ClosureFlat");
+    assert!(
+        fp_u64.has_i64_pair_lanes(),
+        "ClosureFlat capturing u64 must mark i64_pair_lanes: {fp_u64:?}"
+    );
+    assert_eq!(fp_u64.fields(), 3, "u32 (1 lane) + u64 (2 lanes) = 3 lanes");
+    let sig_cl = FlatSig {
+        params: vec![None, Some(fp_u64)],
+        result: None,
+        spill: 0,
+        returns_out_field: false,
+    };
+    assert_eq!(
+        sig_cl.i64_pair_jir_positions(),
+        vec![2],
+        "param 0 is 1 lane, ClosureFlat lane 0 (u32) is pos 1, lane 1 (u64) is pos 2"
+    );
+
+    let fp_u32 = flat_param(&cl_interns.types, REF_CLOSURE_U32, true)
+        .expect("closure capturing (u32,) must flatten to ClosureFlat");
+    assert!(
+        !fp_u32.has_i64_pair_lanes(),
+        "ClosureFlat with only u32 must have i64_pair_lanes == 0: {fp_u32:?}"
+    );
+    assert_eq!(fp_u32.fields(), 1);
+
+    // 2. `#[track_caller]` caller calling non-`#[track_caller]` callee with `u64` param -> ADMITTED,
+    //    while `#[track_caller]` callee -> DECLINED (fail closed).
+    //    Also test caller-callee aggregate disagreement stripping ONLY the disagreeing param
+    //    while preserving `I64Pair` on the `u64` param!
+    let callee_ok_id = item(101);
+    let callee_tracked_id = item(102);
+    let callee_strip_id = item(103);
+    let caller_id = item(104);
+
+    let mut base_interns = interns();
+    base_interns.types.insert(mk_u64());
+    let s_callee_ok = base_interns.intern_str("callee_ok");
+    let s_callee_tracked = base_interns.intern_str("callee_tracked");
+    let s_callee_strip = base_interns.intern_str("callee_strip");
+
+    let f_callee_ok = {
+        let mut b = FuncBuilder::new(
+            callee_ok_id,
+            Signature {
+                arguments: vec![U64],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let h = b.param(U64, NO_ORIGIN);
+        let lo = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: h,
+                from: U64,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(lo)));
+        b.finish()
+    };
+
+    let f_callee_tracked = {
+        let mut f = f_callee_ok.clone();
+        f.item = callee_tracked_id;
+        f.sig.abi.caller_location = true;
+        f
+    };
+
+    let f_callee_strip = {
+        let mut b = FuncBuilder::new(
+            callee_strip_id,
+            Signature {
+                arguments: vec![U64, PAIR],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let h = b.param(U64, NO_ORIGIN);
+        let p = b.param(PAIR, NO_ORIGIN);
+        let lo = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: h,
+                from: U64,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let f0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let sum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: lo,
+                r: f0,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+        b.finish()
+    };
+
+    // Caller with `caller_location: true` AND a disagreeing `PAIR` layout (1 field vs 2 fields)
+    // so `callee_strip`'s aggregate param disagrees while `u64` agrees!
+    let mut caller_interns = Interns::new();
+    caller_interns.types.insert(descriptor(
+        U32,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+    ));
+    caller_interns.types.insert(mk_u64());
+    let mut bad_pair = descriptor(PAIR, TypeKind::Tuple(vec![U32]));
+    bad_pair.js.fields = vec![FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: U32,
+        offset: 0,
+    }];
+    caller_interns.types.insert(bad_pair);
+    let c_s_callee_ok = caller_interns.intern_str("callee_ok");
+    let c_s_callee_tracked = caller_interns.intern_str("callee_tracked");
+    let c_s_callee_strip = caller_interns.intern_str("callee_strip");
+    assert_eq!(
+        (c_s_callee_ok, c_s_callee_tracked, c_s_callee_strip),
+        (s_callee_ok, s_callee_tracked, s_callee_strip)
+    );
+
+    let f_caller = {
+        let mut b = FuncBuilder::new(
+            caller_id,
+            Signature {
+                arguments: vec![U64, PAIR],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    caller_location: true,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let h = b.param(U64, NO_ORIGIN);
+        let p = b.param(PAIR, NO_ORIGIN);
+        let c1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_ok_id,
+                    link_name: s_callee_ok,
+                },
+                args: vec![h],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_tracked_id,
+                    link_name: s_callee_tracked,
+                },
+                args: vec![h],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c3 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: callee_strip_id,
+                    link_name: s_callee_strip,
+                },
+                args: vec![h, p],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let t = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: c1,
+                r: c2,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let out = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: t,
+                r: c3,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let mk_item_with_interns =
+        |name: &str, refs: &[&str], ins: Interns, func: &Func, exported: bool| {
+            let mut li = link_item(name, refs);
+            if exported {
+                li.linkage = Linkage::exported(name.into());
+            }
+            let shared = std::sync::Arc::new(ins);
+            let body =
+                mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                    item: func.item,
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::from(vec![mires_object::jir::semantic::BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: mires_object::jir::semantic::Terminator::Return,
+                    }]),
+                    semantic: BodySemantic::Ordinary,
+                    signature: func.sig.clone(),
+                });
+            let hash = crate::jir::summary::semantic_hash(&body, &shared);
+            let physical = crate::jir::summary::PhysicalSummary::of(&body, &shared.types, hash);
+            let summary = mires_object::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(func.item),
+            )
+            .with_hashes(hash, hash)
+            .with_deps(refs.iter().map(|r| JsName::from(*r)).collect())
+            .with_physical(physical)
+            .with_linkage(li.linkage.clone())
+            .with_class(ItemClass::AGGREGATE);
+            li.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                shared,
+            );
+            li
+        };
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::new("callee_ok".to_owned()),
+        mk_item_with_interns("callee_ok", &[], base_interns.clone(), &f_callee_ok, false),
+    );
+    table.insert(
+        JsName::new("callee_tracked".to_owned()),
+        mk_item_with_interns(
+            "callee_tracked",
+            &[],
+            base_interns.clone(),
+            &f_callee_tracked,
+            false,
+        ),
+    );
+    table.insert(
+        JsName::new("callee_strip".to_owned()),
+        mk_item_with_interns(
+            "callee_strip",
+            &[],
+            base_interns.clone(),
+            &f_callee_strip,
+            false,
+        ),
+    );
+    table.insert(
+        JsName::new("caller".to_owned()),
+        mk_item_with_interns(
+            "caller",
+            &["callee_ok", "callee_tracked", "callee_strip"],
+            caller_interns,
+            &f_caller,
+            true,
+        ),
+    );
+
+    let mut funcs: BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>> = BTreeMap::new();
+    funcs.insert(JsName::new("callee_ok".to_owned()), Ok(f_callee_ok));
+    funcs.insert(
+        JsName::new("callee_tracked".to_owned()),
+        Ok(f_callee_tracked),
+    );
+    funcs.insert(JsName::new("callee_strip".to_owned()), Ok(f_callee_strip));
+    funcs.insert(JsName::new("caller".to_owned()), Ok(f_caller));
+
+    let opts = Opts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        flat_abi: true,
+        ..Opts::default()
+    };
+    let plan = super::plan::plan_excluding(&table, &funcs, &opts, &BTreeSet::new());
+
+    // Positive: non-`#[track_caller]` callee called from `#[track_caller]` caller IS admitted with I64Pair!
+    let sig_ok = plan.call_signature(callee_ok_id).unwrap_or_else(|| {
+        panic!(
+            "non-track_caller callee called from track_caller caller must admit I64Pair; plan={plan:?}"
+        )
+    });
+    assert!(
+        sig_ok.params[0]
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, FlatParamKind::I64Pair)),
+        "callee_ok param 0 must be I64Pair: {sig_ok:?}"
+    );
+
+    // Negative: `#[track_caller]` callee MUST stay declined!
+    assert!(
+        plan.call_signature(callee_tracked_id).is_none(),
+        "#[track_caller] callee MUST fail closed and stay declined"
+    );
+
+    // Positive: disagreeing aggregate param 1 is stripped while preserving I64Pair on param 0!
+    let sig_strip = plan
+        .call_signature(callee_strip_id)
+        .expect("callee_strip must keep I64Pair param 0 after stripping disagreeing agg param 1");
+    assert!(
+        sig_strip.params[0]
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, FlatParamKind::I64Pair)),
+        "callee_strip param 0 must keep I64Pair: {sig_strip:?}"
+    );
+    assert!(
+        sig_strip.params[1].is_none(),
+        "callee_strip disagreeing aggregate param 1 must be stripped: {sig_strip:?}"
+    );
 }

@@ -47,10 +47,12 @@ use crate::plan::native_types::NativeBody;
 use crate::plan::pod_flat::PodFlatPlan;
 
 use super::addr_free::{
-    extract_func_addr_free_ref_param_summaries, extract_vtable_addr_free_param_summaries,
-    solve_addr_free_ref_params_from_summaries_with_vtables, AddrFreeParamSummary,
-    AddrFreeUnsizeDep, SolvedAddrFreeRefParams, DEEP_PARAM0_SLOT, UNSIZE_VTABLE_DEEP_BIT,
-    UNSIZE_VTABLE_DIRECT_BIT,
+    extract_func_addr_free_ref_param_summaries, extract_func_offset0_only_param_summaries,
+    extract_vtable_addr_free_param_summaries,
+    solve_addr_free_ref_params_from_summaries_with_vtables,
+    solve_offset0_only_params_from_summaries, AddrFreeParamSummary, AddrFreeUnsizeDep,
+    Offset0CallDep, Offset0ParamSummary, SolvedAddrFreeRefParams, DEEP_PARAM0_SLOT,
+    UNSIZE_VTABLE_DEEP_BIT, UNSIZE_VTABLE_DIRECT_BIT,
 };
 use super::boxes::{
     apply_pending_field_slot_borrows, extract_func_field_ref_param_summaries,
@@ -219,7 +221,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 10;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 11;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -309,6 +311,13 @@ struct PartFieldRefParamSummary {
     param_idx: u8,
     deps_may_ret: Vec<PartFieldRefCallDep>,
     deps_no_ret: Option<Vec<PartFieldRefCallDep>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PartOffset0ParamSummary {
+    param_idx: u8,
+    writes: bool,
+    deps: Vec<(u32, u8)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -676,6 +685,10 @@ pub struct PartitionHeapFacts {
     /// Per-item pointer-world subgraphs keyed by item index in `self.items` so Stage 1 merges
     /// ONLY whole-program reachable, non-skipped items (bit-for-bit monolithic parity).
     pub ptr_world_items: BTreeMap<u32, PtrWorldPartitionSummary>,
+    /// Per-item offset-0-only pointer parameter summaries keyed by item index in `self.items`.
+    offset0_only_params: BTreeMap<u32, Vec<PartOffset0ParamSummary>>,
+    /// Discovered stdlib (`core`/`alloc`/`std`) crate IDs for `core::fmt::rt::ArgumentType`.
+    std_crate_ids: Vec<u64>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged
@@ -1554,6 +1567,18 @@ impl PartitionHeapFacts {
                     )
                 })
                 .collect::<Vec<_>>(),
+            self.offset0_only_params
+                .iter()
+                .map(|(&idx, ps)| {
+                    (
+                        idx,
+                        ps.iter()
+                            .map(|p| (p.param_idx, p.writes, p.deps.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.std_crate_ids.as_slice(),
         );
         let v9_extra_bytes = postcard::to_allocvec(&v9_extra_wire)
             .expect("invariant: PartitionHeapFacts v9 extra serialization is infallible");
@@ -1622,6 +1647,7 @@ impl PartitionHeapFacts {
         let referenced_zst_keys = try_map_vec(ref_zst_raw, |z| decode_zst_key(z, &resolver))?;
         let referenced_arr_vec_types = try_map_vec(ref_arr_vec_raw, |t| resolver.ty(t))?;
 
+        type WireOffset0Raw = Vec<(u32, Vec<(u8, bool, Vec<(u32, u8)>)>)>;
         type WireV9Extra = (
             Vec<(u32, Vec<u8>)>,
             Vec<(u32, Vec<u32>, bool)>,
@@ -1629,9 +1655,20 @@ impl PartitionHeapFacts {
             Vec<(u32, Vec<u32>)>,
             Vec<(u32, u32)>,
             Vec<(u32, u32, Option<u32>)>,
+            WireOffset0Raw,
+            Vec<u64>,
         );
         let (
-            (pw_items_raw, vec_int_raw, rc_retype_raw, unowned_vec_raw, item_vec_raw, item_rc_raw),
+            (
+                pw_items_raw,
+                vec_int_raw,
+                rc_retype_raw,
+                unowned_vec_raw,
+                item_vec_raw,
+                item_rc_raw,
+                offset0_raw,
+                std_crate_ids,
+            ),
             v9_rest,
         ) = postcard::take_from_bytes::<WireV9Extra>(&v9_extra_bytes).ok()?;
         if !v9_rest.is_empty() {
@@ -1665,6 +1702,22 @@ impl PartitionHeapFacts {
             };
             item_rc_slice_tys.insert(idx, (resolver.ty(rc_in)?, tail_ty));
         }
+        let mut offset0_only_params = BTreeMap::new();
+        for (idx, ps_raw) in offset0_raw {
+            let mut ps = Vec::with_capacity(ps_raw.len());
+            for (param_idx, writes, deps_raw) in ps_raw {
+                let mut deps = Vec::with_capacity(deps_raw.len());
+                for (callee_idx, arg_idx) in deps_raw {
+                    deps.push((resolver.check_str(callee_idx)?, arg_idx));
+                }
+                ps.push(PartOffset0ParamSummary {
+                    param_idx,
+                    writes,
+                    deps,
+                });
+            }
+            offset0_only_params.insert(idx, ps);
+        }
 
         Some(Self {
             allocator_provider,
@@ -1683,6 +1736,8 @@ impl PartitionHeapFacts {
             item_vec_tys,
             item_rc_slice_tys,
             ptr_world_items,
+            offset0_only_params,
+            std_crate_ids,
         })
     }
 }
@@ -2511,6 +2566,7 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
     let mut item_vec_tys: BTreeMap<u32, TypeId> = BTreeMap::new();
     let mut item_rc_slice_tys: BTreeMap<u32, (TypeId, Option<TypeId>)> = BTreeMap::new();
     let mut ptr_world_items: BTreeMap<u32, PtrWorldPartitionSummary> = BTreeMap::new();
+    let mut offset0_only_params: BTreeMap<u32, Vec<PartOffset0ParamSummary>> = BTreeMap::new();
     let part_roots: BTreeSet<JsName> = sorted_names
         .iter()
         .filter(|&&n| table.get(n).is_some_and(|i| i.linkage.is_root()))
@@ -2706,6 +2762,22 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
                 extract_func_addr_free_ref_param_summaries(item, func, interns, std_crate_ids),
                 &mut str_pool,
             );
+            let off0_params: Vec<PartOffset0ParamSummary> =
+                extract_func_offset0_only_param_summaries(item, func, interns)
+                    .into_iter()
+                    .map(|p| PartOffset0ParamSummary {
+                        param_idx: p.param_idx,
+                        writes: p.writes,
+                        deps: p
+                            .deps
+                            .into_iter()
+                            .map(|d| (str_pool.intern_name(&d.callee), d.arg_idx))
+                            .collect(),
+                    })
+                    .collect();
+            if !off0_params.is_empty() {
+                offset0_only_params.insert(items.len() as u32, off0_params);
+            }
             let pending_field_slot_borrows =
                 intern_pending_field_slot_borrows(pending_borrows, &mut str_pool);
 
@@ -2805,6 +2877,8 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
         item_vec_tys,
         item_rc_slice_tys,
         ptr_world_items,
+        offset0_only_params,
+        std_crate_ids: std_crate_ids.iter().copied().collect(),
     }
 }
 
@@ -4012,99 +4086,97 @@ fn solve_addr_free_ref_params_dense(
         }
     }
 
-    if active_fns.is_empty() && active_vtables.is_empty() {
-        return AddrFreeRefParams::default();
-    }
-
-    loop {
-        let mut changed = false;
-        for &(_, vidx) in &active_vtables {
-            let cur = vtable_bits_vec[vidx as usize];
-            if cur == 0 {
-                continue;
-            }
-            let item = &index.items[vidx as usize];
-            let str_map = &index.part_str_maps[item.part_idx as usize];
-            let mut next = cur;
-            for p in &item.fact.addr_free_ref_params {
-                let bit = if p.param_idx == 0 {
-                    UNSIZE_VTABLE_DIRECT_BIT
-                } else if p.param_idx as usize == DEEP_PARAM0_SLOT {
-                    UNSIZE_VTABLE_DEEP_BIT
-                } else {
-                    continue;
-                };
-                if (cur & bit) != 0
-                    && !p.deps_no_ret.as_ref().is_some_and(|deps| {
-                        deps.iter().all(|&d| {
-                            dep_satisfied_dense(
-                                d,
-                                str_map,
-                                &no_addr_no_ret_vec,
-                                &no_addr_may_ret_vec,
-                            )
-                        })
-                    })
-                {
-                    next &= !bit;
-                }
-            }
-            if next != cur {
-                vtable_bits_vec[vidx as usize] = next;
-                changed = true;
-            }
-        }
-        for &idx in &active_fns {
-            let cur_may = no_addr_may_ret_vec[idx as usize];
-            let cur_no = no_addr_no_ret_vec[idx as usize];
-            if cur_may == 0 && cur_no == 0 {
-                continue;
-            }
-            let item = &index.items[idx as usize];
-            let str_map = &index.part_str_maps[item.part_idx as usize];
-            let mut next_may = cur_may;
-            let mut next_no = cur_no;
-            for p in &item.fact.addr_free_ref_params {
-                if p.param_idx >= 64 {
+    if !active_fns.is_empty() || !active_vtables.is_empty() {
+        loop {
+            let mut changed = false;
+            for &(_, vidx) in &active_vtables {
+                let cur = vtable_bits_vec[vidx as usize];
+                if cur == 0 {
                     continue;
                 }
-                let bit = 1u64 << p.param_idx;
-                let may_ok = p.deps_may_ret.iter().all(|&d| {
-                    dep_satisfied_dense(d, str_map, &no_addr_no_ret_vec, &no_addr_may_ret_vec)
-                }) && p
-                    .unsize_deps_may_ret
-                    .iter()
-                    .all(|&u| unsize_dep_satisfied_dense(u, index, &vtable_bits_vec));
-                if (cur_may & bit) != 0 && !may_ok {
-                    next_may &= !bit;
-                    next_no &= !bit;
-                } else if (cur_no & bit) != 0 {
-                    let no_ok = p.deps_no_ret.as_ref().is_some_and(|deps| {
-                        deps.iter().all(|&d| {
-                            dep_satisfied_dense(
-                                d,
-                                str_map,
-                                &no_addr_no_ret_vec,
-                                &no_addr_may_ret_vec,
-                            )
+                let item = &index.items[vidx as usize];
+                let str_map = &index.part_str_maps[item.part_idx as usize];
+                let mut next = cur;
+                for p in &item.fact.addr_free_ref_params {
+                    let bit = if p.param_idx == 0 {
+                        UNSIZE_VTABLE_DIRECT_BIT
+                    } else if p.param_idx as usize == DEEP_PARAM0_SLOT {
+                        UNSIZE_VTABLE_DEEP_BIT
+                    } else {
+                        continue;
+                    };
+                    if (cur & bit) != 0
+                        && !p.deps_no_ret.as_ref().is_some_and(|deps| {
+                            deps.iter().all(|&d| {
+                                dep_satisfied_dense(
+                                    d,
+                                    str_map,
+                                    &no_addr_no_ret_vec,
+                                    &no_addr_may_ret_vec,
+                                )
+                            })
                         })
-                    }) && p.unsize_deps_no_ret.as_ref().is_some_and(|us| {
-                        us.iter()
-                            .all(|&u| unsize_dep_satisfied_dense(u, index, &vtable_bits_vec))
-                    });
-                    if !no_ok {
-                        next_no &= !bit;
+                    {
+                        next &= !bit;
                     }
                 }
+                if next != cur {
+                    vtable_bits_vec[vidx as usize] = next;
+                    changed = true;
+                }
             }
-            if next_may != cur_may || next_no != cur_no {
-                no_addr_may_ret_vec[idx as usize] = next_may;
-                no_addr_no_ret_vec[idx as usize] = next_no;
-                changed = true;
+            for &idx in &active_fns {
+                let cur_may = no_addr_may_ret_vec[idx as usize];
+                let cur_no = no_addr_no_ret_vec[idx as usize];
+                if cur_may == 0 && cur_no == 0 {
+                    continue;
+                }
+                let item = &index.items[idx as usize];
+                let str_map = &index.part_str_maps[item.part_idx as usize];
+                let mut next_may = cur_may;
+                let mut next_no = cur_no;
+                for p in &item.fact.addr_free_ref_params {
+                    if p.param_idx >= 64 {
+                        continue;
+                    }
+                    let bit = 1u64 << p.param_idx;
+                    let may_ok = p.deps_may_ret.iter().all(|&d| {
+                        dep_satisfied_dense(d, str_map, &no_addr_no_ret_vec, &no_addr_may_ret_vec)
+                    }) && p
+                        .unsize_deps_may_ret
+                        .iter()
+                        .all(|&u| unsize_dep_satisfied_dense(u, index, &vtable_bits_vec));
+                    if (cur_may & bit) != 0 && !may_ok {
+                        next_may &= !bit;
+                        next_no &= !bit;
+                    } else if (cur_no & bit) != 0 {
+                        let no_ok = p.deps_no_ret.as_ref().is_some_and(|deps| {
+                            deps.iter().all(|&d| {
+                                dep_satisfied_dense(
+                                    d,
+                                    str_map,
+                                    &no_addr_no_ret_vec,
+                                    &no_addr_may_ret_vec,
+                                )
+                            })
+                        }) && p.unsize_deps_no_ret.as_ref().is_some_and(|us| {
+                            us.iter()
+                                .all(|&u| unsize_dep_satisfied_dense(u, index, &vtable_bits_vec))
+                        });
+                        if !no_ok {
+                            next_no &= !bit;
+                        }
+                    }
+                }
+                if next_may != cur_may || next_no != cur_no {
+                    no_addr_may_ret_vec[idx as usize] = next_may;
+                    no_addr_no_ret_vec[idx as usize] = next_no;
+                    changed = true;
+                }
             }
-        }
-        if !changed {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -4130,63 +4202,232 @@ fn solve_addr_free_ref_params_dense(
             unsize_vtables.insert(key, bits);
         }
     }
+
+    let mut merged_std_crate_ids: BTreeSet<u64> = BTreeSet::new();
+    for fact in facts {
+        merged_std_crate_ids.extend(fact.std_crate_ids.iter().copied());
+    }
+
+    let (offset0_only_read, offset0_only_rw) =
+        solve_offset0_only_params_dense(facts, index, reachable_jir_list);
+
     let result = AddrFreeRefParams::from(SolvedAddrFreeRefParams {
         params: super::addr_free::AddrFreeRefParams {
             no_addr_no_ret,
             no_addr_may_ret,
         },
         unsize_vtables,
+        offset0_only_read,
+        offset0_only_rw,
+        std_crate_ids: merged_std_crate_ids.clone(),
     });
 
     if cfg!(debug_assertions) && reachable_jir_list.len() <= 16 {
-        let materialize_params = |item: &IndexedItem<'_>| -> Vec<AddrFreeParamSummary> {
-            let pool = &facts[item.part_idx as usize].str_pool;
-            let to_dep = |d: PartFieldRefCallDep| FieldRefCallDep {
-                callee: pool[d.callee as usize].clone(),
-                arg_idx: d.arg_idx,
-                needs_no_ret: d.needs_no_ret,
-            };
-            item.fact
-                .addr_free_ref_params
-                .iter()
-                .map(|p| AddrFreeParamSummary {
-                    param_idx: p.param_idx,
-                    deps_may_ret: p.deps_may_ret.iter().copied().map(to_dep).collect(),
-                    deps_no_ret: p
-                        .deps_no_ret
-                        .as_ref()
-                        .map(|ds| ds.iter().copied().map(to_dep).collect()),
-                    unsize_deps_may_ret: p.unsize_deps_may_ret.clone(),
-                    unsize_deps_no_ret: p.unsize_deps_no_ret.clone(),
-                })
-                .collect()
-        };
-        let mut owned_summaries: Vec<(&JsName, Vec<AddrFreeParamSummary>)> = Vec::new();
-        for &idx in reachable_jir_list {
-            let item = &index.items[idx as usize];
-            if item.fact.addr_free_ref_params.is_empty() {
-                continue;
-            }
-            owned_summaries.push((item.name, materialize_params(item)));
-        }
-        let mut owned_vtables: Vec<(super::addr_free::UnsizeVtableKey, Vec<AddrFreeParamSummary>)> =
-            Vec::new();
-        for &(key, vidx) in &active_vtables {
-            let item = &index.items[vidx as usize];
-            owned_vtables.push((key, materialize_params(item)));
-        }
-        let ref_result =
-            AddrFreeRefParams::from(solve_addr_free_ref_params_from_summaries_with_vtables(
-                owned_summaries.iter().map(|(n, ps)| (*n, ps.as_slice())),
-                owned_vtables.iter().map(|(k, ps)| (*k, ps.as_slice())),
-            ));
-        debug_assert_eq!(
-            result, ref_result,
-            "invariant: dense AddrFreeRefParams solve must match reference addr_free.rs solver"
+        debug_verify_addr_free_ref_params_dense(
+            facts,
+            index,
+            reachable_jir_list,
+            &active_vtables,
+            merged_std_crate_ids,
+            &result,
         );
     }
 
     result
+}
+
+fn debug_verify_addr_free_ref_params_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    active_vtables: &[(super::addr_free::UnsizeVtableKey, u32)],
+    merged_std_crate_ids: BTreeSet<u64>,
+    result: &AddrFreeRefParams,
+) {
+    let materialize_params = |item: &IndexedItem<'_>| -> Vec<AddrFreeParamSummary> {
+        let pool = &facts[item.part_idx as usize].str_pool;
+        let to_dep = |d: PartFieldRefCallDep| FieldRefCallDep {
+            callee: pool[d.callee as usize].clone(),
+            arg_idx: d.arg_idx,
+            needs_no_ret: d.needs_no_ret,
+        };
+        item.fact
+            .addr_free_ref_params
+            .iter()
+            .map(|p| AddrFreeParamSummary {
+                param_idx: p.param_idx,
+                deps_may_ret: p.deps_may_ret.iter().copied().map(to_dep).collect(),
+                deps_no_ret: p
+                    .deps_no_ret
+                    .as_ref()
+                    .map(|ds| ds.iter().copied().map(to_dep).collect()),
+                unsize_deps_may_ret: p.unsize_deps_may_ret.clone(),
+                unsize_deps_no_ret: p.unsize_deps_no_ret.clone(),
+            })
+            .collect()
+    };
+    let mut owned_summaries: Vec<(&JsName, Vec<AddrFreeParamSummary>)> = Vec::new();
+    let mut owned_off0: Vec<(&JsName, Vec<Offset0ParamSummary>)> = Vec::new();
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        if !item.fact.addr_free_ref_params.is_empty() {
+            owned_summaries.push((item.name, materialize_params(item)));
+        }
+        if let Some(ps) = facts[item.part_idx as usize]
+            .offset0_only_params
+            .get(&item.local_idx)
+        {
+            let pool = &facts[item.part_idx as usize].str_pool;
+            let mat = ps
+                .iter()
+                .map(|p| Offset0ParamSummary {
+                    param_idx: p.param_idx,
+                    writes: p.writes,
+                    deps: p
+                        .deps
+                        .iter()
+                        .map(|&(c, a)| Offset0CallDep {
+                            callee: pool[c as usize].clone(),
+                            arg_idx: a,
+                        })
+                        .collect(),
+                })
+                .collect();
+            owned_off0.push((item.name, mat));
+        }
+    }
+    let mut owned_vtables: Vec<(super::addr_free::UnsizeVtableKey, Vec<AddrFreeParamSummary>)> =
+        Vec::new();
+    for &(key, vidx) in active_vtables {
+        let item = &index.items[vidx as usize];
+        owned_vtables.push((key, materialize_params(item)));
+    }
+    let mut solved_ref = solve_addr_free_ref_params_from_summaries_with_vtables(
+        owned_summaries.iter().map(|(n, ps)| (*n, ps.as_slice())),
+        owned_vtables.iter().map(|(k, ps)| (*k, ps.as_slice())),
+    );
+    let (ref_r, ref_rw) = solve_offset0_only_params_from_summaries(
+        owned_off0.iter().map(|(n, ps)| (*n, ps.as_slice())),
+    );
+    solved_ref.offset0_only_read = ref_r;
+    solved_ref.offset0_only_rw = ref_rw;
+    solved_ref.std_crate_ids = merged_std_crate_ids;
+    let ref_result = AddrFreeRefParams::from(solved_ref);
+    debug_assert_eq!(
+        result, &ref_result,
+        "invariant: dense AddrFreeRefParams solve must match reference addr_free.rs solver"
+    );
+}
+
+fn solve_offset0_only_params_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+) -> (BTreeMap<JsName, u64>, BTreeMap<JsName, u64>) {
+    let n = index.items.len();
+    let mut off0_read_vec: Vec<u64> = vec![0; n];
+    let mut off0_rw_vec: Vec<u64> = vec![0; n];
+    let mut active_off0: Vec<u32> = Vec::new();
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let Some(params) = facts[item.part_idx as usize]
+            .offset0_only_params
+            .get(&item.local_idx)
+        else {
+            continue;
+        };
+        let mut init_read = 0u64;
+        let mut init_rw = 0u64;
+        for p in params {
+            if p.param_idx >= 64 {
+                continue;
+            }
+            let bit = 1u64 << p.param_idx;
+            init_rw |= bit;
+            if !p.writes {
+                init_read |= bit;
+            }
+        }
+        if init_rw != 0 {
+            off0_rw_vec[idx as usize] = init_rw;
+            off0_read_vec[idx as usize] = init_read;
+            active_off0.push(idx);
+        }
+    }
+    if !active_off0.is_empty() {
+        loop {
+            let mut changed = false;
+            for &idx in &active_off0 {
+                let cur_rw = off0_rw_vec[idx as usize];
+                let cur_read = off0_read_vec[idx as usize];
+                if cur_rw == 0 {
+                    continue;
+                }
+                let item = &index.items[idx as usize];
+                let str_map = &index.part_str_maps[item.part_idx as usize];
+                let params = &facts[item.part_idx as usize].offset0_only_params[&item.local_idx];
+                let mut next_rw = cur_rw;
+                let mut next_read = cur_read;
+                for p in params {
+                    if p.param_idx >= 64 {
+                        continue;
+                    }
+                    let bit = 1u64 << p.param_idx;
+                    if (cur_rw & bit) == 0 {
+                        continue;
+                    }
+                    let rw_ok = p.deps.iter().all(|&(callee_str, arg_idx)| {
+                        if arg_idx >= 64 {
+                            return false;
+                        }
+                        let target = str_map[callee_str as usize] & TARGET_IDX_MASK;
+                        target != TARGET_NONE
+                            && (off0_rw_vec[target as usize] & (1u64 << arg_idx)) != 0
+                    });
+                    if !rw_ok {
+                        next_rw &= !bit;
+                        next_read &= !bit;
+                    } else if (cur_read & bit) != 0 {
+                        let read_ok = p.deps.iter().all(|&(callee_str, arg_idx)| {
+                            if arg_idx >= 64 {
+                                return false;
+                            }
+                            let target = str_map[callee_str as usize] & TARGET_IDX_MASK;
+                            target != TARGET_NONE
+                                && (off0_read_vec[target as usize] & (1u64 << arg_idx)) != 0
+                        });
+                        if !read_ok {
+                            next_read &= !bit;
+                        }
+                    }
+                }
+                if next_rw != cur_rw || next_read != cur_read {
+                    off0_rw_vec[idx as usize] = next_rw;
+                    off0_read_vec[idx as usize] = next_read;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    let mut offset0_only_read = BTreeMap::new();
+    let mut offset0_only_rw = BTreeMap::new();
+    for &idx in &active_off0 {
+        let r_mask = off0_read_vec[idx as usize];
+        let rw_mask = off0_rw_vec[idx as usize];
+        if r_mask != 0 || rw_mask != 0 {
+            let name = index.items[idx as usize].name;
+            if r_mask != 0 {
+                offset0_only_read.insert(name.clone(), r_mask);
+            }
+            if rw_mask != 0 {
+                offset0_only_rw.insert(name.clone(), rw_mask);
+            }
+        }
+    }
+    (offset0_only_read, offset0_only_rw)
 }
 
 fn aggregate_box_acc_dense(
@@ -5111,7 +5352,7 @@ pub(crate) fn hash_partition_heap_slice(
         let seen = rel_symbols
             .as_ref()
             .expect("invariant: rel_symbols populated when map is non-empty");
-        let mut matched: Vec<(&JsName, u64, u64)> = Vec::new();
+        let mut matched: Vec<(&JsName, u64, u64, u64, u64)> = Vec::new();
         for (idx, &is_rel) in seen.iter().enumerate() {
             if is_rel {
                 let name = &facts.str_pool[idx];
@@ -5125,19 +5366,35 @@ pub(crate) fn hash_partition_heap_slice(
                     .get(name)
                     .copied()
                     .unwrap_or(0);
-                if no_ret != 0 || may_ret != 0 {
-                    matched.push((name, no_ret, may_ret));
+                let off0_r = addr_free_ref_params
+                    .offset0_only_read
+                    .get(name)
+                    .copied()
+                    .unwrap_or(0);
+                let off0_rw = addr_free_ref_params
+                    .offset0_only_rw
+                    .get(name)
+                    .copied()
+                    .unwrap_or(0);
+                if no_ret != 0 || may_ret != 0 || off0_r != 0 || off0_rw != 0 {
+                    matched.push((name, no_ret, may_ret, off0_r, off0_rw));
                 }
             }
         }
         matched.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (name, no_ret, may_ret) in matched {
+        for (name, no_ret, may_ret, off0_r, off0_rw) in matched {
             let bytes = name.as_str().as_bytes();
             hasher.write(&[1]);
             hasher.write(&(bytes.len() as u32).to_le_bytes());
             hasher.write(bytes);
             hasher.write(&no_ret.to_le_bytes());
             hasher.write(&may_ret.to_le_bytes());
+            hasher.write(&off0_r.to_le_bytes());
+            hasher.write(&off0_rw.to_le_bytes());
+        }
+        for &cid in &addr_free_ref_params.std_crate_ids {
+            hasher.write(&[3]);
+            hasher.write(&cid.to_le_bytes());
         }
         if !addr_free_ref_params.unsize_vtables.is_empty() {
             let mut matched_vtables: Vec<(TypeId, Option<DefinitionId>, u8)> = Vec::new();
@@ -5846,6 +6103,15 @@ mod tests {
             unowned_vec_consumers: BTreeMap::new(),
             item_vec_tys: BTreeMap::new(),
             item_rc_slice_tys: BTreeMap::new(),
+            offset0_only_params: BTreeMap::from([(
+                0,
+                vec![PartOffset0ParamSummary {
+                    param_idx: 0,
+                    writes: true,
+                    deps: vec![(s_vt_a, 0)],
+                }],
+            )]),
+            std_crate_ids: vec![1, 2],
         };
 
         let bytes1 = facts.to_wire_bytes();
@@ -7959,6 +8225,8 @@ mod tests {
             unowned_vec_consumers: BTreeMap::new(),
             item_vec_tys: BTreeMap::new(),
             item_rc_slice_tys: BTreeMap::new(),
+            offset0_only_params: BTreeMap::new(),
+            std_crate_ids: Vec::new(),
         };
 
         let hash_of = |heap: &HeapPlan| {
@@ -7981,7 +8249,7 @@ mod tests {
             "unrelated callee in addr_free_ref_params must not invalidate partition cache key"
         );
 
-        let mut relevant = base;
+        let mut relevant = base.clone();
         relevant
             .addr_free_ref_params
             .no_addr_no_ret
@@ -7990,6 +8258,36 @@ mod tests {
             hash_of(&relevant),
             h_base,
             "partition-referenced callee in addr_free_ref_params must invalidate partition cache key"
+        );
+
+        let mut unrelated_off0 = base.clone();
+        unrelated_off0
+            .addr_free_ref_params
+            .offset0_only_rw
+            .insert(JsName::from("other_crate$unrelated"), 0b1);
+        assert_eq!(
+            hash_of(&unrelated_off0),
+            h_base,
+            "unrelated callee in offset0_only_rw must not invalidate partition cache key"
+        );
+
+        let mut relevant_off0 = base.clone();
+        relevant_off0
+            .addr_free_ref_params
+            .offset0_only_rw
+            .insert(JsName::from("app$callee"), 0b1);
+        assert_ne!(
+            hash_of(&relevant_off0),
+            h_base,
+            "partition-referenced callee in offset0_only_rw must invalidate partition cache key"
+        );
+
+        let mut with_std_crate = base;
+        with_std_crate.addr_free_ref_params.std_crate_ids.insert(42);
+        assert_ne!(
+            hash_of(&with_std_crate),
+            h_base,
+            "std_crate_ids change must invalidate partition cache key"
         );
     }
 

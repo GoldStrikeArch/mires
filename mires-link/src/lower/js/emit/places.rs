@@ -602,10 +602,13 @@ impl<'a> JsCx<'a> {
         if variant.is_none() && !table.is_zst(result_ty) {
             if self.is_soa_boxed_value(base) {
                 if let Some(layout) = self.soa_layout(base_ty) {
+                    let name = self
+                        .name_of(base)
+                        .ok_or_else(|| decline(OpClass::Place, "SoA-boxed base missing name"))?;
+                    if matches!(descriptor.key, FieldKey::Transparent) {
+                        return Ok(self.soa_read_elem(layout, jsast::id(name), jsast::num(0)));
+                    }
                     if let Some(child) = layout.root.child(field) {
-                        let name = self.name_of(base).ok_or_else(|| {
-                            decline(OpClass::Place, "SoA-boxed base missing name")
-                        })?;
                         match &child.kind {
                             &crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
                                 let col = &layout.fields[col_idx];
@@ -761,8 +764,14 @@ impl<'a> JsCx<'a> {
         if self.unboxed_map_key_cell(ptr).is_some() {
             return Ok(None);
         }
-        let (elem_ty, base_sub_path) = if let Some(sub) = self.state.soa_sub_ref(ptr) {
-            (sub.elem_ty, sub.sub_path.clone())
+        let (elem_ty, base_sub_path, mut cur_ty) = if let Some(sub) = self.state.soa_sub_ref(ptr) {
+            let Ok(ptr_ty) = self.ty_of(ptr) else {
+                return Ok(None);
+            };
+            let Some(pt) = value::pointee_of(self.table, ptr_ty) else {
+                return Ok(None);
+            };
+            (sub.elem_ty, sub.sub_path.clone(), pt)
         } else if let Ok(ptr_ty) = self.ty_of(ptr) {
             let Some(pt) = value::pointee_of(self.table, ptr_ty) else {
                 return Ok(None);
@@ -770,7 +779,7 @@ impl<'a> JsCx<'a> {
             if self.soa_layout(pt).is_none() {
                 return Ok(None);
             }
-            (pt, Vec::new())
+            (pt, Vec::new(), pt)
         } else {
             return Ok(None);
         };
@@ -787,33 +796,37 @@ impl<'a> JsCx<'a> {
             Nested(Vec<u32>),
         }
         let mut full_sub_path = base_sub_path.clone();
-        let mut landed_leaf: Option<(crate::plan::soa_vec::SoaColIdx, TypeId)> = None;
+        let mut landed_leaf: Option<crate::plan::soa_vec::SoaColIdx> = None;
         for &fi in fields_rev.iter().rev() {
-            if let Some((_, ref mut leaf_ty)) = landed_leaf {
-                let Some(fdesc) = self.table.field(*leaf_ty, None, fi) else {
-                    return Ok(None);
-                };
-                if !matches!(fdesc.key, FieldKey::Transparent) || self.table.is_zst(fdesc.ty) {
-                    return Ok(None);
-                }
-                *leaf_ty = fdesc.ty;
+            let Some(fdesc) = self.table.field(cur_ty, None, fi) else {
+                return Ok(None);
+            };
+            if self.table.is_zst(fdesc.ty) {
+                return Ok(None);
+            }
+            if matches!(fdesc.key, FieldKey::Transparent) {
+                cur_ty = fdesc.ty;
                 continue;
+            }
+            if landed_leaf.is_some() {
+                return Ok(None);
             }
             let Some(child) = cur_agg.child(fi) else {
                 return Ok(None);
             };
             match &child.kind {
                 crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
-                    landed_leaf = Some((*col_idx, child.ty));
+                    landed_leaf = Some(*col_idx);
                 }
                 crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
                     full_sub_path.push(fi);
                     cur_agg = sub;
                 }
             }
+            cur_ty = fdesc.ty;
         }
         let target = match landed_leaf {
-            Some((col_idx, _)) => Target::Leaf(col_idx),
+            Some(col_idx) => Target::Leaf(col_idx),
             None => Target::Nested(full_sub_path),
         };
 
@@ -827,7 +840,7 @@ impl<'a> JsCx<'a> {
         else {
             return Ok(None);
         };
-        if walk_elem != elem_ty || walk_sub != base_sub_path {
+        if self.table.peeled(walk_elem) != self.table.peeled(elem_ty) || walk_sub != base_sub_path {
             return Ok(None);
         }
 
@@ -1238,43 +1251,61 @@ impl<'a> JsCx<'a> {
             );
             return Ok(stmts);
         }
-        if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
-            if self.is_soa_boxed_value(base) {
-                if let Some(layout) = self.soa_layout(base_ty) {
-                    if let Some(child) = layout.root.child(field) {
-                        let name = self.name_of(base).ok_or_else(|| {
-                            decline(OpClass::Place, "SoA-boxed SetField base missing name")
-                        })?;
+        if variant.is_none() && self.is_soa_boxed_value(base) {
+            if let Some(layout) = self.soa_layout(base_ty) {
+                let name = self.name_of(base).ok_or_else(|| {
+                    decline(OpClass::Place, "SoA-boxed SetField base missing name")
+                })?;
+                if matches!(descriptor.key, FieldKey::Transparent) {
+                    if !table.is_zst(descriptor.ty) {
                         let val = self.expr_of(v)?;
-                        match &child.kind {
-                            &crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
-                                let col = &layout.fields[col_idx];
-                                let rhs = if col.scalar.is_bool() {
-                                    super::super::soa::encode_bool(val)
-                                } else {
-                                    val
-                                };
-                                return Ok(vec![jsast::assign_stmt(
-                                    jsast::AssignTarget::index(
-                                        jsast::member(jsast::id(name), col.col_name.clone()),
-                                        jsast::num(0),
-                                    ),
-                                    rhs,
-                                )]);
-                            }
-                            crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
-                                return self.soa_write_agg(
-                                    layout,
-                                    sub,
-                                    jsast::id(name),
+                        return self.soa_write_agg(
+                            layout,
+                            &layout.root,
+                            jsast::id(name),
+                            jsast::num(0),
+                            val,
+                        );
+                    }
+                    let val = self.expr_of(v)?;
+                    return Ok(if jsast::is_droppable(&val) {
+                        Vec::new()
+                    } else {
+                        vec![jsast::expr_stmt(val)]
+                    });
+                }
+                if let Some(child) = layout.root.child(field) {
+                    let val = self.expr_of(v)?;
+                    match &child.kind {
+                        &crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                            let col = &layout.fields[col_idx];
+                            let rhs = if col.scalar.is_bool() {
+                                super::super::soa::encode_bool(val)
+                            } else {
+                                val
+                            };
+                            return Ok(vec![jsast::assign_stmt(
+                                jsast::AssignTarget::index(
+                                    jsast::member(jsast::id(name), col.col_name.clone()),
                                     jsast::num(0),
-                                    val,
-                                );
-                            }
+                                ),
+                                rhs,
+                            )]);
+                        }
+                        crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
+                            return self.soa_write_agg(
+                                layout,
+                                sub,
+                                jsast::id(name),
+                                jsast::num(0),
+                                val,
+                            );
                         }
                     }
                 }
             }
+        }
+        if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
             if let Some(layout) = self.pod_flat_layout(base_ty) {
                 let Some(field_kind) = layout.fields.get(field as usize).cloned() else {
                     return Err(decline(

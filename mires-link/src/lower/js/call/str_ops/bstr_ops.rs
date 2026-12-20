@@ -1221,12 +1221,16 @@ impl JsCx<'_> {
         };
 
         let value = if let Some(hbv) = h_bv {
-            let pat_str = match const_byte {
-                Some(b) => Expr::Str(char::from(b).to_string()),
-                None => jsast::method_call(jsast::id("String"), "fromCharCode", vec![needle_byte]),
-            };
             match hbv {
                 ByteView::FullSlice { .. } => {
+                    let pat_str = match const_byte {
+                        Some(b) => Expr::Str(char::from(b).to_string()),
+                        None => jsast::method_call(
+                            jsast::id("String"),
+                            "fromCharCode",
+                            vec![needle_byte],
+                        ),
+                    };
                     let h_s = self.hold_str_val(haystack, prelude)?;
                     let search = jsast::method_call(h_s, "indexOf", vec![pat_str]);
                     if let Some(opt) = option_ret {
@@ -1245,40 +1249,28 @@ impl JsCx<'_> {
                 ByteView::VarSlice { .. } => {
                     let (h_s, h_off, h_len) =
                         self.extract_byte_view_var_slice(hbv, haystack, prelude)?;
-                    let h_off = self.bind_atom(h_off, prelude);
-                    let h_len = self.bind_atom(h_len, prelude);
-                    let search = jsast::cond(
-                        jsast::binary(jsast::BinOp::Gt, h_len.clone(), jsast::num(0)),
-                        jsast::method_call(h_s, "indexOf", vec![pat_str, h_off.clone()]),
-                        jsast::num(-1),
+                    let search = shim_call(
+                        ShimHelper::BstrSliceIndexOf,
+                        vec![h_s, h_off, h_len, needle_byte],
                     );
-                    let (bind_idx, idx_id) = self.temp(search);
-                    prelude.push(bind_idx);
-                    let end = jsast::binary(jsast::BinOp::Add, h_off.clone(), h_len);
                     if let Some(opt) = option_ret {
-                        let miss = jsast::binary(
-                            jsast::BinOp::Or,
-                            jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1)),
-                            jsast::binary(jsast::BinOp::Ge, idx_id.clone(), end),
-                        );
-                        let rel = jsast::binary(jsast::BinOp::Sub, idx_id, h_off);
-                        let Some(res_expr) = wrap_option(self, miss, rel, opt) else {
+                        let (bind_idx, idx_id) = self.temp(search);
+                        prelude.push(bind_idx);
+                        let miss =
+                            jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1));
+                        let Some(res_expr) = wrap_option(self, miss, idx_id, opt) else {
                             return Ok(None);
                         };
                         res_expr
                     } else {
-                        jsast::binary(
-                            jsast::BinOp::And,
-                            jsast::binary(jsast::BinOp::StrictNe, idx_id.clone(), jsast::num(-1)),
-                            jsast::binary(jsast::BinOp::Lt, idx_id, end),
-                        )
+                        jsast::binary(jsast::BinOp::StrictNe, search, jsast::num(-1))
                     }
                 }
                 ByteView::ThinPtr { .. } => return Ok(None),
             }
         } else {
             // Flat Uint8Array / array byte slice under `proxy_free()`. Guard `h_len > 0` before
-            // calling `h_buf.indexOf` because empty slices may carry a dangling numeric buffer.
+            // touching `h_buf` because empty slices may carry a dangling numeric buffer.
             let h_expr = self.expr_of(haystack)?;
             let (h_buf, h_off, h_len) = self.extract_flat_slice_parts(h_expr, false, prelude);
             let full_buf = matches!(&h_off, Expr::Num(n) if *n == 0.0)
@@ -1320,33 +1312,21 @@ impl JsCx<'_> {
                     )
                 }
             } else {
-                let h_off = self.bind_atom(h_off, prelude);
-                let h_len = self.bind_atom(h_len, prelude);
-                let search = jsast::cond(
-                    jsast::binary(jsast::BinOp::Gt, h_len.clone(), jsast::num(0)),
-                    jsast::method_call(h_buf, "indexOf", vec![needle_byte, h_off.clone()]),
-                    jsast::num(-1),
+                let search = shim_call(
+                    ShimHelper::SliceIndexOfU8,
+                    vec![h_buf, h_off, h_len, needle_byte],
                 );
-                let (bind_idx, idx_id) = self.temp(search);
-                prelude.push(bind_idx);
-                let end = jsast::binary(jsast::BinOp::Add, h_off.clone(), h_len);
                 if let Some(opt) = option_ret {
-                    let miss = jsast::binary(
-                        jsast::BinOp::Or,
-                        jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1)),
-                        jsast::binary(jsast::BinOp::Ge, idx_id.clone(), end),
-                    );
-                    let rel = jsast::binary(jsast::BinOp::Sub, idx_id, h_off);
-                    let Some(res_expr) = wrap_option(self, miss, rel, opt) else {
+                    let (bind_idx, idx_id) = self.temp(search);
+                    prelude.push(bind_idx);
+                    let miss =
+                        jsast::binary(jsast::BinOp::StrictEq, idx_id.clone(), jsast::num(-1));
+                    let Some(res_expr) = wrap_option(self, miss, idx_id, opt) else {
                         return Ok(None);
                     };
                     res_expr
                 } else {
-                    jsast::binary(
-                        jsast::BinOp::And,
-                        jsast::binary(jsast::BinOp::StrictNe, idx_id.clone(), jsast::num(-1)),
-                        jsast::binary(jsast::BinOp::Lt, idx_id, end),
-                    )
+                    jsast::binary(jsast::BinOp::StrictNe, search, jsast::num(-1))
                 }
             }
         };
@@ -2260,8 +2240,8 @@ mod tests {
             lower_fn(&interns, "flat_memchr", &b.finish())
         };
         assert!(
-            flat_memchr_js.contains(".indexOf(") && flat_memchr_js.contains("> 0"),
-            "flat &[u8] memchr must use indexOf guarded by len > 0:\n{flat_memchr_js}"
+            flat_memchr_js.contains("__rt.slice_index_of_u8("),
+            "flat &[u8] partial-slice memchr must route through bounded __rt.slice_index_of_u8:\n{flat_memchr_js}"
         );
 
         // 3. Flat `&[u8]` fixed-array equality `&bytes == b"<!--"`.
@@ -2307,8 +2287,9 @@ mod tests {
             "flat &[u8] short fixed-array eq must inline byte compares:\n{flat_eq4_js}"
         );
 
+        let shim = mires_runtime::runtime_shim::SHIM;
         let script = format!(
-            "{bv_starts_js}\n{flat_starts_js}\n{flat_ends_js}\n{flat_memchr_js}\n{flat_eq4_js}\n\
+            "{shim}\n{bv_starts_js}\n{flat_starts_js}\n{flat_ends_js}\n{flat_memchr_js}\n{flat_eq4_js}\n\
              const enc = (s) => new Uint8Array([...s].map(c => c.charCodeAt(0)));\n\
              if (!bv_starts('mailto:a@b')) throw new Error('bv_starts hit');\n\
              if (bv_starts('mailto') || bv_starts('http://')) throw new Error('bv_starts miss');\n\
@@ -2324,6 +2305,167 @@ mod tests {
              if (m3.TAG !== 'None') throw new Error('memchr dangling empty: ' + JSON.stringify(m3));\n\
              if (!flat_eq4({{ $b: enc('x<!--y'), $o: 1, $l: 4 }})) throw new Error('flat_eq4 hit');\n\
              if (flat_eq4({{ $b: enc('x<!--y'), $o: 1, $l: 5 }})) throw new Error('flat_eq4 len mismatch');\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn bounded_partial_slice_contains_u8_execute_in_node() {
+        use mires_jir_ssa::repr::{Proj, Root};
+
+        let mut interns = mk_interns();
+        let helper_sym = interns.intern_str("core$slice_query");
+
+        let build_flat = |ret_ty: TypeId, id: u64, name: &str| {
+            let mut b = FuncBuilder::new(
+                dummy_item(id),
+                Signature {
+                    arguments: vec![U8, REF_SLICE_U8],
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let needle = b.param(U8, NO_ORIGIN);
+            let hay = b.param(REF_SLICE_U8, NO_ORIGIN);
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(id + 100),
+                        link_name: helper_sym,
+                    },
+                    args: vec![needle, hay],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+                },
+                ret_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            lower_fn(&interns, name, &b.finish())
+        };
+        let flat_memchr_js = build_flat(OPT_USIZE, 20, "flat_memchr");
+        let flat_contains_js = build_flat(BOOL, 21, "flat_contains");
+        assert!(
+            flat_memchr_js.contains("__rt.slice_index_of_u8("),
+            "flat &[u8] memchr must use __rt.slice_index_of_u8:\n{flat_memchr_js}"
+        );
+        assert!(
+            flat_contains_js.contains("__rt.slice_index_of_u8("),
+            "flat &[u8] contains must use __rt.slice_index_of_u8:\n{flat_contains_js}"
+        );
+
+        let build_bv_varslice = |ret_ty: TypeId, id: u64, name: &str| {
+            let mut b = FuncBuilder::new(
+                dummy_item(id),
+                Signature {
+                    arguments: vec![STR_REF, U8],
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let needle = b.param(U8, NO_ORIGIN);
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let sub = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(bytes),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Subslice {
+                            from: 2,
+                            to: 3,
+                            from_end: true,
+                        },
+                    ],
+                    mutable: false,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(id + 100),
+                        link_name: helper_sym,
+                    },
+                    args: vec![needle, sub],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+                },
+                ret_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(res)));
+            lower_fn(&interns, name, &b.finish())
+        };
+        let bv_var_memchr_js = build_bv_varslice(OPT_USIZE, 22, "bv_var_memchr");
+        let bv_var_contains_js = build_bv_varslice(BOOL, 23, "bv_var_contains");
+        assert!(
+            bv_var_memchr_js.contains("__rt.bstr_slice_index_of(")
+                && !bv_var_memchr_js.contains(".indexOf("),
+            "ByteView::VarSlice memchr must use __rt.bstr_slice_index_of:\n{bv_var_memchr_js}"
+        );
+        assert!(
+            bv_var_contains_js.contains("__rt.bstr_slice_index_of(")
+                && !bv_var_contains_js.contains(".indexOf("),
+            "ByteView::VarSlice contains must use __rt.bstr_slice_index_of:\n{bv_var_contains_js}"
+        );
+
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            "{shim}\n{flat_memchr_js}\n{flat_contains_js}\n{bv_var_memchr_js}\n{bv_var_contains_js}\n\
+             const enc = (s) => new Uint8Array([...s].map(c => c.charCodeAt(0)));\n\
+             const arr = (s) => [...s].map(c => c.charCodeAt(0));\n\
+             for (const mk of [enc, arr]) {{\n\
+               const big = mk('z'.repeat(10) + 'a'.repeat(80) + 'x' + 'a'.repeat(20) + 'q' + 'a'.repeat(100));\n\
+               const mLongHit = flat_memchr(120, {{ $b: big, $o: 10, $l: 101 }});\n\
+               if (mLongHit.TAG !== 'Some' || mLongHit._0 !== 80) throw new Error('long hit: ' + JSON.stringify(mLongHit));\n\
+               if (flat_memchr(113, {{ $b: big, $o: 10, $l: 101 }}).TAG !== 'None') throw new Error('long miss');\n\
+               if (flat_memchr(122, {{ $b: big, $o: 10, $l: 101 }}).TAG !== 'None') throw new Error('long pre');\n\
+               const mSuffix = flat_memchr(113, {{ $b: big, $o: 10, $l: big.length - 10 }});\n\
+               if (mSuffix.TAG !== 'Some' || mSuffix._0 !== 101) throw new Error('suffix hit');\n\
+               if (!flat_contains(120, {{ $b: big, $o: 10, $l: 101 }})) throw new Error('flat_contains hit');\n\
+               if (flat_contains(113, {{ $b: big, $o: 10, $l: 101 }})) throw new Error('flat_contains miss');\n\
+             }}\n\
+             if (flat_contains(120, {{ $b: 1, $o: 0, $l: 0 }})) throw new Error('dangling empty');\n\
+             const bv1 = bv_var_memchr('q!abxcd!q?', 120);\n\
+             if (bv1.TAG !== 'Some' || bv1._0 !== 2) throw new Error('bv_var hit: ' + JSON.stringify(bv1));\n\
+             if (bv_var_memchr('q!abxcd!q?', 113).TAG !== 'None') throw new Error('bv_var outer q');\n\
+             if (!bv_var_contains('q!abxcd!q?', 120)) throw new Error('bv_var_contains hit');\n\
+             if (bv_var_contains('q!abxcd!q?', 113)) throw new Error('bv_var_contains outer');\n\
+             if (bv_var_memchr('xx!yy', 120).TAG !== 'None') throw new Error('bv_var empty');\n\
+             const longBv = 'q!' + 'a'.repeat(80) + 'x' + 'a'.repeat(20) + 'q?z';\n\
+             const bvLong = bv_var_memchr(longBv, 120);\n\
+             if (bvLong.TAG !== 'Some' || bvLong._0 !== 80) throw new Error('bv_var long hit: ' + JSON.stringify(bvLong));\n\
+             if (bv_var_contains(longBv, 113)) throw new Error('bv_var long outer q');\n\
              console.log('OK');\n"
         );
         let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");

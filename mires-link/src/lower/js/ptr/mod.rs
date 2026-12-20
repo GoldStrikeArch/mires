@@ -37,6 +37,7 @@ pub(crate) use cast::{compute_erased_cast_facts, ErasedCastFacts};
 pub(super) use carriers::{
     FatSliceExpr, RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, WindowSlotExpr,
 };
+pub(super) use offset::is_deeply_freeze_and_uninit_free;
 pub(super) use ptr_to_int::{
     analyze_ptr_to_int, ptr_addr_stride, AddrDiffLowering, AddrZeroEqLowering, PtrToIntAnalysis,
     PtrToIntRootPlan, PtrToIntSource,

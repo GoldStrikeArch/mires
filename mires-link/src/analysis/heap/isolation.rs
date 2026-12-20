@@ -89,6 +89,10 @@ const MAX_TRACKED_FIELDS: usize = 8;
 struct KnownProv {
     raw_alloc: bool,
     const_or_dangling: bool,
+    /// `true` when a provenance-free thin raw pointer was transmuted directly from a fieldless
+    /// integer-repr enum (e.g. `core::ptr::Alignment::dangling()`). Safe at raw-alloc / isolated
+    /// field sinks, while `is_pure_const()` remains `false` so re-exposing it still fails closed.
+    no_prov_dangling: bool,
     /// `true` when a `Top` pointer passed through a wide-to-byte `scale` cast (safe for byte
     /// retypes, fails closed at `dealloc`/`realloc`).
     scaled_top: bool,
@@ -106,6 +110,7 @@ impl KnownProv {
     fn is_empty(&self) -> bool {
         !self.raw_alloc
             && !self.const_or_dangling
+            && !self.no_prov_dangling
             && !self.scaled_top
             && self.fields.is_empty()
             && self.scaled_fields.is_empty()
@@ -140,6 +145,13 @@ impl PtrProv {
         })
     }
 
+    fn no_prov_dangling() -> Self {
+        Self::Finite(KnownProv {
+            no_prov_dangling: true,
+            ..KnownProv::default()
+        })
+    }
+
     fn scaled_from(inner: &Self) -> Self {
         match inner {
             Self::Top => Self::Finite(KnownProv {
@@ -152,6 +164,7 @@ impl PtrProv {
                 Self::Finite(KnownProv {
                     raw_alloc: known.raw_alloc,
                     const_or_dangling: known.const_or_dangling,
+                    no_prov_dangling: known.no_prov_dangling,
                     scaled_top: known.scaled_top,
                     fields: BTreeSet::new(),
                     scaled_fields,
@@ -192,6 +205,7 @@ impl PtrProv {
             Self::Finite(KnownProv {
                 raw_alloc: false,
                 const_or_dangling: true,
+                no_prov_dangling: false,
                 scaled_top: false,
                 fields,
                 scaled_fields,
@@ -208,6 +222,7 @@ impl PtrProv {
                 let mut out = Self::Finite(KnownProv {
                     raw_alloc: known.raw_alloc,
                     const_or_dangling: known.const_or_dangling,
+                    no_prov_dangling: known.no_prov_dangling,
                     scaled_top: known.scaled_top,
                     fields: known.fields.clone(),
                     scaled_fields: known.scaled_fields.clone(),
@@ -263,6 +278,10 @@ impl Lattice for PtrProv {
                 }
                 if src.const_or_dangling && !dst.const_or_dangling {
                     dst.const_or_dangling = true;
+                    changed = true;
+                }
+                if src.no_prov_dangling && !dst.no_prov_dangling {
+                    dst.no_prov_dangling = true;
                     changed = true;
                 }
                 if src.scaled_top && !dst.scaled_top {
@@ -660,16 +679,74 @@ fn is_wide_to_byte_scale_cast(
         && !ty_is_all_byte_fields(table, from_peeled)
 }
 
-/// Returns `(target, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct, an
-/// explicitly-variant-indexed enum, or a union. Structs are keyed by `DefinitionId`; enums and
-/// unions are keyed by monomorphic `TypeId` so generic instantiations stay separate.
+/// Whether `from` is a fieldless integer-repr enum (such as `core::ptr::Alignment`) and `to` is a
+/// thin raw pointer (`*const T` / `*mut T` / `NonNull<T>`). A `CastKind::Transmute` between them
+/// constructs a provenance-free dangling pointer (`without_provenance`) with no heap backing.
+fn is_fieldless_enum_to_thin_raw_ptr(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let from_p = table.peeled(from);
+    if !matches!(
+        value::kind(table, from_p),
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        })
+    ) {
+        return false;
+    }
+    let variants = table.variants(from_p);
+    if variants.is_empty() || !variants.iter().all(|v| v.fields.is_empty()) {
+        return false;
+    }
+    let to_p = table.peeled(to);
+    value::is_raw(table, to_p)
+        && value::pointee_of(table, to_p)
+            .and_then(|pt| table.get(pt))
+            .is_some_and(|d| d.layout.is_sized())
+}
+
+/// Whether unpeeled `ty` is a transparent or single-non-ZST-field struct/union wrapper whose
+/// sole non-ZST field carries the wrapped value directly (e.g. `NonNull<T>`, `ManuallyDrop<T>`,
+/// `MaybeUninit<T>`, `RawTable<T, Global>`, `HashMap<K, V, ZstHasher>`).
+fn is_single_field_wrapper(table: &TypeTable, ty: TypeId) -> bool {
+    if table.peeled(ty) != ty {
+        return true;
+    }
+    match value::kind(table, ty) {
+        Some(TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+            ..
+        }) => fields.iter().filter(|f| !table.is_zst(f.ty)).count() == 1,
+        _ => false,
+    }
+}
+
+/// Whether unpeeled `ty` is a single-non-ZST-field struct wrapper (excluding unions).
+fn is_single_field_struct_wrapper(table: &TypeTable, ty: TypeId) -> bool {
+    match value::kind(table, ty) {
+        Some(TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        }) => fields.iter().filter(|f| !table.is_zst(f.ty)).count() == 1,
+        _ => false,
+    }
+}
+
+/// Returns `(target, is_single_non_zst_field_wrapper)` if unpeeled `ty` is a concrete
+/// (non-transparently-peeled) struct, explicitly-variant-indexed enum, or union whose JIR `field`
+/// indices address `target`'s own fields.
+///
+/// Returns `None` when `table.peeled(ty) != ty`: JIR `Aggregate`/`Field`/`SetField`/`Proj::Field`
+/// indices on a transparent wrapper (e.g. `HashMap<K, V, ZstHasher>` whose peeled type is
+/// `RawTableInner`) index the wrapper's own fields, never the peeled inner ADT's fields.
 fn adt_target_and_single_field(
     table: &TypeTable,
     ty: TypeId,
     variant: Option<u32>,
 ) -> Option<(AdtTarget, bool)> {
-    let peeled = table.peeled(ty);
-    match value::kind(table, peeled)? {
+    if table.peeled(ty) != ty {
+        return None;
+    }
+    match value::kind(table, ty)? {
         TypeKind::Adt {
             def,
             kind: AdtKind::Struct { fields, .. },
@@ -681,13 +758,13 @@ fn adt_target_and_single_field(
         TypeKind::Adt {
             kind: AdtKind::Enum { .. },
             ..
-        } if variant.is_some() => Some((AdtTarget::Enum(peeled), false)),
+        } if variant.is_some() => Some((AdtTarget::Enum(ty), false)),
         TypeKind::Adt {
             kind: AdtKind::Union { fields, .. },
             ..
         } if variant.is_none() => {
             let non_zst_count = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
-            Some((AdtTarget::Union(peeled), non_zst_count == 1))
+            Some((AdtTarget::Union(ty), non_zst_count == 1))
         }
         _ => None,
     }
@@ -708,14 +785,6 @@ fn make_adt_field_base(
 
 fn make_adt_field(target: AdtTarget, variant: Option<u32>, field: u32) -> Option<AdtField> {
     make_adt_field_base(target, variant, field).map(AdtField::plain)
-}
-
-/// Returns `(def, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct.
-fn struct_def_and_single_field(table: &TypeTable, ty: TypeId) -> Option<(DefinitionId, bool)> {
-    match adt_target_and_single_field(table, ty, None)? {
-        (AdtTarget::Struct(def), single) => Some((def, single)),
-        (AdtTarget::Enum(_) | AdtTarget::Union(_), _) => None,
-    }
 }
 
 /// Resolves the struct, enum-variant, or union `(adt_def, variant, field_idx[, tuple_elem])`
@@ -743,17 +812,18 @@ fn view_adt_field_origin(
                 downcast = Some(*variant);
             }
             Proj::Field { field, ty } => {
-                if let Some((target, is_single_wrapper)) =
+                if table.peeled(cur) != cur {
+                    if table.is_zst(*ty) {
+                        origin = None;
+                    }
+                } else if let Some((target, is_single_wrapper)) =
                     adt_target_and_single_field(table, cur, downcast)
                 {
                     if !(origin.is_some() && is_single_wrapper) {
                         origin = make_adt_field(target, downcast, *field);
                     }
                 } else if downcast.is_none()
-                    && matches!(
-                        value::kind(table, table.peeled(cur)),
-                        Some(TypeKind::Tuple(_))
-                    )
+                    && matches!(value::kind(table, cur), Some(TypeKind::Tuple(_)))
                 {
                     origin = match origin {
                         Some(AdtField {
@@ -1027,7 +1097,7 @@ fn is_same_field_reborrow(func: &Func, table: &TypeTable, rv: ValueId, path: &[P
     for proj in rest {
         match proj {
             Proj::Field { ty, .. } => {
-                if !struct_def_and_single_field(table, cur).is_some_and(|(_, single)| single) {
+                if !is_single_field_struct_wrapper(table, cur) {
                     return false;
                 }
                 cur = *ty;
@@ -1066,7 +1136,7 @@ fn tuple_elem_reborrow_index(
     for proj in tail {
         match proj {
             Proj::Field { ty: next_ty, .. } => {
-                if !struct_def_and_single_field(table, cur).is_some_and(|(_, single)| single) {
+                if !is_single_field_struct_wrapper(table, cur) {
                     return None;
                 }
                 cur = *next_ty;
@@ -1610,6 +1680,7 @@ fn refine_prov_tuple_elem(prov: &PtrProv, elem: u32) -> PtrProv {
             PtrProv::Finite(KnownProv {
                 raw_alloc: known.raw_alloc,
                 const_or_dangling: known.const_or_dangling,
+                no_prov_dangling: known.no_prov_dangling,
                 scaled_top: known.scaled_top,
                 fields,
                 scaled_fields,
@@ -1783,8 +1854,7 @@ fn compute_func_ptr_prov(
                     }
                     OpKind::SetField { base, v, .. } => {
                         if let Some(base_ty) = func.ty(*base) {
-                            let is_wrapper = struct_def_and_single_field(table, base_ty)
-                                .is_none_or(|(_, single)| single);
+                            let is_wrapper = is_single_field_wrapper(table, base_ty);
                             if is_wrapper {
                                 let p = val_prov[v.0 as usize].clone();
                                 if val_prov[base.0 as usize].join(&p) {
@@ -1849,10 +1919,8 @@ fn compute_func_ptr_prov(
                                     af.map_or(PtrProv::Top, PtrProv::field)
                                 }
                             } else if variant.is_none()
-                                && matches!(
-                                    value::kind(table, table.peeled(base_ty)),
-                                    Some(TypeKind::Tuple(_))
-                                )
+                                && table.peeled(base_ty) == base_ty
+                                && matches!(value::kind(table, base_ty), Some(TypeKind::Tuple(_)))
                             {
                                 resolve_tuple_elem_prov(
                                     func, table, info, &val_prov, *base, *field, 0,
@@ -1936,6 +2004,8 @@ fn compute_func_ptr_prov(
                                 val_prov[v.0 as usize].clone()
                             } else if val_prov[v.0 as usize].is_pure_const() {
                                 PtrProv::const_or_dangling()
+                            } else if is_fieldless_enum_to_thin_raw_ptr(table, *from, *to) {
+                                PtrProv::no_prov_dangling()
                             } else {
                                 PtrProv::Top
                             }
@@ -3283,6 +3353,7 @@ fn refine_direct_call_with_preds<F: std::borrow::Borrow<Func>>(
                         let mut out = PtrProv::Finite(KnownProv {
                             raw_alloc: known.raw_alloc,
                             const_or_dangling: known.const_or_dangling,
+                            no_prov_dangling: known.no_prov_dangling,
                             scaled_top: known.scaled_top,
                             fields: known.fields,
                             scaled_fields: known.scaled_fields,
@@ -3508,6 +3579,10 @@ fn resolve_val<F: std::borrow::Borrow<Func>>(
                     && peel_ptr_pointee(types, *to).is_some())
             {
                 resolve_val(cx, st, sink_blk, *x, None, depth + 1, call_depth)
+            } else if *kind == CastKind::Transmute
+                && is_fieldless_enum_to_thin_raw_ptr(types, *from, *to)
+            {
+                PtrProv::no_prov_dangling()
             } else {
                 fallback()
             }
@@ -3536,8 +3611,7 @@ fn resolve_val<F: std::borrow::Borrow<Func>>(
             }
         }
         OpKind::Aggregate { ty, fields, .. }
-            if proj_tuple_elem.is_none()
-                && struct_def_and_single_field(types, *ty).is_some_and(|(_, s)| s) =>
+            if proj_tuple_elem.is_none() && is_single_field_wrapper(types, *ty) =>
         {
             let mut acc = PtrProv::bottom();
             for &f in fields {
@@ -3554,6 +3628,9 @@ fn resolve_val<F: std::borrow::Borrow<Func>>(
             field,
         } if proj_tuple_elem.is_none() => {
             if let Some(bt) = st.func.ty(*base) {
+                if variant.is_none() && is_single_field_wrapper(types, bt) {
+                    return resolve_val(cx, st, sink_blk, *base, None, depth + 1, call_depth);
+                }
                 if let Some((target, is_single)) = adt_target_and_single_field(types, bt, *variant)
                 {
                     if is_single {
@@ -3580,10 +3657,8 @@ fn resolve_val<F: std::borrow::Borrow<Func>>(
                     }
                 }
                 if variant.is_none()
-                    && matches!(
-                        value::kind(types, types.peeled(bt)),
-                        Some(TypeKind::Tuple(_))
-                    )
+                    && types.peeled(bt) == bt
+                    && matches!(value::kind(types, bt), Some(TypeKind::Tuple(_)))
                 {
                     return resolve_val(
                         cx,
@@ -3971,8 +4046,7 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
                         true
                     }
                     OpKind::Aggregate { ty, fields, .. } => {
-                        if struct_def_and_single_field(table, *ty).is_some_and(|(_, single)| single)
-                        {
+                        if is_single_field_wrapper(table, *ty) {
                             if let Some(res) = op.result {
                                 if tracked.insert(res) {
                                     queue.push_back(res);
@@ -4050,10 +4124,9 @@ fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
                     }
                     OpKind::Field { base, .. }
                         if *base == cur
-                            && func.ty(*base).is_some_and(|bt| {
-                                struct_def_and_single_field(table, bt)
-                                    .is_some_and(|(_, single)| single)
-                            }) =>
+                            && func
+                                .ty(*base)
+                                .is_some_and(|bt| is_single_field_wrapper(table, bt)) =>
                     {
                         if let Some(res) = op.result {
                             if tracked.insert(res) {
@@ -4486,17 +4559,17 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                             // an isolated field of a multi-field union via `OpKind::Field` is sound
                             // only if the union value statically activates `field` or no other
                             // non-ZST union field can transmute into `field`.
-                            if let Some(base_ty) = func.ty(*base) {
-                                let peeled_base = types.peeled(base_ty);
+                            if let Some(base_ty) = func.ty(*base).filter(|&t| types.peeled(t) == t)
+                            {
                                 if let Some(TypeKind::Adt {
                                     kind:
                                         AdtKind::Union {
                                             fields: ufields, ..
                                         },
                                     ..
-                                }) = value::kind(types, peeled_base)
+                                }) = value::kind(types, base_ty)
                                 {
-                                    let af_base = AdtFieldBase::Union(peeled_base, *field);
+                                    let af_base = AdtFieldBase::Union(base_ty, *field);
                                     if required.iter().any(|af| af.base == af_base) {
                                         let non_zst_count =
                                             ufields.iter().filter(|f| !types.is_zst(f.ty)).count();
@@ -5248,6 +5321,54 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                         }
                                     }
                                 }
+                                OpKind::Call {
+                                    callee: RCallee::Direct { link_name, .. },
+                                    args,
+                                    semantic,
+                                    ..
+                                } if !semantic.is_host() && args.contains(&u) => {
+                                    let ok = interns.str(*link_name).is_some_and(|cname| {
+                                        args.iter().enumerate().all(|(aidx, &arg)| {
+                                            arg != u
+                                                || ptr_param_is_read_only(
+                                                    table,
+                                                    funcs,
+                                                    prov_info_map,
+                                                    cname,
+                                                    aidx,
+                                                    0,
+                                                    &mut BTreeSet::new(),
+                                                )
+                                        })
+                                    });
+                                    if !ok {
+                                        return Err(format!(
+                                            "{name}: mutable/raw view of isolated field escapes"
+                                        ));
+                                    }
+                                }
+                                OpKind::Drop {
+                                    root: Root::Value(rv),
+                                    path,
+                                    glue: DropGlue::Direct(target),
+                                } if *rv == u && path.as_slice() == [Proj::Deref] => {
+                                    let ok = interns.str(target.link_name).is_some_and(|cname| {
+                                        ptr_param_is_read_only(
+                                            table,
+                                            funcs,
+                                            prov_info_map,
+                                            cname,
+                                            0,
+                                            0,
+                                            &mut BTreeSet::new(),
+                                        )
+                                    });
+                                    if !ok {
+                                        return Err(format!(
+                                            "{name}: mutable/raw view of isolated field escapes"
+                                        ));
+                                    }
+                                }
                                 _ => {
                                     return Err(format!(
                                         "{name}: mutable/raw view of isolated field escapes"
@@ -5264,6 +5385,236 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
             return Ok(());
         }
     }
+}
+
+/// Fail-closed inter-procedural check that `callee_name`'s pointer/reference parameter `param_idx`
+/// never mutates its pointee storage slot (`*param`, or any sub-field of `*param`) and never
+/// escapes (returned, thrown, stored, address-exposed, or passed to an unverified callee).
+///
+/// This allows `core::ptr::drop_in_place` and similar wrappers to pass `&mut (*self).field` of an
+/// isolated raw-allocated field (such as `Weak<dyn T>`, `Arc<dyn T>`, or `RawTable`) to read-only
+/// `Drop::drop` helpers that load the stored pointer without overwriting the field itself.
+fn ptr_param_is_read_only<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    prov_info_map: &BTreeMap<JsName, FnProvInfo>,
+    callee_name: &str,
+    param_idx: usize,
+    depth: u8,
+    visiting: &mut BTreeSet<(String, usize)>,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(item) = table.get(callee_name) else {
+        return false;
+    };
+    if !matches!(
+        item.jir.semantic(),
+        Some(
+            mires_object::jir::semantic::BodySemantic::Ordinary
+                | mires_object::jir::semantic::BodySemantic::DropGlue { .. }
+        )
+    ) {
+        return false;
+    }
+    let (Some(Ok(callee_f)), Some(callee_interns), Some(callee_info)) = (
+        funcs.get(callee_name),
+        item.jir.interns(),
+        prov_info_map.get(callee_name),
+    ) else {
+        return false;
+    };
+    let key = (callee_name.to_owned(), param_idx);
+    if !visiting.insert(key.clone()) {
+        return false;
+    }
+    let ok = (|| {
+        let callee_func: &Func = callee_f.borrow();
+        let callee_types = &callee_interns.types;
+        let Some(&param) = callee_func.params().get(param_idx) else {
+            return false;
+        };
+        let reached = &callee_info.rpo_blocks;
+        let reached_set: BTreeSet<RBlockId> = reached.iter().copied().collect();
+        let mut tracked: BTreeSet<ValueId> = BTreeSet::new();
+        let mut queue: VecDeque<ValueId> = VecDeque::new();
+        tracked.insert(param);
+        queue.push_back(param);
+
+        while let Some(cur) = queue.pop_front() {
+            for &b_id in reached {
+                let Some(block) = callee_func.blocks.get(b_id) else {
+                    continue;
+                };
+                match &block.term {
+                    RTerm::Return(Some(v))
+                    | RTerm::Throw(Some(v))
+                    | RTerm::Switch { scrut: v, .. }
+                        if *v == cur =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+                for (target, edge_args) in block.term.edges() {
+                    if !edge_args.contains(&cur) {
+                        continue;
+                    }
+                    if !reached_set.contains(&target) {
+                        return false;
+                    }
+                    let Some(tblock) = callee_func.blocks.get(target) else {
+                        return false;
+                    };
+                    for (bp, &ea) in tblock.params.iter().zip(edge_args) {
+                        if ea == cur && tracked.insert(*bp) {
+                            queue.push_back(*bp);
+                        }
+                    }
+                }
+                for op in block.all_ops() {
+                    if !op.kind.uses().contains(&cur) {
+                        continue;
+                    }
+                    let op_ok = match &op.kind {
+                        OpKind::Copy(x) | OpKind::Move(x) if *x == cur => {
+                            if let Some(res) = op.result {
+                                if tracked.insert(res) {
+                                    queue.push_back(res);
+                                }
+                            }
+                            true
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                            v: x,
+                            to,
+                            ..
+                        } if *x == cur && value::pointee_of(callee_types, *to).is_some() => {
+                            if let Some(res) = op.result {
+                                if tracked.insert(res) {
+                                    queue.push_back(res);
+                                }
+                            }
+                            true
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == cur
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(idx) if *idx == cur))
+                            && path.first() == Some(&Proj::Deref) =>
+                        {
+                            let has_second_deref =
+                                path[1..].iter().any(|p| matches!(p, Proj::Deref));
+                            if !has_second_deref {
+                                if let Some(res) = op.result {
+                                    if tracked.insert(res) {
+                                        queue.push_back(res);
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        OpKind::Deref(ptr) if *ptr == cur => true,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => true,
+                        OpKind::Drop {
+                            root: Root::Value(rv),
+                            path,
+                            glue: DropGlue::Direct(target),
+                        } if *rv == cur
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(idx) if *idx == cur)) =>
+                        {
+                            if path.as_slice() == [Proj::Deref] {
+                                callee_interns.str(target.link_name).is_some_and(|dname| {
+                                    ptr_param_is_read_only(
+                                        table,
+                                        funcs,
+                                        prov_info_map,
+                                        dname,
+                                        0,
+                                        depth + 1,
+                                        visiting,
+                                    )
+                                })
+                            } else {
+                                path.first() == Some(&Proj::Deref)
+                                    && path[1..].iter().any(|p| matches!(p, Proj::Deref))
+                            }
+                        }
+                        OpKind::Binary {
+                            op:
+                                BinaryOp::Eq
+                                | BinaryOp::Ne
+                                | BinaryOp::Lt
+                                | BinaryOp::Le
+                                | BinaryOp::Gt
+                                | BinaryOp::Ge
+                                | BinaryOp::Cmp,
+                            ..
+                        } => true,
+                        OpKind::Intrinsic {
+                            name: iname, args, ..
+                        } if matches!(
+                            callee_interns.str(*iname),
+                            Some("read_via_copy" | "volatile_load")
+                        ) && args.first() == Some(&cur)
+                            && !args[1..].contains(&cur) =>
+                        {
+                            true
+                        }
+                        OpKind::Intrinsic { name: iname, .. }
+                            if callee_interns.str(*iname) == Some("ptr_guaranteed_cmp") =>
+                        {
+                            true
+                        }
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            args,
+                            semantic,
+                            ..
+                        } if !semantic.is_host() => {
+                            callee_interns.str(*link_name).is_some_and(|next_name| {
+                                args.iter().enumerate().all(|(aidx, &arg)| {
+                                    arg != cur
+                                        || ptr_param_is_read_only(
+                                            table,
+                                            funcs,
+                                            prov_info_map,
+                                            next_name,
+                                            aidx,
+                                            depth + 1,
+                                            visiting,
+                                        )
+                                })
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !op_ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    })();
+    visiting.remove(&key);
+    ok
 }
 
 /// Verifies whether Tier-A (`typed_heap_enabled` / `native_vec_enabled`) is sound in the presence
@@ -6037,8 +6388,8 @@ fn audit_single_vec_from_raw_seed<F: std::borrow::Borrow<Func>>(
                     } => {
                         if fpath.is_empty()
                             || types.peeled(*from) == types.peeled(*to)
-                            || (struct_def_and_single_field(types, *from).is_some_and(|(_, s)| s)
-                                && struct_def_and_single_field(types, *to).is_some_and(|(_, s)| s))
+                            || (is_single_field_wrapper(types, *from)
+                                && is_single_field_wrapper(types, *to))
                         {
                             push_state(fname, *v, fpath);
                         } else {
@@ -6087,9 +6438,7 @@ fn audit_single_vec_from_raw_seed<F: std::borrow::Borrow<Func>>(
                                 return Err(format!("{fname}: aggregate missing field {f_idx}"));
                             };
                             push_state(fname, fv, fpath);
-                        } else if struct_def_and_single_field(types, *ty)
-                            .is_some_and(|(_, single)| single)
-                        {
+                        } else if is_single_field_wrapper(types, *ty) {
                             let mut non_zst = fields
                                 .iter()
                                 .copied()
@@ -6113,9 +6462,10 @@ fn audit_single_vec_from_raw_seed<F: std::borrow::Borrow<Func>>(
                             push_state(fname, *v, fpath);
                         } else if !fpath.is_empty() {
                             push_state(fname, *base, fpath);
-                        } else if func.ty(*base).is_some_and(|bt| {
-                            struct_def_and_single_field(types, bt).is_some_and(|(_, s)| s)
-                        }) {
+                        } else if func
+                            .ty(*base)
+                            .is_some_and(|bt| is_single_field_wrapper(types, bt))
+                        {
                             push_state(fname, *v, fpath);
                         } else {
                             return Err(format!("{fname}: SetField with empty field path"));

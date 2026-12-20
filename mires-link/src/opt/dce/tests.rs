@@ -7686,3 +7686,1057 @@ fn dominating_discriminant_does_not_fold_pre_clobber_mem_replace_snapshots() {
         "post-clobber fresh Deref must NOT fold to stale pre-clobber outer switch discriminant"
     );
 }
+
+#[test]
+fn dead_cell_drop_none_clears_native_map_insert_result_in_one_pass() {
+    use crate::jir::repr::{
+        Carrier, NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapKind, NativeMapMeta,
+        NativeMapOp,
+    };
+    use crate::jir::semantic::{DirectItemRef, DropGlue};
+    use crate::jir::types::{
+        AdtKind, AdtMeta, BoundaryKind, FieldDescriptor, FieldKey, VariantDescriptor,
+    };
+
+    const UNIT: TypeId = TypeId(10);
+    const U32_T: TypeId = TypeId(11);
+    const MAP_TY: TypeId = TypeId(12);
+    const OPT_U32: TypeId = TypeId(13);
+
+    let mut tbl = table();
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_js(UNIT),
+    });
+    let mut u32_js = base_js(U32_T);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: mires_object::jir::types::IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_T,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+    let mut map_js = base_js(MAP_TY);
+    map_js.is_indirect = true;
+    tbl.insert(TypeDescriptor {
+        id: MAP_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 400,
+            },
+            args: vec![U32_T, U32_T],
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: map_js,
+    });
+    let mut opt_js = base_js(OPT_U32);
+    opt_js.is_indirect = true;
+    opt_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    tbl.insert(TypeDescriptor {
+        id: OPT_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 401,
+            },
+            args: vec![U32_T],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(1),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(2),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta {
+                boundary_kind: BoundaryKind::Option,
+                ..AdtMeta::default()
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: opt_js,
+    });
+
+    let meta = NativeMapMeta {
+        map_ty: MAP_TY,
+        key_ty: U32_T,
+        val_ty: Some(U32_T),
+        kind: NativeMapKind::JsMap,
+        unboxed_values: true,
+        preserve_key: false,
+        tier1_key_code: 0,
+        tier1_val_code: 0,
+        tier1_key_is_bool: false,
+        is_btree_str: false,
+        checks_hash_capacity: false,
+    };
+
+    let build_fn = |glue: DropGlue| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_701,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![MAP_TY, U32_T, U32_T],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let map = b.param(MAP_TY, NO_ORIGIN);
+        let key = b.param(U32_T, NO_ORIGIN);
+        let val = b.param(U32_T, NO_ORIGIN);
+        let cell = b.cell(OPT_U32, false, NO_ORIGIN);
+        b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+        let ins_res = b.op(
+            entry,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta,
+                action: NativeMapAction::Insert {
+                    map,
+                    key: NativeMapKey {
+                        kind: NativeMapKeyKind::Direct { is_bool: false },
+                        primary: key,
+                        secondary: None,
+                        preserve_orig: None,
+                    },
+                    val,
+                },
+            })),
+            OPT_U32,
+            NO_ORIGIN,
+        );
+        b.effect(entry, OpKind::CellStore { cell, v: ins_res }, NO_ORIGIN);
+        b.effect(
+            entry,
+            OpKind::Drop {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                glue,
+            },
+            NO_ORIGIN,
+        );
+        let unit_v = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: UNIT,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(unit_v)));
+        let func = b.finish();
+        func.verify(&tbl).expect("pre-dce verifies");
+        func
+    };
+
+    // Positive: `DropGlue::None` on dead cell sweeps CellAlloc/CellStore/Drop AND clears Insert result.
+    let mut f_noop = build_fn(DropGlue::None);
+    assert!(run(&mut f_noop, &tbl));
+    f_noop.verify(&tbl).expect("post-dce noop verifies");
+    let ins_op = f_noop.blocks[FuncBuilder::ENTRY]
+        .plain_ops
+        .iter()
+        .find(|op| matches!(op.kind, OpKind::NativeMap(_)))
+        .expect("Insert must survive");
+    assert_eq!(
+        ins_op.result, None,
+        "unused NativeMap::Insert after dead CellStore+DropGlue::None must become void fast path"
+    );
+    assert!(
+        !f_noop.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .any(|op| matches!(
+                op.kind,
+                OpKind::CellAlloc(_) | OpKind::CellStore { .. } | OpKind::Drop { .. }
+            )),
+        "dead cell alloc/store/noop drop must be completely swept"
+    );
+
+    // Negative (soundness): observable `DropGlue::Direct` must keep Insert's result and Drop alive.
+    let mut f_obs = build_fn(DropGlue::Direct(DirectItemRef {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 999,
+            },
+            instantiation: 0,
+        },
+        link_name: StrId(9),
+    }));
+    let _ = run(&mut f_obs, &tbl);
+    f_obs.verify(&tbl).expect("post-dce observable verifies");
+    let ins_obs = f_obs.blocks[FuncBuilder::ENTRY]
+        .plain_ops
+        .iter()
+        .find(|op| matches!(op.kind, OpKind::NativeMap(_)))
+        .expect("Insert must survive");
+    assert!(
+        ins_obs.result.is_some(),
+        "observable Drop on overwritten Option<V> MUST preserve NativeMap::Insert return value"
+    );
+    assert!(
+        f_obs.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .any(|op| matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::Direct(_),
+                    ..
+                }
+            )),
+        "observable Drop must remain alive"
+    );
+    let _ = Carrier::Baseline;
+}
+
+#[test]
+fn dominating_absent_map_insert_folds_to_void_and_elides_option_none_drop() {
+    use crate::jir::repr::{
+        Carrier, CarrierPolicy, NativeMapAction, NativeMapKey, NativeMapKeyKind, NativeMapKind,
+        NativeMapMeta, NativeMapOp,
+    };
+    use crate::jir::semantic::{DirectItemRef, DropGlue, StandardOperation};
+    use crate::jir::types::{
+        AdtKind, AdtMeta, BoundaryKind, FieldDescriptor, FieldKey, TransparentField,
+        VariantDescriptor,
+    };
+
+    const UNIT: TypeId = TypeId(10);
+    const BOOL_T: TypeId = TypeId(11);
+    const U32_T: TypeId = TypeId(12);
+    const MAP_TY: TypeId = TypeId(13);
+    const OPT_U32: TypeId = TypeId(14);
+    const GUARD_WRAP: TypeId = TypeId(15);
+
+    let mut tbl = table();
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: UNIT,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_js(UNIT),
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL_T,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: base_js(BOOL_T),
+    });
+    let mut u32_js = base_js(U32_T);
+    u32_js.int = Some(IntFacts {
+        signed: false,
+        width: mires_object::jir::types::IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_T,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+    let mut map_js = base_js(MAP_TY);
+    map_js.is_indirect = true;
+    tbl.insert(TypeDescriptor {
+        id: MAP_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 410,
+            },
+            args: vec![U32_T, U32_T],
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: map_js,
+    });
+    let mut opt_js = base_js(OPT_U32);
+    opt_js.is_indirect = true;
+    opt_js.enum_repr = Some(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    tbl.insert(TypeDescriptor {
+        id: OPT_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 411,
+            },
+            args: vec![U32_T],
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(1),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(2),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta {
+                boundary_kind: BoundaryKind::Option,
+                ..AdtMeta::default()
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: opt_js,
+    });
+    let mut guard_js = base_js(GUARD_WRAP);
+    guard_js.is_indirect = true;
+    guard_js.transparent = Some(TransparentField {
+        field: 0,
+        ty: OPT_U32,
+    });
+    guard_js.peeled = OPT_U32;
+    tbl.insert(TypeDescriptor {
+        id: GUARD_WRAP,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 412,
+            },
+            args: vec![U32_T],
+            kind: AdtKind::Struct {
+                name: StrId(3),
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: OPT_U32,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: guard_js,
+    });
+
+    let meta = NativeMapMeta {
+        map_ty: MAP_TY,
+        key_ty: U32_T,
+        val_ty: Some(U32_T),
+        kind: NativeMapKind::JsMap,
+        unboxed_values: true,
+        preserve_key: false,
+        tier1_key_code: 0,
+        tier1_val_code: 0,
+        tier1_key_is_bool: false,
+        is_btree_str: false,
+        checks_hash_capacity: false,
+    };
+    let direct_drop = DropGlue::Direct(DirectItemRef {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 998,
+            },
+            instantiation: 0,
+        },
+        link_name: StrId(8),
+    });
+
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        CleanMissWithPureAlloc,
+        InterveningMapBarrier,
+        InnerLoopInMiss,
+    }
+
+    let build_probe_insert = |scenario: Scenario| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_702,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![MAP_TY, U32_T, U32_T, BOOL_T],
+                result: UNIT,
+                abi: AbiSignature {
+                    parameters: 4,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let miss = b.block();
+        let hit = b.block();
+        let map = b.param(MAP_TY, NO_ORIGIN);
+        let key = b.param(U32_T, NO_ORIGIN);
+        let val = b.param(U32_T, NO_ORIGIN);
+        let cond = b.param(BOOL_T, NO_ORIGIN);
+        let probe = b.op_with_carrier(
+            entry,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta,
+                action: NativeMapAction::Probe {
+                    map,
+                    key: NativeMapKey {
+                        kind: NativeMapKeyKind::Direct { is_bool: false },
+                        primary: key,
+                        secondary: None,
+                        preserve_orig: None,
+                    },
+                },
+            })),
+            UNIT,
+            Carrier::NativeMap,
+            NO_ORIGIN,
+        );
+        let is_hit = b.op(
+            entry,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta,
+                action: NativeMapAction::SlotIsHit { slot: probe },
+            })),
+            BOOL_T,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: is_hit,
+                scrut_ty: BOOL_T,
+                cases: vec![SwitchCase::bare(0, miss)],
+                default: BlockTarget::bare(hit),
+            },
+        );
+
+        let target_bb = match scenario {
+            Scenario::InnerLoopInMiss => {
+                let loop_bb = b.block();
+                b.terminate(miss, RTerm::Goto(BlockTarget::bare(loop_bb)));
+                loop_bb
+            }
+            _ => miss,
+        };
+
+        match scenario {
+            Scenario::CleanMissWithPureAlloc => {
+                let _ = b.op(
+                    target_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 500,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: StrId(5),
+                        },
+                        args: vec![val],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                    },
+                    U32_T,
+                    NO_ORIGIN,
+                );
+            }
+            Scenario::InterveningMapBarrier => {
+                let _ = b.op(
+                    target_bb,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 501,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: StrId(6),
+                        },
+                        args: vec![map, key],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    UNIT,
+                    NO_ORIGIN,
+                );
+            }
+            Scenario::InnerLoopInMiss => {}
+        }
+
+        let cell = b.cell(OPT_U32, false, NO_ORIGIN);
+        b.effect(target_bb, OpKind::CellAlloc(cell), NO_ORIGIN);
+        let ins_res = b.op(
+            target_bb,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta,
+                action: NativeMapAction::Insert {
+                    map,
+                    key: NativeMapKey {
+                        kind: NativeMapKeyKind::Direct { is_bool: false },
+                        primary: key,
+                        secondary: None,
+                        preserve_orig: None,
+                    },
+                    val,
+                },
+            })),
+            OPT_U32,
+            NO_ORIGIN,
+        );
+        b.effect(target_bb, OpKind::CellStore { cell, v: ins_res }, NO_ORIGIN);
+        b.effect(
+            target_bb,
+            OpKind::Drop {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                glue: direct_drop,
+            },
+            NO_ORIGIN,
+        );
+
+        let unit_hit = b.op(
+            hit,
+            OpKind::Aggregate {
+                ty: UNIT,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        b.terminate(hit, RTerm::Return(Some(unit_hit)));
+
+        if matches!(scenario, Scenario::InnerLoopInMiss) {
+            b.terminate(
+                target_bb,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL_T,
+                    cases: vec![SwitchCase::bare(1, target_bb)],
+                    default: BlockTarget::bare(hit),
+                },
+            );
+        } else {
+            let unit_miss = b.op(
+                target_bb,
+                OpKind::Aggregate {
+                    ty: UNIT,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                UNIT,
+                NO_ORIGIN,
+            );
+            b.terminate(target_bb, RTerm::Return(Some(unit_miss)));
+        }
+
+        let carriers = CarrierPolicy::BASELINE.with(Carrier::NativeMap);
+        let func = b.finish();
+        func.verify_carriers(&tbl, carriers)
+            .expect("pre-dce verifies");
+        func
+    };
+
+    // Positive: clean dominating miss folds Insert to void and rewrites uses of the old return
+    // value to synthesized `Option::None` (while preserving `OpKind::Drop` in JIR-SSA so drop
+    // traces remain identical; JS lowering's `lower_drop` elides known-None Option drops).
+    let carriers = CarrierPolicy::BASELINE.with(Carrier::NativeMap);
+    let mut f_ok = build_probe_insert(Scenario::CleanMissWithPureAlloc);
+    assert!(run(&mut f_ok, &tbl));
+    f_ok.verify_carriers(&tbl, carriers)
+        .expect("post-dce clean miss verifies");
+    let ins_ok = f_ok
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.plain_ops.iter())
+        .find(|op| {
+            matches!(
+                &op.kind,
+                OpKind::NativeMap(m) if matches!(m.action, NativeMapAction::Insert { .. })
+            )
+        })
+        .expect("Insert must survive");
+    assert_eq!(
+        ins_ok.result, None,
+        "dominating Probe miss must fold Insert into void fast path"
+    );
+    let stored_val = f_ok
+        .blocks
+        .iter()
+        .flat_map(|blk| blk.plain_ops.iter())
+        .find_map(|op| match op.kind {
+            OpKind::CellStore { v, .. } => Some(v),
+            _ => None,
+        })
+        .expect("CellStore must survive");
+    assert!(
+        f_ok.blocks
+            .iter()
+            .flat_map(|blk| blk.plain_ops.iter())
+            .any(|op| {
+                op.result == Some(stored_val)
+                    && matches!(
+                        &op.kind,
+                        OpKind::Aggregate {
+                            ty,
+                            variant: 0,
+                            fields,
+                            ..
+                        } if *ty == OPT_U32 && fields.is_empty()
+                    )
+            }),
+        "folded Insert's return value use must be rewritten to synthesized Option::None"
+    );
+    assert!(
+        f_ok.blocks
+            .iter()
+            .flat_map(|blk| blk.plain_ops.iter())
+            .any(|op| matches!(op.kind, OpKind::Drop { .. })),
+        "JIR-SSA DCE must preserve OpKind::Drop for semantic trace equality (JS lowering elides known-None drops)"
+    );
+
+    // Negative 1 & 2: intervening ordinary Call barrier OR inner loop MUST preserve Insert result.
+    for (label, scenario) in [
+        ("intervening call barrier", Scenario::InterveningMapBarrier),
+        ("inner loop in miss branch", Scenario::InnerLoopInMiss),
+    ] {
+        let mut f_bad = build_probe_insert(scenario);
+        let _ = run(&mut f_bad, &tbl);
+        f_bad
+            .verify_carriers(&tbl, carriers)
+            .expect("post-dce negative verifies");
+        let ins_bad = f_bad
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.plain_ops.iter())
+            .find(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::NativeMap(m) if matches!(m.action, NativeMapAction::Insert { .. })
+                )
+            })
+            .expect("Insert must survive");
+        assert!(
+            ins_bad.result.is_some(),
+            "{label} MUST NOT fold NativeMap::Insert to void"
+        );
+    }
+
+    // Negative 3: transparent wrapper `struct Guard(Option<u32>)` with custom Drop MUST NOT elide
+    // its Drop even when the inner Option is known-None (`peeled(Guard) != Guard`).
+    let mut bg = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 10_703,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: Vec::new(),
+            result: UNIT,
+            abi: AbiSignature::default(),
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let none_v = bg.op(
+        e,
+        OpKind::Aggregate {
+            ty: OPT_U32,
+            variant: 0,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        OPT_U32,
+        NO_ORIGIN,
+    );
+    let guard_v = bg.op(
+        e,
+        OpKind::Aggregate {
+            ty: GUARD_WRAP,
+            variant: 0,
+            active_field: None,
+            fields: vec![none_v],
+        },
+        GUARD_WRAP,
+        NO_ORIGIN,
+    );
+    let cell = bg.cell(GUARD_WRAP, false, NO_ORIGIN);
+    bg.effect(e, OpKind::CellAlloc(cell), NO_ORIGIN);
+    bg.effect(e, OpKind::CellStore { cell, v: guard_v }, NO_ORIGIN);
+    bg.effect(
+        e,
+        OpKind::Drop {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            glue: direct_drop,
+        },
+        NO_ORIGIN,
+    );
+    let unit_v = bg.op(
+        e,
+        OpKind::Aggregate {
+            ty: UNIT,
+            variant: 0,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        UNIT,
+        NO_ORIGIN,
+    );
+    bg.terminate(e, RTerm::Return(Some(unit_v)));
+    let mut fg = bg.finish();
+    fg.verify(&tbl).expect("guard pre-dce verifies");
+    let _ = run(&mut fg, &tbl);
+    fg.verify(&tbl).expect("guard post-dce verifies");
+    assert!(
+        fg.blocks[e].plain_ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::Drop {
+                glue: DropGlue::Direct(_),
+                ..
+            }
+        )),
+        "transparent wrapper around Option::None MUST keep its own DropGlue::Direct"
+    );
+}
+
+#[test]
+fn cross_block_owned_vec_and_native_map_copy_elision_and_loop_soundness() {
+    use crate::jir::semantic::StandardOperation;
+    use crate::jir::types::{AdtKind, AdtMeta, AllocatorIdentity, RepresentationCandidate};
+
+    const BOOL_T: TypeId = TypeId(10);
+    const VEC_U32: TypeId = TypeId(11);
+    const PAIR_VEC: TypeId = TypeId(12);
+
+    let mut tbl = table();
+    let base_js = |id: TypeId| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: BOOL_T,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: base_js(BOOL_T),
+    });
+    let mut vec_js = base_js(VEC_U32);
+    vec_js.is_indirect = true;
+    vec_js.needs_clone = true;
+    tbl.insert(TypeDescriptor {
+        id: VEC_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 420,
+            },
+            args: vec![I32],
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: vec_js,
+    });
+    let mut pair_js = base_js(PAIR_VEC);
+    pair_js.is_indirect = true;
+    pair_js.needs_clone = true;
+    tbl.insert(TypeDescriptor {
+        id: PAIR_VEC,
+        name: None,
+        kind: TypeKind::Tuple(vec![VEC_U32, VEC_U32]),
+        layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
+        js: pair_js,
+    });
+
+    let direct_callee = RCallee::Direct {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 421,
+            },
+            instantiation: 0,
+        },
+        link_name: StrId(1),
+    };
+
+    // Positive: cross-block single-use `Copy(vec)` from `NativeVecFromArray` becomes `Move`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_710,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![I32],
+                result: VEC_U32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let next = b.block();
+        let x = b.param(I32, NO_ORIGIN);
+        let v = b.op(
+            entry,
+            OpKind::Call {
+                callee: direct_callee,
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+            },
+            VEC_U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(next)));
+        let c = b.op(next, OpKind::Copy(v), VEC_U32, NO_ORIGIN);
+        b.terminate(next, RTerm::Return(Some(c)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verifies");
+        assert!(run(&mut func, &tbl));
+        func.verify(&tbl).expect("post-dce verifies");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 0,
+            "cross-block single-use Vec Copy must become Move"
+        );
+    }
+
+    // Negative 1: `Copy(vec)` inside a loop whose def is outside the loop MUST stay `Copy`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_711,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![I32, BOOL_T],
+                result: VEC_U32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let loop_bb = b.block();
+        let exit_bb = b.block();
+        let x = b.param(I32, NO_ORIGIN);
+        let cond = b.param(BOOL_T, NO_ORIGIN);
+        let v = b.op(
+            entry,
+            OpKind::Call {
+                callee: direct_callee,
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+            },
+            VEC_U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_bb)));
+        let c = b.op(loop_bb, OpKind::Copy(v), VEC_U32, NO_ORIGIN);
+        b.terminate(
+            loop_bb,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL_T,
+                cases: vec![SwitchCase::bare(1, loop_bb)],
+                default: BlockTarget::new(exit_bb, vec![c]),
+            },
+        );
+        let ret_v = b.block_param(exit_bb, VEC_U32, NO_ORIGIN);
+        b.terminate(exit_bb, RTerm::Return(Some(ret_v)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("loop pre-dce verifies");
+        let _ = run(&mut func, &tbl);
+        func.verify(&tbl).expect("loop post-dce verifies");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 1,
+            "Vec Copy inside loop body with outer def MUST remain Copy"
+        );
+    }
+
+    // Negative 2: 2-use Vec and Runtime callee MUST stay `Copy`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_712,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![I32],
+                result: PAIR_VEC,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(I32, NO_ORIGIN);
+        let v = b.op(
+            entry,
+            OpKind::Call {
+                callee: direct_callee,
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+            },
+            VEC_U32,
+            NO_ORIGIN,
+        );
+        let c1 = b.op(entry, OpKind::Copy(v), VEC_U32, NO_ORIGIN);
+        let c2 = b.op(entry, OpKind::Copy(v), VEC_U32, NO_ORIGIN);
+        let pair = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR_VEC,
+                variant: 0,
+                active_field: None,
+                fields: vec![c1, c2],
+            },
+            PAIR_VEC,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(pair)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("2-use pre-dce verifies");
+        let _ = run(&mut func, &tbl);
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(copies, 2, "two-use Vec Copies MUST remain Copy");
+    }
+}

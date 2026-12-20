@@ -1052,7 +1052,9 @@ pub(super) fn emit_tier1_aux_op(
                     };
                     ExpectedOptionPayload::Value(v_desc.id)
                 }
-                HashIterFamily::HostIter => {
+                HashIterFamily::HostIter
+                | HashIterFamily::HostIterMut
+                | HashIterFamily::HostKeys => {
                     return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
                 }
             };
@@ -1118,7 +1120,9 @@ pub(super) fn emit_tier1_aux_op(
                     let (_, v_desc) = validated.val.expect("checked above");
                     tier1_val_owned(m, i, v_desc)
                 }
-                HashIterFamily::HostIter => unreachable!("rejected above"),
+                HashIterFamily::HostIter
+                | HashIterFamily::HostIterMut
+                | HashIterFamily::HostKeys => unreachable!("rejected above"),
             };
             stmts.push(jsast::ret(some_expr(cx, some_idx, some_field, payload)?));
             Ok(stmts)
