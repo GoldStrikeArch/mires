@@ -6427,3 +6427,227 @@ fn one_sided_if_clamp_sum_cancel_elides_with_witness() {
             .expect("one-sided if-clamp witness must verify");
     }
 }
+
+#[test]
+fn mutated_const_aggregate_struct_field_does_not_prove_smi_i31() {
+    use crate::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntWidth};
+    use mires_object::jir::semantic::ConstTree;
+
+    const U16: TypeId = TypeId(70);
+    const ADLER_TY: TypeId = TypeId(71);
+    const MUT_ADLER: TypeId = TypeId(72);
+
+    let mut interns = Interns::new();
+    let f_a = interns.strings.intern("a".to_owned());
+    let f_b = interns.strings.intern("b".to_owned());
+    let mut tbl = table();
+    let plain_js = |id: TypeId, int: Option<IntFacts>, pointer_form: Option<PointerForm>| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: U16,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        },
+        layout: LayoutFacts::sized(2, std::num::NonZeroU64::new(2).unwrap()),
+        js: plain_js(
+            U16,
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W16,
+            }),
+            None,
+        ),
+    });
+    let adler_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(f_a),
+            ty: U16,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(f_b),
+            ty: U16,
+            offset: 2,
+        },
+    ];
+    tbl.insert(TypeDescriptor {
+        id: ADLER_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 99,
+                local_hash: 1002,
+            },
+            args: Vec::new(),
+            meta: AdtMeta::default(),
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: adler_fields.clone(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(2).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            fields: adler_fields,
+            ..plain_js(ADLER_TY, None, None)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_ADLER,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ADLER_TY,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: plain_js(MUT_ADLER, None, Some(PointerForm::Thin)),
+    });
+
+    let build = |mutate_via_borrow: bool| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        // `let mut s = Adler32 { a: 1, b: 0 };` (const fn -> ConstTree::Aggregate)
+        let s = b.op(
+            entry,
+            OpKind::Const(ConstTree::Aggregate(vec![
+                ConstTree::Scalar { bits: 1, bytes: 2 },
+                ConstTree::Scalar { bits: 0, bytes: 2 },
+            ])),
+            ADLER_TY,
+            NO_ORIGIN,
+        );
+        if mutate_via_borrow {
+            let s_mut = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_ADLER,
+                NO_ORIGIN,
+            );
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 1001,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: StrId(0),
+                    },
+                    args: vec![s_mut],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+        }
+        let fa = b.op(
+            entry,
+            OpKind::Field {
+                base: s,
+                variant: None,
+                field: 0,
+            },
+            U16,
+            NO_ORIGIN,
+        );
+        let fb = b.op(
+            entry,
+            OpKind::Field {
+                base: s,
+                variant: None,
+                field: 1,
+            },
+            U16,
+            NO_ORIGIN,
+        );
+        let ua = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: fa,
+                from: U16,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let ub = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: fb,
+                from: U16,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let c16 = constant(&mut b, entry, 16);
+        let hi = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Shl,
+                l: ub,
+                r: c16,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let packed = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: hi,
+                r: ua,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(packed)));
+        (finished(b), hi, packed)
+    };
+
+    // Mutated ConstTree::Aggregate (`adler2` / `core_iter_range` regression): `b` can hold
+    // any `u16` (`>= 0x8000`), so neither `(b as u32) << 16` nor `((b as u32) << 16) | a`
+    // may be marked `SmiI31`.
+    let (f_mut, hi_mut, packed_mut) = build(true);
+    let smi_mut = nonneg_i31_u32_values(&f_mut, &tbl, &interns, None);
+    assert!(
+        !smi_mut.contains(&hi_mut),
+        "mutated ConstTree::Aggregate field `b << 16` must NOT be SmiI31"
+    );
+    assert!(
+        !smi_mut.contains(&packed_mut),
+        "mutated ConstTree::Aggregate `(b << 16) | a` must NOT be SmiI31"
+    );
+
+    // Unmutated ConstTree::Aggregate: `b == 0` stays constant, so `hi` and `packed` are SmiI31.
+    let (f_const, hi_const, packed_const) = build(false);
+    let smi_const = nonneg_i31_u32_values(&f_const, &tbl, &interns, None);
+    assert!(
+        smi_const.contains(&hi_const) && smi_const.contains(&packed_const),
+        "unmutated ConstTree::Aggregate with b=0, a=1 should remain SmiI31"
+    );
+}

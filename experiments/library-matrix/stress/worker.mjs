@@ -4,7 +4,7 @@ import { canonicalText } from '../tools/lib/canonical.mjs'
 import { sha256 } from '../tools/lib/registry.mjs'
 import { tasks } from './data.mjs'
 
-const [name, file, form] = process.argv.slice(2)
+const [name, file, form, minItersArg] = process.argv.slice(2)
 const [library, load] = tasks[name]
 const first = load(0)
 const synthetic = first.scope.layout !== undefined
@@ -14,7 +14,8 @@ const search = library === 'minisearch'
 const retained = search && first.scope.mode !== 'index'
 const index = retained ? mod.createSession(first.input.options, first.input.documents) : undefined
 if (retained && JSON.stringify(first.input) !== prepared) throw Error('Document changed')
-const iterations = retained ? 4 : 1
+const minIters = Math.max(1, Number.parseInt(minItersArg ?? '1', 10) || 1)
+const iterations = Math.max(retained ? 4 : 1, minIters)
 const queries = retained ? JSON.stringify(first.input.queries) : null
 const initial = sha256(prepared)
 
@@ -26,9 +27,9 @@ process.on('message', round => {
   if (retained) {
     result = Array.from({ length: iterations }, () => input.queries.map(([q, options]) => index.search(q, options)))
   } else if (search) {
-    result = mod.createSession(input.options, input.documents)
+    for (let k = 0; k < iterations; k++) result = mod.createSession(input.options, input.documents)
   } else {
-    result = mod.run(input)
+    for (let k = 0; k < iterations; k++) result = mod.run(input)
   }
   const elapsed = (performance.now() - start) / iterations
   if (search && !retained) {
@@ -43,7 +44,8 @@ process.on('message', round => {
   const output = canonicalText(result, form)
   process.send({
     elapsed, iterations, inputHash: synthetic ? sha256(original) : initial, outputHash: sha256(output),
-    size: Buffer.byteLength(original), outputBytes: Buffer.byteLength(output) / iterations,
+    size: Buffer.byteLength(original),
+    outputBytes: retained ? Buffer.byteLength(output) / iterations : Buffer.byteLength(output),
     hits: retained ? result[0].map(a => a.length) : undefined,
     terms: search ? (index ?? result).termCount : undefined,
     scope: first.scope, rss: process.memoryUsage.rss(),

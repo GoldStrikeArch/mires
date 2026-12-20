@@ -54,23 +54,45 @@ for (const spec of cases) {
 }
 if (!names.size) throw Error('No performance cases selected')
 report.files = Object.fromEntries(fingerprints)
+async function runCase(spec, name, attemptOffset = 0, options = { maxAttempts: 5, retryDelayMs: 2000 }) {
+  return confirm(async attempt => {
+    const idx = attemptOffset + attempt
+    const seed = cellSeed(17 + idx, name)
+    const load = loadavg()
+    const { times, record } = await spec.measure(spec, seed, idx)
+    for (const file of Object.values(spec.files)) {
+      if (hash(file) !== fingerprints.get(file)) throw Error('Changed during timing: ' + file)
+    }
+    writeJson(resolve(root, name + '-' + (idx + 1) + '.json'), { load, files: spec.files, record })
+    return times
+  }, options)
+}
+
+const deferred = []
 for (const spec of cases) {
   const name = spec.id + '/' + spec.name
   report.active = name
   publish()
-  const result = await confirm(async attempt => {
-    const seed = cellSeed(17 + attempt, name)
-    const load = loadavg()
-    const { times, record } = await spec.measure(spec, seed)
-    for (const file of Object.values(spec.files)) {
-      if (hash(file) !== fingerprints.get(file)) throw Error('Changed during timing: ' + file)
-    }
-    writeJson(resolve(root, name + '-' + (attempt + 1) + '.json'), { load, files: spec.files, record })
-    return times
-  })
+  const result = await runCase(spec, name)
   delete report.active
-  report.cases.push({ name, ...result })
+  const entry = { name, ...result }
+  report.cases.push(entry)
   console.log(name, result.status, result.attempts.map(a => a.ratio?.toFixed(3) ?? 'noisy').join(', '))
+  if (result.status === 'inconclusive' && result.attempts.every(a => a.status === 'noisy')) {
+    deferred.push({ spec, entry })
+  }
+  publish()
+}
+// Re-run purely A/A-noisy cases once at the end of the suite so any transient shared-runner
+// neighbor burst has time to pass without loosening regression or A/A thresholds.
+for (const { spec, entry } of deferred) {
+  report.active = entry.name
+  publish()
+  const retry = await runCase(spec, entry.name, entry.attempts.length, { maxAttempts: 2, retryDelayMs: 3000 })
+  delete report.active
+  entry.attempts.push(...retry.attempts)
+  entry.status = retry.status
+  console.log(entry.name + ' (deferred)', entry.status, retry.attempts.map(a => a.ratio?.toFixed(3) ?? 'noisy').join(', '))
   publish()
 }
 report.finished = new Date().toISOString()

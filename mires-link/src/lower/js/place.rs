@@ -2984,7 +2984,7 @@ impl<'a> JsCx<'a> {
             if track_addr && !self.is_byte_slice_ref_ty(walk.ty) {
                 return Ok(self.track_indirect_addr_place(walk.place, walk.ty, walk.meta));
             }
-            let value = self.read_place(&walk.place);
+            let value = self.read_indirect_borrow_place(&walk.place, walk.ty);
             if self.needs_byte_slice_ref() {
                 if let Some(TypeKind::Slice(element)) =
                     value::kind(self.table, self.table.peeled(walk.ty))
@@ -3030,6 +3030,99 @@ impl<'a> JsCx<'a> {
             )
     }
 
+    fn read_indirect_borrow_place(&mut self, place: &JsPlace, ty: TypeId) -> Expr {
+        if let JsPlace::Slot {
+            pointer,
+            access: SlotAccess::IndirectAggregate,
+        } = place
+        {
+            if let Some(dag) = self.pod_init_dag(ty) {
+                return match super::ptr::unwrap_rt_box(super::ptr::unwrap_offset_cond(
+                    pointer.clone(),
+                )) {
+                    Ok((prefix, inner)) => super::ptr::sequenced_vec(prefix, inner),
+                    Err(raw) => {
+                        if self.opts.is_optimized()
+                            && self.opts.profile != Some(mires_object::opts::Profile::ReleaseSize)
+                        {
+                            let (mut prefix, target) =
+                                super::ptr::slot_element_target_parts(self, raw);
+                            if let jsast::AssignTarget::Index(buf_box, off_box) = target {
+                                let buf = if matches!(buf_box.as_ref(), Expr::Ident(_)) {
+                                    *buf_box
+                                } else {
+                                    let tmp = self.alloc_temp();
+                                    prefix.push(jsast::assign(
+                                        jsast::AssignTarget::Ident(tmp.clone()),
+                                        *buf_box,
+                                    ));
+                                    jsast::id(tmp)
+                                };
+                                let off_is_numeric = matches!(
+                                    off_box.as_ref(),
+                                    Expr::Num(_)
+                                        | Expr::Binary(
+                                            jsast::BinOp::Add
+                                                | jsast::BinOp::Sub
+                                                | jsast::BinOp::BitOr
+                                                | jsast::BinOp::UShr,
+                                            _,
+                                            _
+                                        )
+                                );
+                                let off =
+                                    if matches!(off_box.as_ref(), Expr::Ident(_) | Expr::Num(_)) {
+                                        *off_box
+                                    } else {
+                                        let tmp = self.alloc_temp();
+                                        prefix.push(jsast::assign(
+                                            jsast::AssignTarget::Ident(tmp.clone()),
+                                            *off_box,
+                                        ));
+                                        jsast::id(tmp)
+                                    };
+                                let val_tmp = self.alloc_temp();
+                                let read_assign = jsast::assign(
+                                    jsast::AssignTarget::Ident(val_tmp.clone()),
+                                    jsast::index(buf.clone(), off.clone()),
+                                );
+                                let defined = jsast::binary(
+                                    jsast::BinOp::StrictNe,
+                                    read_assign,
+                                    jsast::undefined(),
+                                );
+                                let cond = if off_is_numeric {
+                                    defined
+                                } else {
+                                    jsast::binary(
+                                        jsast::BinOp::And,
+                                        jsast::binary(
+                                            jsast::BinOp::StrictNe,
+                                            jsast::unary(jsast::UnOp::TypeOf, off.clone()),
+                                            jsast::string("string"),
+                                        ),
+                                        defined,
+                                    )
+                                };
+                                let slow = shim_call(
+                                    ShimHelper::PodInitRef,
+                                    vec![ptr::slot(buf, off), dag],
+                                );
+                                return super::ptr::sequenced_vec(
+                                    prefix,
+                                    jsast::cond(cond, jsast::id(val_tmp), slow),
+                                );
+                            }
+                            return super::ptr::sequenced_vec(prefix, target.into_expr());
+                        }
+                        shim_call(ShimHelper::PodInitRef, vec![raw, dag])
+                    }
+                };
+            }
+        }
+        self.read_place(place)
+    }
+
     fn track_indirect_addr_place(&mut self, place: JsPlace, ty: TypeId, meta: PlaceMeta) -> Expr {
         if self.flat_i64_array_info(ty).is_some() {
             return self.read_place(&place);
@@ -3037,12 +3130,12 @@ impl<'a> JsCx<'a> {
         match meta {
             PlaceMeta::Field(f) => {
                 if !self.heap().ty_needs_field_box_tracking(self.table, ty) {
-                    return self.read_place(&place);
+                    return self.read_indirect_borrow_place(&place, ty);
                 }
                 let (base, key) = match place {
                     JsPlace::Var(Expr::Member(base, name)) => (*base, jsast::string(name)),
                     JsPlace::Var(Expr::Index(base, key)) => (*base, *key),
-                    other => return self.read_place(&other),
+                    other => return self.read_indirect_borrow_place(&other, ty),
                 };
                 let mut args = vec![
                     base,
@@ -3060,7 +3153,7 @@ impl<'a> JsCx<'a> {
             }
             PlaceMeta::Plain => {
                 if !self.heap().ty_needs_field_box_tracking(self.table, ty) {
-                    return self.read_place(&place);
+                    return self.read_indirect_borrow_place(&place, ty);
                 }
                 match place {
                     JsPlace::Var(Expr::Index(base, idx)) => {
@@ -3076,8 +3169,15 @@ impl<'a> JsCx<'a> {
                     } => {
                         let elem_size = value::size_of(self.table, ty).unwrap_or(1);
                         let (setup, slot) = self.reread(pointer, &[BUF, OFF]);
-                        super::ptr::sequenced(
-                            setup,
+                        let mut seq = Vec::new();
+                        if let Some(s) = setup {
+                            seq.push(s);
+                        }
+                        if let Some(dag) = self.pod_init_dag(ty) {
+                            seq.push(shim_call(ShimHelper::PodInitSlot, vec![slot.clone(), dag]));
+                        }
+                        super::ptr::sequenced_vec(
+                            seq,
                             shim_call(
                                 ShimHelper::TrackElem,
                                 vec![
@@ -3088,10 +3188,10 @@ impl<'a> JsCx<'a> {
                             ),
                         )
                     }
-                    other => self.read_place(&other),
+                    other => self.read_indirect_borrow_place(&other, ty),
                 }
             }
-            _ => self.read_place(&place),
+            _ => self.read_indirect_borrow_place(&place, ty),
         }
     }
 

@@ -507,7 +507,7 @@ define_runtime_registry! {
         PtrCmp => ("ptr_cmp", READ_WRITE_DIVERGE, true, arity!(3)),
         SlicePtrCmp => ("slice_ptr_cmp", READ_WRITE_DIVERGE, true, arity!(3)),
         FatPtrCmp => ("fat_ptr_cmp", READ_WRITE_DIVERGE, true, arity!(3)),
-        Addr => ("addr", READ_WRITE, true, arity!(2)),
+        Addr => ("addr", READ_WRITE, true, arity!(2..=3)),
         AddrDiff => ("addr_diff", READ_WRITE, true, arity!(2..=3)),
         PtrAlignMask => ("ptr_align_mask", READ_WRITE, true, arity!(3)),
         ResolveAddr => ("resolve_addr", READ, true, arity!(1..=2)),

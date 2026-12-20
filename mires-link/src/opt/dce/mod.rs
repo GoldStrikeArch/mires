@@ -25,7 +25,7 @@
 
 mod checked_arith;
 pub(crate) mod cleanup;
-mod const_fold;
+pub(in crate::opt) mod const_fold;
 mod copy_elide;
 pub(crate) mod jump_thread;
 mod switch_collapse;

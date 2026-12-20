@@ -32,7 +32,10 @@ fn unwrap_addr_ptr_wrapped(expr: &Expr) -> Option<(Expr, Expr, AddrWrap)> {
     let Expr::Call(callee, args) = inner else {
         return None;
     };
-    if let [jsast::ArgOrElem::Value(ptr), jsast::ArgOrElem::Value(align)] = args.as_slice() {
+    if let [jsast::ArgOrElem::Value(ptr), jsast::ArgOrElem::Value(align)]
+    | [jsast::ArgOrElem::Value(ptr), jsast::ArgOrElem::Value(align), jsast::ArgOrElem::Value(_)] =
+        args.as_slice()
+    {
         if match_shim_member(callee) == Some(ShimHelper::Addr) && jsast::is_droppable(align) {
             return Some((ptr.clone(), align.clone(), wrap));
         }
@@ -106,7 +109,10 @@ fn unwrap_addr_ptr_for_mask(expr: &Expr, mask: u32) -> Option<(Expr, Expr)> {
     let Expr::Call(callee, args) = cur else {
         return None;
     };
-    if let [jsast::ArgOrElem::Value(ptr), jsast::ArgOrElem::Value(align)] = args.as_slice() {
+    if let [jsast::ArgOrElem::Value(ptr), jsast::ArgOrElem::Value(align)]
+    | [jsast::ArgOrElem::Value(ptr), jsast::ArgOrElem::Value(align), jsast::ArgOrElem::Value(_)] =
+        args.as_slice()
+    {
         if match_shim_member(callee) == Some(ShimHelper::Addr) && jsast::is_droppable(align) {
             return Some((ptr.clone(), align.clone()));
         }

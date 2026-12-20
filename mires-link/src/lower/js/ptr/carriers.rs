@@ -501,6 +501,13 @@ impl RawPtrExpr {
         shim_call(ShimHelper::Addr, vec![self.0, jsast::num(stride as f64)])
     }
 
+    pub(in super::super) fn addr_noexpose(self, stride: u64) -> Expr {
+        shim_call(
+            ShimHelper::Addr,
+            vec![self.0, jsast::num(stride as f64), jsast::num(0.0)],
+        )
+    }
+
     pub(in super::super) fn eq(self, rhs: Self) -> Expr {
         shim_call(ShimHelper::PtrEq, vec![self.0, rhs.0])
     }

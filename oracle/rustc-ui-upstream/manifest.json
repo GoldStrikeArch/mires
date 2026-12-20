@@ -4,8 +4,8 @@
   "rustcToolchain": "nightly-2026-07-27",
   "upstreamRepo": "https://github.com/rust-lang/rust.git",
   "fastTierCount": 123,
-  "fullTierCount": 1135,
-  "auxBuildCount": 30,
+  "fullTierCount": 1131,
+  "auxBuildCount": 29,
   "runFailCount": 30,
   "categoryCounts": {
     "array-slice-vec": 50,
@@ -13,10 +13,10 @@
     "associated-types": 65,
     "async-await": 12,
     "closures": 64,
-    "coercion": 22,
-    "coherence": 4,
+    "coercion": 21,
+    "coherence": 3,
     "const-generics": 41,
-    "consts": 138,
+    "consts": 137,
     "cross-crate": 7,
     "destructuring-assignment": 7,
     "drop": 40,
@@ -35,7 +35,7 @@
     "macros": 6,
     "match": 32,
     "mir": 38,
-    "miri-pass": 83,
+    "miri-pass": 82,
     "nll": 17,
     "or-patterns": 16,
     "panic-runtime": 4,
@@ -273,15 +273,6 @@
       "source": "miri-pass",
       "edition": "2021",
       "sha256": "e58b14f9220565a4f25c43768b4778dcfcb6b79f00b731e81d2bd2d3309609d3",
-      "tier": "full"
-    },
-    {
-      "id": "miri_pass_hello",
-      "path": "src/tools/miri/tests/pass/hello.rs",
-      "category": "miri-pass",
-      "source": "miri-pass",
-      "edition": "2021",
-      "sha256": "073406a0d6590345a85bc7135dae112d5d59d9b138562db882ae4841f916cdfb",
       "tier": "full"
     },
     {
@@ -2774,15 +2765,6 @@
       "tier": "full"
     },
     {
-      "id": "coercion_box_dyn_to_ref_dyn",
-      "path": "tests/ui/coercion/box-dyn-to-ref-dyn.rs",
-      "category": "coercion",
-      "source": "rustc-ui",
-      "edition": "2015",
-      "sha256": "0704cf537f6c46d24798804ae81a7e040a613dd6bbc184b420a445352b0002d6",
-      "tier": "full"
-    },
-    {
       "id": "coercion_coerce_bare_fn_returning_zst_to_closure",
       "path": "tests/ui/coercion/coerce-bare-fn-returning-zst-to-closure.rs",
       "category": "coercion",
@@ -2951,24 +2933,6 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "60b1d8875b128b90df7914091dd9ed4f58977f60de566f0f556761ad6dcc48cd",
-      "tier": "full"
-    },
-    {
-      "id": "coherence_pr_review_132289_2",
-      "path": "tests/ui/coherence/pr-review-132289-2.rs",
-      "category": "coherence",
-      "source": "rustc-ui",
-      "edition": "2015",
-      "sha256": "b1bdce9fdb57700b53d85aaa1fe39945f9aaa7683a45a34aeb81c777c5689fb0",
-      "solo": true,
-      "auxBuilds": [
-        {
-          "path": "tests/ui/coherence/auxiliary/pr_review_132289_2_lib.rs",
-          "crateName": "pr_review_132289_2_lib",
-          "edition": "2015",
-          "sha256": "21443f496c9987865daf2340115df6b3c0f0291827ee4071c539e43d8203c0d1"
-        }
-      ],
       "tier": "full"
     },
     {
@@ -3456,15 +3420,6 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "df6eb4e568790018ab75f19d03f1061aa83e03deb792aac122621672339d1dbf",
-      "tier": "full"
-    },
-    {
-      "id": "consts_chained_constants_stackoverflow",
-      "path": "tests/ui/consts/chained-constants-stackoverflow.rs",
-      "category": "consts",
-      "source": "rustc-ui",
-      "edition": "2015",
-      "sha256": "69d8ce11240ae104c9bb91d9d6be2940aa19263ad39336b6e735e2028a42b9a7",
       "tier": "full"
     },
     {
@@ -10741,6 +10696,22 @@
     "src/tools/miri/tests/pass/tls/tls_macro_drop_single_thread.rs": {
       "kind": "harness-or-allocator",
       "reason": "Native multi-threaded libtest runs thread_local! Drop on worker thread exit outside stdout capture, corrupting native test-line parsing."
+    },
+    "src/tools/miri/tests/pass/hello.rs": {
+      "kind": "harness-or-allocator",
+      "reason": "Calls eprintln!(\"Hello, error!\"); native libtest --show-output merges stderr into the stdout block whereas Mires emits eprintln! to stderr."
+    },
+    "tests/ui/coercion/box-dyn-to-ref-dyn.rs": {
+      "kind": "harness-or-allocator",
+      "reason": "Writes directly via io::stdout().write_all(b\"hello\"), which bypasses native libtest stdout capture while Mires emits directly to stdout."
+    },
+    "tests/ui/coherence/pr-review-132289-2.rs": {
+      "kind": "toolchain-drift",
+      "reason": "Fails native compilation under rustc 1.102.0-nightly with E0282 (`type annotations needed for (_, usize)`)."
+    },
+    "tests/ui/consts/chained-constants-stackoverflow.rs": {
+      "kind": "toolchain-drift",
+      "reason": "Fails native compilation under rustc 1.102.0-nightly (`queries overflow the depth limit!` on CST_348 without `#![recursion_limit = \"256\"]`)."
     }
   },
   "discoveredBugs": []

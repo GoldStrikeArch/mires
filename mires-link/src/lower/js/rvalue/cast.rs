@@ -271,6 +271,14 @@ impl<'a> JsCx<'a> {
             ));
         }
         if is_byte_int(elem_from) && is_one_byte_indirect(to) {
+            if !table.crosses_transparent_union(from_pointee) {
+                if let Some((_, 1, dag)) = self.classify_pod_byte_dag(to) {
+                    return Some(shim_call(
+                        ShimHelper::PodUnbyteView,
+                        vec![value.clone(), jsast::num(1.0), dag],
+                    ));
+                }
+            }
             let read_arrow =
                 super::super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
             let write_arrow =

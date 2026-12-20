@@ -712,8 +712,8 @@ globalThis.__rt.ptr_cmp = (a, b, size) => {
       }
     }
   }
-  const x = globalThis.__rt.addr(a, aSize) >>> 0;
-  const y = globalThis.__rt.addr(b, bSize) >>> 0;
+  const x = globalThis.__rt.addr(a, aSize, 0) >>> 0;
+  const y = globalThis.__rt.addr(b, bSize, 0) >>> 0;
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
@@ -728,8 +728,8 @@ globalThis.__rt.fat_ptr_cmp = (a, b, size) => {
   const d = globalThis.__rt.ptr_cmp(a.$p, b.$p, size);
   if (d !== 0) return d;
   if (a.$m === b.$m) return 0;
-  const x = globalThis.__rt.addr(a.$m, 1) >>> 0;
-  const y = globalThis.__rt.addr(b.$m, 1) >>> 0;
+  const x = globalThis.__rt.addr(a.$m, 1, 0) >>> 0;
+  const y = globalThis.__rt.addr(b.$m, 1, 0) >>> 0;
   return x < y ? -1 : x > y ? 1 : 0;
 };
 

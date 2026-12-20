@@ -30,6 +30,16 @@ test('repeat suspect trials and refuse unresolved noise in either build', async 
     assert.equal((await confirm(i => i ? times() : noisy)).status, 'pass')
   }
   assert.equal((await confirm(i => i ? times() : times(1.3))).status, 'pass')
+  // Extra attempts recover from transient noisy bursts without loosening regression rules.
+  const recovered = await confirm(i => i < 3 ? { ...times(), current: times(1.4).current } : times(), { maxAttempts: 5 })
+  assert.equal(recovered.status, 'pass')
+  assert.equal(recovered.attempts.length, 4)
+  const regressedAfterNoise = await confirm(
+    i => i < 2 ? { ...times(), control: times(1.4).current } : times(1.25),
+    { maxAttempts: 5 },
+  )
+  assert.equal(regressedAfterNoise.status, 'regression')
+  assert.equal(regressedAfterNoise.attempts.length, 4)
 })
 
 test('broken inputs and failed measurements never get retried as noise', async () => {

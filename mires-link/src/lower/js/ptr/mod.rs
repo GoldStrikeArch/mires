@@ -169,7 +169,7 @@ pub(super) fn unwrap_offset_cond(expr: Expr) -> Expr {
 }
 
 /// If `expr` (optionally after a `Seq` setup) is `__rt.box(inner)`, returns `Ok((prefix, inner))`.
-fn unwrap_rt_box(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
+pub(super) fn unwrap_rt_box(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
     let (prefix, tail) = peel_seq(expr);
     match tail {
         Expr::Call(callee, mut args)
@@ -205,7 +205,10 @@ pub(super) fn slot_element_unwrapped(cx: &mut JsCx<'_>, pointer: Expr) -> Expr {
     sequenced_vec(prefix, target.into_expr())
 }
 
-fn slot_element_target_parts(cx: &mut JsCx<'_>, pointer: Expr) -> (Vec<Expr>, jsast::AssignTarget) {
+pub(super) fn slot_element_target_parts(
+    cx: &mut JsCx<'_>,
+    pointer: Expr,
+) -> (Vec<Expr>, jsast::AssignTarget) {
     let pointer = unwrap_offset_cond(pointer);
     let (prefix, tail) = peel_seq(pointer);
     if let Some(slot) = parse_slot_literal(&tail) {

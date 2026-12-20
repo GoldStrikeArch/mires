@@ -500,13 +500,23 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// The address of `pointer` (`ptr.rs::addr`).
+    /// The address of `pointer` (`ptr.rs::addr`), exposing provenance for `with_exposed_provenance`.
     pub fn ptr_addr(&self, pointee: TypeId, pointer: Expr) -> Expr {
         if self.ptr_world_of_expr(&pointer).is_world2_linear() {
             return jsast::binary(BinOp::UShr, pointer, jsast::num(0));
         }
         let stride = ptr_addr_stride(self.table, pointee);
         RawPtrExpr::from_expr(pointer).addr(stride)
+    }
+
+    /// Strict-provenance address of `pointer` (`ptr.addr()` / `mem::transmute::<*const T, usize>`):
+    /// returns the exact same synthetic address without registering a `WeakRef` in `_live_addrs`.
+    pub fn ptr_addr_noexpose(&self, pointee: TypeId, pointer: Expr) -> Expr {
+        if self.ptr_world_of_expr(&pointer).is_world2_linear() {
+            return jsast::binary(BinOp::UShr, pointer, jsast::num(0));
+        }
+        let stride = ptr_addr_stride(self.table, pointee);
+        RawPtrExpr::from_expr(pointer).addr_noexpose(stride)
     }
 
     /// Whether a single-element `copy`/`copy_nonoverlapping` for `pointee` can lower directly to
@@ -788,22 +798,11 @@ impl<'a> JsCx<'a> {
                 raw.into_expr(),
             ));
         }
-        // Homogeneous-byte indirect aggregates (e.g. `generic_array::GenericArray<u8, N>`) may
-        // be dereferenced through `&mut *MaybeUninit<Self>::uninit().as_mut_ptr()` before their
-        // bytes are written (`ArrayBuilder::iter_position`). Lazily materialize the aggregate
-        // skeleton in the slot when reading `undefined` so downstream `box`/`pod_byte_view`
-        // aliases the slot in place.
-        if let Some((super::super::pod_codec::PodByteKind::HomogeneousBytes, _, dag)) =
-            self.classify_pod_byte_dag(pointee)
-        {
-            match unwrap_rt_box(unwrap_offset_cond(raw.into_expr())) {
-                Ok((prefix, inner)) => return RefExpr::from_expr(sequenced_vec(prefix, inner)),
-                Err(raw) => {
-                    return RefExpr::from_expr(shim_call(ShimHelper::PodInitRef, vec![raw, dag]));
-                }
-            }
-        }
-        if let Some((_, _, dag)) = self.classify_pod_elem_dag_auto(pointee) {
+        // Indirect POD aggregates (e.g. `GenericArray<u8, N>`, `Atomic<T>`) may be dereferenced
+        // through `&mut *raw_ptr` on uninitialized slots (`MaybeUninit`, `Vec::with_capacity` +
+        // `set_len` + `fill_with`). Lazily materialize the aggregate skeleton when reading
+        // `undefined` so downstream in-place writes and `box`/`pod_byte_view` alias the slot.
+        if let Some(dag) = self.pod_init_dag(pointee) {
             match unwrap_rt_box(unwrap_offset_cond(raw.into_expr())) {
                 Ok((prefix, inner)) => return RefExpr::from_expr(sequenced_vec(prefix, inner)),
                 Err(raw) => {
@@ -812,6 +811,22 @@ impl<'a> JsCx<'a> {
             }
         }
         RefExpr::from_expr(raw.into_slot_unchecked().read(self))
+    }
+
+    /// Returns the POD DAG descriptor for lazy slot materialization (`__rt.pod_init_ref` /
+    /// `__rt.pod_init_slot`) when `ty` is an indirect POD aggregate (homogeneous bytes, POD
+    /// scalars such as `Atomic<T>`, or uniform POD elements).
+    pub(in super::super) fn pod_init_dag(&self, ty: TypeId) -> Option<Expr> {
+        if let Some((
+            super::super::pod_codec::PodByteKind::HomogeneousBytes
+            | super::super::pod_codec::PodByteKind::PodScalars,
+            _,
+            dag,
+        )) = self.classify_pod_byte_dag(ty)
+        {
+            return Some(dag);
+        }
+        self.classify_pod_elem_dag_auto(ty).map(|(_, _, dag)| dag)
     }
 
     /// The zero element factory `__rt.unscale`/`retype` take (`alloc_support.rs::zero_factory`).

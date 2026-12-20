@@ -1299,6 +1299,14 @@ fn screen_deref_projection(
                         // ZST raw pointer deref preserves address (`JsPlace::Unit(value)`).
                         return None;
                     }
+                    if is_last
+                        && matches!(access, PlaceAccess::Borrow { .. })
+                        && table.is_indirect(pointee)
+                    {
+                        // Borrowing `&*raw_ptr` / `&mut *raw_ptr` on indirect sized pointees
+                        // needs SSA lowering's lazy POD slot materialization (`pod_init_ref`).
+                        return None;
+                    }
                 }
             }
             Some(pointee)

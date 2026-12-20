@@ -1516,11 +1516,12 @@ impl JsCx<'_> {
                 } else {
                     value
                 };
-                self.ptr_addr(pointee, raw)
+                self.ptr_addr_noexpose(pointee, raw)
             }
-            None if matches!(value::kind(table, from), Some(TypeKind::FnPtr { .. })) => {
-                call_rt(ShimHelper::Addr, vec![value, jsast::num(1.0)])
-            }
+            None if matches!(value::kind(table, from), Some(TypeKind::FnPtr { .. })) => call_rt(
+                ShimHelper::Addr,
+                vec![value, jsast::num(1.0), jsast::num(0.0)],
+            ),
             None => value,
         }
     }
@@ -1978,7 +1979,10 @@ fn convert_word_from_ptr(
             r.repr,
             r.signed,
             r.bits,
-            call_rt(ShimHelper::Addr, vec![expr, jsast::num(elem_size as f64)]),
+            call_rt(
+                ShimHelper::Addr,
+                vec![expr, jsast::num(elem_size as f64), jsast::num(0.0)],
+            ),
         ),
         _ => expr,
     }
@@ -1994,7 +1998,10 @@ fn convert_word_from_meta(
             r.repr,
             r.signed,
             r.bits,
-            call_rt(ShimHelper::Addr, vec![expr, jsast::num(1.0)]),
+            call_rt(
+                ShimHelper::Addr,
+                vec![expr, jsast::num(1.0), jsast::num(0.0)],
+            ),
         ),
         _ => expr,
     }
@@ -3191,7 +3198,7 @@ mod type_id_tests {
             EcmaTarget::Es2018,
         );
         assert!(
-            js1.contains("__rt.addr(p, 1) >>> 0") && js1.contains("$b >>> 24 & 255"),
+            js1.contains("__rt.addr(p, 1, 0) >>> 0") && js1.contains("$b >>> 24 & 255"),
             "expected thin ptr -> [u8; 4] lowering, got:\n{js1}"
         );
 

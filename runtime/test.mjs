@@ -961,13 +961,26 @@ test("unwindow 1-element plain-Array fast path avoids Proxy while preserving mul
   assert.notEqual(flatNested.$b, nested[0]);
   assert.equal(flatNested.$b[rt._view_sym], 1);
 
-  // 4. Heap-registered 1-element array still goes through _flatten_view (may grow via realloc)
+  // 4. Heap-registered 1-element array unwraps directly without Proxy while tagging `_flatten_view_of`
+  //    so `addr`, `realloc`, and `dealloc` stay sound; multi-element heap arrays still use `_flatten_view`.
   const heapArr = [[5, 6, 7, 8]];
   const heapSlot = rt._register(heapArr, 16, false, 16);
   const flatHeap = rt.unwindow(heapSlot, 4);
-  assert.notEqual(flatHeap.$b, heapArr[0]);
+  assert.equal(flatHeap.$b, heapArr[0]);
   assert.equal(flatHeap.$b[rt._view_sym], 1);
+  assert.equal(rt._flatten_view_of.get(flatHeap.$b).buf, heapArr);
   assert.equal(flatHeap.$b[3], 8);
+  assert.equal(rt.addr(flatHeap, 4), rt.addr(heapSlot, 16));
+  rt.dealloc(flatHeap, 16, 4);
+  assert.equal(heapArr[rt._freed], true);
+  assert.equal(flatHeap.$b[rt._freed], true);
+
+  const multiHeap = [[5, 6, 7, 8], [9, 10, 11, 12]];
+  const multiSlot = rt._register(multiHeap, 32, false, 16);
+  const flatMulti = rt.unwindow(multiSlot, 4);
+  assert.notEqual(flatMulti.$b, multiHeap[0]);
+  assert.equal(flatMulti.$b[rt._view_sym], 1);
+  assert.equal(flatMulti.$b[5], 10);
 });
 
 test("write_bytes never aliases mutable TypedArray, Array, or Object zero values across slots", () => {

@@ -2964,7 +2964,7 @@ function testGatedOnUnwind(srcPath, testName) {
         }
       }
       const attrText = attrs.join("\n");
-      if (/not\(panic\s*=\s*"abort"\)|panic\s*=\s*"unwind"/.test(attrText)) {
+      if (/not\(panic\s*=\s*"abort"\)|panic\s*=\s*"unwind"|cfg_attr\([^)]*panic\s*=\s*"abort"[^)]*ignore/.test(attrText)) {
         return true;
       }
     }
@@ -3285,6 +3285,16 @@ function runCargoMiresVsRefTarget({
       }
       mismatches.push(`  ${key}: ${refTarget}=MISSING vs mires=${miresOutcome}`);
     } else if (refOutcome !== miresOutcome) {
+      if (refTarget === "wasm32-wasip1" && refOutcome === "ignored" && miresOutcome === "ok") {
+        const sep = key.indexOf("::");
+        const binKey = sep !== -1 ? key.slice(0, sep) : "";
+        const testName = sep !== -1 ? key.slice(sep + 2) : key;
+        const binMeta = refBinsByKey.get(binKey);
+        if (binMeta && testGatedOnUnwind(binMeta.srcPath, testName)) {
+          wasiAbortSkipped++;
+          continue;
+        }
+      }
       mismatches.push(`  ${key}: ${refTarget}=${refOutcome} vs mires=${miresOutcome}`);
     } else if (compareStdout && miresOutcome === "ok") {
       const rawRo = refStdout.get(key) ?? "";

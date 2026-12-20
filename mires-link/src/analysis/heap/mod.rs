@@ -1989,6 +1989,7 @@ impl<'a, F> HeapReachState<'a, F> {
                 if item.js.contains("__rt.unscale(")
                     || item.js.contains("__rt.unscale_uninit(")
                     || item.js.contains("__rt.unscale_1_ind(")
+                    || item.js.contains("__rt.pod_unbyte_view(")
                     || item.js.contains("__rt.retype(")
                 {
                     self.has_fallback_byte_retype = true;

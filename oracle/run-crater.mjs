@@ -1058,7 +1058,7 @@ function testGatedOnUnwind(srcPaths, testName, pkgDir) {
         }
       }
       const attrText = attrs.join("\n");
-      if (/not\(panic\s*=\s*"abort"\)|panic\s*=\s*"unwind"/.test(attrText)) {
+      if (/not\(panic\s*=\s*"abort"\)|panic\s*=\s*"unwind"|cfg_attr\([^)]*panic\s*=\s*"abort"[^)]*ignore/.test(attrText)) {
         return true;
       }
     }
@@ -2015,6 +2015,16 @@ function compareMiresAgainstRef(miresParsed, miresSucceeded, refResult, pkgDir, 
       }
       pushMismatch(key, `  ${key}: ${target}=MISSING vs mires=${miresOutcome}`);
     } else if (refOutcome !== miresOutcome) {
+      if (target === "wasm32-wasip1" && refOutcome === "ignored" && miresOutcome === "ok") {
+        const sep = key.indexOf("::");
+        const binKey = sep !== -1 ? key.slice(0, sep) : "";
+        const testName = sep !== -1 ? key.slice(sep + 2) : key;
+        const srcPaths = refBinsByKey.get(binKey) ?? [];
+        if (testGatedOnUnwind(srcPaths, testName, pkgDir)) {
+          wasiAbortSkipped++;
+          continue;
+        }
+      }
       pushMismatch(key, `  ${key}: ${target}=${refOutcome} vs mires=${miresOutcome}`);
     }
   }

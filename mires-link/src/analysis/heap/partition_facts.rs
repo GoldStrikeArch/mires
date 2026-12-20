@@ -2197,6 +2197,7 @@ fn fallback_item_flags(item: &LinkItem) -> u32 {
         if item.js.contains("__rt.unscale(")
             || item.js.contains("__rt.unscale_uninit(")
             || item.js.contains("__rt.unscale_1_ind(")
+            || item.js.contains("__rt.pod_unbyte_view(")
             || item.js.contains("__rt.retype(")
         {
             flags |= FLAG_FB_BYTE_RETYPE;

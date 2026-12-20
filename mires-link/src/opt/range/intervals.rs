@@ -1124,7 +1124,13 @@ impl Analysis {
                         fields,
                         ..
                     }) if variant.unwrap_or(0) == *agg_v
-                        && !self.aggregate_field_is_mutated(func, table, base_canon, *field) =>
+                        && !self.aggregate_field_is_mutated(
+                            func,
+                            table,
+                            ctx.interns,
+                            base_canon,
+                            *field,
+                        ) =>
                     {
                         if let Some(&fv) = fields.get(*field as usize) {
                             if self.widths[fv] == Some(bits) {
@@ -1132,7 +1138,15 @@ impl Analysis {
                             }
                         }
                     }
-                    Some(OpKind::Const(tree)) => {
+                    Some(OpKind::Const(tree))
+                        if !self.aggregate_field_is_mutated(
+                            func,
+                            table,
+                            ctx.interns,
+                            base_canon,
+                            *field,
+                        ) =>
+                    {
                         let items = match (tree, *variant) {
                             (ConstTree::Aggregate(items), None) => Some(items.as_slice()),
                             (
@@ -1341,8 +1355,9 @@ impl Analysis {
                                 if let Some(OpKind::Aggregate { fields, .. }) =
                                     self.def_kind(func, holder)
                                 {
-                                    if !self.aggregate_field_is_mutated(func, table, holder, *field)
-                                    {
+                                    if !self.aggregate_field_is_mutated(
+                                        func, table, interns, holder, *field,
+                                    ) {
                                         if let Some(&fv) = fields.get(*field as usize) {
                                             v = fv;
                                             continue;
@@ -1403,7 +1418,13 @@ impl Analysis {
                     let peeled_base = peel_read_only_value(*base);
                     if let Some(OpKind::Aggregate { fields, .. }) = self.def_kind(func, peeled_base)
                     {
-                        if !self.aggregate_field_is_mutated(func, table, peeled_base, *field) {
+                        if !self.aggregate_field_is_mutated(
+                            func,
+                            table,
+                            interns,
+                            peeled_base,
+                            *field,
+                        ) {
                             if let Some(&fv) = fields.get(*field as usize) {
                                 cur = fv;
                                 continue;

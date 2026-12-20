@@ -1234,7 +1234,7 @@ globalThis.__rt.ptr_align_mask = (p, size, mask) => {
   return globalThis.__rt._addr_resolve(p, size, mask);
 };
 
-globalThis.__rt.addr = (p, size) => {
+globalThis.__rt.addr = (p, size, expose) => {
   if (typeof p === "number") return p >>> 0;
   let key, byteOff, mintEs;
   if (
@@ -1289,7 +1289,12 @@ globalThis.__rt.addr = (p, size) => {
   }
   let base = globalThis.__rt._addrs.get(key);
   if (base === undefined) {
-    base = globalThis.__rt._addr_mint(key, mintEs);
+    base = globalThis.__rt._addr_mint(key, mintEs, expose);
+  } else if (expose !== 0 && _addr_unexposed !== null && _addr_unexposed.has(key)) {
+    _addr_unexposed.delete(key);
+    if (key[globalThis.__rt._freed] !== true) {
+      globalThis.__rt._addr_mint(key, mintEs, expose, base);
+    }
   }
   return (base + byteOff) >>> 0;
 };
@@ -1334,7 +1339,7 @@ globalThis.__rt.addr_diff = (a, b, es) => {
       }
     }
   }
-  return (((globalThis.__rt.addr(a, step) >>> 0) - (globalThis.__rt.addr(b, step) >>> 0)) >>> 0);
+  return (((globalThis.__rt.addr(a, step, 0) >>> 0) - (globalThis.__rt.addr(b, step, 0) >>> 0)) >>> 0);
 };
 
 // The synthetic address space. A usize is 32 bits, so every base has to fit in
@@ -1606,13 +1611,13 @@ globalThis.__rt._addrGone = typeof FinalizationRegistry === "function"
 let _addr_turn_regs = 0;
 let _addr_turn_id = 0;
 let _addr_reset_queued = false;
+let _addr_unexposed = null;
 
-// _addr_mint(key, es): a base for `key`, whose elements are `es` bytes each:
-// a free granule of its size, or a fresh one from the bump pointer. The top is
-// reached only when about 2^32 bytes of granules have been live at once (a
-// million live 4 KiB buffers), which no engine's heap holds, so free granules
-// of other sizes are not split -- the top is a refusal.
-globalThis.__rt._addr_mint = (key, es) => {
+// _addr_mint(key, es, expose, existingBase): a base for `key`, whose elements are
+// `es` bytes each: a free granule of its size, or a fresh one from the bump pointer.
+// When `existingBase` is provided (lazy upgrade from strict-provenance `expose === 0`
+// to `expose_provenance`), skips allocation and only registers into `_live_addrs`.
+globalThis.__rt._addr_mint = (key, es, expose, existingBase) => {
   const free = globalThis.__rt._addrFree;
   const block = globalThis.__rt._blk_get(key);
   const elemSize = block !== undefined ? block.es : (es > 0 ? es : 1);
@@ -1622,129 +1627,141 @@ globalThis.__rt._addr_mint = (key, es) => {
   const addrTop = globalThis.__rt._w2 !== null && globalThis.__rt._w2.active ? 2147483648 : 4294967296;
   let k = 4;
   let span;
-  let base;
+  let base = existingBase;
+  let registered = existingBase !== undefined;
   if (bytes > 4096 || reqAlign > 4096) {
     const gran = reqAlign > 4096 ? reqAlign : 4096;
     span = Math.ceil((bytes > 0 ? bytes : 1) / gran) * gran;
-    base = gran === 4096 ? _addr_alloc_large(span) : undefined;
     if (base === undefined) {
-      base = globalThis.__rt._addrNext;
-      while (base % gran !== 0) {
-        let j = 4;
-        while (j + 1 < 12 && base % (1 << (j + 1)) === 0) j++;
-        const step = 1 << j;
-        if (base + step <= Math.ceil(base / gran) * gran) {
-          free[j].push(base);
-          base += step;
-        } else {
-          const rem = Math.ceil(base / gran) * gran - base;
-          if (rem > 4096) _addr_free_large(base, rem);
-          base += rem;
+      base = gran === 4096 ? _addr_alloc_large(span) : undefined;
+      if (base === undefined) {
+        base = globalThis.__rt._addrNext;
+        while (base % gran !== 0) {
+          let j = 4;
+          while (j + 1 < 12 && base % (1 << (j + 1)) === 0) j++;
+          const step = 1 << j;
+          if (base + step <= Math.ceil(base / gran) * gran) {
+            free[j].push(base);
+            base += step;
+          } else {
+            const rem = Math.ceil(base / gran) * gran - base;
+            if (rem > 4096) _addr_free_large(base, rem);
+            base += rem;
+          }
         }
+        const zst = globalThis.__rt._zst_addr;
+        if (base <= zst && base + span > zst) {
+          const gap = zst - base;
+          if (gap === 4096) free[12].push(base);
+          else if (gap > 4096) _addr_free_large(base, gap);
+          base = Math.ceil((zst + 4096) / gran) * gran;
+        }
+        if (base + span > addrTop) {
+          throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
+        }
+        globalThis.__rt._addrNext = base + span;
       }
-      const zst = globalThis.__rt._zst_addr;
-      if (base <= zst && base + span > zst) {
-        const gap = zst - base;
-        if (gap === 4096) free[12].push(base);
-        else if (gap > 4096) _addr_free_large(base, gap);
-        base = Math.ceil((zst + 4096) / gran) * gran;
-      }
-      if (base + span > addrTop) {
-        throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
-      }
-      globalThis.__rt._addrNext = base + span;
     }
   } else {
     while (k < 12 && ((1 << k) < bytes || (1 << k) < reqAlign)) k++;
     span = 1 << k;
-    base = free[k].pop();
     if (base === undefined) {
-      base = globalThis.__rt._addrNext;
-      while (base % span !== 0) {
-        let j = 4;
-        while (j + 1 < k && base % (1 << (j + 1)) === 0) j++;
-        free[j].push(base);
-        base += 1 << j;
+      base = free[k].pop();
+      if (base === undefined) {
+        base = globalThis.__rt._addrNext;
+        while (base % span !== 0) {
+          let j = 4;
+          while (j + 1 < k && base % (1 << (j + 1)) === 0) j++;
+          free[j].push(base);
+          base += 1 << j;
+        }
+        // Never hand out the shared zero-sized address (see `addr`).
+        if (base === globalThis.__rt._zst_addr) base += 4096;
+        if (base + span > addrTop) {
+          throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
+        }
+        globalThis.__rt._addrNext = base + span;
       }
-      // Never hand out the shared zero-sized address (see `addr`).
-      if (base === globalThis.__rt._zst_addr) base += 4096;
-      if (base + span > addrTop) {
-        throw __rt.abort_error(new Error("mires: the 32-bit synthetic address space is exhausted"));
-      }
-      globalThis.__rt._addrNext = base + span;
     }
   }
-  globalThis.__rt._addrs.set(key, base);
-  _has_minted_addrs = true;
-  globalThis.__rt._addr_on_grow = globalThis.__rt._addr_release;
-  globalThis.__rt._addr_on_transfer = globalThis.__rt._addr_transfer;
-  let registered = false;
-  if (block !== undefined) {
-    globalThis.__rt._addrHeap.set(key, span > 4096 ? -span : k);
-  } else if (globalThis.__rt._addrGone !== undefined) {
-    // When `resolve_addr` is inactive, defer FinalizationRegistry registration
-    // for small (<=4KiB) non-heap objects until `_addrNext` crosses the 1 GiB
-    // high-water threshold, eliminating per-allocation FR overhead while still
-    // reclaiming 100% of addresses well before 4 GiB (and registering all >4KiB
-    // spans or live-address-tracked buffers immediately, capped at 262,144/turn).
-    const needReclaim =
-      span > 4096 ||
-      globalThis.__rt._addrNext > 0x40000000 ||
-      (_has_resolve_addr && globalThis.__rt._need_live_addrs);
-    if (needReclaim && (span > 4096 || _addr_turn_regs < 262144)) {
-      _addr_turn_regs += 1;
-      globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
-      registered = true;
-      if (!_addr_reset_queued) {
-        _addr_reset_queued = true;
-        const reset = () => {
-          _addr_turn_regs = 0;
-          _addr_turn_id += 1;
-          _addr_reset_queued = false;
-        };
-        if (typeof setTimeout === "function") {
-          const t = setTimeout(reset, 0);
-          if (t && typeof t.unref === "function") t.unref();
-        } else if (typeof Promise === "function") {
-          Promise.resolve().then(reset);
+  if (existingBase === undefined) {
+    globalThis.__rt._addrs.set(key, base);
+    _has_minted_addrs = true;
+    globalThis.__rt._addr_on_grow = globalThis.__rt._addr_release;
+    globalThis.__rt._addr_on_transfer = globalThis.__rt._addr_transfer;
+    if (block !== undefined) {
+      globalThis.__rt._addrHeap.set(key, span > 4096 ? -span : k);
+    } else if (globalThis.__rt._addrGone !== undefined) {
+      // When `resolve_addr` is inactive or the caller is strict-provenance (`expose === 0`,
+      // e.g. `core::ptr::addr` / `ub_checks::maybe_is_nonoverlapping`), defer FinalizationRegistry
+      // registration for small (<=4KiB) non-heap objects until `_addrNext` crosses 1 GiB and skip
+      // `new WeakRef(key)` so V8's `KeepDuringJob` never pins temporary buffers across a sync turn.
+      const needReclaim =
+        span > 4096 ||
+        globalThis.__rt._addrNext > 0x40000000 ||
+        (_has_resolve_addr && globalThis.__rt._need_live_addrs && expose !== 0);
+      if (needReclaim && (span > 4096 || _addr_turn_regs < 262144)) {
+        _addr_turn_regs += 1;
+        globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
+        registered = true;
+        if (!_addr_reset_queued) {
+          _addr_reset_queued = true;
+          const reset = () => {
+            _addr_turn_regs = 0;
+            _addr_turn_id += 1;
+            _addr_reset_queued = false;
+          };
+          if (typeof setTimeout === "function") {
+            const t = setTimeout(reset, 0);
+            if (t && typeof t.unref === "function") t.unref();
+          } else if (typeof Promise === "function") {
+            Promise.resolve().then(reset);
+          }
         }
       }
     }
   }
   if (_has_resolve_addr && globalThis.__rt._need_live_addrs) {
-    if (globalThis.__rt._live_addrs === null) {
-      globalThis.__rt._live_addrs = { byBase: new Map(), large: new Map(), nhPruneAt: 1024, lastPruneTurn: -1 };
-    }
-    const live = globalThis.__rt._live_addrs;
-    const end = base + (bytes > 0 ? bytes : 1);
-    if (block !== undefined) {
-      const entry = { base, end, span, block, buf: key };
-      live.byBase.set(base, entry);
-      if (span > 4096) live.large.set(base, entry);
+    if (expose === 0) {
+      if (existingBase === undefined) {
+        if (_addr_unexposed === null) _addr_unexposed = new WeakSet();
+        _addr_unexposed.add(key);
+      }
     } else {
-      if (typeof WeakRef === "function" && live.byBase.size >= live.nhPruneAt && live.lastPruneTurn !== _addr_turn_id) {
-        live.lastPruneTurn = _addr_turn_id;
-        for (const [b, e] of live.byBase) {
-          if (e.ref !== undefined && e.ref.deref() === undefined) {
-            live.byBase.delete(b);
-            if (e.span > 4096) live.large.delete(b);
-            if (e.unreg !== undefined) {
-              const u = e.unreg;
-              e.unreg = undefined;
-              if (u >= 0) free[u].push(b);
-              else _addr_free_large(b, -u);
+      if (globalThis.__rt._live_addrs === null) {
+        globalThis.__rt._live_addrs = { byBase: new Map(), large: new Map(), nhPruneAt: 1024, lastPruneTurn: -1 };
+      }
+      const live = globalThis.__rt._live_addrs;
+      const end = base + (bytes > 0 ? bytes : 1);
+      if (block !== undefined) {
+        const entry = { base, end, span, block, buf: key };
+        live.byBase.set(base, entry);
+        if (span > 4096) live.large.set(base, entry);
+      } else {
+        if (typeof WeakRef === "function" && live.byBase.size >= live.nhPruneAt && live.lastPruneTurn !== _addr_turn_id) {
+          live.lastPruneTurn = _addr_turn_id;
+          for (const [b, e] of live.byBase) {
+            if (e.ref !== undefined && e.ref.deref() === undefined) {
+              live.byBase.delete(b);
+              if (e.span > 4096) live.large.delete(b);
+              if (e.unreg !== undefined) {
+                const u = e.unreg;
+                e.unreg = undefined;
+                if (u >= 0) free[u].push(b);
+                else _addr_free_large(b, -u);
+              }
             }
           }
+          live.nhPruneAt = live.byBase.size < 512 ? 1024 : live.byBase.size * 2;
         }
-        live.nhPruneAt = live.byBase.size < 512 ? 1024 : live.byBase.size * 2;
+        const isObj = !Array.isArray(key) && !ArrayBuffer.isView(key);
+        const entry = typeof WeakRef === "function"
+          ? { base, end, span, es: elemSize, isObj, ref: new WeakRef(key) }
+          : { base, end, span, es: elemSize, isObj, buf: key };
+        if (!registered) entry.unreg = span > 4096 ? -span : k;
+        live.byBase.set(base, entry);
+        if (span > 4096) live.large.set(base, entry);
       }
-      const isObj = !Array.isArray(key) && !ArrayBuffer.isView(key);
-      const entry = typeof WeakRef === "function"
-        ? { base, end, span, es: elemSize, isObj, ref: new WeakRef(key) }
-        : { base, end, span, es: elemSize, isObj, buf: key };
-      if (!registered) entry.unreg = span > 4096 ? -span : k;
-      live.byBase.set(base, entry);
-      if (span > 4096) live.large.set(base, entry);
     }
   }
   return base;
@@ -1758,6 +1775,7 @@ globalThis.__rt._addr_transfer = (src, dst) => {
   const base = globalThis.__rt._addrs.get(src);
   if (base === undefined) return;
   globalThis.__rt._addrs.set(dst, base);
+  if (_addr_unexposed !== null && _addr_unexposed.has(src)) _addr_unexposed.add(dst);
   try {
     Object.defineProperty(dst, _nv_keep_sym, { value: src });
   } catch (_) {}
@@ -1793,6 +1811,7 @@ globalThis.__rt._addr_release = (buf, bytes) => {
           }
         }
         globalThis.__rt._addrs.delete(buf);
+        if (_addr_unexposed !== null) _addr_unexposed.delete(buf);
       }
     }
     return;
@@ -1807,6 +1826,7 @@ globalThis.__rt._addr_release = (buf, bytes) => {
     return;
   }
   globalThis.__rt._addrHeap.delete(buf);
+  if (_addr_unexposed !== null) _addr_unexposed.delete(buf);
   if (globalThis.__rt._live_addrs !== null && base !== undefined) {
     globalThis.__rt._live_addrs.byBase.delete(base);
     if (span > 4096) globalThis.__rt._live_addrs.large.delete(base);
@@ -1844,7 +1864,7 @@ globalThis.__rt.ptr_is_null = (ptr, size = 1) => {
       return false;
     }
   }
-  return (globalThis.__rt.addr(ptr, size) >>> 0) === 0;
+  return (globalThis.__rt.addr(ptr, size, 0) >>> 0) === 0;
 };
 
 // Compile-time knob folded to `false` by `mires-runtime` when whole-program
@@ -2561,8 +2581,8 @@ globalThis.__rt.ptr_cmp = (a, b, size) => {
       }
     }
   }
-  const x = globalThis.__rt.addr(a, aSize) >>> 0;
-  const y = globalThis.__rt.addr(b, bSize) >>> 0;
+  const x = globalThis.__rt.addr(a, aSize, 0) >>> 0;
+  const y = globalThis.__rt.addr(b, bSize, 0) >>> 0;
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
@@ -2577,8 +2597,8 @@ globalThis.__rt.fat_ptr_cmp = (a, b, size) => {
   const d = globalThis.__rt.ptr_cmp(a.$p, b.$p, size);
   if (d !== 0) return d;
   if (a.$m === b.$m) return 0;
-  const x = globalThis.__rt.addr(a.$m, 1) >>> 0;
-  const y = globalThis.__rt.addr(b.$m, 1) >>> 0;
+  const x = globalThis.__rt.addr(a.$m, 1, 0) >>> 0;
+  const y = globalThis.__rt.addr(b.$m, 1, 0) >>> 0;
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
@@ -7874,6 +7894,15 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
       (v) => globalThis.__rt._dag_clone(dag, root, v),
     );
   }
+  if (size === 1 && p.$b !== null && typeof p.$b === "object" && globalThis.__rt._pod_view_of !== null) {
+    const pv = globalThis.__rt._pod_view_of.get(p.$b);
+    if (pv !== undefined) {
+      const pb = globalThis.__rt._blk_get(pv.buf);
+      if (pb !== undefined && pb.ind1) {
+        return { $b: pv.buf, $o: p.$o };
+      }
+    }
+  }
   const dagSig = globalThis.__rt._dag_sig(dag);
   const bv = _has_byte_views ? globalThis.__rt._byte_view_of.get(p.$b) : undefined;
   if (bv !== undefined && bv.dag !== undefined && bv.dagSig === dagSig && bv.size === size) {
@@ -7887,16 +7916,78 @@ globalThis.__rt.pod_unbyte_view = (p, size, dag) => {
     }
   }
   if (globalThis.__rt._blocks !== null) {
-    const block = globalThis.__rt._heap_block(p.$b);
-    if (block !== undefined && (block.fresh || block.es !== 1)) {
-      return globalThis.__rt._retype(
-        p,
-        block,
-        size,
-        () => globalThis.__rt._dag_init(dag, root),
-        undefined,
-        (v) => globalThis.__rt._dag_clone(dag, root, v),
-      );
+    if (size === 1) {
+      const rawBuf = globalThis.__rt._bv !== null && p.$b !== null && typeof p.$b === "object"
+        ? globalThis.__rt._bv.unwrap_buf(p.$b)
+        : p.$b;
+      const block = rawBuf !== null && typeof rawBuf === "object"
+        ? globalThis.__rt._heap_block(rawBuf)
+        : undefined;
+      if (globalThis.__rt._rg !== null && block !== undefined && !block.fresh && typeof p.$o === "number" && (block.regions !== undefined || block.es > 1)) {
+        const byteOff = (block.typed !== undefined && rawBuf !== block.typed) || p.$s !== undefined || rawBuf !== p.$b
+          ? p.$o
+          : p.$o * block.es;
+        const regSlot = globalThis.__rt._region_get_or_create(block, rawBuf, byteOff, 1, undefined, undefined, true);
+        if (regSlot !== undefined) return regSlot;
+      }
+      if (block !== undefined && block.es === 1) {
+        if (globalThis.__rt._fresh_blks !== null && block.fresh) {
+          if (block.zeroed) {
+            const res = globalThis.__rt._retype(
+              p,
+              block,
+              1,
+              () => globalThis.__rt._dag_init(dag, root),
+              undefined,
+              (v) => globalThis.__rt._dag_clone(dag, root, v),
+            );
+            block.ind1 = true;
+            return res;
+          }
+          const hasByte =
+            ArrayBuffer.isView(rawBuf) ||
+            (typeof p.$o === "number" && typeof rawBuf[p.$o] === "number") ||
+            typeof rawBuf[0] === "number" ||
+            (rawBuf.length > 0 && typeof rawBuf[rawBuf.length - 1] === "number");
+          if (!hasByte) {
+            block.fresh = false;
+            block.ind1 = true;
+            if (block.cl === undefined) {
+              block.cl = (v) => globalThis.__rt._dag_clone(dag, root, v);
+            }
+            return rawBuf === p.$b ? p : { $b: rawBuf, $o: p.$o };
+          }
+        } else if (block.ind1) {
+          const active = block.typed !== undefined ? block.typed : rawBuf;
+          return active === p.$b ? p : { $b: active, $o: p.$o };
+        } else if (block.split !== undefined && block.split.es === 1 && typeof p.$o === "number" && p.$o >= block.split.pad && p.$o <= block.split.end) {
+          return { $b: block.split.buf, $o: p.$o - block.split.pad };
+        } else if (block.split === undefined && typeof p.$o === "number" && p.$o >= 1) {
+          const sp = globalThis.__rt._split_init(rawBuf, block, p.$o, 1, undefined, 0);
+          if (sp !== undefined) return { $b: sp.buf, $o: p.$o - sp.pad };
+        }
+      } else if (block !== undefined && (block.fresh || block.es !== 1)) {
+        return globalThis.__rt._retype(
+          p,
+          block,
+          1,
+          () => globalThis.__rt._dag_init(dag, root),
+          undefined,
+          (v) => globalThis.__rt._dag_clone(dag, root, v),
+        );
+      }
+    } else {
+      const block = globalThis.__rt._heap_block(p.$b);
+      if (block !== undefined && (block.fresh || block.es !== 1)) {
+        return globalThis.__rt._retype(
+          p,
+          block,
+          size,
+          () => globalThis.__rt._dag_init(dag, root),
+          undefined,
+          (v) => globalThis.__rt._dag_clone(dag, root, v),
+        );
+      }
     }
   }
   const isFieldKey = typeof p.$o === "string" || p.$f === 1;

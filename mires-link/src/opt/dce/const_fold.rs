@@ -342,7 +342,7 @@ fn collect_const_val_taints_and_scalars(
 
 /// Whether `ty` (or any transitively inline-contained field/element) may carry interior mutability
 /// (`UnsafeCell` / `SyncUnsafeCell` / opaque transparent wrapper).
-fn contains_interior_mutability(
+pub(in crate::opt) fn contains_interior_mutability(
     table: &TypeTable,
     interns: Option<&Interns>,
     root: TypeId,

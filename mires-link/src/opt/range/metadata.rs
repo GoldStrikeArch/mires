@@ -4,7 +4,8 @@ use crate::analysis::arena::ProgramBoundsFacts;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation, TypeId,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, StandardOperation,
+    TypeId,
 };
 use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
@@ -402,7 +403,9 @@ impl Analysis {
                     }) = self.def_kind(func, base_canon)
                     {
                         if variant.unwrap_or(0) == *agg_v
-                            && !self.aggregate_field_is_mutated(func, table, base_canon, *field)
+                            && !self.aggregate_field_is_mutated(
+                                func, table, interns, base_canon, *field,
+                            )
                         {
                             if let Some(&fval) = fields.get(*field as usize) {
                                 if same_slice_or_str_pointer(table, ptr_ty, func.values[fval].ty) {
@@ -693,7 +696,13 @@ impl Analysis {
                     }) = self.def_kind(func, base_canon)
                     {
                         if variant.unwrap_or(0) == *agg_v
-                            && !self.aggregate_field_is_mutated(func, table, base_canon, *field)
+                            && !self.aggregate_field_is_mutated(
+                                func,
+                                table,
+                                ctx.interns,
+                                base_canon,
+                                *field,
+                            )
                         {
                             if let Some(&fval) = fields.get(*field as usize) {
                                 if same_slice_or_str_pointer(table, ptr_ty, func.values[fval].ty) {
@@ -723,9 +732,11 @@ impl Analysis {
             .saturating_sub(trim)
     }
 
-    /// True if field `target_field` of `base_canon` (an `Aggregate` SSA value) may be mutated
-    /// anywhere in `func` via `SetField`, `SetDiscriminant`, mutable `BorrowView`, or `RawView`
-    /// (so `Field` cannot soundly peel back to the initial `Aggregate` operand).
+    /// True if field `target_field` of `base_canon` (an `Aggregate` or by-value `ConstTree`
+    /// aggregate/variant SSA value) may be mutated anywhere in `func` via `SetField`,
+    /// `SetDiscriminant`, mutable `BorrowView`, shared `BorrowView` on interior-mutable types,
+    /// `RawView`, `CellStore`, non-trivial `Drop`, or CFG block-parameter handoff (so `Field`
+    /// cannot soundly peel back to the initial operand/constant).
     ///
     /// For non-union structs/tuples/enums, mutating a distinct sibling field (such as a loop's
     /// drop-guard counter alongside an invariant slice field) leaves `target_field` intact.
@@ -733,18 +744,20 @@ impl Analysis {
         &self,
         func: &Func,
         table: &TypeTable,
+        interns: Option<&Interns>,
         base_canon: ValueId,
         target_field: u32,
     ) -> bool {
+        let base_ty = func.values[base_canon].ty;
         let is_union = matches!(
-            table
-                .get(table.peeled(func.values[base_canon].ty))
-                .map(|d| &d.kind),
+            table.get(table.peeled(base_ty)).map(|d| &d.kind),
             Some(TypeKind::Adt {
                 kind: AdtKind::Union { .. },
                 ..
             })
         );
+        let has_interior_mut =
+            super::super::dce::const_fold::contains_interior_mutability(table, interns, base_ty);
         for block in &func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
@@ -759,8 +772,8 @@ impl Analysis {
                     OpKind::BorrowView {
                         root: Root::Value(v),
                         path,
-                        mutable: true,
-                    } if self.canon(*v) == base_canon => {
+                        mutable,
+                    } if self.canon(*v) == base_canon && (*mutable || has_interior_mut) => {
                         if is_union {
                             return true;
                         }
@@ -778,7 +791,22 @@ impl Analysis {
                     } if self.canon(*v) == base_canon => {
                         return true;
                     }
+                    OpKind::CellStore { v, .. } if self.canon(*v) == base_canon => {
+                        return true;
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(v),
+                        glue,
+                        ..
+                    } if !matches!(glue, DropGlue::None) && self.canon(*v) == base_canon => {
+                        return true;
+                    }
                     _ => {}
+                }
+            }
+            for (_, args) in block.term.edges() {
+                if args.iter().any(|&arg| self.canon(arg) == base_canon) {
+                    return true;
                 }
             }
         }

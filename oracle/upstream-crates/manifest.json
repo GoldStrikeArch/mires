@@ -599,7 +599,9 @@
         "rand"
       ],
       "notes": "Excludes quick/specializations/test_std (require quickcheck, paste, permutohedron).",
-      "skippedTests": {}
+      "skippedTests": {
+        "test_zip_longest_size_hint": "Fails identically on native rustc 1.102.0-nightly (`diff=OK`: left `(10, None)` vs right `(usize::MAX, None)` after upstream RangeFrom::size_hint change)."
+      }
     },
     {
       "name": "itoa",

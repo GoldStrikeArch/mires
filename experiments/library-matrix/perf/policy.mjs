@@ -31,13 +31,18 @@ export function evaluate(times) {
   return { status: slow ? 'slow' : 'pass', aa, median, ratio, q1, q3, js }
 }
 
-export async function confirm(measure) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+export async function confirm(measure, { maxAttempts = 3, retryDelayMs = 0 } = {}) {
   const attempts = []
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
     const result = evaluate(await measure(i))
     attempts.push(result)
     if (result.status === 'pass') return { status: 'pass', attempts }
     if (attempts.filter(r => r.status === 'slow').length === 2) return { status: 'regression', attempts }
+    if (i + 1 < maxAttempts && result.status === 'noisy' && retryDelayMs > 0) {
+      await sleep(retryDelayMs)
+    }
   }
   return { status: 'inconclusive', attempts }
 }

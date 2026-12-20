@@ -7069,7 +7069,7 @@ fn transmute_ref_aggregate_to_usize_boxes_before_addr() {
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
-        "function f(r) {\n  return __rt.addr(__rt.box(r), 8) >>> 0;\n}\n"
+        "function f(r) {\n  return __rt.addr(__rt.box(r), 8, 0) >>> 0;\n}\n"
     );
 }
 
@@ -7155,10 +7155,11 @@ fn transmute_and_expose_fn_ptr_to_usize_calls_addr() {
         let plan = plan_of(&func, &[(0, "f")]);
         let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "addr", &[], &body, &func, &plan, straight(&func));
-        assert_eq!(
-            js,
-            "function addr(f) {\n  return __rt.addr(f, 1) >>> 0;\n}\n"
-        );
+        let expected = match kind {
+            CastKind::Transmute => "function addr(f) {\n  return __rt.addr(f, 1, 0) >>> 0;\n}\n",
+            _ => "function addr(f) {\n  return __rt.addr(f, 1) >>> 0;\n}\n",
+        };
+        assert_eq!(js, expected);
     }
 }
 
@@ -7228,7 +7229,7 @@ fn transmute_single_element_array_of_pattern_pointer_to_usize() {
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
-        "function f(a) {\n  return __rt.addr(a[0], 4) >>> 0;\n}\n"
+        "function f(a) {\n  return __rt.addr(a[0], 4, 0) >>> 0;\n}\n"
     );
 }
 

@@ -196,6 +196,12 @@ impl<'a> JsCx<'a> {
         }
         match tree {
             ConstTree::Unit => {
+                if matches!(
+                    value::kind(table, table.peeled(ty)),
+                    Some(TypeKind::Array { element, length: 0 }) if !table.is_zst(*element)
+                ) {
+                    return Ok(jsast::array(Vec::new()));
+                }
                 if table.is_zst(ty) {
                     return Ok(jsast::undefined());
                 }
@@ -1068,12 +1074,18 @@ impl<'a> JsCx<'a> {
                 let data = self.boxed_if_raw(ty, pointee, value);
                 Ok(ptr::fat_dyn(data, jsast::num(meta as f64)))
             }
-            _ if table.is_zst(pointee)
-                && !matches!(
+            _ if table.is_zst(pointee) => {
+                if matches!(
                     value::kind(table, table.peeled(pointee)),
-                    Some(TypeKind::Array { element, .. }) if !table.is_zst(*element)
-                ) =>
-            {
+                    Some(TypeKind::Array { element, length: 0 }) if !table.is_zst(*element)
+                ) {
+                    return Ok(self.maybe_hoist_const_ref(
+                        inner,
+                        ty,
+                        pointee,
+                        jsast::array(Vec::new()),
+                    ));
+                }
                 let align = value::align_of(table, pointee).unwrap_or(1).max(1);
                 Ok(jsast::num(align as f64))
             }

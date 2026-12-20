@@ -828,3 +828,51 @@ test('scaled ZST-array field pointers keep exact aligned non-null addresses thro
     assert.equal(rt.ptr_is_null(nestedErased, 1), false)
   }
 })
+
+test('strict-provenance addr(p, size, 0) skips _live_addrs, lazily upgrades on expose, and never re-inserts freed blocks', () => {
+  const rt = runtime()
+  assert.equal(rt._need_live_addrs, true)
+  assert.equal(rt._live_addrs, null)
+
+  // 1. Strict-provenance non-heap addr(p, 4, 0) must not populate _live_addrs or WeakRefs.
+  const stack = [10, 20, 30]
+  const sa = rt.addr({ $b: stack, $o: 1 }, 4, 0)
+  assert.ok(sa >= 4096)
+  assert.equal(rt._live_addrs, null, 'strict-provenance addr must leave _live_addrs null')
+  assert.equal(rt.resolve_addr(sa, 4), sa)
+
+  // Subsequent expose-provenance addr(p, 4) lazily registers the live buffer.
+  assert.equal(rt.addr({ $b: stack, $o: 1 }, 4), sa)
+  assert.notEqual(rt._live_addrs, null)
+  const sr = rt.resolve_addr(sa, 4)
+  assert.equal(sr.$b, stack)
+  assert.equal(sr.$o, 1)
+
+  // 2. Heap block freed -> dangling addr(old, 1) must NEVER re-insert freed block into _live_addrs
+  //    or poison a subsequent allocation that reuses the freed synthetic address.
+  const h1 = rt.alloc(16, 4)
+  const u1 = rt.unscale(h1, 4)
+  u1.$b[0] = 111
+  const a1 = rt.addr(u1, 4)
+  rt.dealloc(u1, 16, 4)
+  assert.equal(rt.addr(u1, 4), a1, 'dangling pointer preserves its old synthetic address')
+  assert.equal(rt.resolve_addr(a1, 4), a1, 'dangling addr query must not re-insert freed block into _live_addrs')
+
+  const h2 = rt.alloc(16, 4)
+  const u2 = rt.unscale(h2, 4)
+  u2.$b[0] = 222
+  assert.equal(rt.addr(u2, 4), a1, 'new heap block reuses freed granule')
+  const r2 = rt.resolve_addr(a1, 4)
+  assert.equal(r2.$b, u2.$b, 'resolve_addr must return the new live block, never the freed block')
+  assert.equal(r2.$b[0], 222)
+  rt.dealloc(u2, 16, 4)
+
+  // 3. Heap block minted with expose === 0 then freed before expose must not resurrect on dangling addr.
+  const h3 = rt.alloc(16, 4)
+  const u3 = rt.unscale(h3, 4)
+  const a3 = rt.addr(u3, 4, 0)
+  assert.equal(a3, a1)
+  rt.dealloc(u3, 16, 4)
+  assert.equal(rt.addr(u3, 4), a3)
+  assert.equal(rt.resolve_addr(a3, 4), a3, 'freed unexposed block must not resurrect into _live_addrs')
+})

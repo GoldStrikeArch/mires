@@ -6,6 +6,7 @@
 // 32-bit `wasm32-wasip1` Rust test binaries and programs as a 32-bit reference oracle.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
@@ -25,6 +26,16 @@ function printUsage() {
   process.stderr.write(
     "Usage: node scripts/wasi-runner.mjs <module.wasm> [args...]\n",
   );
+}
+
+function writeAll(stream, data) {
+  if (!data || data.length === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    stream.write(data, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
 }
 
 async function main() {
@@ -57,31 +68,65 @@ async function main() {
     preopens[manifestDir] = manifestDir;
   }
 
-  const wasi = new WASI({
-    version: "preview1",
-    args: [wasmPath, ...argv.slice(1)],
-    env,
-    preopens,
-    returnOnExit: true,
-  });
-
-  const wasmBytes = fs.readFileSync(wasmPath);
-  const wasmModule = await WebAssembly.compile(wasmBytes);
-  const instance = await WebAssembly.instantiate(
-    wasmModule,
-    wasi.getImportObject(),
-  );
+  // Node's libuv may mark piped stdout/stderr fds O_NONBLOCK on Linux; `node:wasi`'s uvwasi
+  // writes directly via writev without retrying EAGAIN, causing Rust's test harness `--list`
+  // output (>64 KB) to abort with `Os { code: 6, kind: WouldBlock }`. Spooling guest stdio to
+  // regular temp files guarantees blocking writes and then flushes cleanly to Node's streams.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mires-wasi-"));
+  const stdoutPath = path.join(tmpDir, "stdout");
+  const stderrPath = path.join(tmpDir, "stderr");
+  const stdoutFd = fs.openSync(stdoutPath, "w+");
+  const stderrFd = fs.openSync(stderrPath, "w+");
 
   let exitCode = 0;
+  let trapMessage = null;
   try {
-    const rc = wasi.start(instance);
-    exitCode = typeof rc === "number" ? rc : 0;
-  } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      process.stderr.write(`wasi-runner: WebAssembly trap: ${err.message}\n`);
-      process.exit(101);
+    const wasi = new WASI({
+      version: "preview1",
+      args: [wasmPath, ...argv.slice(1)],
+      env,
+      preopens,
+      stdout: stdoutFd,
+      stderr: stderrFd,
+      returnOnExit: true,
+    });
+
+    const wasmBytes = fs.readFileSync(wasmPath);
+    const wasmModule = await WebAssembly.compile(wasmBytes);
+    const instance = await WebAssembly.instantiate(
+      wasmModule,
+      wasi.getImportObject(),
+    );
+
+    try {
+      const rc = wasi.start(instance);
+      exitCode = typeof rc === "number" ? rc : 0;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapMessage = `wasi-runner: WebAssembly trap: ${err.message}\n`;
+        exitCode = 101;
+      } else {
+        throw err;
+      }
     }
-    throw err;
+  } finally {
+    try {
+      fs.closeSync(stdoutFd);
+    } catch {}
+    try {
+      fs.closeSync(stderrFd);
+    } catch {}
+    try {
+      const outBuf = fs.existsSync(stdoutPath) ? fs.readFileSync(stdoutPath) : null;
+      const errBuf = fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath) : null;
+      await writeAll(process.stdout, outBuf);
+      await writeAll(process.stderr, errBuf);
+      if (trapMessage) {
+        await writeAll(process.stderr, trapMessage);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   process.exit(exitCode);
