@@ -18,10 +18,6 @@ APPS_E2E_PROFILES='dev release-size' APPS_E2E_REPORT_JSON=/tmp/apps.json \
   bash scripts/apps-e2e.sh vector-workbench
 ```
 
-The default run checks every selected profile. `--skip-known-bugs` skips a
-build only when an unresolved [bug](discovered-bugs.json) lists that exact app
-and profile. Native and differential tests still run.
-
 ## Sources and JavaScript checks
 
 - [SQL notebook](sql-notebook/src/lib.rs) and [query checks](sql-notebook/harness.mjs)

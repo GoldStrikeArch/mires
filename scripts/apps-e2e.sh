@@ -28,13 +28,9 @@ if [ -n "${CARGO_NET_OFFLINE:-}" ]; then
 	export CARGO_NET_OFFLINE
 fi
 
-skip_known_bugs=0
 APPS=()
 for arg in "$@"; do
 	case "$arg" in
-	--skip-known-bugs)
-		skip_known_bugs=1
-		;;
 	-*)
 		echo "apps-e2e.sh: unknown option '$arg'" >&2
 		exit 2
@@ -51,6 +47,7 @@ fi
 
 read -r -a PROFILES <<<"${APPS_E2E_PROFILES:-dev release-size release-speed}"
 BUILD_TIMEOUT_SECS="${APPS_E2E_BUILD_TIMEOUT_SECS:-300}"
+WITNESS_CHECK="${MIRES_WITNESS_CHECK:-1}"
 
 tmp=$(mktemp -d)
 preexisting_locks=()
@@ -129,7 +126,7 @@ const errFd = fs.openSync(stderrFile, "w");
 const child = spawn(cmd, args, {
   stdio: ["ignore", outFd, errFd],
   detached: true,
-  env: { ...process.env, MIRES_WITNESS_CHECK: "1" },
+  env: { ...process.env, MIRES_WITNESS_CHECK: process.env.MIRES_WITNESS_CHECK ?? "1" },
 });
 
 let timedOut = false;
@@ -149,7 +146,7 @@ child.on("exit", (code, signal) => {
 ' "$timeout_secs" "$stdout_file" "$stderr_file" "$@"
 }
 
-echo "=== Phase 4C Multi-Crate Stress Apps E2E ==="
+echo "=== Multi-Crate Applications E2E ==="
 echo "Node:    $(node --version)"
 if [ "$has_bun" -eq 1 ]; then
 	echo "Bun:     $(bun --version)"
@@ -158,26 +155,8 @@ else
 fi
 echo "Apps:    ${APPS[*]}"
 echo "Profiles:${PROFILES[*]}"
+echo "Witness: MIRES_WITNESS_CHECK=${WITNESS_CHECK}"
 echo "Timeout: ${BUILD_TIMEOUT_SECS}s per build"
-if [ "$skip_known_bugs" -eq 1 ]; then
-	echo "Mode:    --skip-known-bugs (unresolved cases in examples/apps/discovered-bugs.json)"
-	node - "$root/examples/apps/discovered-bugs.json" >"$tmp/unresolved.tsv" <<'NODE'
-const { bugs } = require(process.argv[2]);
-for (const { id, status, app, affected_profiles } of bugs) {
-  if (!["open", "unresolved", "deferred"].includes(status)) continue;
-  if (!Array.isArray(affected_profiles) || ![app, id, ...affected_profiles].every(
-    value => typeof value === "string" && value.length && !/[\t\r\n]/.test(value)
-  )) {
-    throw new Error(`Invalid unresolved bug in discovered-bugs.json (${id})`);
-  }
-  for (const profile of affected_profiles) {
-    console.log([app, profile, id].join("\t"));
-  }
-}
-NODE
-else
-	echo "Mode:    strict (all apps x profiles required to pass)"
-fi
 echo ""
 
 summary_rows="$tmp/summary.tsv"
@@ -216,29 +195,12 @@ for app in "${APPS[@]}"; do
 	echo "    native ${digest_key}=${native_digest}"
 
 	echo "==> [$app] 2. Differential unit test parity (cargo mires test --diff --compare-stdout)"
-	MIRES_WITNESS_CHECK=1 "$cargo_mires" test \
+	MIRES_WITNESS_CHECK="$WITNESS_CHECK" "$cargo_mires" test \
 		--diff --compare-stdout \
 		--manifest-path "$manifest" \
 		--target-dir "$app_target_dir"
 
 	for profile in "${PROFILES[@]}"; do
-		known_bug=""
-		if [ "$skip_known_bugs" -eq 1 ]; then
-			# Qualified profiles can describe a different witness mode.
-			while IFS=$'\t' read -r bug_app bug_profile bug_id; do
-				if [ "$bug_app" = "$app" ] && [ "$bug_profile" = "$profile" ]; then
-					known_bug="${known_bug:+$known_bug,}$bug_id"
-				fi
-			done <"$tmp/unresolved.tsv"
-		fi
-		if [ -n "$known_bug" ]; then
-			echo "==> [$app] 3.${profile} SKIPPED unresolved bug $known_bug (see examples/apps/discovered-bugs.json)"
-			printf "%s\t%s\t%s\t-\t-\tXFAIL(%s)\tXFAIL(%s)\n" \
-				"$app" "$profile" "$native_digest" "$known_bug" "$known_bug" \
-				>>"$summary_rows"
-			continue
-		fi
-
 		out_dir="$tmp/out-$app-$profile"
 		extra_flags=()
 		check_npm_dir=""
@@ -247,7 +209,7 @@ for app in "${APPS[@]}"; do
 			check_npm_dir="$out_dir"
 		fi
 
-		flags_label="MIRES_WITNESS_CHECK=1"
+		flags_label="MIRES_WITNESS_CHECK=${WITNESS_CHECK}"
 		if [ "${#extra_flags[@]}" -gt 0 ]; then
 			flags_label="${flags_label} ${extra_flags[*]}"
 		fi
@@ -256,7 +218,7 @@ for app in "${APPS[@]}"; do
 		build_err_file="$tmp/build-$app-$profile.err"
 
 		set +e
-		run_build_with_timeout "$BUILD_TIMEOUT_SECS" "$build_json_file" "$build_err_file" \
+		MIRES_WITNESS_CHECK="$WITNESS_CHECK" run_build_with_timeout "$BUILD_TIMEOUT_SECS" "$build_json_file" "$build_err_file" \
 			"$cargo_mires" build \
 			--manifest-path "$manifest" \
 			--profile "$profile" \
@@ -342,7 +304,7 @@ for app in "${APPS[@]}"; do
 done
 
 echo "========================================================================"
-echo "SUMMARY: Phase 4C Multi-Crate Composed Stress Apps"
+echo "SUMMARY: Multi-Crate Applications E2E"
 echo "========================================================================"
 printf "%-18s %-14s %-18s %11s %11s %-19s %-19s\n" \
 	"APP" "PROFILE" "DIGEST" "RAW" "GZIP" "NODE" "BUN"
@@ -382,7 +344,7 @@ fi
 
 echo ""
 if [ "$failures" -gt 0 ]; then
-	echo "=== PHASE 4C STRESS APPS E2E FAILED ($failures failure(s); see examples/apps/discovered-bugs.json) ===" >&2
+	echo "=== MULTI-CRATE APPLICATIONS E2E FAILED ($failures failure(s)) ===" >&2
 	exit 1
 fi
-echo "=== ALL PHASE 4C STRESS APPS E2E PASSED ==="
+echo "=== ALL MULTI-CRATE APPLICATIONS E2E PASSED ==="

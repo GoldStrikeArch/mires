@@ -25,7 +25,7 @@ export MIRES_WITNESS_CHECK=1
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-node --test scripts/apps-e2e.test.mjs scripts/native-values.test.mjs scripts/host-future-driver.test.mjs \
+node --test scripts/native-values.test.mjs scripts/host-future-driver.test.mjs \
     scripts/runtime-*.test.mjs \
     packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs
 # Removing no-op landing pads must not change which bodies keep executable cleanup.

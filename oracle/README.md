@@ -28,9 +28,8 @@ The last command uses TypeScript from the root npm install. For either of the la
 
 Keep upstream assertions intact. Record exclusions and their reasons in the relevant manifest or skiplist. Remove exclusions when the cases pass.
 
-- The [UI and Miri](rustc-ui-upstream/manifest.json) and [crate](upstream-crates/manifest.json) manifests select upstream cases.
+- The [UI and Miri](rustc-ui-upstream/manifest.json) and [crate](upstream-crates/manifest.json) manifests select upstream cases; active UI and Miri harness exclusions live in [rustc-ui-upstream/discovered-bugs.json](rustc-ui-upstream/discovered-bugs.json).
 - Check the skiplists for [core](coretests/skiplist.json), [alloc](alloctests/skiplist.json), [internal collections](alloc-internal/skiplist.json), [std](std-tests/skiplist.json) and [safe Rust](adversarial-safe/skiplist.json).
-- Look up previously discovered failures in the [crate](crates/discovered-bugs.json) and [UI and Miri](rustc-ui-upstream/discovered-bugs.json) regression records.
 
 ## Benchmarks
 
