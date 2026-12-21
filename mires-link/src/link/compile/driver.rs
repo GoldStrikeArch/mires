@@ -4658,11 +4658,12 @@ impl<'a> PhaseABuilt<'a> {
                         heap: &snapshot.heap,
                     };
                     let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
-                        crate::plan::native_types::plan_and_commit(
+                        crate::plan::native_types::plan_and_commit_post_o(
                             self.core.table,
                             &self.funcs,
                             &repr_live,
                             &repr_cx,
+                            repr.outcome(),
                         )
                     });
                     let verify_snapshot =
@@ -4678,10 +4679,15 @@ impl<'a> PhaseABuilt<'a> {
                             )
                         });
                     let upgraded_modes = NativeContainerModes::from_heap(&snapshot.heap);
-                    if NativeContainerModes::from_heap(&verify_snapshot.heap) == upgraded_modes {
-                        let mut post_o_repr_changed = !new_repr.ssa_bodies.is_empty();
+                    if NativeContainerModes::from_heap(&verify_snapshot.heap) == upgraded_modes
+                        && repr.outcome().is_compatible_post_o_upgrade(&new_repr)
+                    {
+                        let mut post_o_repr_changed = false;
                         for (name, ssa_func) in &new_repr.ssa_bodies {
-                            self.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                            if !repr.outcome().ssa_bodies.contains_key(name) {
+                                self.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                                post_o_repr_changed = true;
+                            }
                         }
                         if !new_repr.authenticated_random_state_ctors.is_empty() {
                             let rs_dirty =
@@ -4696,6 +4702,10 @@ impl<'a> PhaseABuilt<'a> {
                         if post_o_repr_changed {
                             effects.mark_stale();
                         }
+                        let mut new_repr = new_repr;
+                        let mut merged_touched = repr.outcome().touched.clone();
+                        merged_touched.extend(new_repr.touched.iter().cloned());
+                        new_repr.touched = merged_touched;
                         repr.replace_applied(new_repr, upgraded_modes);
                         Some(verify_snapshot)
                     } else {
@@ -5610,17 +5620,15 @@ impl LaneCore<'_> {
                 drop_glue: &self.indexes.drop_glue,
                 heap: self.indexes.heap(),
             };
-            let new_repr =
-                crate::plan::native_types::plan_and_commit(self.table, funcs, &repr_live, &repr_cx);
+            let new_repr = crate::plan::native_types::plan_and_commit_post_o(
+                self.table,
+                funcs,
+                &repr_live,
+                &repr_cx,
+                repr.outcome(),
+            );
             let cur = repr.outcome();
-            if !cur
-                .committed_rcfree_types
-                .is_subset(&new_repr.committed_rcfree_types)
-                || !cur.noop_drop_glues.is_subset(&new_repr.noop_drop_glues)
-                || !cur
-                    .committed_native_types
-                    .is_subset(&new_repr.committed_native_types)
-            {
+            if !cur.is_compatible_post_o_upgrade(&new_repr) {
                 self.indexes.heap_state.heap.utf16_str_enabled = false;
                 return false;
             }

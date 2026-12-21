@@ -8320,6 +8320,7 @@ mod tests {
             crate::env::EnvKnob::Utf16Str,
             crate::env::EnvKnob::HostStr,
             crate::env::EnvKnob::DisableRcCell,
+            crate::env::EnvKnob::WitnessCheck,
         ] {
             let mut map = BTreeMap::new();
             map.insert(knob, "0".to_owned());

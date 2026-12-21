@@ -97,8 +97,8 @@ use containers::{
 pub(crate) use containers::{is_raw_vec_drop_glue, vec_item_ty};
 pub(crate) use isolation::leaf_unsized_tail_ty;
 use isolation::{
-    scan_func_for_conversion_hooks_and_addr_taken, verify_tier_a_isolation, ConversionHookFlags,
-    TierAIsolation,
+    func_has_unsized_dyn_byte_access, scan_func_for_conversion_hooks_and_addr_taken,
+    verify_tier_a_isolation, ConversionHookFlags, TierAIsolation,
 };
 
 pub(super) fn debug_enabled() -> bool {
@@ -2345,6 +2345,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             unowned_vec_consumers: BTreeSet<TypeId>,
             hooks: ConversionHookFlags,
             has_int_to_ptr: bool,
+            has_unsized_dyn_byte_access: bool,
             world2_flags: World2FuncFlags,
             addr_taken_items: BTreeSet<JsName>,
             packed_arr_candidates: BTreeSet<TypeId>,
@@ -2409,6 +2410,11 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                 if !local.has_int_to_ptr && scan_func_for_int_to_ptr(func, &interns.types, interns)
                 {
                     local.has_int_to_ptr = true;
+                }
+                if !local.has_unsized_dyn_byte_access
+                    && func_has_unsized_dyn_byte_access(func, &interns.types, interns)
+                {
+                    local.has_unsized_dyn_byte_access = true;
                 }
                 if !local.world2_flags.is_all() {
                     local.world2_flags.merge(scan_func_for_world2_flags(
@@ -2504,6 +2510,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                 .rc_retyped_types
                 .extend(partial.hooks.rc_retyped_types);
             state.has_int_to_ptr |= partial.has_int_to_ptr;
+            state.has_fallback_byte_retype |= partial.has_unsized_dyn_byte_access;
             state.world2_flags.merge(partial.world2_flags);
             state.addr_taken_items.extend(partial.addr_taken_items);
             state

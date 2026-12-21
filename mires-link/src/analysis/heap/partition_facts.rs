@@ -69,7 +69,9 @@ use super::containers::{
     is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys,
     scan_func_for_packed_arr_vecs_cached, vec_item_ty, vec_resize_is_ta, EmbeddedArrVecCache,
 };
-use super::isolation::{collect_func_rc_retyped_types, func_has_byte_retype_candidate};
+use super::isolation::{
+    collect_func_rc_retyped_types, func_has_byte_retype_candidate, func_has_unsized_dyn_byte_access,
+};
 use super::{
     dead_inline_intrinsic_fallbacks, debug_enabled, debug_verbose, is_global_alloc_impl_item,
     is_raw_alloc_shim_name, is_rc_or_sync_item, item_std_op, non_adt_box_key,
@@ -145,7 +147,7 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 11;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 12;
 
 // Bitflags packed into `ItemHeapFact::flags`.
 const FLAG_IS_ROOT: u32 = 1 << 0;
@@ -2648,6 +2650,9 @@ pub fn scan_partition_heap_facts<F: Borrow<Func>>(
             if func_has_byte_retype_candidate(func, ty_table, pod_flat) {
                 flags |= FLAG_HAS_BYTE_RETYPE_CANDIDATE;
             }
+            if func_has_unsized_dyn_byte_access(func, ty_table, interns) {
+                flags |= FLAG_FB_BYTE_RETYPE;
+            }
             let mut rc_tys = BTreeSet::new();
             if collect_func_rc_retyped_types(func, ty_table, interns, &mut rc_tys) {
                 flags |= FLAG_HAS_RC_RETYPE;
@@ -3423,6 +3428,9 @@ fn run_partition_heap_reachability_dense(
                 }
                 if fact.has_flag(FLAG_HAS_INT_TO_PTR) {
                     flags.has_int_to_ptr = true;
+                }
+                if fact.has_flag(FLAG_FB_BYTE_RETYPE) {
+                    flags.has_fallback_byte_retype = true;
                 }
                 if fact.has_flag(FLAG_HAS_PTR_MASK_OR_BITOP) {
                     flags.world2_flags.has_ptr_mask_or_bitop = true;

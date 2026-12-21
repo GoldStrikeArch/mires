@@ -62,12 +62,12 @@ pub enum EnvKnob {
     HostStr,
     /// `MIRES_DISABLE_RC_CELL`: disable `Rc`/`Cell` representation planning (`plan/rc_cell.rs`).
     DisableRcCell,
+    /// `MIRES_WITNESS_CHECK`: force optimizer/ptr-world witness verification (`opt/witness.rs`, `analysis/ptr_world`).
+    WitnessCheck,
 
     // --- Codegen / verification: disk-cache-bypassing ---
     /// `MIRES_DYNAMIC_WITNESS`: emit dynamic runtime shadow witness checks (`opt/dynamic_witness.rs`).
     DynamicWitness,
-    /// `MIRES_WITNESS_CHECK`: force optimizer/ptr-world witness verification (`opt/witness.rs`, `analysis/ptr_world`).
-    WitnessCheck,
     /// `MIRES_WITNESS_STRICT`: fail link on any witness failure (`opt/witness.rs`, overridable per link via `StrictZeroFailuresGuard`).
     WitnessStrict,
     /// `MIRES_ASSERT_ZERO_WITNESS_FAILURES`: legacy alias for `MIRES_WITNESS_STRICT` (`opt/witness.rs`).
@@ -141,9 +141,9 @@ impl EnvKnob {
         Self::Utf16Str,
         Self::HostStr,
         Self::DisableRcCell,
+        Self::WitnessCheck,
         // Codegen / verification: disk-cache-bypassing
         Self::DynamicWitness,
-        Self::WitnessCheck,
         Self::WitnessStrict,
         Self::AssertZeroWitnessFailures,
         Self::WitnessFault,
@@ -288,10 +288,10 @@ impl EnvKnob {
             | Self::World2Raw
             | Self::Utf16Str
             | Self::HostStr
-            | Self::DisableRcCell => EnvEffect::Codegen(CacheRule::InKey),
+            | Self::DisableRcCell
+            | Self::WitnessCheck => EnvEffect::Codegen(CacheRule::InKey),
 
             Self::DynamicWitness
-            | Self::WitnessCheck
             | Self::WitnessStrict
             | Self::AssertZeroWitnessFailures
             | Self::WitnessFault
@@ -482,9 +482,13 @@ mod tests {
         assert_eq!(EnvKnob::ExplainRepr.scope(), EnvScope::PerLink);
 
         // Disk cache bypass checks.
+        // `WitnessCheck` is cache-keyed (`InKey`) rather than bypassed: partitions persist
+        // `witnesses_recorded` and reject `witnesses_failed > 0`, so keying separates
+        // witness-checked entries from unchecked entries while preserving warm ThinLTO cache
+        // hits under `MIRES_WITNESS_CHECK=1`. `WitnessStrict`, `WitnessFault`, and
+        // `DynamicWitness` still force full bypass.
         for knob in [
             EnvKnob::DynamicWitness,
-            EnvKnob::WitnessCheck,
             EnvKnob::WitnessStrict,
             EnvKnob::AssertZeroWitnessFailures,
             EnvKnob::WitnessFault,
@@ -496,6 +500,8 @@ mod tests {
         ] {
             assert!(knob.bypasses_disk_cache(), "{knob} must bypass disk cache");
         }
+        assert!(EnvKnob::WitnessCheck.in_cache_key());
+        assert!(!EnvKnob::WitnessCheck.bypasses_disk_cache());
         assert!(EnvKnob::ThinLto.in_cache_key());
         assert!(!EnvKnob::ThinLto.bypasses_disk_cache());
     }

@@ -1197,17 +1197,10 @@ fn run_thin_lto_misses(
                         drop_glue: &drop_glue_index,
                         heap: &eff_heap.heap,
                     };
-                    let new_repr = crate::plan::native_types::plan_and_commit(
-                        table, &all_refs, &repr_live, &repr_cx,
+                    let new_repr = crate::plan::native_types::plan_and_commit_post_o(
+                        table, &all_refs, &repr_live, &repr_cx, &repr,
                     );
-                    if !repr
-                        .committed_rcfree_types
-                        .is_subset(&new_repr.committed_rcfree_types)
-                        || !repr.noop_drop_glues.is_subset(&new_repr.noop_drop_glues)
-                        || !repr
-                            .committed_native_types
-                            .is_subset(&new_repr.committed_native_types)
-                    {
+                    if !repr.is_compatible_post_o_upgrade(&new_repr) {
                         eff_heap.heap.utf16_str_enabled = false;
                     } else {
                         let new_ssa: Vec<(JsName, VerifiedFunc<PreAbi>)> = new_repr
@@ -1819,6 +1812,7 @@ fn run_whole_program_post_o_refresh(
         }
     }
 
+    let mut new_post_o_ssa: Vec<(JsName, VerifiedFunc<PreAbi>)> = Vec::new();
     crate::profile::time("thin_lto.b1_post_o_heap", || {
         let all_refs = collect_all_pre_abi_refs(part_pre_abi, extra_pre_abi);
         if plan.str_prov.is_fat_decoupled() {
@@ -1853,7 +1847,9 @@ fn run_whole_program_post_o_refresh(
                 heap: &analysis.plan,
             };
             let new_repr = crate::profile::time("thin_lto.b1_native_types.post_o", || {
-                crate::plan::native_types::plan_and_commit(table, &all_refs, &repr_live, &repr_cx)
+                crate::plan::native_types::plan_and_commit_post_o(
+                    table, &all_refs, &repr_live, &repr_cx, repr,
+                )
             });
             let (verify_bv, verify_analysis) = EffectiveHeapState::compute_from_funcs(
                 table,
@@ -1870,8 +1866,18 @@ fn run_whole_program_post_o_refresh(
                 verify_analysis.plan.native_string_enabled,
                 verify_analysis.plan.native_vec_enabled,
             ) == upgraded_modes
+                && repr.is_compatible_post_o_upgrade(&new_repr)
             {
+                new_post_o_ssa = new_repr
+                    .ssa_bodies
+                    .iter()
+                    .filter(|(name, _)| !repr.ssa_bodies.contains_key(*name))
+                    .map(|(name, f)| (name.clone(), f.clone()))
+                    .collect();
+                let mut merged_touched = std::mem::take(&mut repr.touched);
+                merged_touched.extend(new_repr.touched.iter().cloned());
                 *repr = new_repr;
+                repr.touched = merged_touched;
                 eff_heap.locked_native_modes = upgraded_modes;
                 eff_heap.install_from_funcs(
                     table,
@@ -1886,17 +1892,17 @@ fn run_whole_program_post_o_refresh(
         }
         eff_heap.install_from_funcs(table, &all_refs, &repr.bodies, plan, byte_views, analysis);
     });
-    if !repr.ssa_bodies.is_empty() {
-        for entry in part_pre_abi.iter_mut() {
-            for (name, ssa_func) in &repr.ssa_bodies {
-                if entry.funcs.contains_key(name) {
+    if !new_post_o_ssa.is_empty() {
+        for (name, ssa_func) in new_post_o_ssa {
+            let mut inserted = false;
+            for entry in part_pre_abi.iter_mut() {
+                if entry.funcs.contains_key(&name) {
                     entry.funcs.insert(name.clone(), Ok(ssa_func.clone()));
+                    inserted = true;
                 }
             }
-        }
-        for (name, ssa_func) in &repr.ssa_bodies {
-            if extra_pre_abi.contains_key(name) {
-                extra_pre_abi.insert(name.clone(), Ok(ssa_func.clone()));
+            if !inserted && extra_pre_abi.contains_key(&name) {
+                extra_pre_abi.insert(name, Ok(ssa_func));
             }
         }
     }

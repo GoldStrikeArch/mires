@@ -83,6 +83,10 @@ pub(crate) struct ReprOutcome {
     /// Committed collection `TypeId`s paired with their [`NativeCollectionKind`] (single source
     /// of truth for [`Self::has_native_map`]).
     committed_collections: BTreeMap<TypeId, NativeCollectionKind>,
+    /// Committed per-collection `(MapRewriteOpts, MapLowerConfig)` decisions from this planning
+    /// pass, used to keep post-Phase-O re-planning consistent with any `OpKind::NativeMap` ops
+    /// already inlined into callers during Phase O.
+    pub(crate) committed_map_configs: BTreeMap<TypeId, (MapRewriteOpts, MapLowerConfig)>,
     /// Every collection, iterator, `Rc`/`Arc`, and `RefCell`/`Ref`/`RefMut` `TypeId` whose runtime
     /// representation was committed to a native JS carrier, so Phase B2 `abi_flat` never expands
     /// their baseline Rust struct fields.
@@ -131,6 +135,22 @@ impl ReprOutcome {
         !self.committed_rc_cell_types.is_empty()
     }
 
+    /// Returns `true` when `new_repr` preserves every `rcfree`, no-op drop, native-type, and
+    /// collection-lowering config committed in `self` so post-Phase-O re-planning cannot
+    /// contradict `OpKind::NativeMap` ops or pruned drops already baked into callers during Phase O.
+    pub(crate) fn is_compatible_post_o_upgrade(&self, new_repr: &Self) -> bool {
+        self.committed_rcfree_types
+            .is_subset(&new_repr.committed_rcfree_types)
+            && self.noop_drop_glues.is_subset(&new_repr.noop_drop_glues)
+            && self
+                .committed_native_types
+                .is_subset(&new_repr.committed_native_types)
+            && self
+                .committed_map_configs
+                .iter()
+                .all(|(ty, prev)| new_repr.committed_map_configs.get(ty) == Some(prev))
+    }
+
     /// What a lane retry falls back to: accounting kept, commit disowned.
     pub fn emptied(&self) -> ReprOutcome {
         let mut block = self.block.clone();
@@ -149,6 +169,7 @@ impl ReprOutcome {
             bodies: BTreeMap::new(),
             ssa_bodies: BTreeMap::new(),
             committed_collections: BTreeMap::new(),
+            committed_map_configs: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
             committed_iter_types: BTreeSet::new(),
             committed_rc_cell_types: BTreeSet::new(),
@@ -725,6 +746,30 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
 ) -> ReprOutcome {
+    plan_and_commit_with_locked(table, funcs, live, cx, None)
+}
+
+/// Post-Phase-O re-planning entry point that pins already-committed collection lowering configs
+/// (`unboxed_values`, `tier1`, `preserve_key`, `iter_snapshot`) to `prev` so un-inlined methods
+/// and `NativeBody` rewrites stay 100% representation-identical with `OpKind::NativeMap` ops
+/// already inlined into callers during Phase O.
+pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    prev: &ReprOutcome,
+) -> ReprOutcome {
+    plan_and_commit_with_locked(table, funcs, live, cx, Some(&prev.committed_map_configs))
+}
+
+fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    locked_map_configs: Option<&BTreeMap<TypeId, (MapRewriteOpts, MapLowerConfig)>>,
+) -> ReprOutcome {
     let allocator_provider = table
         .values()
         .fold(AllocatorProvider::Unknown, |acc, item| {
@@ -935,6 +980,7 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
                 &audit,
                 first_glue.as_ref(),
                 cx,
+                locked_map_configs,
             ) {
                 Ok(validated) => {
                     next_rewrites.insert(canon, validated);
@@ -992,6 +1038,7 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
         cx,
         &mut outcome,
     );
+    outcome.committed_map_configs = committed_map_configs;
 
     // 6. Authenticate reachable `RandomState::{new, default}` constructors for dead/discarded
     //    elimination right before post-repr Phase O.
@@ -1023,6 +1070,9 @@ struct TypeAudit {
     /// Map TypeIds whose native iterator appears in `OpKind::Deref` or a multi-use `OpKind::Copy`,
     /// requiring snapshot `{ a, i }` iterators so shallow copies remain independent cursors.
     maps_with_iter_copy: BTreeSet<TypeId>,
+    /// `NativeMapMeta` already baked into reachable caller functions by an earlier pre-Phase-O
+    /// `plan_and_commit` + Phase O inlining pass (`None` marks conflicting metas for the same map).
+    baked_native_map_meta: BTreeMap<TypeId, Option<mires_jir_ssa::repr::NativeMapMeta>>,
 }
 
 fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
@@ -5930,6 +5980,18 @@ fn audit_func(
                         }
                     }
                 }
+                OpKind::NativeMap(nm) if active_maps.contains(&nm.meta.map_ty) => {
+                    match audit.baked_native_map_meta.entry(nm.meta.map_ty) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(nm.meta));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            if *slot.get() != Some(nm.meta) {
+                                *slot.get_mut() = None;
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             if repr_debug() && audit.disqualified_maps.len() > before_op.len() {
@@ -6648,6 +6710,7 @@ fn validate_collection_group_items(
     audit: &TypeAudit,
     element_glue: Option<&JsName>,
     cx: &ReprCx<'_>,
+    locked_map_configs: Option<&BTreeMap<TypeId, (MapRewriteOpts, MapLowerConfig)>>,
 ) -> Result<ValidatedMapRewrites, String> {
     let canon_map_ty = *group.iter().next().expect("non-empty map group");
     let bstr = true;
@@ -6675,7 +6738,7 @@ fn validate_collection_group_items(
                 kind == NativeCollectionKind::StdHashMap,
             )
         });
-    let map_cfg = MapLowerConfig { bstr, preserve_key };
+    let mut map_cfg = MapLowerConfig { bstr, preserve_key };
 
     let has_value_ref_iter = items_for_group.iter().any(|name| {
         supported_map_items
@@ -6805,10 +6868,107 @@ fn validate_collection_group_items(
                 })
             })
         });
-    let opts = MapRewriteOpts {
+    let mut opts = MapRewriteOpts {
         unboxed_values,
         tier1,
         iter_snapshot,
+    };
+
+    // Pin to any previously committed post-Phase-O config so un-inlined methods and `NativeBody`
+    // rewrites cannot diverge from `OpKind::NativeMap` ops already inlined into callers.
+    if let Some(locked) = locked_map_configs {
+        let mut group_locked: Option<(MapRewriteOpts, MapLowerConfig)> = None;
+        for &m in group {
+            if let Some(&prev) = locked.get(&m) {
+                match group_locked {
+                    None => group_locked = Some(prev),
+                    Some(existing) if existing == prev => {}
+                    Some(_) => {
+                        return Err(
+                            "legality.post-o-map-config-conflict group has conflicting prior configs"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((prev_opts, prev_cfg)) = group_locked {
+            if (prev_opts.unboxed_values && !opts.unboxed_values)
+                || (!prev_cfg.preserve_key && map_cfg.preserve_key)
+                || (prev_opts.tier1.is_some() && opts.tier1 != prev_opts.tier1)
+                || (!prev_opts.iter_snapshot && opts.iter_snapshot)
+                || prev_cfg.bstr != map_cfg.bstr
+            {
+                return Err(
+                    "legality.post-o-map-config-drift post-O audit stricter than prior config"
+                        .to_owned(),
+                );
+            }
+            opts = prev_opts;
+            map_cfg = prev_cfg;
+        }
+    }
+
+    // Defense in depth: even without `locked_map_configs`, honor any `OpKind::NativeMap` metadata
+    // already baked into live caller functions and fail closed on conflicting metas.
+    for &m in group {
+        if let Some(baked_slot) = audit.baked_native_map_meta.get(&m) {
+            let Some(baked) = baked_slot else {
+                return Err(
+                    "legality.post-o-baked-meta-conflict conflicting NativeMapMeta in callers"
+                        .to_owned(),
+                );
+            };
+            if !baked.unboxed_values {
+                opts.unboxed_values = false;
+            } else if !opts.unboxed_values {
+                return Err(
+                    "legality.post-o-baked-meta-drift baked unboxed NativeMap conflicts with boxed audit"
+                        .to_owned(),
+                );
+            }
+            if baked.preserve_key {
+                map_cfg.preserve_key = true;
+            } else if map_cfg.preserve_key {
+                return Err(
+                    "legality.post-o-baked-meta-drift baked non-preserved key conflicts with preserve_key"
+                        .to_owned(),
+                );
+            }
+            match baked.kind {
+                mires_jir_ssa::repr::NativeMapKind::JsMap
+                | mires_jir_ssa::repr::NativeMapKind::JsSet => {
+                    opts.tier1 = None;
+                }
+                mires_jir_ssa::repr::NativeMapKind::Tier1Map
+                | mires_jir_ssa::repr::NativeMapKind::Tier1Set => {
+                    if opts.tier1.is_none() {
+                        return Err(
+                            "legality.post-o-baked-meta-drift baked Tier1 NativeMap conflicts with JsMap audit"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let tier1 = opts.tier1;
+    let check_ssa_baked_meta = |ssa_func: &VerifiedFunc<PreAbi>| -> Result<(), String> {
+        for block in &ssa_func.blocks {
+            for op in &block.plain_ops {
+                if let OpKind::NativeMap(nm) = &op.kind {
+                    if let Some(baked_slot) = audit.baked_native_map_meta.get(&nm.meta.map_ty) {
+                        if *baked_slot != Some(nm.meta) {
+                            return Err(
+                                "legality.post-o-baked-meta-mismatch emitted NativeMapMeta differs from caller"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     };
 
     let mut rewrites: Vec<(JsName, NativeBody)> = Vec::with_capacity(items_for_group.len());
@@ -6894,6 +7054,7 @@ fn validate_collection_group_items(
                         if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
                             map::try_build_ssa_op(item_id, &lcx, kind, map_op, opts, map_cfg)
                         }) {
+                            check_ssa_baked_meta(&ssa_func)?;
                             ssa_bodies.push((name.clone(), ssa_func));
                             continue;
                         }
@@ -6937,6 +7098,7 @@ fn validate_collection_group_items(
                         } else if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
                             map::try_build_ssa_op(item_id, &lcx, kind, map_op, opts, map_cfg)
                         }) {
+                            check_ssa_baked_meta(&ssa_func)?;
                             ssa_bodies.push((name.clone(), ssa_func));
                             continue;
                         }
@@ -15601,6 +15763,145 @@ mod tests {
         assert!(
             !vmut_meta.unboxed_values,
             "HostHashMap with values_mut() MUST disable unboxed_values"
+        );
+
+        // Post-Phase-O consistency: once `out_vmut` committed `unboxed_values = false`, a
+        // post-O re-run (`plan_and_commit_post_o`) after `values_mut()` was inlined away MUST
+        // stay pinned to `unboxed_values = false` instead of flipping to `true` and diverging
+        // from already-inlined `OpKind::NativeMap` ops in callers.
+        assert!(
+            !out_vmut.is_compatible_post_o_upgrade(&out_keys),
+            "post-O upgrade must reject unboxed_values drift (false -> true)"
+        );
+        let out_post_o = {
+            let id_entry = ItemId {
+                definition: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 710,
+                },
+                instantiation: 710,
+            };
+            let id_hnew = ItemId {
+                definition: DefinitionId {
+                    crate_id: mires_crate,
+                    local_hash: 711,
+                },
+                instantiation: 711,
+            };
+            let mut eb = FuncBuilder::new(id_entry, mk_sig(vec![], unit));
+            let v_hm = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: id_hnew,
+                        link_name: s_new,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                host_hm_ty,
+                OriginId(0),
+            );
+            let _ = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeMap(Box::new(mires_jir_ssa::repr::NativeMapOp {
+                    meta: vmut_meta,
+                    action: mires_jir_ssa::repr::NativeMapAction::Len { map: v_hm },
+                })),
+                u32_ty,
+                OriginId(0),
+            );
+            let u = eb.op(
+                FuncBuilder::ENTRY,
+                OpKind::Aggregate {
+                    ty: unit,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                unit,
+                OriginId(0),
+            );
+            eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(u)));
+            let items = vec![
+                mk_item(
+                    "entry",
+                    710,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], unit),
+                    vec!["hm_new"],
+                    true,
+                ),
+                mk_item_with_path(
+                    "hm_new",
+                    mires_crate,
+                    711,
+                    "mires::collections::map::HostHashMap::new",
+                    p_host_new,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![], host_hm_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "host_keys",
+                    mires_crate,
+                    712,
+                    "mires::collections::map::HostHashMap::keys",
+                    p_host_keys,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![ref_host_hm], host_keys_ty),
+                    vec![],
+                    false,
+                ),
+                mk_item_with_path(
+                    "host_values_mut",
+                    mires_crate,
+                    713,
+                    "mires::collections::map::HostHashMap::values_mut",
+                    p_host_vmut,
+                    &interns,
+                    BodySemantic::Ordinary,
+                    mk_sig(vec![mut_host_hm], host_vmut_ty),
+                    vec![],
+                    false,
+                ),
+            ];
+            let mut table = BTreeMap::new();
+            let mut live = BTreeSet::new();
+            for it in items {
+                live.insert(it.name.clone());
+                table.insert(it.name.clone(), it);
+            }
+            let mut funcs = BTreeMap::new();
+            funcs.insert(JsName::new("entry".to_owned()), Ok(eb.finish()));
+            let drop_glue = DropGlueIndex::default();
+            let opts = Opts::default();
+            let heap = HeapPlan::default();
+            let cx = ReprCx {
+                opts: &opts,
+                heap: &heap,
+                drop_glue: &drop_glue,
+            };
+            // Even plain `plan_and_commit` (without locked configs) must honor baked caller meta.
+            let out_baked = plan_and_commit(&table, &funcs, &live, &cx);
+            assert!(
+                !find_new_meta(&out_baked).unboxed_values,
+                "baked boxed NativeMapMeta in caller must keep unboxed_values = false"
+            );
+            plan_and_commit_post_o(&table, &funcs, &live, &cx, &out_vmut)
+        };
+        assert!(
+            !find_new_meta(&out_post_o).unboxed_values,
+            "plan_and_commit_post_o must pin unboxed_values = false to prior ReprOutcome"
+        );
+        assert!(
+            out_vmut.is_compatible_post_o_upgrade(&out_post_o),
+            "pinned post-O ReprOutcome must satisfy is_compatible_post_o_upgrade"
         );
     }
 }

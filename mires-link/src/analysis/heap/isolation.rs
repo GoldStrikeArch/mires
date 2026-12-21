@@ -19,7 +19,7 @@ use mires_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, 
 use crate::analysis::byte_views::{reachable_blocks, ByteViewPlan};
 use crate::analysis::dataflow::SsaFlowGraph;
 use crate::analysis::graph::Lattice;
-use crate::analysis::intrinsic::IntrinsicId;
+use crate::analysis::intrinsic::{IntrinsicId, MemEffect};
 use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::std_index::{visit_const_fn_names, StdCrateIndex};
 use crate::item::{JsName, LinkItem};
@@ -689,6 +689,364 @@ pub(super) fn func_has_byte_retype_candidate(
         }
     }
     false
+}
+
+/// Returns `true` when `func` casts an unsized `dyn Trait` (or `dyn`-tailed ADT) pointer into a
+/// 1-byte pointer (`*const u8` / `*mut u8` / `i8` / `MaybeUninit<u8>`) and uses that erased byte
+/// pointer in a byte/memory-access operation (e.g. `Arc::from(Box<dyn T>)` / `Rc::from(Box<dyn T>)`
+/// calling `copy_nonoverlapping::<u8>`), rather than passing it solely to
+/// `StandardOperation::TypedDealloc` (as `Box<dyn Trait>::drop` does).
+///
+/// Because `cast.rs` lowers `*const dyn Trait -> *const u8` via `__rt.unref` without a static `$s`
+/// element stride (the concrete pointee layout is erased behind the vtable), runtime byte accesses
+/// require `_blocks` metadata on `Box::new` allocations (`TypedHeapMode::Off`).
+pub(super) fn func_has_unsized_dyn_byte_access(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+) -> bool {
+    let blocks = reachable_blocks(func, table);
+    let mut erased_vals: Vec<bool> = vec![false; func.values.len()];
+    let mut any_erased = false;
+
+    for &b_id in &blocks {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            let (Some(res), OpKind::Cast { kind, from, to, .. }) = (op.result, &op.kind) else {
+                continue;
+            };
+            if !matches!(
+                kind,
+                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute
+            ) {
+                continue;
+            }
+            if !target_is_dynamic(table, *from) {
+                continue;
+            }
+            let Some(to_pt) =
+                value::pointee_of(table, *to).or_else(|| peel_ptr_pointee(table, *to))
+            else {
+                continue;
+            };
+            let to_peeled = table.peeled(to_pt);
+            if value::size_of(table, to_peeled) == Some(1) && !table.is_indirect(to_peeled) {
+                if let Some(slot) = erased_vals.get_mut(res.0 as usize) {
+                    *slot = true;
+                    any_erased = true;
+                }
+            }
+        }
+    }
+    if !any_erased {
+        return false;
+    }
+
+    propagate_erased_dyn_byte_vals(func, table, &blocks, &mut erased_vals);
+    has_erased_dyn_byte_use(func, table, interns, &blocks, &erased_vals)
+}
+
+fn propagate_erased_dyn_byte_vals(
+    func: &Func,
+    table: &TypeTable,
+    blocks: &BTreeSet<RBlockId>,
+    erased_vals: &mut [bool],
+) {
+    let mut erased_cells: Vec<bool> = vec![false; func.cells.len()];
+    let is_erased = |v: ValueId, vals: &[bool]| vals.get(v.0 as usize).copied().unwrap_or(false);
+    let mark_val = |v: ValueId, vals: &mut [bool], changed: &mut bool| {
+        if let Some(slot) = vals.get_mut(v.0 as usize) {
+            if !*slot {
+                *slot = true;
+                *changed = true;
+            }
+        }
+    };
+
+    // Propagate erased byte pointers through intra-procedural forwarding ops and local cells.
+    for _ in 0..16 {
+        let mut changed = false;
+        for &b_id in blocks {
+            let Some(block) = func.blocks.get(b_id) else {
+                continue;
+            };
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        if let Some(res) = op.result {
+                            if is_erased(*src, erased_vals) {
+                                mark_val(res, erased_vals, &mut changed);
+                            }
+                        }
+                    }
+                    OpKind::Cast { kind, v, to, .. }
+                        if matches!(
+                            kind,
+                            CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Transmute
+                                | CastKind::Subtype
+                        ) && !is_tier_a_byte_retype_cast(
+                            table,
+                            None,
+                            *kind,
+                            *v_ty_or_to(func, *v, to),
+                            *to,
+                        ) =>
+                    {
+                        if let Some(res) = op.result {
+                            if is_erased(*v, erased_vals) {
+                                mark_val(res, erased_vals, &mut changed);
+                            }
+                        }
+                    }
+                    OpKind::Aggregate { ty, fields, .. } if is_single_field_wrapper(table, *ty) => {
+                        if let Some(res) = op.result {
+                            if fields.iter().any(|&f| is_erased(f, erased_vals)) {
+                                mark_val(res, erased_vals, &mut changed);
+                            }
+                        }
+                    }
+                    OpKind::Field { base, .. } => {
+                        if let Some(res) = op.result {
+                            if is_erased(*base, erased_vals) {
+                                mark_val(res, erased_vals, &mut changed);
+                            }
+                        }
+                    }
+                    OpKind::CellStore { cell, v } => {
+                        if is_erased(*v, erased_vals) {
+                            if let Some(slot) = erased_cells.get_mut(cell.0 as usize) {
+                                if !*slot {
+                                    *slot = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::CellLoad(cell) => {
+                        if let Some(res) = op.result {
+                            if erased_cells.get(cell.0 as usize).copied().unwrap_or(false) {
+                                mark_val(res, erased_vals, &mut changed);
+                            }
+                        }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::VtableEq { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::SliceView { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. } => {}
+                }
+            }
+            block.term.for_each_target(|target| {
+                if let Some(dst_block) = func.blocks.get(target.block) {
+                    for (&param, &arg) in dst_block.params.iter().zip(target.args.iter()) {
+                        if is_erased(arg, erased_vals) {
+                            mark_val(param, erased_vals, &mut changed);
+                        }
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn has_erased_dyn_byte_use(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    blocks: &BTreeSet<RBlockId>,
+    erased_vals: &[bool],
+) -> bool {
+    let is_erased = |v: ValueId| erased_vals.get(v.0 as usize).copied().unwrap_or(false);
+    let callee_is_dealloc_or_precondition = |callee: &RCallee| -> bool {
+        match callee {
+            RCallee::Direct { link_name, .. } => interns.str(*link_name).is_some_and(|s| {
+                is_raw_dealloc_shim(s)
+                    || ((s.starts_with("alloc$alloc$")
+                        || s.starts_with("std$alloc$")
+                        || s.starts_with("mires_std$alloc$"))
+                        && (s.contains("deallocate")
+                            || s.contains("dealloc$")
+                            || s.contains("mires_typed_dealloc")))
+                    || ((s.starts_with("core$")
+                        || s.starts_with("alloc$")
+                        || s.starts_with("std$"))
+                        && s.contains("precondition_check"))
+            }),
+            RCallee::Foreign { symbol, .. } => {
+                interns.str(*symbol).is_some_and(is_raw_dealloc_shim)
+            }
+            RCallee::Indirect { .. }
+            | RCallee::Virtual { .. }
+            | RCallee::Runtime { .. }
+            | RCallee::Nop => false,
+        }
+    };
+
+    for &b_id in blocks {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Intrinsic { name, args, .. } if args.iter().any(|&a| is_erased(a)) => {
+                    let id = IntrinsicId::from_interns(interns, *name);
+                    if matches!(id, IntrinsicId::Offset | IntrinsicId::ArithOffset)
+                        || !matches!(id.mem_effect(), MemEffect::Pure)
+                    {
+                        if super::debug_verbose() {
+                            eprintln!(
+                                "[heap.dyn_byte] intrinsic={:?} in {:?}",
+                                interns.str(*name),
+                                func.item
+                            );
+                        }
+                        return true;
+                    }
+                }
+                OpKind::Deref(ptr) if is_erased(*ptr) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] Deref in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::StoreThrough { ptr, .. } if is_erased(*ptr) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] StoreThrough in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::RawView {
+                    root: Root::Value(ptr),
+                    ..
+                } if is_erased(*ptr) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] RawView in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::Cast { kind, v, from, to }
+                    if is_erased(*v)
+                        && is_tier_a_byte_retype_cast(table, None, *kind, *from, *to) =>
+                {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] RetypeCast in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } if args.iter().any(|&a| is_erased(a))
+                    && !matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            StandardOperation::TypedDealloc | StandardOperation::TypedDeallocRaw
+                        )
+                    )
+                    && !callee_is_dealloc_or_precondition(callee) =>
+                {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] Call({callee:?}) in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::Host { args, .. } if args.iter().any(|&a| is_erased(a)) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] Host in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::SetField { v, .. } if is_erased(*v) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] SetField in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::SliceView { ptr, .. } if is_erased(*ptr) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] SliceView in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::SpillWrite { v, .. } if is_erased(*v) => {
+                    if super::debug_verbose() {
+                        eprintln!("[heap.dyn_byte] SpillWrite in {:?}", func.item);
+                    }
+                    return true;
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::VtableEq { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::SliceView { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. } => {}
+            }
+        }
+        if let RTerm::Return(Some(v)) = block.term {
+            if is_erased(v) {
+                if super::debug_verbose() {
+                    eprintln!("[heap.dyn_byte] Return in {:?}", func.item);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn v_ty_or_to<'a>(func: &'a Func, v: ValueId, fallback: &'a TypeId) -> &'a TypeId {
+    func.values.get(v).map_or(fallback, |vd| &vd.ty)
 }
 
 /// Whether `from -> to` casts a multi-byte non-all-byte pointer to a 1-byte pointer via
@@ -8592,5 +8950,248 @@ mod tests {
         plan.boxed_defs.clear();
         assert!(!plan.ty_needs_field_box_tracking(&interns.types, raw_tbl_ty));
         assert!(!plan.ty_needs_field_box_tracking(&interns.types, arc_inner_ty));
+    }
+
+    #[test]
+    fn unsized_dyn_byte_access_disables_tier_a_except_std_dealloc() {
+        #[derive(Clone, Copy)]
+        enum DynByteSink {
+            CopyNonoverlapping,
+            UserDeallocate,
+            TypedDeallocRaw,
+            StdGlobalDeallocateManaged,
+            ForeignRustDealloc,
+        }
+
+        let run_case = |sink: DynByteSink| {
+            let (mut interns, unit_ty, p_u8, _p_enum1, _p_slice_bool, p_dyn, _p_bool) =
+                build_box_drop_interns();
+            let s_copy = interns.intern_str("copy_nonoverlapping");
+            let s_user_dealloc = interns.intern_str("my_crate$deallocate$h1");
+            let s_typed_dealloc = interns.intern_str("mires_typed_dealloc_raw");
+            let s_std_dealloc = interns.intern_str("alloc$alloc$deallocate_managed$h1");
+            let s_rust_dealloc = interns.intern_str("__rust_dealloc");
+            let callee_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 7,
+                },
+                instantiation: 0,
+            };
+
+            let mut values = IndexVec::new();
+            let v_dyn = values.push(ValueDef {
+                ty: p_dyn,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_dst = values.push(ValueDef {
+                ty: p_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            let v_erased = values.push(ValueDef {
+                ty: p_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+
+            let sink_op = match sink {
+                DynByteSink::CopyNonoverlapping => Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Intrinsic {
+                        name: s_copy,
+                        types: Vec::new(),
+                        fallback: None,
+                        args: vec![v_erased, v_dst],
+                        track_caller: CallerLocation::None,
+                    },
+                },
+                DynByteSink::UserDeallocate => Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_item,
+                            link_name: s_user_dealloc,
+                        },
+                        args: vec![v_erased],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                },
+                DynByteSink::TypedDeallocRaw => Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_item,
+                            link_name: s_typed_dealloc,
+                        },
+                        args: vec![v_erased],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                    },
+                },
+                DynByteSink::StdGlobalDeallocateManaged => Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: callee_item,
+                            link_name: s_std_dealloc,
+                        },
+                        args: vec![v_erased],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                },
+                DynByteSink::ForeignRustDealloc => Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: callee_item.definition,
+                            symbol: s_rust_dealloc,
+                        },
+                        args: vec![v_erased],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                },
+            };
+
+            let ops = vec![
+                Op {
+                    result: Some(v_erased),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: v_dyn,
+                        from: p_dyn,
+                        to: p_u8,
+                    },
+                },
+                sink_op,
+            ];
+
+            let entry_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                arguments: vec![p_dyn, p_u8],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            };
+            let func = Func {
+                item: entry_item,
+                sig: sig.clone(),
+                values,
+                cells: IndexVec::new(),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![v_dyn, v_dst],
+                    plain_ops: ops,
+                    term: RTerm::Return(None),
+                }]),
+            };
+
+            let direct_flag = func_has_unsized_dyn_byte_access(&func, &interns.types, &interns);
+
+            // Place the item inside `alloc::sync::Arc` to verify `in_rc_or_sync` items are NOT
+            // exempted from unsized-dyn byte-access detection (regression: `Arc::<dyn T>::from(Box<dyn T>)`).
+            let name = JsName::new("alloc$sync$Arc$from_box_in$h1".to_owned());
+            let body = Body::Function(FnBody {
+                item: entry_item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            let linkage = Linkage::rooted(name.clone());
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                name.clone(),
+                Some(entry_item),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::StrId(0)),
+                std::sync::Arc::new(interns),
+            );
+            let mut table = BTreeMap::new();
+            table.insert(
+                name.clone(),
+                LinkItem {
+                    name: name.clone(),
+                    kind: ItemKind::Fn,
+                    crate_name: "alloc".to_owned(),
+                    debug_path: "alloc::sync::Arc::from_box_in".to_owned(),
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage,
+                    synthesized: None,
+                    map: Default::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: AllocatorProvider::Default,
+                    jir,
+                },
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(name.clone(), Ok(func));
+            let native_bodies: BTreeMap<JsName, crate::plan::native_types::NativeBody> =
+                BTreeMap::new();
+            let mut opts = Opts::default();
+            opts.optimizer = opts.optimizer.enabled();
+            opts.roots.push(name.as_str().to_owned());
+            let analysis = analyze_reachable_with_str_prov_and_pod_flat_ex(
+                &table,
+                &funcs,
+                &native_bodies,
+                &opts,
+                ByteViewPlan::ProxyFreeElideScalar,
+                false,
+                false,
+                None,
+            );
+            (direct_flag, analysis)
+        };
+
+        let (copy_flag, copy_res) = run_case(DynByteSink::CopyNonoverlapping);
+        assert!(copy_flag, "dyn -> *const u8 copy_nonoverlapping must trip");
+        assert!(
+            !copy_res.plan.typed_heap_enabled,
+            "Arc::from_box_in copy_nonoverlapping on dyn -> *const u8 must disable Tier-A"
+        );
+        assert_eq!(copy_res.plan.typed_heap_mode, TypedHeapMode::Off);
+
+        let (user_flag, user_res) = run_case(DynByteSink::UserDeallocate);
+        assert!(
+            user_flag,
+            "user function named `deallocate` must NOT be exempted"
+        );
+        assert!(!user_res.plan.typed_heap_enabled);
+
+        for (label, sink) in [
+            ("TypedDeallocRaw", DynByteSink::TypedDeallocRaw),
+            (
+                "StdGlobalDeallocateManaged",
+                DynByteSink::StdGlobalDeallocateManaged,
+            ),
+            ("ForeignRustDealloc", DynByteSink::ForeignRustDealloc),
+        ] {
+            let (flag, res) = run_case(sink);
+            assert!(!flag, "{label} must NOT trip unsized-dyn byte access");
+            assert!(res.plan.typed_heap_enabled, "{label} must keep Tier-A");
+            assert_eq!(res.plan.typed_heap_mode, TypedHeapMode::Unregistered);
+        }
     }
 }
